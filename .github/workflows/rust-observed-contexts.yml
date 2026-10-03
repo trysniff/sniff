@@ -69,7 +69,7 @@ jobs:
             @{ Path='crates/project-model/src/lib.rs'; Scope='cargo_workspace::sniff_metadata_tests::'; Count=7 },
             @{ Path='crates/project-model/src/lib.rs'; Scope='sniff_discovery::tests::'; Count=20 },
             @{ Path='crates/load-cargo/src/lib.rs'; Scope='source_snapshots::tests::'; Count=8 },
-            @{ Path='crates/load-cargo/src/lib.rs'; Scope='source_snapshots::native_tests::'; Count=5 },
+            @{ Path='crates/load-cargo/src/lib.rs'; Scope='source_snapshots::native_tests::'; Count=11 },
             @{ Path='crates/vfs-notify/src/lib.rs'; Scope='load_error_tests::'; Count=$(if ($env:RUNNER_OS -eq 'Windows') { 9 } else { 12 }) },
             @{ Path='crates/vfs/src/lib.rs'; Scope='source_snapshot_tests::'; Count=5 }
           )) {

@@ -115,6 +115,18 @@ loading. This is not a failed-read fallback. Explicit exclusions remain exclusio
 These checks cover initial loading, not runtime watching or race-proof input
 sealing: source paths can still change between inspection, opening and loading.
 
+Declared procedural-macro inputs must also load successfully before the observed
+database is changed. Missing compiler artifacts, disabled or unavailable required
+servers, and failed library loading are errors; ordinary upstream recovery is
+unchanged. A project with no declared procedural macros does not require a server.
+The same single server query can successfully return zero declarations for a
+valid empty library. Observed loading records that known-empty result, without
+converting any failed query into success or retrying with another provider.
+Native fixtures exercise actual compiler-produced libraries and the selected
+toolchain's server, including mixed failures that leave an existing database
+unchanged. This is load-result qualification, not an immutable binary/configuration
+input seal, macro-expansion completeness, or full compiler-world admission.
+
 Schema 3 adds `source_bindings`: deterministically sorted absolute VFS paths,
 raw-buffer and analysis-text byte lengths, and separate `raw_sha256_hex` and
 `analysis_sha256_hex` commitments. Existing VFS files and analysis source-root

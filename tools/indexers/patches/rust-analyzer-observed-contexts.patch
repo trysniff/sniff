@@ -321,7 +321,7 @@ index 7b5e51f..c3796fa 100644
  in-rust-tree = ["hir-expand/in-rust-tree", "proc-macro-api/in-rust-tree"]
  
 diff --git a/crates/load-cargo/src/lib.rs b/crates/load-cargo/src/lib.rs
-index bf2331a..441a89f 100644
+index bf2331a..b1d4f57 100644
 --- a/crates/load-cargo/src/lib.rs
 +++ b/crates/load-cargo/src/lib.rs
 @@ -8,6 +8,10 @@
@@ -398,8 +398,37 @@ index bf2331a..441a89f 100644
      let proc_macros = {
          let proc_macro_server = match &proc_macro_server {
              Some(Ok(it)) => Ok(it),
-@@ -180,7 +211,16 @@ pub fn load_workspace_into_db(
-             .collect()
+@@ -168,19 +199,37 @@ pub fn load_workspace_into_db(
+         proc_macros
+             .into_iter()
+             .map(|(crate_id, path)| {
+-                (
+-                    crate_id,
+-                    path.and_then(|(_, path)| {
+-                        proc_macro_server.as_ref().map_err(Clone::clone).and_then(
+-                            |proc_macro_server| load_proc_macro(proc_macro_server, &path, &[]),
++                let loaded = path.and_then(|(_, path)| {
++                    proc_macro_server.as_ref().map_err(Clone::clone).and_then(|proc_macro_server| {
++                        load_proc_macro_with_source_policy(
++                            proc_macro_server,
++                            &path,
++                            &[],
++                            retain_sources,
+                         )
+-                    }),
+-                )
++                    })
++                });
++                if retain_sources && let Err(error) = &loaded {
++                    anyhow::bail!(
++                        "could not load proc-macros for {}: {error}; refusing observed context",
++                        vfs.file_path(crate_graph[crate_id].basic.root_file_id)
++                    );
++                }
++                Ok((crate_id, loaded))
+             })
+-            .collect()
++            .collect::<anyhow::Result<ProcMacrosBuilder>>()?
      };
  
 -    let project_folders = ProjectFolders::new(std::slice::from_ref(&ws), &[], None);
@@ -416,7 +445,7 @@ index bf2331a..441a89f 100644
      loader.set_config(vfs::loader::Config {
          load: project_folders.load,
          watch: vec![],
-@@ -194,7 +234,8 @@ pub fn load_workspace_into_db(
+@@ -194,7 +243,8 @@ pub fn load_workspace_into_db(
          &mut vfs,
          &receiver,
          db,
@@ -426,7 +455,7 @@ index bf2331a..441a89f 100644
  
      if load_config.prefill_caches {
          let all = ide_db::base_db::all_crates(db);
-@@ -216,6 +257,20 @@ impl ProjectFolders {
+@@ -216,6 +266,20 @@ impl ProjectFolders {
          workspaces: &[ProjectWorkspace],
          global_excludes: &[AbsPathBuf],
          user_config_dir_path: Option<&AbsPath>,
@@ -447,7 +476,7 @@ index bf2331a..441a89f 100644
      ) -> ProjectFolders {
          let mut res = ProjectFolders::default();
          let mut fsc = FileSetConfig::builder();
-@@ -356,7 +411,9 @@ impl ProjectFolders {
+@@ -356,7 +420,9 @@ impl ProjectFolders {
          for ws_root in &uncovered_ws_roots {
              let ratoml_path = ws_root.join("rust-analyzer.toml");
              let file_set_roots = vec![VfsPath::from(ws_root.clone())];
@@ -458,7 +487,7 @@ index bf2331a..441a89f 100644
              res.watch.push(res.load.len());
              res.load.push(entry);
              local_filesets.push(fsc.len() as u64);
-@@ -371,7 +428,9 @@ impl ProjectFolders {
+@@ -371,7 +437,9 @@ impl ProjectFolders {
              };
  
              let file_set_roots = vec![VfsPath::from(ratoml_path.to_owned())];
@@ -469,7 +498,32 @@ index bf2331a..441a89f 100644
  
              res.watch.push(res.load.len());
              res.load.push(entry);
-@@ -518,16 +577,25 @@ fn load_crate_graph_into_db(
+@@ -482,13 +550,23 @@ pub fn load_proc_macro(
+     server: &ProcMacroClient,
+     path: &AbsPath,
+     ignored_macros: &[Box<str>],
++) -> ProcMacroLoadResult {
++    load_proc_macro_with_source_policy(server, path, ignored_macros, false)
++}
++
++fn load_proc_macro_with_source_policy(
++    server: &ProcMacroClient,
++    path: &AbsPath,
++    ignored_macros: &[Box<str>],
++    retain_sources: bool,
+ ) -> ProcMacroLoadResult {
+     let res: Result<Vec<_>, _> = (|| {
+         let dylib = MacroDylib::new(path.to_path_buf());
+         let vec = server.load_dylib(dylib).map_err(|e| {
+             ProcMacroLoadingError::ProcMacroSrvError(format!("{e}").into_boxed_str())
+         })?;
+-        if vec.is_empty() {
++        // A successful empty server response is known absence, not missing input.
++        if vec.is_empty() && !retain_sources {
+             return Err(ProcMacroLoadingError::NoProcMacros);
+         }
+         Ok(vec
+@@ -518,16 +596,25 @@ fn load_crate_graph_into_db(
      vfs: &mut vfs::Vfs,
      receiver: &Receiver<vfs::loader::Message>,
      db: &mut RootDatabase,
@@ -497,7 +551,7 @@ index bf2331a..441a89f 100644
                      break;
                  }
              }
-@@ -535,26 +603,28 @@ fn load_crate_graph_into_db(
+@@ -535,26 +622,28 @@ fn load_crate_graph_into_db(
                  let _p =
                      tracing::info_span!("load_cargo::load_crate_craph/LoadedChanged").entered();
                  for (path, contents) in files {
@@ -775,10 +829,10 @@ index 0000000..7f7ecc4
 +}
 diff --git a/crates/load-cargo/src/source_snapshots/native_tests.rs b/crates/load-cargo/src/source_snapshots/native_tests.rs
 new file mode 100644
-index 0000000..01339f0
+index 0000000..68fc0ba
 --- /dev/null
 +++ b/crates/load-cargo/src/source_snapshots/native_tests.rs
-@@ -0,0 +1,213 @@
+@@ -0,0 +1,443 @@
 +use std::{fs, path::PathBuf};
 +
 +use project_model::{ManifestPath, ProjectWorkspaceKind, RustLibSource};
@@ -849,6 +903,236 @@ index 0000000..01339f0
 +        num_worker_threads: 1,
 +        proc_macro_processes: 1,
 +    }
++}
++
++fn macro_fixture() -> (temp_dir::TempDir, AbsPathBuf, CargoConfig) {
++    let (dir, root, config) = fixture("");
++    fs::create_dir_all(root.join("macros/src")).unwrap();
++    fs::write(
++        root.join("macros/Cargo.toml"),
++        "[package]\nname = \"fixture_macros\"\nversion = \"0.0.0\"\nedition = \"2024\"\n[lib]\nproc-macro = true\n",
++    )
++    .unwrap();
++    fs::write(
++        root.join("macros/src/lib.rs"),
++        "#[proc_macro_attribute]\npub fn passthrough(_: proc_macro::TokenStream, input: proc_macro::TokenStream) -> proc_macro::TokenStream { input }\n",
++    )
++    .unwrap();
++    fs::write(
++        root.join("Cargo.toml"),
++        "[workspace]\n[package]\nname = \"sniff_source_probe\"\nversion = \"0.0.0\"\nedition = \"2024\"\n[dependencies]\nfixture_macros = { path = \"macros\" }\n",
++    )
++    .unwrap();
++    command(&root, "cargo", &["generate-lockfile", "--offline"]);
++    (dir, root, config)
++}
++
++#[test]
++fn declared_proc_macro_without_artifact_fails_before_database_application() {
++    let (_dir, root, config) = macro_fixture();
++    let ws = workspace(&root, &config);
++    let (_, ordinary, _) = load_workspace(ws.clone(), &config.extra_env, &load_config()).unwrap();
++    assert!(ordinary.file_id(&VfsPath::from(root.join("macros/src/lib.rs"))).is_some());
++    let mut db = RootDatabase::new(None);
++    let sentinel = FileId::from_raw(9000);
++    db.set_file_text(sentinel, "unchanged");
++    let Err(error) = load_workspace_into_db_with_source_policy(
++        ws,
++        &config.extra_env,
++        &load_config(),
++        &mut db,
++        true,
++    ) else {
++        panic!("observed loader must reject an unavailable proc-macro artifact");
++    };
++    let error = error.to_string();
++    assert!(error.contains("proc-macro") && error.contains("macros"), "{error}");
++    assert_eq!(db.file_text(sentinel).text(&db).as_ref(), "unchanged");
++    assert!(ide_db::base_db::all_crates(&db).is_empty());
++}
++
++fn built_macro_workspace(root: &AbsPath, config: &CargoConfig) -> ProjectWorkspace {
++    let mut ws = workspace(root, config);
++    let scripts = ws.run_build_scripts(config, &|_| {}).unwrap();
++    assert!(scripts.error().is_none(), "{:?}", scripts.error());
++    ws.set_build_scripts(scripts);
++    ws
++}
++
++fn macro_artifacts(ws: &ProjectWorkspace) -> Vec<(String, AbsPathBuf)> {
++    let mut vfs = vfs::Vfs::default();
++    let (_, macros) = ws.to_crate_graph(
++        &mut |path| {
++            let path = VfsPath::from(path.to_path_buf());
++            vfs.set_file_contents(path.clone(), fs::read(path.as_path().unwrap()).ok());
++            vfs.file_id(&path).map(|(file, _)| file)
++        },
++        &FxHashMap::default(),
++    );
++    macros
++        .into_values()
++        .map(|artifact| {
++            let (name, path) = artifact.unwrap();
++            assert!(fs::metadata(&path).unwrap().is_file(), "missing compiler-produced library");
++            (name, path)
++        })
++        .collect()
++}
++
++fn macro_artifact(ws: &ProjectWorkspace) -> AbsPathBuf {
++    let mut macros = macro_artifacts(ws);
++    assert_eq!(macros.len(), 1, "fixture must declare exactly one proc-macro target");
++    let (_, path) = macros.pop().unwrap();
++    path
++}
++
++fn assert_macro_load_rejected(ws: ProjectWorkspace, config: &CargoConfig, load: &LoadCargoConfig) {
++    load_workspace(ws.clone(), &config.extra_env, load).unwrap();
++    let mut db = RootDatabase::new(None);
++    let sentinel = FileId::from_raw(9000);
++    db.set_file_text(sentinel, "unchanged");
++    let Err(error) =
++        load_workspace_into_db_with_source_policy(ws, &config.extra_env, load, &mut db, true)
++    else {
++        panic!("observed loader must reject failed proc-macro loading");
++    };
++    assert!(error.to_string().contains("proc-macro"), "{error}");
++    assert!(error.to_string().contains("macros"), "{error}");
++    assert_eq!(db.file_text(sentinel).text(&db).as_ref(), "unchanged");
++    assert!(ide_db::base_db::all_crates(&db).is_empty());
++}
++
++#[test]
++fn compiled_proc_macro_requires_an_available_server() {
++    let (_dir, root, config) = macro_fixture();
++    let ws = built_macro_workspace(&root, &config);
++    macro_artifact(&ws);
++    for server in
++        [ProcMacroServerChoice::None, ProcMacroServerChoice::Explicit(root.join("absent"))]
++    {
++        let mut load = load_config();
++        load.with_proc_macro_server = server;
++        assert_macro_load_rejected(ws.clone(), &config, &load);
++    }
++}
++
++#[test]
++fn invalid_proc_macro_library_fails_before_database_application() {
++    let (_dir, root, config) = macro_fixture();
++    let ws = built_macro_workspace(&root, &config);
++    let artifact = macro_artifact(&ws);
++    fs::write(&artifact, "not a compiler-produced dynamic library").unwrap();
++    let mut load = load_config();
++    load.with_proc_macro_server = ProcMacroServerChoice::Sysroot;
++    assert_macro_load_rejected(ws, &config, &load);
++}
++
++#[test]
++fn real_compiler_macro_library_and_server_load_exact_source() {
++    let (_dir, root, config) = macro_fixture();
++    let ws = built_macro_workspace(&root, &config);
++    macro_artifact(&ws);
++    let mut load = load_config();
++    load.with_proc_macro_server = ProcMacroServerChoice::Sysroot;
++    let (db, vfs, server) =
++        load_workspace_with_source_snapshots(ws, &config.extra_env, &load).unwrap();
++    assert!(server.is_some());
++    let macros = ide_db::base_db::all_crates(&db)
++        .iter()
++        .filter_map(|&krate| hir_expand::proc_macro::ProcMacros::get_for_crate(&db, krate))
++        .collect::<Vec<_>>();
++    assert_eq!(macros.len(), 1);
++    assert!(macros[0].get_error().is_none());
++    let declarations =
++        macros[0].list(span::SyntaxContext::root(span::Edition::Edition2024)).unwrap();
++    assert_eq!(declarations.len(), 1);
++    assert_eq!(declarations[0].0.as_str(), "passthrough");
++    let path = root.join("macros/src/lib.rs");
++    let (file, excluded) = vfs.file_id(&VfsPath::from(path.clone())).unwrap();
++    assert_eq!(excluded, vfs::FileExcluded::No);
++    assert_eq!(vfs.source_snapshot(file).unwrap(), fs::read(path).unwrap());
++}
++
++#[test]
++fn compiler_proven_empty_macro_library_is_not_a_failed_input() {
++    let (_dir, root, config) = macro_fixture();
++    fs::write(root.join("macros/src/lib.rs"), "").unwrap();
++    let ws = built_macro_workspace(&root, &config);
++    macro_artifact(&ws);
++    let mut load = load_config();
++    load.with_proc_macro_server = ProcMacroServerChoice::Sysroot;
++    let (ordinary, _, _) = load_workspace(ws.clone(), &config.extra_env, &load).unwrap();
++    let errors = ide_db::base_db::all_crates(&ordinary)
++        .iter()
++        .filter_map(|&krate| hir_expand::proc_macro::ProcMacros::get_for_crate(&ordinary, krate))
++        .map(|macros| macros.get_error().cloned())
++        .collect::<Vec<_>>();
++    assert_eq!(errors, [Some(ProcMacroLoadingError::NoProcMacros)]);
++    let (db, _, server) =
++        load_workspace_with_source_snapshots(ws, &config.extra_env, &load).unwrap();
++    assert!(server.is_some());
++    let macros = ide_db::base_db::all_crates(&db)
++        .iter()
++        .filter_map(|&krate| hir_expand::proc_macro::ProcMacros::get_for_crate(&db, krate))
++        .collect::<Vec<_>>();
++    assert_eq!(macros.len(), 1);
++    assert!(macros[0].get_error().is_none());
++    assert!(
++        macros[0].list(span::SyntaxContext::root(span::Edition::Edition2024)).unwrap().is_empty()
++    );
++}
++
++#[test]
++fn mixed_macro_loading_failure_preserves_existing_database() {
++    let (_dir, root, config) = macro_fixture();
++    fs::create_dir_all(root.join("bad-macros/src")).unwrap();
++    fs::write(
++        root.join("bad-macros/Cargo.toml"),
++        "[package]\nname = \"fixture_bad_macros\"\nversion = \"0.0.0\"\nedition = \"2024\"\n[lib]\nproc-macro = true\n",
++    )
++    .unwrap();
++    fs::write(
++        root.join("bad-macros/src/lib.rs"),
++        fs::read(root.join("macros/src/lib.rs")).unwrap(),
++    )
++    .unwrap();
++    let manifest = fs::read_to_string(root.join("Cargo.toml")).unwrap();
++    fs::write(
++        root.join("Cargo.toml"),
++        format!("{manifest}fixture_bad_macros = {{ path = \"bad-macros\" }}\n"),
++    )
++    .unwrap();
++    command(&root, "cargo", &["generate-lockfile", "--offline"]);
++    let ws = built_macro_workspace(&root, &config);
++    let artifacts = macro_artifacts(&ws);
++    assert_eq!(artifacts.len(), 2);
++    let (_, bad) = artifacts.iter().find(|(name, _)| name == "fixture_bad_macros").unwrap();
++    fs::write(bad, "not a dynamic library").unwrap();
++    let mut load = load_config();
++    load.with_proc_macro_server = ProcMacroServerChoice::Sysroot;
++    let (mut db, _, _) = load_workspace(ws.clone(), &config.extra_env, &load).unwrap();
++    let before = ide_db::base_db::all_crates(&db);
++    let errors = before
++        .iter()
++        .filter_map(|&krate| hir_expand::proc_macro::ProcMacros::get_for_crate(&db, krate))
++        .map(|macros| macros.get_error().cloned())
++        .collect::<Vec<_>>();
++    assert_eq!(errors.len(), 2);
++    assert_eq!(errors.iter().filter(|error| error.is_some()).count(), 1);
++    let sentinel = FileId::from_raw(9000);
++    db.set_file_text(sentinel, "unchanged");
++    let error =
++        load_workspace_into_db_with_source_policy(ws, &config.extra_env, &load, &mut db, true)
++            .unwrap_err();
++    assert!(error.to_string().contains("bad-macros"), "{error}");
++    assert_eq!(ide_db::base_db::all_crates(&db), before);
++    assert_eq!(db.file_text(sentinel).text(&db).as_ref(), "unchanged");
++    let after = before
++        .iter()
++        .filter_map(|&krate| hir_expand::proc_macro::ProcMacros::get_for_crate(&db, krate))
++        .map(|macros| macros.get_error().cloned())
++        .collect::<Vec<_>>();
++    assert_eq!(after, errors);
 +}
 +
 +#[test]
