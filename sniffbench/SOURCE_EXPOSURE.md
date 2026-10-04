@@ -33,11 +33,32 @@ Each takes, in order: absolute artifact root, frame path, exclusions path,
 selection path, pilot-assignment path, then output/saved-ledger path. Output is
 create-new. Neither command collects a candidate, calls a model or admits a score.
 
+## V10 recipe and base binding
+
+`sniffbench-source-exposure-protocol-v10` is an explicit new recipe with a
+`source_exposure` policy. It commits the inherited sealed v9 recipe, verified
+base-ledger hash and required supplemental-exposure ledger hash. Reconstruction
+of the v9 commitment rejects retuned census, cutoff, ranking, sampling, review
+or stopping fields. Legacy protocol encodings and commitment recipes remain
+unchanged. A supplemental hash is not evidence that supplemental replay passed.
+
+`verify_frozen_source_exposure_ledger` issues an opaque, non-deserializable
+verified base only after independent pinned-input replay. The base-binding API
+requires that verified value, not a caller-asserted list or seal. Its separate
+`sniffbench-source-exposure-base-binding-v1` audit replays the census frames and
+null ledger, applying every frozen prior exclusion. The scope remains
+`base_prior_exclusions_only`, historical proof remains `not_issued`, and
+publication qualification remains false. It cannot be a legacy source audit.
+
+Generic historical stop publication rejects v10 as well as v9. V10 is not an
+automatic recovery route for a failed historical run. Sealing a recipe does not
+authenticate its public precommit, authorize collection, or authorize scoring.
+
 ## Remaining v10 admission
 
 The base ledger alone cannot establish eligibility or authorize publication.
-The separate v10 protocol, supplemental exposure observations, authenticated
-candidate cutoff checks, retained-source reuse checks, binding audit, explicit
+Supplemental exposure observations, authenticated
+candidate cutoff checks, retained-source reuse checks, complete admission audit, explicit
 operator dispatch, stop/scoring gates and claim-labeled publication still need
 implementation and qualification before a run. Previously observed source,
 metadata and labels need explicit lineage and blinding disclosure; do not claim

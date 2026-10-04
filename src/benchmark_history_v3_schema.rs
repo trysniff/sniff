@@ -4,6 +4,7 @@ pub const HISTORICAL_V3_PROTOCOL_SCHEMA_VERSION: u32 = 6;
 pub const HISTORICAL_V3_MODEL_PROTOCOL_SCHEMA_VERSION: u32 = 7;
 pub const HISTORICAL_V3_PUBLIC_ID_CENSUS_PROTOCOL_SCHEMA_VERSION: u32 = 8;
 pub const HISTORICAL_V3_PUBLIC_ID_CENSUS_V2_PROTOCOL_SCHEMA_VERSION: u32 = 9;
+pub const HISTORICAL_V3_SOURCE_EXPOSURE_PROTOCOL_SCHEMA_VERSION: u32 = 10;
 pub const HISTORICAL_V3_REPOSITORY_CREATED_AFTER_UTC: &str = "2026-08-07T20:46:11Z";
 pub const HISTORICAL_V3_STREAM_TASK_SCHEMA_VERSION: u32 = 1;
 
@@ -283,6 +284,8 @@ pub struct HistoricalV3Protocol {
     pub source_frames: Vec<HistoricalV3SourceFrameBinding>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_kind: Option<HistoricalV3SourceKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_exposure_policy: Option<super::super::SourceExposureProtocolPolicy>,
     pub candidate_window: HistoricalV3CandidateWindow,
     pub allowed_metadata_fields: Vec<HistoricalV3AllowedMetadataField>,
     pub forbidden_metadata_fields: Vec<HistoricalV3ForbiddenMetadataField>,

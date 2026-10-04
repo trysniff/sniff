@@ -13,6 +13,22 @@ MAX_ARTIFACT_BYTES = 128 * 1024 * 1024
 HASH_CHUNK_BYTES = 1024 * 1024
 PREFIX = "benchmark::release::"
 PROOFS = {
+    "source-exposure-binding": (
+        PREFIX + "source_exposure_binding::tests::",
+        (
+            "explicit_v10_preserves_the_sealed_v9_recipe_and_distinct_claim",
+            "rehashing_v10_cannot_retune_its_inherited_recipe",
+            "requires_explicit_policy_and_no_historical_or_unknown_clean_claims",
+            "source_exposure_policy_denies_mixed_claims_and_unknown_fields",
+            "legacy_versions_roundtrip_without_exposure_fields_and_reject_exposure_authority",
+            "binds_census_and_null_ledger_without_issuing_admission_or_historical_proof",
+            "retains_overlapping_failed_clone_declarations_as_exclusions",
+            "rehashed_base_audit_mutations_are_not_replay",
+            "rejects_asserted_base_commitment_and_wrong_inherited_prior",
+            "rejects_missing_or_changed_census_evidence_without_a_fallback",
+            "v10_cannot_bypass_the_legacy_stop_publication_guard",
+        ), False,
+    ),
     "source-exposure": (
         PREFIX + "source_exposure::tests::",
         ("verifies_real_frozen_source_exposure_ledger",), True,

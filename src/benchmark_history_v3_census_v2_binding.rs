@@ -1,6 +1,7 @@
 use super::{
     HISTORICAL_V3_PUBLIC_ID_CENSUS_V2_AUDIT_SCHEMA_VERSION,
-    HISTORICAL_V3_PUBLIC_ID_CENSUS_V2_PROTOCOL_SCHEMA_VERSION, HistoricalV3BoundSourceFrame,
+    HISTORICAL_V3_PUBLIC_ID_CENSUS_V2_PROTOCOL_SCHEMA_VERSION,
+    HISTORICAL_V3_SOURCE_EXPOSURE_PROTOCOL_SCHEMA_VERSION, HistoricalV3BoundSourceFrame,
     HistoricalV3Language, HistoricalV3PriorBenchmarkIdentitySeal,
     HistoricalV3PriorIdentityProofStatus, HistoricalV3Protocol,
     HistoricalV3ResolvablePopulationAudit, HistoricalV3SourceBindingAudit, HistoricalV3SourceKind,
@@ -31,6 +32,46 @@ pub fn bind_historical_v3_public_id_census_v2_frames(
         || protocol.source_kind != Some(HistoricalV3SourceKind::PublicIdCensusV2)
     {
         return Err("historical-v3 census v2 binder requires an explicit v9 source".to_string());
+    }
+    let (frames, population) =
+        replay_public_id_census_v2_frames(protocol, prior_identities, artifact)?;
+    let mut audit = HistoricalV3SourceBindingAudit {
+        schema_version: HISTORICAL_V3_PUBLIC_ID_CENSUS_V2_AUDIT_SCHEMA_VERSION,
+        audit_contract: AUDIT_CONTRACT.to_string(),
+        protocol_sha256: protocol.protocol_sha256.clone(),
+        prior_benchmark_identity_seal_sha256: prior_identities.seal_sha256.clone(),
+        source_kind: Some(HistoricalV3SourceKind::PublicIdCensusV2),
+        source_manifest_sha256: Some(artifact.manifest.manifest_sha256.clone()),
+        resolvable_population: Some(population),
+        prior_identity_proof_status: Some(HistoricalV3PriorIdentityProofStatus::NameOnlyUnproven),
+        frames,
+        audit_sha256: String::new(),
+    };
+    audit.audit_sha256 = audit_sha256(&audit)?;
+    Ok(audit)
+}
+
+pub(super) fn replay_public_id_census_v2_frames(
+    protocol: &HistoricalV3Protocol,
+    prior_identities: &HistoricalV3PriorBenchmarkIdentitySeal,
+    artifact: &HistoricalV3PublicIdCensusV2Artifact<'_>,
+) -> Result<
+    (
+        Vec<HistoricalV3BoundSourceFrame>,
+        HistoricalV3ResolvablePopulationAudit,
+    ),
+    String,
+> {
+    validate_historical_v3_protocol(protocol)?;
+    if !matches!(
+        protocol.schema_version,
+        HISTORICAL_V3_PUBLIC_ID_CENSUS_V2_PROTOCOL_SCHEMA_VERSION
+            | HISTORICAL_V3_SOURCE_EXPOSURE_PROTOCOL_SCHEMA_VERSION
+    ) || protocol.source_kind != Some(HistoricalV3SourceKind::PublicIdCensusV2)
+    {
+        return Err(
+            "census v2 replay requires an explicit v9 or source-exposure v10 recipe".to_string(),
+        );
     }
     validate_historical_v3_prior_identity_seal(prior_identities)?;
     if protocol.prior_benchmark_identity_seal_sha256 != prior_identities.seal_sha256 {
@@ -99,14 +140,9 @@ pub fn bind_historical_v3_public_id_census_v2_frames(
     }
 
     let manifest = artifact.manifest;
-    let mut audit = HistoricalV3SourceBindingAudit {
-        schema_version: HISTORICAL_V3_PUBLIC_ID_CENSUS_V2_AUDIT_SCHEMA_VERSION,
-        audit_contract: AUDIT_CONTRACT.to_string(),
-        protocol_sha256: protocol.protocol_sha256.clone(),
-        prior_benchmark_identity_seal_sha256: prior_identities.seal_sha256.clone(),
-        source_kind: Some(HistoricalV3SourceKind::PublicIdCensusV2),
-        source_manifest_sha256: Some(manifest.manifest_sha256.clone()),
-        resolvable_population: Some(HistoricalV3ResolvablePopulationAudit {
+    Ok((
+        frames,
+        HistoricalV3ResolvablePopulationAudit {
             listed_repository_count: manifest.listed_repository_count,
             resolved_in_window_count: manifest.resolved_in_window_count,
             resolved_ineligible_count: manifest.resolved_ineligible_count,
@@ -114,13 +150,8 @@ pub fn bind_historical_v3_public_id_census_v2_frames(
             crawled_null_count: manifest.crawled_null_count,
             name_disagreement_count: manifest.name_disagreement_count,
             null_ledger_artifact_sha256: manifest.null_ledger_artifact_sha256.clone(),
-        }),
-        prior_identity_proof_status: Some(HistoricalV3PriorIdentityProofStatus::NameOnlyUnproven),
-        frames,
-        audit_sha256: String::new(),
-    };
-    audit.audit_sha256 = audit_sha256(&audit)?;
-    Ok(audit)
+        },
+    ))
 }
 
 pub fn validate_historical_v3_public_id_census_v2_audit(

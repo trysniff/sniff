@@ -250,7 +250,41 @@ fn verifies_real_frozen_source_exposure_ledger() {
     let path = root.path().join("ledger.json");
     write_source_exposure_ledger_new(&path, &ledger).unwrap();
     let saved = read_source_exposure_ledger(&path).unwrap();
-    validate_frozen_source_exposure_ledger(&inputs, &saved).unwrap();
+    let verified = verify_frozen_source_exposure_ledger(&inputs, &saved).unwrap();
+    assert_eq!(verified.ledger(), &saved);
+    assert_eq!(verified.prior_seal().seal_sha256, saved.prior_seal_sha256);
+    assert_eq!(
+        saved.ledger_sha256,
+        "4c4074893e06756917df011108ed57823214d1b0c84d400d1faea91c94105d03"
+    );
+    // Real frozen prior replay, synthetic census/recipe and supplemental hash.
+    // This exercises the binder without asserting complete v10 admission.
+    let (census_root, manifest, _fixture_prior, mut inherited) =
+        super::super::history_v3_census_v2_binding::tests::fixture();
+    inherited.prior_benchmark_identity_seal_sha256 = saved.prior_seal_sha256.clone();
+    let inherited = super::super::seal_historical_v3_protocol(inherited).unwrap();
+    let protocol = super::super::prepare_source_exposure_protocol(
+        &inherited,
+        &verified,
+        &"d".repeat(64),
+        "offline-real-base-synthetic-census-v10",
+    )
+    .unwrap();
+    let artifact = super::super::HistoricalV3PublicIdCensusV2Artifact {
+        manifest: &manifest,
+        artifact_root: census_root.path(),
+    };
+    let audit =
+        super::super::bind_source_exposure_base_frames(&protocol, &verified, &artifact).unwrap();
+    super::super::validate_source_exposure_base_binding_audit(
+        &protocol, &verified, &artifact, &audit,
+    )
+    .unwrap();
+    assert!(!audit.publication_qualified);
+    assert_eq!(
+        audit.historical_identity_proof,
+        SourceExposureHistoricalProof::NotIssued
+    );
     assert!(!saved.publication_qualified);
     assert_eq!(
         saved.historical_identity_proof,

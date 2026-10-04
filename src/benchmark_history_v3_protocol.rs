@@ -258,6 +258,7 @@ fn validate_historical_v3_protocol_fields(protocol: &HistoricalV3Protocol) -> Re
             | HISTORICAL_V3_MODEL_PROTOCOL_SCHEMA_VERSION
             | HISTORICAL_V3_PUBLIC_ID_CENSUS_PROTOCOL_SCHEMA_VERSION
             | HISTORICAL_V3_PUBLIC_ID_CENSUS_V2_PROTOCOL_SCHEMA_VERSION
+            | HISTORICAL_V3_SOURCE_EXPOSURE_PROTOCOL_SCHEMA_VERSION
     ) || protocol.protocol_id.trim().is_empty()
         || (protocol.schema_version == HISTORICAL_V3_PROTOCOL_SCHEMA_VERSION
             && protocol.protocol_contract != PROTOCOL_CONTRACT)
@@ -271,10 +272,16 @@ fn validate_historical_v3_protocol_fields(protocol: &HistoricalV3Protocol) -> Re
             && protocol.protocol_contract != PUBLIC_ID_CENSUS_V2_PROTOCOL_CONTRACT)
         || (protocol.schema_version == HISTORICAL_V3_PUBLIC_ID_CENSUS_V2_PROTOCOL_SCHEMA_VERSION
             && protocol.source_kind != Some(HistoricalV3SourceKind::PublicIdCensusV2))
+        || (protocol.schema_version == HISTORICAL_V3_SOURCE_EXPOSURE_PROTOCOL_SCHEMA_VERSION
+            && (protocol.protocol_contract != super::source_exposure_protocol::PROTOCOL_CONTRACT
+                || protocol.source_kind != Some(HistoricalV3SourceKind::PublicIdCensusV2)))
+        || (protocol.schema_version != HISTORICAL_V3_SOURCE_EXPOSURE_PROTOCOL_SCHEMA_VERSION
+            && protocol.source_exposure_policy.is_some())
         || (!matches!(
             protocol.schema_version,
             HISTORICAL_V3_PUBLIC_ID_CENSUS_PROTOCOL_SCHEMA_VERSION
                 | HISTORICAL_V3_PUBLIC_ID_CENSUS_V2_PROTOCOL_SCHEMA_VERSION
+                | HISTORICAL_V3_SOURCE_EXPOSURE_PROTOCOL_SCHEMA_VERSION
         ) && protocol.source_kind.is_some())
         || protocol.ranking_domain != RANKING_DOMAIN
     {
@@ -296,7 +303,11 @@ fn validate_historical_v3_protocol_fields(protocol: &HistoricalV3Protocol) -> Re
     validate_source_frames(&protocol.source_frames)?;
     if protocol.schema_version == HISTORICAL_V3_PUBLIC_ID_CENSUS_PROTOCOL_SCHEMA_VERSION {
         validate_public_id_census_frames(&protocol.source_frames)?;
-    } else if protocol.schema_version == HISTORICAL_V3_PUBLIC_ID_CENSUS_V2_PROTOCOL_SCHEMA_VERSION {
+    } else if matches!(
+        protocol.schema_version,
+        HISTORICAL_V3_PUBLIC_ID_CENSUS_V2_PROTOCOL_SCHEMA_VERSION
+            | HISTORICAL_V3_SOURCE_EXPOSURE_PROTOCOL_SCHEMA_VERSION
+    ) {
         validate_public_id_census_v2_frames(&protocol.source_frames)?;
     }
     validate_candidate_window(&protocol.candidate_window)?;
@@ -322,7 +333,8 @@ fn validate_historical_v3_protocol_fields(protocol: &HistoricalV3Protocol) -> Re
         }
         HISTORICAL_V3_MODEL_PROTOCOL_SCHEMA_VERSION
         | HISTORICAL_V3_PUBLIC_ID_CENSUS_PROTOCOL_SCHEMA_VERSION
-        | HISTORICAL_V3_PUBLIC_ID_CENSUS_V2_PROTOCOL_SCHEMA_VERSION => {
+        | HISTORICAL_V3_PUBLIC_ID_CENSUS_V2_PROTOCOL_SCHEMA_VERSION
+        | HISTORICAL_V3_SOURCE_EXPOSURE_PROTOCOL_SCHEMA_VERSION => {
             if protocol.human_review_policy.is_some() || protocol.model_access_forbidden {
                 return Err(
                     "historical-v3 model protocol cannot use human-review authority".to_string(),
@@ -337,6 +349,9 @@ fn validate_historical_v3_protocol_fields(protocol: &HistoricalV3Protocol) -> Re
     validate_stop_rule(&protocol.stop_rule)?;
     if !protocol.no_fallbacks || !protocol.sniff_output_access_forbidden {
         return Err("historical-v3 construction must fail closed and remain blind".to_string());
+    }
+    if protocol.schema_version == HISTORICAL_V3_SOURCE_EXPOSURE_PROTOCOL_SCHEMA_VERSION {
+        super::source_exposure_protocol::validate_source_exposure_protocol_policy(protocol)?;
     }
     Ok(())
 }
@@ -717,7 +732,16 @@ fn compute_protocol_sha256(protocol: &HistoricalV3Protocol) -> Result<String, St
         model_access_forbidden: protocol.model_access_forbidden,
         sniff_output_access_forbidden: protocol.sniff_output_access_forbidden,
     };
-    if protocol.schema_version == HISTORICAL_V3_MODEL_PROTOCOL_SCHEMA_VERSION {
+    if protocol.schema_version == HISTORICAL_V3_SOURCE_EXPOSURE_PROTOCOL_SCHEMA_VERSION {
+        json_sha256(&(
+            &base,
+            protocol.source_kind,
+            &protocol.model_review_policy,
+            &protocol.test_recipe_policy,
+            &protocol.identical_test_policy,
+            &protocol.source_exposure_policy,
+        ))
+    } else if protocol.schema_version == HISTORICAL_V3_MODEL_PROTOCOL_SCHEMA_VERSION {
         json_sha256(&(
             &base,
             protocol.model_review_policy.as_ref().ok_or_else(|| {

@@ -205,6 +205,7 @@ pub(crate) fn protocol(
             })
             .collect(),
         source_kind: None,
+        source_exposure_policy: None,
         candidate_window: HistoricalV3CandidateWindow {
             merged_at_or_after_utc: "2025-01-01T00:00:00Z".to_string(),
             merged_before_utc: "2026-01-01T00:00:00Z".to_string(),

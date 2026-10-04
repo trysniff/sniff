@@ -363,6 +363,7 @@ jobs:
           python tools/ci/temporal_prior_replay.py test prior-coverage
           export SNIFF_PILOT_ASSIGNMENTS_PATH="$GITHUB_WORKSPACE/sniffbench/model-review-v1-assignments.json"
           python tools/ci/temporal_prior_replay.py test source-exposure
+          python tools/ci/temporal_prior_replay.py test source-exposure-binding
 
   native-go-worlds:
     name: go-worlds-${{ matrix.os }}

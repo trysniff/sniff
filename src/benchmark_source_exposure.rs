@@ -24,11 +24,33 @@ pub struct FrozenSourceExposureInputs<'a> {
     pub pilot_assignments: &'a Path,
 }
 
+/// Issued only by original-input replay; intentionally not deserializable.
+pub struct VerifiedSourceExposureBaseLedger {
+    ledger: SourceExposureLedger,
+    prior_seal: HistoricalV3PriorBenchmarkIdentitySeal,
+}
+
+impl VerifiedSourceExposureBaseLedger {
+    pub fn ledger(&self) -> &SourceExposureLedger {
+        &self.ledger
+    }
+
+    pub(super) fn prior_seal(&self) -> &HistoricalV3PriorBenchmarkIdentitySeal {
+        &self.prior_seal
+    }
+}
+
 /// Derives exclusions from exact pinned sources, never from caller-issued names
 /// or current GitHub lookups. This does not issue historical existence proof.
 pub fn derive_frozen_source_exposure_ledger(
     inputs: &FrozenSourceExposureInputs<'_>,
 ) -> Result<SourceExposureLedger, String> {
+    replay_frozen_inputs(inputs).map(|verified| verified.ledger)
+}
+
+fn replay_frozen_inputs(
+    inputs: &FrozenSourceExposureInputs<'_>,
+) -> Result<VerifiedSourceExposureBaseLedger, String> {
     let seal = derive_frozen_historical_v3_prior_identity_seal(
         inputs.artifact_root,
         inputs.frame,
@@ -45,15 +67,36 @@ pub fn derive_frozen_source_exposure_ledger(
         "source-exposure pilot assignments",
     )?;
     let exclusions = read_pilot_exclusions(&bytes)?;
-    assemble_ledger(&seal, &exclusions)
+    Ok(VerifiedSourceExposureBaseLedger {
+        ledger: assemble_ledger(&seal, &exclusions)?,
+        prior_seal: seal,
+    })
 }
 
 pub fn validate_frozen_source_exposure_ledger(
     inputs: &FrozenSourceExposureInputs<'_>,
     ledger: &SourceExposureLedger,
 ) -> Result<(), String> {
-    let expected = derive_frozen_source_exposure_ledger(inputs)?;
-    require_ledger_match(ledger, &expected)
+    verify_frozen_source_exposure_ledger(inputs, ledger).map(|_| ())
+}
+
+pub fn verify_frozen_source_exposure_ledger(
+    inputs: &FrozenSourceExposureInputs<'_>,
+    ledger: &SourceExposureLedger,
+) -> Result<VerifiedSourceExposureBaseLedger, String> {
+    let verified = replay_frozen_inputs(inputs)?;
+    require_ledger_match(ledger, &verified.ledger)?;
+    Ok(verified)
+}
+
+#[cfg(test)]
+pub(super) fn synthetic_verified_base(
+    prior_seal: HistoricalV3PriorBenchmarkIdentitySeal,
+) -> VerifiedSourceExposureBaseLedger {
+    VerifiedSourceExposureBaseLedger {
+        ledger: assemble_ledger(&prior_seal, &["b".repeat(64)]).unwrap(),
+        prior_seal,
+    }
 }
 
 /// Structural read only; original-source replay is required before trusting it.

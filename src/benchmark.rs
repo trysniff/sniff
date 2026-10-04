@@ -484,6 +484,7 @@ pub use release::{
     HISTORICAL_V3_MODEL_PROTOCOL_SCHEMA_VERSION, HISTORICAL_V3_PROTOCOL_SCHEMA_VERSION,
     HISTORICAL_V3_PUBLIC_ID_CENSUS_PROTOCOL_SCHEMA_VERSION,
     HISTORICAL_V3_PUBLIC_ID_CENSUS_V2_PROTOCOL_SCHEMA_VERSION,
+    HISTORICAL_V3_SOURCE_EXPOSURE_PROTOCOL_SCHEMA_VERSION,
     HISTORICAL_V3_STREAM_TASK_SCHEMA_VERSION, HistoricalV3AllowedMetadataField,
     HistoricalV3CandidateIdentity, HistoricalV3CandidateTask, HistoricalV3CandidateWindow,
     HistoricalV3ForbiddenMetadataField, HistoricalV3HumanReviewPolicy,
@@ -547,11 +548,14 @@ pub use release::{
 };
 
 pub use release::{
-    FrozenSourceExposureInputs, SourceExposureClaimKind, SourceExposureContentKnowledge,
-    SourceExposureHistoricalProof, SourceExposureLedger, SourceExposureLedgerScope,
-    SourceExposurePriorMembership, derive_frozen_source_exposure_ledger,
-    read_source_exposure_ledger, validate_frozen_source_exposure_ledger,
-    write_source_exposure_ledger_new,
+    FrozenSourceExposureInputs, SourceExposureBaseBindingAudit, SourceExposureBindingScope,
+    SourceExposureClaimKind, SourceExposureContentKnowledge, SourceExposureHistoricalProof,
+    SourceExposureLedger, SourceExposureLedgerScope, SourceExposurePriorMembership,
+    SourceExposureProtocolPolicy, VerifiedSourceExposureBaseLedger,
+    bind_source_exposure_base_frames, derive_frozen_source_exposure_ledger,
+    prepare_source_exposure_protocol, read_source_exposure_ledger,
+    validate_frozen_source_exposure_ledger, validate_source_exposure_base_binding_audit,
+    verify_frozen_source_exposure_ledger, write_source_exposure_ledger_new,
 };
 
 pub use release::{

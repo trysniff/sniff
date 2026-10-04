@@ -484,6 +484,16 @@ mod source_exposure;
 
 pub use source_exposure::*;
 
+#[path = "benchmark_source_exposure_protocol.rs"]
+mod source_exposure_protocol;
+
+pub use source_exposure_protocol::*;
+
+#[path = "benchmark_source_exposure_binding.rs"]
+mod source_exposure_binding;
+
+pub use source_exposure_binding::*;
+
 #[cfg(feature = "sniffbench-frame")]
 #[path = "benchmark_history_v3_temporal_coverage.rs"]
 mod history_v3_temporal_coverage;

@@ -2,7 +2,8 @@ use super::history_v2_slot_store_support::{
     read_limited, require_plain_directory, write_compact_json_new,
 };
 use super::{
-    HISTORICAL_V3_PUBLIC_ID_CENSUS_V2_PROTOCOL_SCHEMA_VERSION, HistoricalV3CandidateCollection,
+    HISTORICAL_V3_PUBLIC_ID_CENSUS_V2_PROTOCOL_SCHEMA_VERSION,
+    HISTORICAL_V3_SOURCE_EXPOSURE_PROTOCOL_SCHEMA_VERSION, HistoricalV3CandidateCollection,
     HistoricalV3Language, HistoricalV3OrderedRankOutcome, HistoricalV3OrderedStopStatus,
     HistoricalV3Protocol, HistoricalV3RankIdentity, HistoricalV3RankStage,
     HistoricalV3ReviewDisposition, evaluate_historical_v3_ordered_prefix,
@@ -72,6 +73,9 @@ pub fn prepare_historical_v3_stop_artifact(
             "historical-v3 v9 stop publication is disabled: complete authenticated prior-cohort temporal proof admission is not implemented"
                 .to_string(),
         );
+    }
+    if protocol.schema_version == HISTORICAL_V3_SOURCE_EXPOSURE_PROTOCOL_SCHEMA_VERSION {
+        return Err("source-exposure v10 cannot publish a historical stop: separate complete exposure admission is required".to_string());
     }
     let status = evaluate_historical_v3_ordered_prefix(protocol, collection, language, outcomes)?;
     if matches!(status, HistoricalV3OrderedStopStatus::Continue { .. }) {
