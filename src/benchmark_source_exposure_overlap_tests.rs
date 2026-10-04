@@ -94,7 +94,9 @@ fn duplicate_prior_occurrences_preserve_complete_pair_order_and_coordinates() {
     );
     let audit = fixture.derive();
     assert_eq!(audit.matches.len(), 12);
-    for rows in audit.matches.chunks_exact(4) {
+    let (groups, remainder) = audit.matches.as_chunks::<4>();
+    assert!(remainder.is_empty());
+    for rows in groups {
         let SourceExposureExactOverlap::File {
             candidate_file_index,
             retained_file_index: 0,
