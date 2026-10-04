@@ -2,8 +2,7 @@ use super::*;
 use crate::benchmark::release::*;
 use std::fs;
 
-#[path = "benchmark_source_exposure_source_fixtures.rs"]
-mod fixtures;
+use super::fixtures;
 use fixtures::SourceFixture;
 
 #[path = "benchmark_source_exposure_source_boundary_tests.rs"]

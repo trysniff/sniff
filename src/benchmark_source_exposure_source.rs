@@ -130,5 +130,9 @@ pub fn write_source_exposure_candidate_source_new(
 }
 
 #[cfg(test)]
+#[path = "benchmark_source_exposure_source_fixtures.rs"]
+pub(crate) mod fixtures;
+
+#[cfg(test)]
 #[path = "benchmark_source_exposure_source_tests.rs"]
 mod tests;

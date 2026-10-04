@@ -3,7 +3,7 @@ use super::*;
 use std::fs;
 
 #[path = "benchmark_source_exposure_retained_fixtures.rs"]
-mod fixtures;
+pub(crate) mod fixtures;
 use fixtures::{Case, SIX_SOURCES, rehash};
 
 #[path = "benchmark_source_exposure_retained_storage_tests.rs"]

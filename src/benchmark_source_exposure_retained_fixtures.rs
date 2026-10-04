@@ -9,7 +9,7 @@ use super::super::super::{
 use super::*;
 use std::fs;
 
-pub(super) struct Case {
+pub(crate) struct Case {
     pub base: VerifiedSourceExposureBaseLedger,
     pub observations: VerifiedSourceExposureObservationLedger,
     pub fixture: ObservationFixture,

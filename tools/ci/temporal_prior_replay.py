@@ -15,6 +15,24 @@ MAX_ARTIFACT_BYTES = 128 * 1024 * 1024
 HASH_CHUNK_BYTES = 1024 * 1024
 PREFIX = "benchmark::release::"
 PROOFS = {
+    "source-exposure-overlap": (
+        PREFIX + "source_exposure_overlap::tests::",
+        (
+            "sha1_full_original_chain_matches_all_six_languages_and_three_revisions",
+            "sha256_full_original_chain_matches_all_six_languages_and_three_revisions",
+            "method_only_overlap_in_large_different_files_is_not_size_exempted",
+            "duplicate_prior_occurrences_preserve_complete_pair_order_and_coordinates",
+            "repeated_observation_events_remain_distinct_even_with_the_same_original_blob",
+            "exact_cross_language_file_and_method_bytes_still_record_overlap",
+            "no_matches_and_unavailable_prior_content_never_issue_clean_or_admission",
+            "changed_original_prior_bytes_cannot_refresh_verified_inputs",
+            "different_verified_observation_chain_and_legacy_protocol_fail",
+            "rehashed_saved_matches_coordinates_lineage_and_claims_cannot_issue_trust",
+            "boundaries::inventory_pair_overflow_and_digest_newline_bounds_are_exact",
+            "boundaries::matching_expansion_fails_instead_of_truncating_or_deduplicating",
+            "boundaries::strict_storage_is_create_new_and_structural_only",
+        ), False,
+    ),
     "source-exposure-source": (
         PREFIX + "source_exposure_source::tests::",
         (
@@ -305,17 +323,17 @@ def run_proof(proof, cargo="cargo"):
     expected = {scope + name for name in names}
     selection = [scope + names[0], "--exact"] if len(names) == 1 else [scope]
     command = [cargo, "test", "--lib", "--locked"]
-    if proof in {"prior-v2", "prior-coverage", "source-exposure-known-ids", "source-exposure-collection", "source-exposure-source"}:
+    if proof in {"prior-v2", "prior-coverage", "source-exposure-known-ids", "source-exposure-collection", "source-exposure-source", "source-exposure-overlap"}:
         command += ["--features", "sniffbench-frame"]
     command += [selection[0], "--"]
     harness = selection[1:] + (["--ignored"] if ignored else [])
     environment = os.environ.copy()
-    if proof == "source-exposure-source":
+    if proof in {"source-exposure-source", "source-exposure-overlap"}:
         git = shutil.which("git")
         if git is None:
             raise ValueError("native source proof requires installed trusted Git")
         environment["SNIFF_SOURCE_TEST_GIT_PATH"] = str(Path(git).resolve(strict=True))
-    process_environment = {"env": environment} if proof == "source-exposure-source" else {}
+    process_environment = {"env": environment} if proof in {"source-exposure-source", "source-exposure-overlap"} else {}
     inventory = subprocess.run(
         command + harness + ["--list"], check=True, capture_output=True, text=True, **process_environment,
     )

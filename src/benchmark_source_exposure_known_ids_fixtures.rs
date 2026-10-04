@@ -8,7 +8,7 @@ use crate::benchmark::release::{
     verify_source_exposure_candidate_frames, verify_source_exposure_observation_ledger,
 };
 
-pub(super) fn fixture() -> (
+pub(crate) fn fixture() -> (
     VerifiedSourceExposureBaseLedger,
     VerifiedHistoricalV3PriorTemporalCoverage,
 ) {
@@ -21,18 +21,25 @@ pub(super) fn fixture() -> (
     )
 }
 
-pub(super) struct Pipeline {
-    pub(super) protocol: HistoricalV3Protocol,
-    pub(super) observations: VerifiedSourceExposureObservationLedger,
-    pub(super) frames: VerifiedSourceExposureCandidateFrames,
+pub(crate) struct Pipeline {
+    pub(crate) protocol: HistoricalV3Protocol,
+    pub(crate) observations: VerifiedSourceExposureObservationLedger,
+    pub(crate) frames: VerifiedSourceExposureCandidateFrames,
 }
 
 pub(super) fn pipeline(base: &VerifiedSourceExposureBaseLedger) -> Pipeline {
+    let recorded = crate::benchmark::release::source_exposure_observations::tests::fixture();
+    pipeline_with_recorded(base, &recorded)
+}
+
+pub(crate) fn pipeline_with_recorded(
+    base: &VerifiedSourceExposureBaseLedger,
+    recorded: &crate::benchmark::release::source_exposure_observations::tests::Fixture,
+) -> Pipeline {
     let (root, manifest, _, mut inherited) =
         crate::benchmark::release::history_v3_census_v2_binding::tests::fixture();
     inherited.prior_benchmark_identity_seal_sha256 = base.ledger().prior_seal_sha256.clone();
     let inherited = seal_historical_v3_protocol(inherited).unwrap();
-    let recorded = crate::benchmark::release::source_exposure_observations::tests::fixture();
     let ledger = derive_source_exposure_observation_ledger(base, &recorded.inputs(), None).unwrap();
     let observations =
         verify_source_exposure_observation_ledger(base, &recorded.inputs(), None, &ledger).unwrap();

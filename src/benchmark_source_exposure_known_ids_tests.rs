@@ -10,6 +10,7 @@ use std::fs;
 mod fixtures;
 pub(crate) use fixtures::exercise_real_coverage;
 use fixtures::{bind, fixture, pipeline, verify};
+pub(crate) use fixtures::{fixture as coverage_fixture, pipeline_with_recorded};
 
 pub(crate) fn synthetic_verified_candidate_pipeline() -> (
     HistoricalV3Protocol,

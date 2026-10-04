@@ -1,18 +1,23 @@
 use super::*;
 use crate::benchmark::release::source_exposure_collection_fixtures::Fixture;
+use crate::benchmark::release::{
+    HistoricalV3Protocol, SourceExposureGitObjectFormat, SourceExposureGitObjectKind,
+    SourceExposureRawGitObject, SourceExposureRevisionKind, SourceExposureRevisionSnapshot,
+    VerifiedSourceExposureCandidateFrames, VerifiedSourceExposureKnownIdCandidates,
+};
 use std::fs;
 use std::path::PathBuf;
 
-pub(super) struct SourceFixture {
-    pub(super) collection: Fixture,
-    pub(super) verified: VerifiedSourceExposureCandidateCollection,
-    pub(super) scratch: tempfile::TempDir,
-    pub(super) git: PathBuf,
-    pub(super) catalog: SourceExposureGitObjectCatalog,
-    pub(super) artifact: SourceExposureObservationArtifact,
+pub(crate) struct SourceFixture {
+    pub(crate) collection: Fixture,
+    pub(crate) verified: VerifiedSourceExposureCandidateCollection,
+    pub(crate) scratch: tempfile::TempDir,
+    pub(crate) git: PathBuf,
+    pub(crate) catalog: SourceExposureGitObjectCatalog,
+    pub(crate) artifact: SourceExposureObservationArtifact,
 }
 
-pub(super) fn trusted_git() -> PathBuf {
+pub(crate) fn trusted_git() -> PathBuf {
     let path = PathBuf::from(
         std::env::var_os("SNIFF_SOURCE_TEST_GIT_PATH")
             .expect("native source fixtures require explicit SNIFF_SOURCE_TEST_GIT_PATH"),
@@ -25,25 +30,37 @@ pub(super) fn trusted_git() -> PathBuf {
 }
 
 impl SourceFixture {
-    pub(super) fn new(format: SourceExposureGitObjectFormat) -> Self {
+    pub(crate) fn new(format: SourceExposureGitObjectFormat) -> Self {
         Self::with_mode(format, "100644", false)
     }
 
-    pub(super) fn with_mode(
+    pub(crate) fn with_mode(
         format: SourceExposureGitObjectFormat,
         mode: &str,
         empty: bool,
     ) -> Self {
-        Self::build(format, mode, empty, None)
+        Self::build(format, mode, empty, None, None)
     }
 
-    pub(super) fn with_source(bytes: &[u8]) -> Self {
+    pub(crate) fn with_source(bytes: &[u8]) -> Self {
         Self::build(
             SourceExposureGitObjectFormat::Sha1,
             "100644",
             false,
             Some(bytes),
+            None,
         )
+    }
+
+    pub(crate) fn with_pipeline(
+        format: SourceExposureGitObjectFormat,
+        pipeline: (
+            HistoricalV3Protocol,
+            VerifiedSourceExposureCandidateFrames,
+            VerifiedSourceExposureKnownIdCandidates,
+        ),
+    ) -> Self {
+        Self::build(format, "100644", false, None, Some(pipeline))
     }
 
     fn build(
@@ -51,6 +68,11 @@ impl SourceFixture {
         mode: &str,
         empty: bool,
         override_go: Option<&[u8]>,
+        pipeline: Option<(
+            HistoricalV3Protocol,
+            VerifiedSourceExposureCandidateFrames,
+            VerifiedSourceExposureKnownIdCandidates,
+        )>,
     ) -> Self {
         let scratch = tempfile::tempdir().unwrap();
         let git = trusted_git();
@@ -139,7 +161,10 @@ impl SourceFixture {
         }
         let head_tree = text(store.run(&["write-tree"], &[], 65536).unwrap());
         let head = commit(&store, &head_tree, Some(&base));
-        let collection = Fixture::with_revisions(&base, &head, &head);
+        let collection = match pipeline {
+            Some(pipeline) => Fixture::with_pipeline(&base, &head, &head, pipeline),
+            None => Fixture::with_revisions(&base, &head, &head),
+        };
         let verified = collection.verify(&collection.derive().unwrap()).unwrap();
         let task = &verified.audit().manifest.stream_task.candidates[0];
         let mut oids = text(
@@ -203,7 +228,7 @@ impl SourceFixture {
         let original_patch = save(collection.root.path(), "patch.diff", &patch);
         let catalog = SourceExposureGitObjectCatalog {
             schema_version: 1,
-            contract: super::super::CATALOG_CONTRACT.into(),
+            contract: super::CATALOG_CONTRACT.into(),
             collection_audit_sha256: verified.audit().audit_sha256.clone(),
             stream_rank: task.stream_rank,
             rank_sha256: task.rank_sha256.clone(),
@@ -229,7 +254,7 @@ impl SourceFixture {
         }
     }
 
-    pub(super) fn reseal(&mut self) {
+    pub(crate) fn reseal(&mut self) {
         self.artifact = save(
             self.collection.root.path(),
             "catalog.json",
@@ -237,7 +262,7 @@ impl SourceFixture {
         );
     }
 
-    pub(super) fn inputs(&self) -> SourceExposureCandidateSourceInputs<'_> {
+    pub(crate) fn inputs(&self) -> SourceExposureCandidateSourceInputs<'_> {
         SourceExposureCandidateSourceInputs {
             artifact_root: self.collection.root.path(),
             catalog_artifact: &self.artifact,
@@ -246,7 +271,7 @@ impl SourceFixture {
         }
     }
 
-    pub(super) fn derive(&self) -> Result<SourceExposureCandidateSourceAudit, String> {
+    pub(crate) fn derive(&self) -> Result<SourceExposureCandidateSourceAudit, String> {
         derive_source_exposure_candidate_source(
             &self.collection.protocol,
             &self.verified,
@@ -254,7 +279,7 @@ impl SourceFixture {
         )
     }
 
-    pub(super) fn verify(
+    pub(crate) fn verify(
         &self,
         saved: &SourceExposureCandidateSourceAudit,
     ) -> Result<VerifiedSourceExposureCandidateSource, String> {
@@ -299,7 +324,7 @@ fn text(bytes: Vec<u8>) -> String {
         .into()
 }
 
-pub(super) fn save(root: &Path, path: &str, bytes: &[u8]) -> SourceExposureObservationArtifact {
+pub(crate) fn save(root: &Path, path: &str, bytes: &[u8]) -> SourceExposureObservationArtifact {
     fs::write(root.join(path), bytes).unwrap();
     SourceExposureObservationArtifact {
         artifact_path: path.into(),

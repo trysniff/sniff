@@ -20,6 +20,19 @@ impl Fixture {
 
     pub(crate) fn with_revisions(base: &str, head: &str, merge: &str) -> Self {
         let (protocol, frames, known) = crate::benchmark::release::source_exposure_known_ids::tests::synthetic_verified_candidate_pipeline();
+        Self::with_pipeline(base, head, merge, (protocol, frames, known))
+    }
+
+    pub(crate) fn with_pipeline(
+        base: &str,
+        head: &str,
+        merge: &str,
+        (protocol, frames, known): (
+            HistoricalV3Protocol,
+            VerifiedSourceExposureCandidateFrames,
+            VerifiedSourceExposureKnownIdCandidates,
+        ),
+    ) -> Self {
         let repositories = frames
             .audit()
             .frames

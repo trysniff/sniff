@@ -283,6 +283,7 @@ jobs:
           python tools/ci/temporal_prior_replay.py test prior-query-bytes
           python tools/ci/temporal_prior_replay.py test source-exposure-collection
           python tools/ci/temporal_prior_replay.py test source-exposure-source
+          python tools/ci/temporal_prior_replay.py test source-exposure-overlap
       - name: Replay the pinned Scorecard publication witness
         shell: bash
         env:
