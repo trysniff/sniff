@@ -28,33 +28,39 @@ pub(crate) fn read_plain_file(path: &Path, limit: u64, label: &str) -> Result<Ve
 }
 
 pub(super) fn read_artifact(root: &Path, relative: &str) -> Result<Vec<u8>, String> {
+    read_artifact_with_limit(root, relative, MAX_ARTIFACT_BYTES)
+}
+
+pub(crate) fn read_artifact_with_limit(
+    root: &Path,
+    relative: &str,
+    limit: u64,
+) -> Result<Vec<u8>, String> {
+    if limit == 0 || limit > MAX_ARTIFACT_BYTES {
+        return Err("source-seal artifact read limit is invalid".to_string());
+    }
     let relative = safe_relative_path(relative)?;
     // Descendants stay beneath this handle; absolute aliases fail closed even inside the root.
     let directory = Dir::open_ambient_dir(root, ambient_authority())
         .map_err(|error| format!("failed to open source-seal root: {error}"))?;
-    let file = open_plain_file(
-        &directory,
-        &relative,
-        MAX_ARTIFACT_BYTES,
-        "source-seal artifact",
-    )?;
+    let file = open_plain_file(&directory, &relative, limit, "source-seal artifact")?;
     let identity = Handle::from_file(
         file.try_clone()
             .map_err(|error| format!("failed to clone source-seal artifact handle: {error}"))?,
     )
     .map_err(|error| format!("failed to identify source-seal artifact: {error}"))?;
-    let bytes = read_bounded(file, MAX_ARTIFACT_BYTES, "source-seal artifact")?;
-    verify_binding(&directory, &relative, &identity)?;
+    let bytes = read_bounded(file, limit, "source-seal artifact")?;
+    verify_binding(&directory, &relative, &identity, limit)?;
     Ok(bytes)
 }
 
-fn verify_binding(directory: &Dir, relative: &Path, identity: &Handle) -> Result<(), String> {
-    let file = open_plain_file(
-        directory,
-        relative,
-        MAX_ARTIFACT_BYTES,
-        "source-seal artifact",
-    )?;
+fn verify_binding(
+    directory: &Dir,
+    relative: &Path,
+    identity: &Handle,
+    limit: u64,
+) -> Result<(), String> {
+    let file = open_plain_file(directory, relative, limit, "source-seal artifact")?;
     let current = Handle::from_file(file)
         .map_err(|error| format!("failed to reidentify source-seal artifact: {error}"))?;
     if &current != identity {

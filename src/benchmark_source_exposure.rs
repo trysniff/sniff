@@ -1,4 +1,4 @@
-use super::history_v2_slot_store_support::{require_plain_directory, write_compact_json_new};
+use super::source_exposure_output::write_compact_json_new;
 use super::source_seal::artifact_io::read_plain_file;
 use super::{
     HISTORICAL_V3_REPOSITORY_CREATED_AFTER_UTC, HistoricalV3PriorBenchmarkIdentitySeal,
@@ -110,11 +110,6 @@ pub fn write_source_exposure_ledger_new(
     path: &Path,
     ledger: &SourceExposureLedger,
 ) -> Result<(), String> {
-    let parent = path
-        .parent()
-        .filter(|path| !path.as_os_str().is_empty())
-        .ok_or("source-exposure output requires an explicit parent directory")?;
-    require_plain_directory(parent, "source-exposure output parent")?;
     write_compact_json_new(path, ledger, MAX_LEDGER_BYTES)
 }
 

@@ -13,6 +13,41 @@ MAX_ARTIFACT_BYTES = 128 * 1024 * 1024
 HASH_CHUNK_BYTES = 1024 * 1024
 PREFIX = "benchmark::release::"
 PROOFS = {
+    "source-exposure-output": (
+        PREFIX + "source_exposure_output::tests::",
+        (
+            "exact_bound_includes_newline_and_failure_creates_nothing",
+            "serialization_failure_creates_nothing",
+            "parent_retarget_attempt_cannot_redirect_creation",
+            "failure_does_not_delete_replacement_or_owned_partial_output",
+            "successful_write_requires_original_parent_and_output_binding",
+            "portable_paths_reject_ambiguous_aliases_and_streams",
+            "replacement_stream_or_directory_is_rejected_without_blocking",
+            "parent_retarget_after_creation_cannot_redirect_output",
+            "existing_and_dangling_output_symlinks_are_never_followed_or_removed",
+        ), False,
+    ),
+    "source-exposure-observations": (
+        PREFIX + "source_exposure_observations::tests::",
+        (
+            "derives_exact_evidence_union_without_losing_frozen_exclusions_or_unknowns",
+            "rehashed_ledger_omissions_and_policy_changes_are_not_original_evidence_replay",
+            "rejects_missing_changed_or_empty_catalog_record_receipt_and_source_bytes",
+            "rejects_duplicate_catalog_paths_ids_and_method_or_receipt_entries",
+            "each_stage_requires_its_own_receipt_and_explicit_source_state",
+            "rejects_inconsistent_source_knowledge_and_future_or_invalid_observation_times",
+            "extensions_only_append_and_preserve_all_previous_exclusions_and_content",
+            "extension_rejects_removal_reordering_mutation_and_stale_closure",
+            "verified_observations_bind_only_the_explicit_v10_policy_and_exact_base",
+            "storage_is_create_new_and_structural_read_does_not_issue_trust",
+            "strict_json_denies_missing_unknowns_duplicate_keys_and_historical_claims",
+            "confined_io_rejects_unsafe_paths_and_small_limit_overflow",
+            "ledger_commit_reserves_hash_and_persisted_newline_at_exact_boundary",
+            "extension_rejects_byte_only_record_reserialization_even_with_new_hashes",
+            "replay_budget_is_shared_across_successive_artifacts",
+            "record_count_limits_are_exact_and_never_truncate_exclusions",
+        ), False,
+    ),
     "source-exposure-binding": (
         PREFIX + "source_exposure_binding::tests::",
         (

@@ -263,6 +263,9 @@ fn verifies_real_frozen_source_exposure_ledger() {
         super::super::history_v3_census_v2_binding::tests::fixture();
     inherited.prior_benchmark_identity_seal_sha256 = saved.prior_seal_sha256.clone();
     let inherited = super::super::seal_historical_v3_protocol(inherited).unwrap();
+    super::super::source_exposure_observations::tests::exercise_verified_base(
+        &verified, &inherited,
+    );
     let protocol = super::super::prepare_source_exposure_protocol(
         &inherited,
         &verified,

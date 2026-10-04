@@ -54,10 +54,50 @@ Generic historical stop publication rejects v10 as well as v9. V10 is not an
 automatic recovery route for a failed historical run. Sealing a recipe does not
 authenticate its public precommit, authorize collection, or authorize scoring.
 
+## Recorded observations v1
+
+The supplemental `sniffbench-source-exposure-observation-ledger-v1` derives from
+an exact committed catalog and original recorded-event/receipt/source bytes.
+It preserves every verified frozen-base name and pilot method exclusion, then
+adds recorded repository/method exclusions and retained-content commitments.
+Stages distinguish selection declarations, metadata, received/reviewed source,
+observed labels and partial/unknown transfer. An explicit null observation time
+is unknown, not omitted evidence of exposure. Unavailable or unassessed source
+remains excluded; the ledger cannot claim complete exposure knowledge.
+
+Extensions require the verified predecessor, an unchanged observation prefix,
+unchanged base, added events and strictly later catalog closure. Saved-ledger
+verification independently replays all bytes; parsing/checksums do not issue
+the opaque verified capability. V10 policy must bind that exact verified ledger.
+
+Catalogs/events have closed v1 schemas. Resource bounds:4MiB catalog,
+128KiB/event,16MiB/referenced evidence,128MiB total replay,32MiB ledger;
+4096events,32source blobs/32receipts/256method exclusions per event. Exceeding a
+bound fails, never silently truncates. Confined plain-file IO rejects unsafe
+paths/file symlinks/root-escaping aliases/mutations; duplicate JSON keys and ambiguous missing unknown-time
+fields fail. References use ASCII relative paths with no Windows-invalid names,
+device basenames, stream notation or normalized aliases. This constrains artifact
+references, not retained source contents. The receipt kind must match the declared
+event stage.
+
+Ledger outputs are bounded before creation (including their final newline) and
+created exclusively through a pinned parent directory. Existing outputs are
+never overwritten. On persistence or binding failure, any owned partial file
+is unqualified and may remain; the writer never deletes by a path that may
+now identify somebody else's replacement. Replaying original evidence, not
+file presence, is required to issue trust.
+
+This proves replay of recorded declarations, not authentication of original
+historical repository identity, semantic method equivalence/reuse, a review
+label, completeness of the catalog or public precommit. Those require their
+separate gates. Scope stays `frozen_prior_and_recorded_observations_only`,
+knowledge `incomplete_known_exposure_only`, historical proof `not_issued`, and
+publication qualification false. No universal non-exposure claim is available.
+
 ## Remaining v10 admission
 
 The base ledger alone cannot establish eligibility or authorize publication.
-Supplemental exposure observations, authenticated
+Authenticated
 candidate cutoff checks, retained-source reuse checks, complete admission audit, explicit
 operator dispatch, stop/scoring gates and claim-labeled publication still need
 implementation and qualification before a run. Previously observed source,

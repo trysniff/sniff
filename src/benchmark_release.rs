@@ -482,6 +482,9 @@ pub use source_exposure_schema::*;
 #[path = "benchmark_source_exposure.rs"]
 mod source_exposure;
 
+#[path = "benchmark_source_exposure_output.rs"]
+mod source_exposure_output;
+
 pub use source_exposure::*;
 
 #[path = "benchmark_source_exposure_protocol.rs"]
@@ -493,6 +496,17 @@ pub use source_exposure_protocol::*;
 mod source_exposure_binding;
 
 pub use source_exposure_binding::*;
+
+#[path = "benchmark_source_exposure_observation_schema.rs"]
+mod source_exposure_observation_schema;
+pub use source_exposure_observation_schema::*;
+
+#[path = "benchmark_source_exposure_observation_records.rs"]
+mod source_exposure_observation_records;
+
+#[path = "benchmark_source_exposure_observations.rs"]
+mod source_exposure_observations;
+pub use source_exposure_observations::*;
 
 #[cfg(feature = "sniffbench-frame")]
 #[path = "benchmark_history_v3_temporal_coverage.rs"]

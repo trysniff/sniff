@@ -60,6 +60,19 @@ fn artifact_reader_rejects_absolute_and_parent_paths() {
 }
 
 #[test]
+fn artifact_reader_honors_per_call_bounds_without_widening_or_fallback() {
+    let root = tempfile::tempdir().unwrap();
+    fs::write(root.path().join("frame.json"), b"frame").unwrap();
+    assert_eq!(
+        read_artifact_with_limit(root.path(), "frame.json", 5).unwrap(),
+        b"frame"
+    );
+    for limit in [0, 4, MAX_ARTIFACT_BYTES + 1, u64::MAX] {
+        assert!(read_artifact_with_limit(root.path(), "frame.json", limit).is_err());
+    }
+}
+
+#[test]
 fn binding_rejects_replaced_file_even_when_bytes_match() {
     let root = tempfile::tempdir().unwrap();
     let root = fs::canonicalize(root.path()).unwrap();
@@ -72,7 +85,7 @@ fn binding_rejects_replaced_file_even_when_bytes_match() {
     fs::rename(&path, root.join("old-frame.json")).unwrap();
     fs::write(&path, b"frame").unwrap();
     assert!(
-        verify_binding(&directory, relative, &identity)
+        verify_binding(&directory, relative, &identity, MAX_ARTIFACT_BYTES)
             .unwrap_err()
             .contains("changed its file identity")
     );

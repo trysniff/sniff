@@ -564,6 +564,17 @@ pub use release::{
 };
 
 pub use release::{
+    SourceExposureBoundObservation, SourceExposureKnowledge, SourceExposureObservationArtifact,
+    SourceExposureObservationCatalog, SourceExposureObservationInputs,
+    SourceExposureObservationKind, SourceExposureObservationLedger,
+    SourceExposureObservationReceipt, SourceExposureObservationRecord,
+    SourceExposureObservationScope, SourceExposureReceiptKind, SourceExposureRetainedSourceState,
+    VerifiedSourceExposureObservationLedger, derive_source_exposure_observation_ledger,
+    read_source_exposure_observation_ledger, validate_source_exposure_observation_policy,
+    verify_source_exposure_observation_ledger, write_source_exposure_observation_ledger_new,
+};
+
+pub use release::{
     BLIND_PRIOR_IDENTITIES_QUERY, BlindPriorRepositoryWitness, BlindPriorTemporalProof,
     derive_blind_prior_temporal_proof, validate_blind_prior_temporal_proof,
 };
