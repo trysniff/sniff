@@ -1,3 +1,5 @@
 *.patch text eol=lf
+# Unified-diff blank context lines contain a significant single-space marker.
+tools/indexers/patches/cargo-command-observations.patch whitespace=-blank-at-eol
 sniffbench/*.json text eol=lf
 sniffbench/historical-v3-id-census/*.json text eol=lf

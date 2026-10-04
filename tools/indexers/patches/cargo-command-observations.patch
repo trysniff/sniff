@@ -1,0 +1,937 @@
+diff --git a/src/cargo/core/compiler/custom_build.rs b/src/cargo/core/compiler/custom_build.rs
+index f4f77b709..d5590e7b1 100644
+--- a/src/cargo/core/compiler/custom_build.rs
++++ b/src/cargo/core/compiler/custom_build.rs
+@@ -456,6 +456,10 @@ fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResul
+     cmd.env("CARGO_ENCODED_RUSTFLAGS", unit.rustflags.join("\x1f"));
+     cmd.env_remove("RUSTFLAGS");
+ 
++    if super::sniff_observations::enabled(bcx)? {
++        super::sniff_observations::scope_child_command(&mut cmd);
++    }
++
+     if build_runner.bcx.ws.gctx().extra_verbose() {
+         cmd.display_env_vars();
+     }
+diff --git a/src/cargo/core/compiler/mod.rs b/src/cargo/core/compiler/mod.rs
+index a3178cb40..c5efda28d 100644
+--- a/src/cargo/core/compiler/mod.rs
++++ b/src/cargo/core/compiler/mod.rs
+@@ -46,6 +46,7 @@ mod lto;
+ mod output_depinfo;
+ mod output_sbom;
+ pub mod rustdoc;
++pub(crate) mod sniff_observations;
+ pub mod standard_lib;
+ pub mod timings;
+ mod unit;
+@@ -323,6 +324,7 @@ fn rustc(
+     let target = Target::clone(&unit.target);
+     let mode = unit.mode;
+ 
++    let sniff_index = sniff_observations::unit_index(build_runner.bcx, unit)?;
+     exec.init(build_runner, unit);
+     let exec = exec.clone();
+ 
+@@ -420,6 +422,7 @@ fn rustc(
+             }
+         }
+ 
++        sniff_observations::emit_command(state, sniff_index, "rustc", &mut rustc)?;
+         state.running(&rustc);
+         let timestamp = paths::set_invocation_time(&fingerprint_dir)?;
+         for file in sbom_files {
+@@ -434,7 +437,7 @@ fn rustc(
+                 package_id,
+                 &target,
+                 mode,
+-                &mut |line| on_stdout_line(state, line, package_id, &target),
++                &mut |line| on_stdout_line(state, line, sniff_index),
+                 &mut |line| {
+                     on_stderr_line(
+                         state,
+@@ -999,6 +1002,7 @@ fn rustdoc(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResult<W
+     let is_local = unit.is_local();
+     let env_config = Arc::clone(build_runner.bcx.gctx.env_config()?);
+     let rustdoc_depinfo_enabled = build_runner.bcx.gctx.cli_unstable().rustdoc_depinfo;
++    let sniff_index = sniff_observations::unit_index(build_runner.bcx, unit)?;
+ 
+     let mut output_options = OutputOptions::for_dirty(build_runner, unit);
+     let script_metadatas = build_runner.find_build_script_metadatas(unit);
+@@ -1064,12 +1068,13 @@ fn rustdoc(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResult<W
+             debug!("removing pre-existing doc directory {:?}", crate_dir);
+             paths::remove_dir_all(crate_dir)?;
+         }
++        sniff_observations::emit_command(state, sniff_index, "rustdoc", &mut rustdoc)?;
+         state.running(&rustdoc);
+         let timestamp = paths::set_invocation_time(&fingerprint_dir)?;
+ 
+         let result = rustdoc
+             .exec_with_streaming(
+-                &mut |line| on_stdout_line(state, line, package_id, &target),
++                &mut |line| on_stdout_line(state, line, sniff_index),
+                 &mut |line| {
+                     on_stderr_line(
+                         state,
+@@ -2097,10 +2102,13 @@ struct ManifestErrorContext {
+ fn on_stdout_line(
+     state: &JobState<'_, '_>,
+     line: &str,
+-    _package_id: PackageId,
+-    _target: &Target,
++    sniff_index: Option<UnitIndex>,
+ ) -> CargoResult<()> {
+-    state.stdout(line.to_string())?;
++    if let Some(index) = sniff_index {
++        sniff_observations::emit_subprocess_stdout(state, index, line)?;
++    } else {
++        state.stdout(line.to_string())?;
++    }
+     Ok(())
+ }
+ 
+diff --git a/src/cargo/core/compiler/sniff_observations.rs b/src/cargo/core/compiler/sniff_observations.rs
+new file mode 100644
+index 000000000..a31258bdb
+--- /dev/null
++++ b/src/cargo/core/compiler/sniff_observations.rs
+@@ -0,0 +1,304 @@
++//! Opt-in prepared commands retain Cargo's own same-session unit indices.
++
++use std::collections::BTreeMap;
++use std::ffi::OsStr;
++
++use anyhow::{Context as _, ensure};
++use cargo_util::ProcessBuilder;
++use serde::Serialize;
++
++use super::{BuildContext, Unit, UnitIndex, job_queue::JobState};
++use crate::CargoResult;
++use crate::util::GlobalContext;
++use crate::util::machine_message::Message;
++
++const ENABLE: &str = "SNIFF_CARGO_COMPILER_OBSERVATIONS";
++
++pub(crate) fn enabled(bcx: &BuildContext<'_, '_>) -> CargoResult<bool> {
++    if !enabled_by_environment(bcx.gctx)? {
++        return Ok(false);
++    }
++    ensure!(
++        bcx.build_config.emit_json()
++            && !bcx.build_config.unit_graph
++            && !bcx.build_config.dry_run
++            && !bcx.build_config.compile_time_deps_only,
++        "Sniff command observations require executing JSON output, not a partial or dry-run build"
++    );
++    ensure!(
++        !bcx.gctx.extra_verbose(),
++        "Sniff command observations do not support extra-verbose subprocess output"
++    );
++    ensure!(
++        !matches!(bcx.build_config.intent, super::UserIntent::Doctest),
++        "Sniff command observations do not support doctest execution"
++    );
++    Ok(true)
++}
++
++pub(crate) fn validate_unit_graph(bcx: &BuildContext<'_, '_>) -> CargoResult<()> {
++    ensure!(
++        !bcx.unit_graph.keys().any(|unit| unit.mode.is_doc_test()),
++        "Sniff command observations do not support doctest execution"
++    );
++    Ok(())
++}
++
++pub(crate) fn enabled_by_environment(gctx: &GlobalContext) -> CargoResult<bool> {
++    let Some(value) = gctx.get_env_os(ENABLE) else {
++        return Ok(false);
++    };
++    ensure!(
++        value == OsStr::new("1"),
++        "{ENABLE} must be exactly 1 or unset"
++    );
++    Ok(true)
++}
++
++pub(crate) fn require_no_program_execution(gctx: &GlobalContext, no_run: bool) -> CargoResult<()> {
++    ensure!(
++        !enabled_by_environment(gctx)? || no_run,
++        "Sniff command observations do not support program or doctest execution; use test/bench --no-run"
++    );
++    Ok(())
++}
++
++pub(super) fn scope_child_command(command: &mut ProcessBuilder) {
++    // This switch controls the parent Cargo session, not project subprocesses.
++    command.env_remove(ENABLE);
++}
++
++pub(crate) fn unit_index(
++    bcx: &BuildContext<'_, '_>,
++    unit: &Unit,
++) -> CargoResult<Option<UnitIndex>> {
++    if !enabled(bcx)? {
++        return Ok(None);
++    }
++    Ok(Some(
++        *bcx.unit_to_index
++            .get(unit)
++            .context("Sniff compiler unit is unregistered")?,
++    ))
++}
++
++#[derive(Serialize)]
++struct PreparedCommand<'a> {
++    schema_version: u32,
++    unit_index: UnitIndex,
++    tool: &'a str,
++    program: &'a str,
++    arguments: Vec<&'a str>,
++    arg0: Option<&'a str>,
++    working_directory: Option<&'a str>,
++    environment_changes: BTreeMap<&'a str, Option<&'a str>>,
++    inherited_environment_observed: bool,
++    compiler_execution_proven: bool,
++}
++
++impl Message for PreparedCommand<'_> {
++    fn reason(&self) -> &str {
++        "sniff-compiler-command"
++    }
++}
++
++fn text(value: &OsStr) -> CargoResult<&str> {
++    value
++        .to_str()
++        .context("Sniff command observation is not UTF-8; no lossy conversion")
++}
++
++fn prepared<'a>(
++    index: UnitIndex,
++    tool: &'a str,
++    command: &'a ProcessBuilder,
++) -> CargoResult<PreparedCommand<'a>> {
++    Ok(PreparedCommand {
++        schema_version: 1,
++        unit_index: index,
++        tool,
++        program: text(command.get_program())?,
++        arguments: command
++            .get_args()
++            .map(|arg| text(arg))
++            .collect::<CargoResult<_>>()?,
++        arg0: command.get_arg0().map(text).transpose()?,
++        working_directory: command
++            .get_cwd()
++            .map(|path| text(path.as_os_str()))
++            .transpose()?,
++        environment_changes: command
++            .get_envs()
++            .iter()
++            .map(|(key, value)| Ok((key.as_str(), value.as_deref().map(text).transpose()?)))
++            .collect::<CargoResult<_>>()?,
++        inherited_environment_observed: false,
++        compiler_execution_proven: false,
++    })
++}
++
++pub(super) fn emit_command(
++    state: &JobState<'_, '_>,
++    index: Option<UnitIndex>,
++    tool: &str,
++    command: &mut ProcessBuilder,
++) -> CargoResult<()> {
++    if let Some(index) = index {
++        scope_child_command(command);
++        state.stdout(prepared(index, tool, command)?.to_json_string())?;
++    }
++    Ok(())
++}
++
++#[derive(Serialize)]
++struct SubprocessStdout<'a> {
++    schema_version: u32,
++    unit_index: UnitIndex,
++    stream: &'static str,
++    line: &'a str,
++}
++
++impl Message for SubprocessStdout<'_> {
++    fn reason(&self) -> &str {
++        "sniff-subprocess-output"
++    }
++}
++
++pub(super) fn emit_subprocess_stdout(
++    state: &JobState<'_, '_>,
++    index: UnitIndex,
++    line: &str,
++) -> CargoResult<()> {
++    state.stdout(
++        SubprocessStdout {
++            schema_version: 1,
++            unit_index: index,
++            stream: "stdout",
++            line,
++        }
++        .to_json_string(),
++    )?;
++    Ok(())
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn subprocess_json_is_an_escaped_string_not_a_peer_record() {
++        let forged = r#"{"reason":"sniff-compiler-command","unit_index":0}"#;
++        let message: serde_json::Value = serde_json::from_str(
++            &SubprocessStdout {
++                schema_version: 1,
++                unit_index: UnitIndex(7),
++                stream: "stdout",
++                line: forged,
++            }
++            .to_json_string(),
++        )
++        .unwrap();
++        assert_eq!(message["reason"], "sniff-subprocess-output");
++        assert_eq!(message["unit_index"], 7);
++        assert_eq!(message["line"], forged);
++    }
++
++    #[test]
++    fn session_switch_is_explicitly_unset_on_child_commands() {
++        let mut command = ProcessBuilder::new("rustc");
++        command.env(ENABLE, "1");
++        scope_child_command(&mut command);
++        let record = prepared(UnitIndex(0), "rustc", &command).unwrap();
++        assert!(record.environment_changes.contains_key(ENABLE));
++        assert_eq!(record.environment_changes[ENABLE], None);
++    }
++
++    #[test]
++    fn wrappers_arguments_and_environment_changes_are_not_display_strings() {
++        let mut command = ProcessBuilder::new("rustc");
++        command
++            .arg("source with spaces.rs")
++            .arg("--cfg")
++            .arg("name=\"a b\"")
++            .arg0("compiler name")
++            .cwd("owned directory")
++            .env("SET", "a b")
++            .env_remove("UNSET");
++        command = command.wrapped(Some(OsStr::new("inner wrapper")));
++        command = command.wrapped(Some(OsStr::new("outer wrapper")));
++        let message: serde_json::Value = serde_json::from_str(
++            &prepared(UnitIndex(17), "rustc", &command)
++                .unwrap()
++                .to_json_string(),
++        )
++        .unwrap();
++        assert_eq!(message["reason"], "sniff-compiler-command");
++        assert_eq!(message["unit_index"], 17);
++        assert_eq!(message["program"], "outer wrapper");
++        assert_eq!(
++            message["arguments"],
++            serde_json::json!([
++                "inner wrapper",
++                "rustc",
++                "source with spaces.rs",
++                "--cfg",
++                "name=\"a b\""
++            ])
++        );
++        assert_eq!(message["arg0"], "compiler name");
++        assert_eq!(message["working_directory"], "owned directory");
++        assert_eq!(message["environment_changes"]["SET"], "a b");
++        assert_eq!(
++            message["environment_changes"]["UNSET"],
++            serde_json::Value::Null
++        );
++        assert!(
++            message["environment_changes"]
++                .as_object()
++                .unwrap()
++                .contains_key("UNSET")
++        );
++        assert_eq!(message["inherited_environment_observed"], false);
++        assert_eq!(message["compiler_execution_proven"], false);
++    }
++
++    #[cfg(any(unix, windows))]
++    #[test]
++    fn non_utf8_values_fail_without_display_replacement() {
++        #[cfg(unix)]
++        use std::os::unix::ffi::OsStrExt;
++        #[cfg(windows)]
++        use std::os::windows::ffi::OsStringExt;
++        #[cfg(unix)]
++        let invalid = OsStr::from_bytes(b"invalid\xff");
++        #[cfg(windows)]
++        let invalid = std::ffi::OsString::from_wide(&[0xd800]);
++        #[cfg(windows)]
++        let invalid = invalid.as_os_str();
++        for position in ["program", "argument", "arg0", "directory", "environment"] {
++            let mut command = ProcessBuilder::new("rustc");
++            match position {
++                "program" => {
++                    command.program(invalid);
++                }
++                "argument" => {
++                    command.arg(invalid);
++                }
++                "arg0" => {
++                    command.arg0(invalid);
++                }
++                "directory" => {
++                    command.cwd(invalid);
++                }
++                "environment" => {
++                    command.env("INVALID", invalid);
++                }
++                _ => unreachable!(),
++            }
++            assert!(
++                prepared(UnitIndex(0), "rustc", &command).is_err(),
++                "{position}"
++            );
++        }
++    }
++}
+diff --git a/src/cargo/core/compiler/unit_graph.rs b/src/cargo/core/compiler/unit_graph.rs
+index 944b062cd..c88b9abd8 100644
+--- a/src/cargo/core/compiler/unit_graph.rs
++++ b/src/cargo/core/compiler/unit_graph.rs
+@@ -96,6 +96,48 @@ pub fn emit_serialized_unit_graph(
+     unit_graph: &UnitGraph,
+     gctx: &GlobalContext,
+ ) -> CargoResult<()> {
++    gctx.shell()
++        .print_json(&serialized_unit_graph(root_units, unit_graph, gctx))
++}
++
++pub(crate) fn emit_sniff_unit_graph(
++    root_units: &[Unit],
++    unit_graph: &UnitGraph,
++    unit_to_index: &HashMap<Unit, super::UnitIndex>,
++    gctx: &GlobalContext,
++) -> CargoResult<()> {
++    let mut units: Vec<_> = unit_graph.keys().collect();
++    units.sort_unstable();
++    for (index, unit) in units.into_iter().enumerate() {
++        anyhow::ensure!(
++            unit_to_index.get(unit) == Some(&super::UnitIndex(index as u64)),
++            "Sniff graph and compiler unit indices differ"
++        );
++    }
++    #[derive(serde::Serialize)]
++    struct Observation<'a> {
++        reason: &'static str,
++        schema_version: u32,
++        contract: &'static str,
++        compiler_execution_proven: bool,
++        input_closure_proven: bool,
++        graph: SerializedUnitGraph<'a>,
++    }
++    gctx.shell().print_json(&Observation {
++        reason: "sniff-unit-graph",
++        schema_version: 1,
++        contract: "sniff-cargo-prepared-commands-v1-not-world-admission",
++        compiler_execution_proven: false,
++        input_closure_proven: false,
++        graph: serialized_unit_graph(root_units, unit_graph, gctx),
++    })
++}
++
++fn serialized_unit_graph<'a>(
++    root_units: &[Unit],
++    unit_graph: &'a UnitGraph,
++    gctx: &GlobalContext,
++) -> SerializedUnitGraph<'a> {
+     let mut units: Vec<(&Unit, &Vec<UnitDep>)> = unit_graph.iter().collect();
+     units.sort_unstable();
+     // Create a map for quick lookup for dependencies.
+@@ -143,9 +185,9 @@ pub fn emit_serialized_unit_graph(
+         })
+         .collect();
+ 
+-    gctx.shell().print_json(&SerializedUnitGraph {
++    SerializedUnitGraph {
+         version: VERSION,
+         units: ser_units,
+         roots,
+-    })
++    }
+ }
+diff --git a/src/cargo/ops/cargo_compile/mod.rs b/src/cargo/ops/cargo_compile/mod.rs
+index acc5239ec..507ed7b0b 100644
+--- a/src/cargo/ops/cargo_compile/mod.rs
++++ b/src/cargo/ops/cargo_compile/mod.rs
+@@ -185,6 +185,16 @@ pub fn compile_ws<'a>(
+ 
+     let bcx = create_bcx(ws, options, &interner, logger.as_ref())?;
+ 
++    if crate::core::compiler::sniff_observations::enabled(&bcx)? {
++        crate::core::compiler::sniff_observations::validate_unit_graph(&bcx)?;
++        unit_graph::emit_sniff_unit_graph(
++            &bcx.roots,
++            &bcx.unit_graph,
++            &bcx.unit_to_index,
++            ws.gctx(),
++        )?;
++    }
++
+     if options.build_config.unit_graph {
+         unit_graph::emit_serialized_unit_graph(&bcx.roots, &bcx.unit_graph, ws.gctx())?;
+         return Compilation::new(&bcx);
+diff --git a/src/cargo/ops/cargo_run.rs b/src/cargo/ops/cargo_run.rs
+index 240865ec5..86eac44f8 100644
+--- a/src/cargo/ops/cargo_run.rs
++++ b/src/cargo/ops/cargo_run.rs
+@@ -15,6 +15,7 @@ pub fn run(
+     args: &[OsString],
+ ) -> CargoResult<()> {
+     let gctx = ws.gctx();
++    crate::core::compiler::sniff_observations::require_no_program_execution(gctx, false)?;
+ 
+     if options.filter.contains_glob_patterns() {
+         anyhow::bail!("`cargo run` does not support glob patterns on target selection")
+diff --git a/src/cargo/ops/cargo_test.rs b/src/cargo/ops/cargo_test.rs
+index 42cb5b0aa..d76c5415e 100644
+--- a/src/cargo/ops/cargo_test.rs
++++ b/src/cargo/ops/cargo_test.rs
+@@ -65,6 +65,10 @@ impl UnitTestError {
+ /// On error, the returned [`CliError`] will have the appropriate process exit
+ /// code that Cargo should use.
+ pub fn run_tests(ws: &Workspace<'_>, options: &TestOptions, test_args: &[&str]) -> CliResult {
++    crate::core::compiler::sniff_observations::require_no_program_execution(
++        ws.gctx(),
++        options.no_run,
++    )?;
+     let compilation = compile_tests(ws, options)?;
+ 
+     if options.no_run {
+@@ -85,6 +89,10 @@ pub fn run_tests(ws: &Workspace<'_>, options: &TestOptions, test_args: &[&str])
+ /// On error, the returned [`CliError`] will have the appropriate process exit
+ /// code that Cargo should use.
+ pub fn run_benches(ws: &Workspace<'_>, options: &TestOptions, args: &[&str]) -> CliResult {
++    crate::core::compiler::sniff_observations::require_no_program_execution(
++        ws.gctx(),
++        options.no_run,
++    )?;
+     let compilation = compile_tests(ws, options)?;
+ 
+     if options.no_run {
+diff --git a/tests/testsuite/main.rs b/tests/testsuite/main.rs
+index 16971afb7..f9c8e0c9a 100644
+--- a/tests/testsuite/main.rs
++++ b/tests/testsuite/main.rs
+@@ -183,6 +183,7 @@ mod sbom;
+ mod script;
+ mod search;
+ mod shell_quoting;
++mod sniff_observations;
+ mod source_replacement;
+ mod ssh;
+ mod standard_lib;
+diff --git a/tests/testsuite/sniff_observations.rs b/tests/testsuite/sniff_observations.rs
+new file mode 100644
+index 000000000..d37b7573a
+--- /dev/null
++++ b/tests/testsuite/sniff_observations.rs
+@@ -0,0 +1,393 @@
++//! Native tests for opt-in Cargo command observations.
++
++use crate::prelude::*;
++use cargo_test_support::{project, str};
++
++#[cargo_test]
++fn sniff_commands_retain_same_session_unit_ids_and_dynamic_flags() {
++    let p = project()
++        .file("Cargo.toml", "[package]\nname = \"owned_command\"\nversion = \"0.0.0\"\nedition = \"2024\"\n[features]\ndefault = [\"owned\"]\nowned = []\n")
++        .file("src/lib.rs", "#[cfg(owned_build)] pub fn probe() -> &'static str { env!(\"OWNED_VALUE\") }\n")
++        .file("build.rs", "fn main() { println!(\"cargo::rustc-cfg=owned_build\"); println!(\"cargo::rustc-check-cfg=cfg(owned_build)\"); println!(\"cargo::rustc-env=OWNED_VALUE=exact value\"); }\n")
++        .build();
++    for query in ["build", "test --no-run"] {
++        let output = p
++            .cargo(&format!(
++                "{query} --workspace --all-targets --offline --message-format=json"
++            ))
++            .env("SNIFF_CARGO_COMPILER_OBSERVATIONS", "1")
++            .env(
++                "CARGO_TARGET_DIR",
++                p.root().join(if query.starts_with("test") {
++                    "test-target"
++                } else {
++                    "build-target"
++                }),
++            )
++            .run();
++        let messages: Vec<serde_json::Value> = String::from_utf8(output.stdout)
++            .unwrap()
++            .lines()
++            .map(|line| serde_json::from_str(line).unwrap())
++            .collect();
++        let headers: Vec<_> = messages
++            .iter()
++            .filter(|message| message["reason"] == "sniff-unit-graph")
++            .collect();
++        assert_eq!(headers.len(), 1);
++        let header = headers[0];
++        assert_eq!(header["compiler_execution_proven"], false);
++        assert_eq!(header["input_closure_proven"], false);
++        let units = header["graph"]["units"].as_array().unwrap();
++        let commands: Vec<_> = messages
++            .iter()
++            .filter(|message| message["reason"] == "sniff-compiler-command")
++            .collect();
++        assert!(!commands.is_empty());
++        let mut owned = 0;
++        let mut tests = 0;
++        let mut seen = std::collections::BTreeSet::new();
++        for command in commands {
++            let index = command["unit_index"].as_u64().unwrap() as usize;
++            assert!(seen.insert(index));
++            let unit = &units[index];
++            assert_eq!(command["tool"], "rustc");
++            assert_eq!(command["inherited_environment_observed"], false);
++            assert_eq!(command["compiler_execution_proven"], false);
++            let env = command["environment_changes"].as_object().unwrap();
++            assert!(env.contains_key("SNIFF_CARGO_COMPILER_OBSERVATIONS"));
++            assert!(env["SNIFF_CARGO_COMPILER_OBSERVATIONS"].is_null());
++            let args = command["arguments"].as_array().unwrap();
++            let source = std::path::Path::new(unit["target"]["src_path"].as_str().unwrap());
++            let cwd = std::path::Path::new(command["working_directory"].as_str().unwrap());
++            let relative = source
++                .strip_prefix(cwd)
++                .unwrap()
++                .to_str()
++                .unwrap()
++                .replace('\\', "/");
++            assert!(args.iter().any(|arg| arg.as_str().is_some_and(|arg| arg
++                == source.to_str().unwrap()
++                || arg.replace('\\', "/") == relative)));
++            if unit["target"]["name"] == "owned_command" {
++                owned += 1;
++                assert!(
++                    args.windows(2)
++                        .any(|pair| pair[0] == "--cfg" && pair[1] == "owned_build")
++                );
++                assert!(
++                    args.windows(2)
++                        .any(|pair| pair[0] == "--cfg" && pair[1] == "feature=\"owned\"")
++                );
++                assert_eq!(command["environment_changes"]["OWNED_VALUE"], "exact value");
++                let is_test = unit["mode"] == "test";
++                assert_eq!(args.iter().any(|arg| arg == "--test"), is_test);
++                tests += usize::from(is_test);
++            }
++        }
++        assert!(owned > 0);
++        if query.starts_with("test") {
++            assert!(tests > 0);
++        }
++        assert!(
++            messages
++                .iter()
++                .any(|message| message["reason"] == "build-finished" && message["success"] == true)
++        );
++    }
++}
++
++#[cargo_test]
++fn sniff_commands_are_absent_from_ordinary_json_builds() {
++    let p = project().file("src/lib.rs", "").build();
++    let output = p.cargo("build --offline --message-format=json").run();
++    let stdout = String::from_utf8(output.stdout).unwrap();
++    assert!(!stdout.contains("sniff-unit-graph"));
++    assert!(!stdout.contains("sniff-compiler-command"));
++}
++
++#[cargo_test]
++fn sniff_commands_reject_unsupported_and_nonexecuting_modes() {
++    let p = project().file("src/lib.rs", "").build();
++    for args in [
++        "build --offline",
++        "build --offline --unit-graph -Zunstable-options --message-format=json",
++    ] {
++        p.cargo(args)
++            .env("SNIFF_CARGO_COMPILER_OBSERVATIONS", "1")
++            .masquerade_as_nightly_cargo(&["unit-graph"])
++            .with_status(101)
++            .with_stderr_data(str![[r#"
++[ERROR] Sniff command observations require executing JSON output, not a partial or dry-run build
++
++"#]])
++            .run();
++    }
++    p.cargo("build --offline --message-format=json")
++        .env("SNIFF_CARGO_COMPILER_OBSERVATIONS", "yes")
++        .with_status(101)
++        .with_stderr_data(str![[r#"
++[ERROR] SNIFF_CARGO_COMPILER_OBSERVATIONS must be exactly 1 or unset
++
++"#]])
++        .run();
++    p.cargo("build --offline --message-format=json -vv")
++        .env("SNIFF_CARGO_COMPILER_OBSERVATIONS", "1")
++        .with_status(101)
++        .with_stderr_data(str![[r#"
++[ERROR] Sniff command observations do not support extra-verbose subprocess output
++
++"#]])
++        .run();
++}
++
++#[cargo_test]
++fn sniff_commands_reject_program_and_doctest_execution_before_compilation() {
++    let p = project()
++        .file(
++            "src/lib.rs",
++            "/// ```\n/// panic!(\"must not execute\");\n/// ```\npub fn probe() {}",
++        )
++        .file("src/main.rs", "fn main() { panic!(\"must not execute\"); }")
++        .build();
++    for query in ["run", "test", "test --doc", "bench"] {
++        let output = p
++            .cargo(&format!("{query} --offline --message-format=json"))
++            .env("SNIFF_CARGO_COMPILER_OBSERVATIONS", "1")
++            .with_status(101)
++            .with_stderr_data(str![[r#"
++[ERROR] Sniff command observations do not support program or doctest execution; use test/bench --no-run
++
++"#]])
++            .run();
++        assert!(output.stdout.is_empty());
++        assert!(!p.root().join("target/debug/deps").exists());
++    }
++}
++
++#[cargo_test]
++fn sniff_commands_keep_wrapper_stdout_outside_observation_records() {
++    let wrapper = project()
++        .at("owned_wrapper")
++        .file("Cargo.toml", "[package]\nname = \"owned_wrapper\"\nversion = \"0.0.0\"\nedition = \"2024\"\n")
++        .file("src/main.rs", r#"
++fn main() {
++    let mut args = std::env::args_os().skip(1);
++    let tool = match std::env::var_os("OWNED_TOOL") {
++        Some(tool) => tool,
++        None => args.next().unwrap(),
++    };
++    let args: Vec<_> = args.collect();
++    if args.iter().any(|arg| arg.to_str().is_some_and(|arg| arg.ends_with(".rs"))) {
++        assert!(std::env::var_os("SNIFF_CARGO_COMPILER_OBSERVATIONS").is_none());
++        println!("{{\"reason\":\"sniff-compiler-command\",\"unit_index\":0,\"program\":\"forged\"}}");
++        println!("owned plain stdout");
++    }
++    let status = std::process::Command::new(tool).args(args).status().unwrap();
++    std::process::exit(status.code().unwrap_or(1));
++}
++"#)
++        .build();
++    wrapper.cargo("build --offline").run();
++    let p = project().file("src/lib.rs", "pub fn probe() {}\n").build();
++    for (query, tool) in [("build", "rustc"), ("doc --no-deps", "rustdoc")] {
++        let mut command = p.cargo(&format!("{query} --offline --message-format=json"));
++        command
++            .env("SNIFF_CARGO_COMPILER_OBSERVATIONS", "1")
++            .env("CARGO_TARGET_DIR", p.root().join(tool));
++        if tool == "rustc" {
++            command.env("RUSTC_WRAPPER", wrapper.bin("owned_wrapper"));
++        } else {
++            command.env("RUSTDOC", wrapper.bin("owned_wrapper"));
++            command.env("OWNED_TOOL", "rustdoc");
++        }
++        let output = command.run();
++        let messages: Vec<serde_json::Value> = String::from_utf8(output.stdout)
++            .unwrap()
++            .lines()
++            .map(|line| serde_json::from_str(line).unwrap())
++            .collect();
++        let units = messages
++            .iter()
++            .find(|msg| msg["reason"] == "sniff-unit-graph")
++            .unwrap()["graph"]["units"]
++            .as_array()
++            .unwrap();
++        let records: Vec<_> = messages
++            .iter()
++            .filter(|msg| msg["reason"] == "sniff-compiler-command" && msg["tool"] == tool)
++            .collect();
++        assert_eq!(records.len(), 1);
++        assert_eq!(
++            records[0]["program"],
++            wrapper.bin("owned_wrapper").to_str().unwrap()
++        );
++        let index = records[0]["unit_index"].as_u64().unwrap() as usize;
++        assert!(index < units.len());
++        let stdout: Vec<_> = messages
++            .iter()
++            .filter(|msg| msg["reason"] == "sniff-subprocess-output")
++            .collect();
++        assert_eq!(stdout.len(), 2);
++        assert!(
++            stdout
++                .iter()
++                .all(|msg| msg["unit_index"] == index && msg["stream"] == "stdout")
++        );
++        assert!(stdout.iter().any(|msg| msg["line"] == "owned plain stdout"));
++        let forged = stdout
++            .iter()
++            .find(|msg| msg["line"] != "owned plain stdout")
++            .unwrap();
++        let inner: serde_json::Value =
++            serde_json::from_str(forged["line"].as_str().unwrap()).unwrap();
++        assert_eq!(inner["reason"], "sniff-compiler-command");
++        assert_eq!(inner["program"], "forged");
++        assert!(!messages.iter().any(|msg| msg["program"] == "forged"));
++    }
++}
++
++#[cargo_test]
++fn sniff_commands_do_not_leak_session_switch_to_nested_cargo() {
++    let p = project()
++        .file("src/lib.rs", "pub fn probe() {}\n")
++        .file("nested/Cargo.toml", "[package]\nname = \"owned_nested\"\nversion = \"0.0.0\"\nedition = \"2024\"\n[workspace]\n")
++        .file("nested/src/lib.rs", "pub fn nested() {}\n")
++        .file("build.rs", r#"
++fn main() {
++    assert!(std::env::var_os("SNIFF_CARGO_COMPILER_OBSERVATIONS").is_none());
++    let root = std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap());
++    let status = std::process::Command::new(std::env::var_os("CARGO").unwrap())
++        .current_dir(root.join("nested"))
++        .args(["build", "--offline"])
++        .env("CARGO_TARGET_DIR", root.join("nested-target"))
++        .stdout(std::process::Stdio::null())
++        .stderr(std::process::Stdio::null())
++        .status().unwrap();
++    assert!(status.success());
++}
++"#)
++        .build();
++    p.cargo("build --offline --message-format=json")
++        .env("SNIFF_CARGO_COMPILER_OBSERVATIONS", "1")
++        .run();
++    assert!(p.root().join("nested-target/debug/deps").is_dir());
++}
++
++#[cargo_test]
++fn sniff_commands_do_not_invent_invocations_for_fresh_artifacts() {
++    let p = project().file("src/lib.rs", "").build();
++    p.cargo("build --offline --message-format=json").run();
++    let output = p
++        .cargo("build --offline --message-format=json")
++        .env("SNIFF_CARGO_COMPILER_OBSERVATIONS", "1")
++        .run();
++    let messages: Vec<serde_json::Value> = String::from_utf8(output.stdout)
++        .unwrap()
++        .lines()
++        .map(|line| serde_json::from_str(line).unwrap())
++        .collect();
++    assert_eq!(
++        messages
++            .iter()
++            .filter(|message| message["reason"] == "sniff-unit-graph")
++            .count(),
++        1
++    );
++    assert!(
++        !messages
++            .iter()
++            .any(|message| message["reason"] == "sniff-compiler-command")
++    );
++    let artifacts: Vec<_> = messages
++        .iter()
++        .filter(|message| message["reason"] == "compiler-artifact")
++        .collect();
++    assert!(!artifacts.is_empty());
++    assert!(artifacts.iter().all(|artifact| artifact["fresh"] == true));
++}
++
++#[cargo_test]
++fn sniff_commands_preserve_failed_build_status() {
++    let p = project()
++        .file("src/lib.rs", "pub fn invalid() { unknown_function(); }\n")
++        .build();
++    let output = p
++        .cargo("build --offline --message-format=json")
++        .env("SNIFF_CARGO_COMPILER_OBSERVATIONS", "1")
++        .with_status(101)
++        .with_stderr_data(str![[r#"
++[COMPILING] foo v0.0.1 ([ROOT]/foo)
++[ERROR] could not compile `foo` (lib) due to 1 previous error
++
++"#]])
++        .run();
++    let messages: Vec<serde_json::Value> = String::from_utf8(output.stdout)
++        .unwrap()
++        .lines()
++        .map(|line| serde_json::from_str(line).unwrap())
++        .collect();
++    assert_eq!(
++        messages
++            .iter()
++            .filter(|message| message["reason"] == "sniff-unit-graph")
++            .count(),
++        1
++    );
++    assert!(
++        messages
++            .iter()
++            .any(|message| message["reason"] == "sniff-compiler-command")
++    );
++    assert!(
++        messages
++            .iter()
++            .any(|message| message["reason"] == "build-finished" && message["success"] == false)
++    );
++    assert!(
++        !messages
++            .iter()
++            .any(|message| message["reason"] == "compiler-artifact")
++    );
++}
++
++#[cargo_test]
++fn sniff_commands_record_rustdoc_after_build_script_flags() {
++    let p = project().file("src/lib.rs", "pub fn probe() {}\n")
++        .file("build.rs", "fn main() { println!(\"cargo::rustc-cfg=owned_doc\"); println!(\"cargo::rustc-check-cfg=cfg(owned_doc)\"); }\n")
++        .build();
++    let output = p
++        .cargo("doc --no-deps --offline --message-format=json")
++        .env("SNIFF_CARGO_COMPILER_OBSERVATIONS", "1")
++        .run();
++    let messages: Vec<serde_json::Value> = String::from_utf8(output.stdout)
++        .unwrap()
++        .lines()
++        .map(|line| serde_json::from_str(line).unwrap())
++        .collect();
++    let headers: Vec<_> = messages
++        .iter()
++        .filter(|message| message["reason"] == "sniff-unit-graph")
++        .collect();
++    assert_eq!(headers.len(), 1);
++    let units = headers[0]["graph"]["units"].as_array().unwrap();
++    let docs: Vec<_> = messages
++        .iter()
++        .filter(|message| {
++            message["reason"] == "sniff-compiler-command" && message["tool"] == "rustdoc"
++        })
++        .collect();
++    assert_eq!(docs.len(), 1);
++    let doc = docs[0];
++    assert_eq!(
++        units[doc["unit_index"].as_u64().unwrap() as usize]["mode"],
++        "doc"
++    );
++    assert!(
++        doc["arguments"]
++            .as_array()
++            .unwrap()
++            .windows(2)
++            .any(|pair| pair[0] == "--cfg" && pair[1] == "owned_doc")
++    );
++}

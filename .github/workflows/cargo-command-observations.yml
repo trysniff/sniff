@@ -1,0 +1,106 @@
+name: Cargo command observations
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - ".gitattributes"
+      - ".github/workflows/cargo-command-observations.yml"
+      - "tools/indexers/patches/cargo-command-observations.patch"
+      - "tools/indexers/cargo-command-observations.md"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cargo-command-observations-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  qualify:
+    name: cargo-observations-${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    env:
+      CARGO_BUILD_JOBS: "2"
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      RUSTUP_TOOLCHAIN: "1.96.0"
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@1.96.0
+        with:
+          components: clippy, rustfmt
+      - name: Apply to the exact pristine Cargo source
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $source = Join-Path $env:RUNNER_TEMP 'cargo-command-observations'
+          $pin = '30a34c6821b57de0aaec83a901aca39f88f6778c'
+          git clone --filter=blob:none --no-checkout --config core.autocrlf=false https://github.com/rust-lang/cargo.git $source
+          if ($LASTEXITCODE -ne 0) { throw 'Cargo source clone failed' }
+          git -C $source fetch --depth 1 origin $pin
+          if ($LASTEXITCODE -ne 0) { throw 'Pinned Cargo source fetch failed' }
+          git -C $source checkout --detach $pin
+          if ($LASTEXITCODE -ne 0) { throw 'Pinned Cargo checkout failed' }
+          $head = (git -C $source rev-parse HEAD).Trim()
+          if ($LASTEXITCODE -ne 0 -or $head -ne $pin) { throw 'Cargo pin mismatch' }
+          $patch = Join-Path $env:GITHUB_WORKSPACE 'tools/indexers/patches/cargo-command-observations.patch'
+          git -c core.autocrlf=false -C $source apply --check $patch
+          if ($LASTEXITCODE -ne 0) { throw 'Cargo patch check failed' }
+          git -c core.autocrlf=false -C $source apply $patch
+          if ($LASTEXITCODE -ne 0) { throw 'Cargo patch application failed' }
+          git -C $source diff --exit-code -- Cargo.toml Cargo.lock
+          if ($LASTEXITCODE -ne 0) { throw 'Cargo dependency inputs changed' }
+          "CARGO_OBSERVATION_SOURCE=$source" >> $env:GITHUB_ENV
+          "CARGO_TARGET_DIR=$(Join-Path $env:RUNNER_TEMP 'cargo-command-observations-target')" >> $env:GITHUB_ENV
+      - name: Compile and run exact native inventories
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Set-Location $env:CARGO_OBSERVATION_SOURCE
+          cargo +1.96.0 test --locked -p cargo --lib --test testsuite --no-run --message-format=json > compile.jsonl
+          if ($LASTEXITCODE -ne 0) { throw 'Cargo observation compilation failed' }
+          $items = Get-Content compile.jsonl | ForEach-Object { $_ | ConvertFrom-Json }
+          foreach ($proof in @(
+            @{ Path='src/cargo/lib.rs'; Args=@('core::compiler::sniff_observations::tests::'); Counts=@{ 'core::compiler::sniff_observations::tests::'=4 }; Total=4 },
+            @{ Path='tests/testsuite/main.rs'; Args=@('sniff_observations::', 'build_analysis::', 'unit_graph::', '--skip', 'build_analysis::log_msg_timing_info_section_timings'); Counts=@{ 'sniff_observations::'=9; 'build_analysis::'=9; 'unit_graph::'=2 }; Total=20 }
+          )) {
+            $expected = [IO.Path]::GetFullPath((Join-Path $env:CARGO_OBSERVATION_SOURCE $proof.Path)).Replace('\', '/')
+            $artifacts = @($items | Where-Object {
+              $_.reason -eq 'compiler-artifact' -and $_.profile.test -and $_.executable -and
+              $_.target.src_path.Replace('\', '/') -eq $expected
+            })
+            if ($artifacts.Count -ne 1 -or $artifacts[0].fresh) { throw "Expected fresh source test binary: $expected" }
+            $binary = $artifacts[0].executable
+            $args = $proof.Args
+            $inventory = & $binary @args --list
+            if ($LASTEXITCODE -ne 0) { throw 'Cargo observation inventory failed' }
+            $selected = @($inventory | Where-Object { $_ -match ': test$' })
+            if ($selected.Count -ne $proof.Total) { throw 'Wrong total test inventory' }
+            foreach ($prefix in $proof.Counts.Keys) {
+              if (@($selected | Where-Object { $_.StartsWith($prefix) }).Count -ne $proof.Counts[$prefix]) {
+                throw "Wrong test inventory: $prefix"
+              }
+            }
+            $inventory
+            $result = & $binary @args --test-threads=1 --nocapture 2>&1
+            $code = $LASTEXITCODE
+            $result
+            if ($code -ne 0 -or !($result -match "test result: ok\. $($proof.Total) passed; 0 failed; 0 ignored;")) {
+              throw 'Cargo observation native proof failed or skipped a selected case'
+            }
+          }
+      - name: Check formatting and deny compiler warnings
+        shell: pwsh
+        run: |
+          Set-Location $env:CARGO_OBSERVATION_SOURCE
+          rustfmt +1.96.0 --edition 2024 --config skip_children=true --check src/cargo/core/compiler/custom_build.rs src/cargo/core/compiler/mod.rs src/cargo/core/compiler/sniff_observations.rs src/cargo/core/compiler/unit_graph.rs src/cargo/ops/cargo_compile/mod.rs src/cargo/ops/cargo_run.rs src/cargo/ops/cargo_test.rs tests/testsuite/main.rs tests/testsuite/sniff_observations.rs
+          if ($LASTEXITCODE -ne 0) { throw 'Cargo observation formatting failed' }
+          cargo +1.96.0 clippy --locked -p cargo --lib --test testsuite -- -D warnings
+          if ($LASTEXITCODE -ne 0) { throw 'Strict Cargo observation Clippy failed' }
