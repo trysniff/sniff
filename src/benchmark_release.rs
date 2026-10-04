@@ -441,6 +441,9 @@ pub use history_v3_census_binding::*;
 #[path = "benchmark_history_v3_census_v2_binding.rs"]
 mod history_v3_census_v2_binding;
 
+#[path = "benchmark_public_id_census_frame.rs"]
+mod public_id_census_frame;
+
 pub use history_v3_census_v2_binding::*;
 
 #[cfg(test)]

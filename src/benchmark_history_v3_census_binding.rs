@@ -1,11 +1,11 @@
+use super::public_id_census_frame::parse_public_id_census_frame;
 use super::{
     HISTORICAL_V3_PUBLIC_ID_CENSUS_AUDIT_SCHEMA_VERSION,
     HISTORICAL_V3_PUBLIC_ID_CENSUS_PROTOCOL_SCHEMA_VERSION, HistoricalV3BoundSourceFrame,
     HistoricalV3Language, HistoricalV3PriorBenchmarkIdentitySeal, HistoricalV3Protocol,
     HistoricalV3SourceBindingAudit, HistoricalV3SourceKind, PublicIdCensusManifest,
-    parse_historical_v3_source_frame, read_public_id_census_artifact,
-    validate_historical_v3_prior_identity_seal, validate_historical_v3_protocol,
-    validate_public_id_census_manifest,
+    read_public_id_census_artifact, validate_historical_v3_prior_identity_seal,
+    validate_historical_v3_protocol, validate_public_id_census_manifest,
 };
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -72,7 +72,7 @@ pub fn bind_historical_v3_public_id_census_frames(
         if format!("{:x}", Sha256::digest(&bytes)) != source.artifact_sha256 {
             return Err("historical-v3 census frame changed after manifest replay".to_string());
         }
-        let repositories = parse_historical_v3_source_frame(&bytes)?;
+        let repositories = parse_public_id_census_frame(&bytes)?;
         if repositories.len() != source.repository_count
             || repositories
                 .iter()

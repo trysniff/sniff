@@ -94,6 +94,22 @@ separate gates. Scope stays `frozen_prior_and_recorded_observations_only`,
 knowledge `incomplete_known_exposure_only`, historical proof `not_issued`, and
 publication qualification false. No universal non-exposure claim is available.
 
+## Census names and population scope
+
+Public-ID census frames contain exact canonical API owner/name values, not clone
+URLs. Their binding parser preserves suffix-bearing names (including terminal
+`.git`) and requires canonical metadata and increasing numeric IDs. Generic
+legacy clone-URL normalization remains separate. Names are never historical
+identity or alias witnesses by themselves.
+
+The inherited V2 population remains resolved IDs on retained verified crawl
+pages. Probe-only IDs are boundary evidence, not cohort members; even a resolved
+in-window probe may be absent from the retained crawl. Original captures remain
+retained and committed. Nullable probes keep their explicit unknown-time and
+probe-only attribution. This is not all REST IDs, complete retention of every
+observed ID, a historical snapshot or proof that boundary metadata was unobserved.
+Prior metadata/source observation lineage and blinding disclosure remain required.
+
 ## Remaining v10 admission
 
 The base ledger alone cannot establish eligibility or authorize publication.

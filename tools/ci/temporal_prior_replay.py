@@ -13,6 +13,28 @@ MAX_ARTIFACT_BYTES = 128 * 1024 * 1024
 HASH_CHUNK_BYTES = 1024 * 1024
 PREFIX = "benchmark::release::"
 PROOFS = {
+    "census-frame-identity": (
+        PREFIX + "public_id_census_frame::tests::",
+        (
+            "preserves_api_suffix_names_as_distinct_repository_identities",
+            "rejects_clone_url_aliases_and_noncanonical_api_names",
+            "rejects_ambiguous_reordered_or_extra_metadata",
+            "rejects_repeated_names_and_nonascending_repository_ids",
+            "rejects_changed_headers_and_row_shapes_without_normalization",
+            "generic_legacy_clone_url_parsing_remains_separate_and_unchanged",
+            "binding::v1_raw_replay_binding_does_not_confuse_api_suffix_with_bare_name_exclusion",
+            "binding::v2_raw_replay_binding_preserves_suffix_names_and_unchanged_null_ledger",
+            "binding::v10_base_binding_preserves_census_names_without_historical_or_admission_claims",
+        ), False,
+    ),
+    "census-population-scope": (
+        PREFIX + "public_id_census_v2::replay::tests::population_scope::",
+        (
+            "rehashed_probe_only_resolved_ids_are_not_claimed_as_crawl_members",
+            "nullable_probe_only_ids_remain_unknown_and_audited_outside_population",
+            "live_population_observation_has_no_recollection_or_historical_snapshot_claim",
+        ), False,
+    ),
     "source-exposure-output": (
         PREFIX + "source_exposure_output::tests::",
         (

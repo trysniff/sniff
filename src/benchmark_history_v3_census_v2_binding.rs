@@ -1,3 +1,4 @@
+use super::public_id_census_frame::parse_public_id_census_frame;
 use super::{
     HISTORICAL_V3_PUBLIC_ID_CENSUS_V2_AUDIT_SCHEMA_VERSION,
     HISTORICAL_V3_PUBLIC_ID_CENSUS_V2_PROTOCOL_SCHEMA_VERSION,
@@ -5,7 +6,7 @@ use super::{
     HistoricalV3Language, HistoricalV3PriorBenchmarkIdentitySeal,
     HistoricalV3PriorIdentityProofStatus, HistoricalV3Protocol,
     HistoricalV3ResolvablePopulationAudit, HistoricalV3SourceBindingAudit, HistoricalV3SourceKind,
-    PublicIdCensusV2Manifest, parse_historical_v3_source_frame, read_public_id_census_artifact,
+    PublicIdCensusV2Manifest, read_public_id_census_artifact,
     validate_historical_v3_prior_identity_seal, validate_historical_v3_protocol,
     validate_public_id_census_v2_manifest,
 };
@@ -116,7 +117,7 @@ pub(super) fn replay_public_id_census_v2_frames(
         if format!("{:x}", Sha256::digest(&bytes)) != source.artifact_sha256 {
             return Err("historical-v3 census v2 frame changed after manifest replay".to_string());
         }
-        let repositories = parse_historical_v3_source_frame(&bytes)?;
+        let repositories = parse_public_id_census_frame(&bytes)?;
         if repositories.len() != source.repository_count
             || repositories
                 .iter()
