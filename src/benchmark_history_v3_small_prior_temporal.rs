@@ -1,5 +1,6 @@
 use super::HISTORICAL_V3_REPOSITORY_CREATED_AFTER_UTC;
 use super::HistoricalV2ExclusionManifest;
+use super::history_v3_prior_query_replay::{OriginalPriorQuery, replay_original_query_bytes};
 use super::history_v3_time::parse_utc_second;
 use super::non_blind_history::NonBlindSelectionPolicy;
 use serde::{Deserialize, Serialize};
@@ -83,6 +84,8 @@ pub fn derive_small_prior_temporal_proof(
     response_bytes: &[u8],
     artifact_root: &Path,
 ) -> Result<SmallPriorTemporalProof, String> {
+    let original_query =
+        replay_original_query_bytes(OriginalPriorQuery::Small, SMALL_PRIOR_IDENTITIES_QUERY)?;
     if sha256(policy_bytes) != POLICY_SHA256 {
         return Err("small prior policy differs from the frozen source".to_string());
     }
@@ -106,7 +109,7 @@ pub fn derive_small_prior_temporal_proof(
         policy_sha256: POLICY_SHA256.to_string(),
         exclusions_sha256: EXCLUSIONS_SHA256.to_string(),
         response_sha256: RESPONSE_SHA256.to_string(),
-        query_sha256: sha256(SMALL_PRIOR_IDENTITIES_QUERY.as_bytes()),
+        query_sha256: sha256(&original_query),
         cutoff_utc: HISTORICAL_V3_REPOSITORY_CREATED_AFTER_UTC.to_string(),
         witnesses,
         proof_sha256: String::new(),

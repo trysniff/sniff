@@ -465,6 +465,9 @@ pub use history_v3_scorecard_publication::*;
 #[path = "benchmark_history_v3_blind_temporal.rs"]
 mod history_v3_blind_temporal;
 
+#[path = "benchmark_history_v3_prior_query_replay.rs"]
+mod history_v3_prior_query_replay;
+
 pub use history_v3_blind_temporal::*;
 
 #[path = "benchmark_history_v3_small_prior_temporal.rs"]

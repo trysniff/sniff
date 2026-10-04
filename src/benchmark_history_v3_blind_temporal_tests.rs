@@ -98,6 +98,14 @@ fn verifies_real_blind_prior_temporal_proof() {
         .expect("set SNIFF_BLIND_SEAL_PATH to the extracted blind-source-seal.json");
     let path = Path::new(&path);
     let proof = derive_blind_prior_temporal_proof(path, RESPONSE).unwrap();
+    assert_eq!(
+        proof.graphql_query_sha256,
+        "e29d0d9053b28564a2ad656a211f4d493b03af6dc2bc831537c7284786591fa8"
+    );
+    assert_eq!(
+        proof.proof_sha256,
+        "df76797191a4181ff3bc979bb73de55189d8b2cd0abeb00a58a50742acd1514b"
+    );
     assert_eq!(proof.witnesses.len(), 12);
     assert_eq!(proof.selection_recorded_at_utc, "2026-08-13T11:59:38Z");
     assert_eq!(proof.latest_witness_utc, "2026-05-10T11:40:34Z");

@@ -3,3 +3,5 @@
 tools/indexers/patches/cargo-command-observations.patch whitespace=-blank-at-eol
 sniffbench/*.json text eol=lf
 sniffbench/historical-v3-id-census/*.json text eol=lf
+src/benchmark_assets/historical-v3-blind-prior-identities.graphql text eol=lf
+src/benchmark_assets/historical-v3-small-prior-identities.graphql text eol=lf

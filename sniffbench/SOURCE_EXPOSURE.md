@@ -1,6 +1,8 @@
 # Source-exposure benchmark contracts
 
 The planned historical-v3 protocol v10 is a separate source-exposure track.
+The [original prior query byte replay](ORIGINAL_PRIOR_QUERY_REPLAY.md) preserves
+the original local commitments without supplying missing historical identities.
 It is not historical repository-identity proof and does not reinterpret v9.
 The repository creation cutoff remains `2026-08-07T20:46:11Z`; all inherited
 population, null-audit, language, ranking and exclusion rules remain required.

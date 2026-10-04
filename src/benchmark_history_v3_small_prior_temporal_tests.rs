@@ -12,6 +12,14 @@ fn root() -> &'static Path {
 #[test]
 fn proves_policy_bound_research_and_synthetic_repositories() {
     let proof = derive_small_prior_temporal_proof(POLICY, EXCLUSIONS, RESPONSE, root()).unwrap();
+    assert_eq!(
+        proof.query_sha256,
+        "2d62d877331f246bdd1804975b69af7ce952eaab05df17b78005ba4a75eddd50"
+    );
+    assert_eq!(
+        proof.proof_sha256,
+        "25facb072a2cb96bb52a69fd456541ec93fdc08e7ba939ff9953b895bcc76e18"
+    );
     assert_eq!(proof.witnesses.len(), 3);
     assert_eq!(
         proof

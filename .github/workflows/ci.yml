@@ -280,6 +280,7 @@ jobs:
           set -euo pipefail
           python tools/ci/test_temporal_prior_replay.py
           python tools/ci/test_prepare_temporal_prior_v2.py
+          python tools/ci/temporal_prior_replay.py test prior-query-bytes
       - name: Replay the pinned Scorecard publication witness
         shell: bash
         env:

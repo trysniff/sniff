@@ -1,4 +1,5 @@
 use super::HISTORICAL_V3_REPOSITORY_CREATED_AFTER_UTC;
+use super::history_v3_prior_query_replay::{OriginalPriorQuery, replay_original_query_bytes};
 use super::history_v3_time::parse_utc_second;
 use super::source_seal::{artifact_io, read_verified_artifact};
 use super::{
@@ -83,6 +84,8 @@ pub fn derive_blind_prior_temporal_proof(
     seal_path: &Path,
     graphql_response_bytes: &[u8],
 ) -> Result<BlindPriorTemporalProof, String> {
+    let original_query =
+        replay_original_query_bytes(OriginalPriorQuery::Blind, BLIND_PRIOR_IDENTITIES_QUERY)?;
     let seal_root = seal_path
         .parent()
         .filter(|_| seal_path.is_absolute())
@@ -172,7 +175,7 @@ pub fn derive_blind_prior_temporal_proof(
         selection_audit_file_sha256: BLIND_AUDIT_FILE_SHA256.to_string(),
         selection_recorded_at_utc: seal.selected_at.clone(),
         graphql_response_sha256: GRAPHQL_RESPONSE_SHA256.to_string(),
-        graphql_query_sha256: sha256(BLIND_PRIOR_IDENTITIES_QUERY.as_bytes()),
+        graphql_query_sha256: sha256(&original_query),
         cutoff_utc: HISTORICAL_V3_REPOSITORY_CREATED_AFTER_UTC.to_string(),
         witnesses,
         latest_witness_utc,

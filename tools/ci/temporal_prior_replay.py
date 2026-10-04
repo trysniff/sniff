@@ -13,6 +13,17 @@ MAX_ARTIFACT_BYTES = 128 * 1024 * 1024
 HASH_CHUNK_BYTES = 1024 * 1024
 PREFIX = "benchmark::release::"
 PROOFS = {
+    "prior-query-bytes": (
+        PREFIX + "history_v3_prior_query_replay::tests::",
+        (
+            "replays_exact_original_blind_query_commitment",
+            "replays_exact_original_small_query_commitment",
+            "pins_canonical_lf_input_bytes_separately_from_original_bytes",
+            "rejects_alternate_line_endings_without_a_fallback",
+            "rejects_missing_changed_or_extended_query_bytes",
+            "refuses_interchanged_query_kinds",
+        ), False,
+    ),
     "source-exposure-retained": (
         PREFIX + "source_exposure_retained_sources::tests::",
         (
