@@ -377,11 +377,41 @@ fn real_sniff_graph_preserves_rust_call_identity_and_test_evidence() {
         "new",
         "source.char_indices()",
     );
+    let mut expected_call_sites = Vec::new();
+    for file in [
+        "src/parser_impl_file_methods.rs",
+        "src/parser_impl_file_symbols.rs",
+        "src/parser_impl_python_bounded_methods.rs",
+    ] {
+        let source = fs::read_to_string(root.join(file)).expect("read known LineIndex caller");
+        for (line, text) in source.lines().enumerate() {
+            if text.contains("LineIndex::new(") {
+                expected_call_sites.push((file.to_string(), line + 1));
+            }
+        }
+    }
+    let mut actual_call_sites = line_index
+        .references
+        .iter()
+        .map(|reference| {
+            let relative = Path::new(&reference.file_path)
+                .strip_prefix(&root)
+                .expect("LineIndex caller is inside the repository")
+                .to_string_lossy()
+                .replace('\\', "/");
+            (relative, reference.line)
+        })
+        .collect::<Vec<_>>();
+    expected_call_sites.sort_unstable();
+    actual_call_sites.sort_unstable();
     assert_eq!(
-        line_index.references.len(),
-        4,
-        "LineIndex::new calls through nested `use super::*` imports must resolve exactly"
+        actual_call_sites, expected_call_sites,
+        "LineIndex::new calls through nested `use super::*` imports must resolve to exact source call sites"
     );
     assert!(has_caller(line_index, "src/parser_impl_file_methods.rs"));
     assert!(has_caller(line_index, "src/parser_impl_file_symbols.rs"));
+    assert!(has_caller(
+        line_index,
+        "src/parser_impl_python_bounded_methods.rs"
+    ));
 }
