@@ -5,8 +5,7 @@ use crate::benchmark::release::{
 use base64::Engine as _;
 use std::fs;
 
-#[path = "benchmark_source_exposure_collection_fixtures.rs"]
-mod fixtures;
+use crate::benchmark::release::source_exposure_collection_fixtures as fixtures;
 use fixtures::Fixture;
 
 #[path = "benchmark_source_exposure_collection_pagination_tests.rs"]

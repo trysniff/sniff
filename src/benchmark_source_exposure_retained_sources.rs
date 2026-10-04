@@ -6,7 +6,7 @@ use super::{
     SourceExposureClaimKind, SourceExposureHistoricalProof, SourceExposureKnowledge,
     SourceExposureObservationArtifact, SourceExposureRetainedFile,
     SourceExposureRetainedFileCatalog, SourceExposureRetainedMatchRule,
-    SourceExposureRetainedMethod, SourceExposureRetainedParserRecipe, SourceExposureRetainedScope,
+    SourceExposureRetainedParserRecipe, SourceExposureRetainedScope,
     SourceExposureRetainedSourceIndex, VerifiedSourceExposureBaseLedger,
     VerifiedSourceExposureObservationLedger,
 };
@@ -104,32 +104,16 @@ pub fn derive_source_exposure_retained_index(
                 MAX_SOURCE_BYTES,
                 &mut remaining,
             )?;
-            let parsed = crate::parser::parse_source_checked_with_method_limit(
+            let (language, methods) = super::source_exposure_fingerprints::derive(
                 &descriptor.repository_path,
                 &bytes,
                 MAX_METHODS_PER_FILE,
             )?;
-            if parsed.methods.len() > MAX_METHODS_PER_FILE {
-                return Err("retained-source file exceeds its method-count bound".into());
-            }
-            let methods = parsed
-                .methods
-                .into_iter()
-                .enumerate()
-                .map(|(method_index, method)| SourceExposureRetainedMethod {
-                    method_index,
-                    name: method.name,
-                    start_line: method.start_line,
-                    end_line: method.end_line,
-                    source_byte_count: method.source.len(),
-                    source_sha256: sha256(method.source.as_bytes()),
-                })
-                .collect();
             files.push(SourceExposureRetainedFile {
                 descriptor: descriptor.clone(),
                 repository_name: observation.record.repository_name.clone(),
                 artifact: artifact.clone(),
-                language: parsed.language,
+                language,
                 source_byte_count: bytes.len(),
                 methods,
             });

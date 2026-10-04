@@ -4,7 +4,9 @@ import argparse
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
+import shutil
 import subprocess
 
 
@@ -13,6 +15,29 @@ MAX_ARTIFACT_BYTES = 128 * 1024 * 1024
 HASH_CHUNK_BYTES = 1024 * 1024
 PREFIX = "benchmark::release::"
 PROOFS = {
+    "source-exposure-source": (
+        PREFIX + "source_exposure_source::tests::",
+        (
+            "sha1_original_objects_binary_patch_and_six_language_methods_replay",
+            "sha256_original_objects_binary_patch_and_six_language_methods_replay",
+            "rehashed_rank_identity_chain_and_recipe_substitutions_fail",
+            "missing_changed_rehashed_or_mistyped_original_objects_fail",
+            "incomplete_duplicate_and_unordered_graph_catalogs_fail",
+            "complete_native_tree_coordinates_and_merge_parents_are_mandatory",
+            "original_patch_is_required_and_rehashed_alternatives_fail",
+            "source_symlinks_have_no_regular_file_or_parser_fallback",
+            "empty_canonical_patch_replays_without_claiming_clean_or_admission",
+            "rehashed_saved_outputs_are_not_original_replay_credentials",
+            "structural_storage_is_strict_create_new_and_never_verification",
+            "boundaries::confined_original_paths_hashes_and_explicit_runtime_are_required",
+            "boundaries::exact_byte_count_tree_and_digest_newline_bounds_never_truncate",
+            "boundaries::raw_object_and_catalog_bounds_are_checked_before_native_import",
+            "boundaries::invalid_source_has_no_empty_census_fallback_and_methodless_is_not_clean",
+            "boundaries::source_gitlinks_are_explicitly_unsupported_not_hidden_dependencies",
+            "boundaries::inherited_git_environment_cannot_redirect_native_replay",
+            "boundaries::native_environment_child_probe",
+        ), False,
+    ),
     "source-exposure-collection": (
         PREFIX + "source_exposure_collection::",
         (
@@ -280,12 +305,19 @@ def run_proof(proof, cargo="cargo"):
     expected = {scope + name for name in names}
     selection = [scope + names[0], "--exact"] if len(names) == 1 else [scope]
     command = [cargo, "test", "--lib", "--locked"]
-    if proof in {"prior-v2", "prior-coverage", "source-exposure-known-ids", "source-exposure-collection"}:
+    if proof in {"prior-v2", "prior-coverage", "source-exposure-known-ids", "source-exposure-collection", "source-exposure-source"}:
         command += ["--features", "sniffbench-frame"]
     command += [selection[0], "--"]
     harness = selection[1:] + (["--ignored"] if ignored else [])
+    environment = os.environ.copy()
+    if proof == "source-exposure-source":
+        git = shutil.which("git")
+        if git is None:
+            raise ValueError("native source proof requires installed trusted Git")
+        environment["SNIFF_SOURCE_TEST_GIT_PATH"] = str(Path(git).resolve(strict=True))
+    process_environment = {"env": environment} if proof == "source-exposure-source" else {}
     inventory = subprocess.run(
-        command + harness + ["--list"], check=True, capture_output=True, text=True,
+        command + harness + ["--list"], check=True, capture_output=True, text=True, **process_environment,
     )
     discovered = [line.removesuffix(": test") for line in inventory.stdout.splitlines()
                   if line.endswith(": test")]
@@ -294,12 +326,12 @@ def run_proof(proof, cargo="cargo"):
     if not ignored:
         ignored_inventory = subprocess.run(
             command + harness + ["--ignored", "--list"],
-            check=True, capture_output=True, text=True,
+            check=True, capture_output=True, text=True, **process_environment,
         )
         if any(line.endswith(": test") for line in ignored_inventory.stdout.splitlines()):
             raise ValueError(f"temporal {proof} ordinary proof became ignored")
     subprocess.run(
-        command + harness + ["--test-threads=1", "--nocapture"], check=True,
+        command + harness + ["--test-threads=1", "--nocapture"], check=True, **process_environment,
     )
 
 

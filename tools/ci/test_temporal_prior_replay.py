@@ -1,5 +1,6 @@
 import hashlib
 import io
+from pathlib import Path
 import subprocess
 import unittest
 from unittest.mock import patch
@@ -92,7 +93,9 @@ class TemporalReplayTests(unittest.TestCase):
                             replay.read_capture("path")
 
     @patch.object(replay.subprocess, "run")
-    def test_each_proof_discovers_exact_inventory_before_running(self, run):
+    @patch.object(replay.shutil, "which", return_value="trusted-git")
+    @patch.object(replay.Path, "resolve", return_value=Path("/trusted/git"))
+    def test_each_proof_discovers_exact_inventory_before_running(self, resolve, which, run):
         for proof, (scope, names, ignored) in replay.PROOFS.items():
             with self.subTest(proof=proof):
                 run.reset_mock()
@@ -110,8 +113,8 @@ class TemporalReplayTests(unittest.TestCase):
                 if not ignored:
                     self.assertEqual(run.call_args_list[1].args[0][-2:], ["--ignored", "--list"])
                 self.assertEqual(inventory[0], "selected-cargo")
-                self.assertEqual("--features" in inventory, proof in {"prior-v2", "prior-coverage", "source-exposure-known-ids", "source-exposure-collection"})
-                if proof in {"prior-v2", "prior-coverage", "source-exposure-known-ids", "source-exposure-collection"}:
+                self.assertEqual("--features" in inventory, proof in {"prior-v2", "prior-coverage", "source-exposure-known-ids", "source-exposure-collection", "source-exposure-source"})
+                if proof in {"prior-v2", "prior-coverage", "source-exposure-known-ids", "source-exposure-collection", "source-exposure-source"}:
                     self.assertEqual(inventory[inventory.index("--features") + 1], "sniffbench-frame")
                 self.assertEqual(inventory[:-1], execution[:-2])
                 self.assertEqual(inventory[-1], "--list")
@@ -119,6 +122,15 @@ class TemporalReplayTests(unittest.TestCase):
                 self.assertEqual("--ignored" in inventory, ignored)
                 self.assertEqual("--exact" in inventory, len(names) == 1)
                 self.assertTrue(all(call.kwargs["check"] for call in run.call_args_list))
+                if proof == "source-exposure-source":
+                    self.assertTrue(all(call.kwargs["env"]["SNIFF_SOURCE_TEST_GIT_PATH"] == str(Path("/trusted/git")) for call in run.call_args_list))
+
+    @patch.object(replay.subprocess, "run")
+    @patch.object(replay.shutil, "which", return_value=None)
+    def test_source_proof_requires_git_and_never_skips(self, which, run):
+        with self.assertRaisesRegex(ValueError, "requires installed trusted Git"):
+            replay.run_proof("source-exposure-source")
+        run.assert_not_called()
 
     @patch.object(replay.subprocess, "run")
     def test_ordinary_proof_becoming_ignored_never_executes(self, run):

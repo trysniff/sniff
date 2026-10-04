@@ -522,6 +522,9 @@ pub use source_exposure_retained_schema::*;
 mod source_exposure_retained_sources;
 pub use source_exposure_retained_sources::*;
 
+#[path = "benchmark_source_exposure_fingerprints.rs"]
+mod source_exposure_fingerprints;
+
 #[path = "benchmark_source_exposure_candidate_schema.rs"]
 mod source_exposure_candidate_schema;
 pub use source_exposure_candidate_schema::*;
@@ -557,6 +560,22 @@ pub use source_exposure_collection_schema::*;
 mod source_exposure_collection;
 #[cfg(feature = "sniffbench-frame")]
 pub use source_exposure_collection::*;
+
+#[cfg(all(test, feature = "sniffbench-frame"))]
+#[path = "benchmark_source_exposure_collection_fixtures.rs"]
+mod source_exposure_collection_fixtures;
+
+#[cfg(feature = "sniffbench-frame")]
+#[path = "benchmark_source_exposure_source_schema.rs"]
+mod source_exposure_source_schema;
+#[cfg(feature = "sniffbench-frame")]
+pub use source_exposure_source_schema::*;
+
+#[cfg(feature = "sniffbench-frame")]
+#[path = "benchmark_source_exposure_source.rs"]
+mod source_exposure_source;
+#[cfg(feature = "sniffbench-frame")]
+pub use source_exposure_source::*;
 
 #[cfg(feature = "sniffbench-frame")]
 #[path = "benchmark_history_v3_temporal_coverage.rs"]

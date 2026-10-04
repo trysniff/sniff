@@ -5,16 +5,20 @@ use crate::benchmark::release::history_v3_candidate_collection::{
 use crate::benchmark::release::*;
 use std::fs;
 
-pub(super) struct Fixture {
-    pub(super) root: tempfile::TempDir,
-    pub(super) protocol: HistoricalV3Protocol,
-    pub(super) frames: VerifiedSourceExposureCandidateFrames,
-    pub(super) known: VerifiedSourceExposureKnownIdCandidates,
-    pub(super) collection: HistoricalV3CandidateCollection,
+pub(crate) struct Fixture {
+    pub(crate) root: tempfile::TempDir,
+    pub(crate) protocol: HistoricalV3Protocol,
+    pub(crate) frames: VerifiedSourceExposureCandidateFrames,
+    pub(crate) known: VerifiedSourceExposureKnownIdCandidates,
+    pub(crate) collection: HistoricalV3CandidateCollection,
 }
 
 impl Fixture {
-    pub(super) fn new() -> Self {
+    pub(crate) fn new() -> Self {
+        Self::with_revisions(&"a".repeat(40), &"b".repeat(40), &"c".repeat(40))
+    }
+
+    pub(crate) fn with_revisions(base: &str, head: &str, merge: &str) -> Self {
         let (protocol, frames, known) = crate::benchmark::release::source_exposure_known_ids::tests::synthetic_verified_candidate_pipeline();
         let repositories = frames
             .audit()
@@ -56,7 +60,7 @@ impl Fixture {
                         "nodes": [{ "number": 7,
                             "createdAt": partition.merged_at_or_after_utc, "updatedAt": partition.merged_at_or_after_utc,
                             "closedAt": partition.merged_at_or_after_utc, "mergedAt": partition.merged_at_or_after_utc,
-                            "baseRefOid": "a".repeat(40), "headRefOid": "b".repeat(40), "mergeCommit": { "oid": "c".repeat(40) },
+                            "baseRefOid": base, "headRefOid": head, "mergeCommit": { "oid": merge },
                             "repository": { "databaseId": partition.repository_id, "nameWithOwner": partition.name_with_owner }
                         }]
                     }
@@ -80,9 +84,9 @@ impl Fixture {
                 language: partition.language,
                 repository_id: partition.repository_id,
                 pull_request_number: 7,
-                base_commit: "a".repeat(40),
-                head_commit: "b".repeat(40),
-                merge_commit: "c".repeat(40),
+                base_commit: base.into(),
+                head_commit: head.into(),
+                merge_commit: merge.into(),
             });
         }
         let manifest = seal_collection_manifest(HistoricalV3CandidateCollectionManifest {
@@ -111,7 +115,7 @@ impl Fixture {
         }
     }
 
-    pub(super) fn derive(&self) -> Result<SourceExposureCandidateCollectionAudit, String> {
+    pub(crate) fn derive(&self) -> Result<SourceExposureCandidateCollectionAudit, String> {
         derive_source_exposure_candidate_collection(
             &self.protocol,
             &self.frames,
@@ -121,7 +125,7 @@ impl Fixture {
         )
     }
 
-    pub(super) fn verify(
+    pub(crate) fn verify(
         &self,
         saved: &SourceExposureCandidateCollectionAudit,
     ) -> Result<VerifiedSourceExposureCandidateCollection, String> {
@@ -135,7 +139,7 @@ impl Fixture {
         )
     }
 
-    pub(super) fn reseal(&mut self) {
+    pub(crate) fn reseal(&mut self) {
         self.collection.manifest.stream_task =
             prepare_historical_v3_stream_task(&self.protocol, self.collection.candidates.clone())
                 .unwrap();
@@ -143,7 +147,7 @@ impl Fixture {
             seal_collection_manifest(self.collection.manifest.clone()).unwrap();
     }
 
-    pub(super) fn first_path(&self) -> std::path::PathBuf {
+    pub(crate) fn first_path(&self) -> std::path::PathBuf {
         let HistoricalV3CandidatePartitionRecord::Complete {
             page_request_sha256s,
             ..

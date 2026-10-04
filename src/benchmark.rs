@@ -621,6 +621,18 @@ pub use release::{
     verify_source_exposure_candidate_collection, write_source_exposure_candidate_collection_new,
 };
 
+#[cfg(feature = "sniffbench-frame")]
+pub use release::{
+    SourceExposureCandidateSourceAudit, SourceExposureCandidateSourceInputs,
+    SourceExposureCandidateSourceScope, SourceExposureGitObjectCatalog,
+    SourceExposureGitObjectFormat, SourceExposureGitObjectKind, SourceExposureGitObjectReceipt,
+    SourceExposureGitTreeEntry, SourceExposureRawGitObject, SourceExposureRevisionFile,
+    SourceExposureRevisionKind, SourceExposureRevisionSnapshot,
+    VerifiedSourceExposureCandidateSource, derive_source_exposure_candidate_source,
+    read_source_exposure_candidate_source, verify_source_exposure_candidate_source,
+    write_source_exposure_candidate_source_new,
+};
+
 pub use release::{
     SMALL_PRIOR_IDENTITIES_QUERY, SmallPriorRepositoryWitness, SmallPriorTemporalProof,
     derive_small_prior_temporal_proof, validate_small_prior_temporal_proof,
