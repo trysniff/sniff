@@ -148,8 +148,8 @@ no immutable workspace snapshot or complete compiler input census here.
 
 ## Selected Contexts
 
-The sidecar uses schema 3 and contract
-`sniff-rust-observed-crate-contexts-v3-not-world-admission`.
+The sidecar uses schema 4 and contract
+`sniff-rust-observed-crate-contexts-v4-not-world-admission`.
 Selected mode independently traverses compiler-owned module/block maps,
 body/signature/field expression stores, associated items and include calls.
 Competing source associations fail rather than letting a first-module lookup
@@ -169,6 +169,31 @@ closure proof.
 Without both selectors, the exporter retains the unselected observation behavior
 and marks occurrence-context selection unavailable. It does not claim coherent
 selected occurrence facts from that mode.
+
+## Cargo Units
+
+The production observation loader requires both locked workspace/all-targets
+build and test [Cargo unit graphs](https://doc.rust-lang.org/cargo/reference/unstable.html#unit-graph)
+before loading build-script and analysis state. These queries use the effective
+target, Cargo program, working directory, environment, configuration selectors
+and feature selection from strict discovery. Their unstable interface requires
+`RUSTC_BOOTSTRAP=1`; unsupported or failed queries are errors, not metadata or
+host-target substitutions. Arguments that narrow or replace the unit census
+are rejected. Graph queries themselves do not execute the owned build scripts.
+
+`cargo_unit_graphs` records the Cargo version, query provenance and both complete
+parsed version-1 graphs. Array order, original unit indices, roots, parallel
+dependency edges, profiles and additional wire fields are preserved. Identical
+wire objects are still distinct units; package/name/root joins cannot collapse
+them. Graph validation rejects missing profile settings, blank platform values,
+invalid indices, unreachable units and cycles. This is parsed JSON preservation,
+not an exact-byte or authenticated commitment to Cargo's stdout.
+
+Pure exporter fixtures can have a null unit observation; native observation
+loading only supplies graphs after both queries succeed. These graphs are not
+yet bound to rust-analyzer definitions. `compiler_unit_binding_complete` and
+`input_closure_proven` remain false, and the captured build/test selection is
+not an exhaustive declared feature/target/world domain.
 
 ## Explicit Limits
 
@@ -207,7 +232,7 @@ The `Rust backend observations` workflow applies the patch to the exact pristine
 upstream pin and compiles it with Rust 1.96.0 on Windows, macOS, and Linux. It
 requires all nineteen exporter tests, ten selected-context tests, the same-package
 symbol-target regression, three sysroot tests, seven strict metadata tests,
-twenty strict discovery tests, eight retained-loader tests, five native loader
+twenty-nine strict discovery tests, eight retained-loader tests, eleven native loader
 tests, nine common filesystem-worker tests (plus three Unix tests) and five VFS snapshot
 tests, nine source-binding tests and the nested native-path publication regression,
 checks
@@ -223,6 +248,14 @@ passthrough with selected Cargo features/targets. Built-in layout queries
 cover Windows/macOS/Linux x86_64 and aarch64 without compiling those targets.
 The owned sysroot fixture uses minimal generated core sources with the real
 compiler; it is not qualification of the installed standard library.
+Two native CLI fixtures invoke the actual SCIP entrypoint: a successful owned
+workspace carries both Cargo graphs into the paired sidecar, while a missing
+lockfile fails without publishing either output or creating the lockfile.
+Unit-graph fixtures also cover default/no-default/all-feature selections,
+virtual workspaces with restricted default members, host procedural-macro
+units, custom profiles, unchanged locked inputs and invalid graph structure.
+The successful-first-query/failed-second-query transition is not separately
+fault-injected by these fixtures; error propagation rejects the pair in code.
 Source-inventory regressions cover block modules in bodies, signatures, fields
 and discriminants, per-crate ownership, included-source syntax errors, all five
 include fragment grammars, and lexer error ranges with and without shebangs.

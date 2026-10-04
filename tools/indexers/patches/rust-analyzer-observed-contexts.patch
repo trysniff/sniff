@@ -1,5 +1,5 @@
 diff --git a/Cargo.lock b/Cargo.lock
-index 1a480d6..c80d1a0 100644
+index 1a480d6911fecb49b7adf96c43a893a49763d266..c80d1a0a491064fd9abb2457d316b43f895d04c1 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
 @@ -133,6 +133,15 @@ version = "2.12.1"
@@ -188,7 +188,7 @@ index 1a480d6..c80d1a0 100644
   "vfs",
   "walkdir",
 diff --git a/crates/ide/src/static_index.rs b/crates/ide/src/static_index.rs
-index 9e8d772..57cff08 100644
+index 9e8d772cb3d124b72d2248a5c8bc8ea2ebffb63d..57cff082c2bd9562d10fd092d3c2181a7f127062 100644
 --- a/crates/ide/src/static_index.rs
 +++ b/crates/ide/src/static_index.rs
 @@ -32,6 +32,7 @@ pub struct StaticIndex<'a> {
@@ -306,7 +306,7 @@ index 9e8d772..57cff08 100644
              let mut visited_files = FxHashSet::default();
              for module in work {
 diff --git a/crates/load-cargo/Cargo.toml b/crates/load-cargo/Cargo.toml
-index 7b5e51f..c3796fa 100644
+index 7b5e51fba5f187ad0f30cc565e96d200ed3a6bc3..c3796fabbcf0e4b41e1a7eab7a107248ef41e889 100644
 --- a/crates/load-cargo/Cargo.toml
 +++ b/crates/load-cargo/Cargo.toml
 @@ -29,6 +29,10 @@ vfs-notify.workspace = true
@@ -321,7 +321,7 @@ index 7b5e51f..c3796fa 100644
  in-rust-tree = ["hir-expand/in-rust-tree", "proc-macro-api/in-rust-tree"]
  
 diff --git a/crates/load-cargo/src/lib.rs b/crates/load-cargo/src/lib.rs
-index bf2331a..b1d4f57 100644
+index bf2331a40f9b6e04e170d52ee4b002a7751e5be4..b1d4f57fada0c27ae5b7a2057ae490691aa55b7b 100644
 --- a/crates/load-cargo/src/lib.rs
 +++ b/crates/load-cargo/src/lib.rs
 @@ -8,6 +8,10 @@
@@ -590,7 +590,7 @@ index bf2331a..b1d4f57 100644
  fn expander_to_proc_macro(
 diff --git a/crates/load-cargo/src/source_snapshots.rs b/crates/load-cargo/src/source_snapshots.rs
 new file mode 100644
-index 0000000..7f7ecc4
+index 0000000000000000000000000000000000000000..7f7ecc4100dd30b2ae1927186b74a2f346964290
 --- /dev/null
 +++ b/crates/load-cargo/src/source_snapshots.rs
 @@ -0,0 +1,233 @@
@@ -829,7 +829,7 @@ index 0000000..7f7ecc4
 +}
 diff --git a/crates/load-cargo/src/source_snapshots/native_tests.rs b/crates/load-cargo/src/source_snapshots/native_tests.rs
 new file mode 100644
-index 0000000..68fc0ba
+index 0000000000000000000000000000000000000000..68fc0ba66f796e52e1d96d53b861e011571fd519
 --- /dev/null
 +++ b/crates/load-cargo/src/source_snapshots/native_tests.rs
 @@ -0,0 +1,443 @@
@@ -1277,7 +1277,7 @@ index 0000000..68fc0ba
 +    assert_eq!(db.file_text(file).text(&db).as_bytes(), b"pub fn member() {}\n");
 +}
 diff --git a/crates/project-model/Cargo.toml b/crates/project-model/Cargo.toml
-index f825a45..192f0cb 100644
+index f825a456dea70cbbe18b9f27acad3d83953137dc..192f0cb02ea2f0573cfe6b7b86765d0980527810 100644
 --- a/crates/project-model/Cargo.toml
 +++ b/crates/project-model/Cargo.toml
 @@ -16,6 +16,9 @@ doctest = false
@@ -1291,7 +1291,7 @@ index f825a45..192f0cb 100644
  serde_json.workspace = true
  serde.workspace = true
 diff --git a/crates/project-model/src/build_dependencies.rs b/crates/project-model/src/build_dependencies.rs
-index 9f84f63..23881d8 100644
+index 9f84f632d5e44a4643460eeb636e853838b9cfe0..23881d8575348942910b8830f62db1cc7c102f2c 100644
 --- a/crates/project-model/src/build_dependencies.rs
 +++ b/crates/project-model/src/build_dependencies.rs
 @@ -185,6 +185,7 @@ impl WorkspaceBuildScripts {
@@ -1315,7 +1315,7 @@ index 9f84f63..23881d8 100644
                  cargo_config
                      .args(["rustc", "-Z", "unstable-options", "--print", "target-libdir"])
 diff --git a/crates/project-model/src/cargo_config_file.rs b/crates/project-model/src/cargo_config_file.rs
-index defd9f9..3d642e3 100644
+index defd9f96ab5fbc3c6e1d8304112c6e0b186f2541..3d642e345e206b19a955fb17395115693e0563e8 100644
 --- a/crates/project-model/src/cargo_config_file.rs
 +++ b/crates/project-model/src/cargo_config_file.rs
 @@ -13,6 +13,12 @@ use crate::{ManifestPath, Sysroot, utf8_stdout};
@@ -1332,7 +1332,7 @@ index defd9f9..3d642e3 100644
          manifest: &ManifestPath,
          extra_env: &FxHashMap<String, Option<String>>,
 diff --git a/crates/project-model/src/cargo_workspace.rs b/crates/project-model/src/cargo_workspace.rs
-index 97375fe..c6c5dfd 100644
+index 97375fe9ddd1a23aa60ebf9f7b4941957c3fe0bf..c6c5dfd09eab23e00cf8392eccadd2d6f05534c6 100644
 --- a/crates/project-model/src/cargo_workspace.rs
 +++ b/crates/project-model/src/cargo_workspace.rs
 @@ -111,6 +111,8 @@ impl TargetDirectoryConfig {
@@ -1586,7 +1586,7 @@ index 97375fe..c6c5dfd 100644
 +mod sniff_metadata_tests;
 diff --git a/crates/project-model/src/cargo_workspace/sniff_metadata_tests.rs b/crates/project-model/src/cargo_workspace/sniff_metadata_tests.rs
 new file mode 100644
-index 0000000..38a690e
+index 0000000000000000000000000000000000000000..38a690eaa91fcc682d39c52a78baa21e9c261f1f
 --- /dev/null
 +++ b/crates/project-model/src/cargo_workspace/sniff_metadata_tests.rs
 @@ -0,0 +1,161 @@
@@ -1752,7 +1752,7 @@ index 0000000..38a690e
 +    assert_eq!(std::fs::read(root.join("Cargo.lock")).unwrap(), lockfile);
 +}
 diff --git a/crates/project-model/src/lib.rs b/crates/project-model/src/lib.rs
-index 3414b52..2966cd5 100644
+index 3414b52d4514f90a02edab6451ab3373c56df111..2966cd5f01dc348e4d593db9b8b1108a017e3dfb 100644
 --- a/crates/project-model/src/lib.rs
 +++ b/crates/project-model/src/lib.rs
 @@ -48,6 +48,7 @@ mod cargo_config_file;
@@ -1765,10 +1765,10 @@ index 3414b52..2966cd5 100644
  
 diff --git a/crates/project-model/src/sniff_discovery.rs b/crates/project-model/src/sniff_discovery.rs
 new file mode 100644
-index 0000000..dc51ce8
+index 0000000000000000000000000000000000000000..448a835e510e9f31c5460cabce2d00e5e0b69c03
 --- /dev/null
 +++ b/crates/project-model/src/sniff_discovery.rs
-@@ -0,0 +1,332 @@
+@@ -0,0 +1,337 @@
 +//! Strict Cargo queries for Sniff observations, not a compiler-world closure proof.
 +
 +use std::{fs, process::Command};
@@ -1790,6 +1790,11 @@ index 0000000..dc51ce8
 +
 +#[path = "sniff_discovery/layout.rs"]
 +mod layout;
++
++#[path = "sniff_discovery/units.rs"]
++mod units;
++
++pub(crate) use units::unit_graphs;
 +
 +pub(crate) struct Queries {
 +    pub config: CargoConfigFile,
@@ -2103,7 +2108,7 @@ index 0000000..dc51ce8
 +mod tests;
 diff --git a/crates/project-model/src/sniff_discovery/layout.rs b/crates/project-model/src/sniff_discovery/layout.rs
 new file mode 100644
-index 0000000..03a993a
+index 0000000000000000000000000000000000000000..03a993a1a7d23425156f0eecee81d58e84721192
 --- /dev/null
 +++ b/crates/project-model/src/sniff_discovery/layout.rs
 @@ -0,0 +1,94 @@
@@ -2203,16 +2208,308 @@ index 0000000..03a993a
 +}
 diff --git a/crates/project-model/src/sniff_discovery/tests.rs b/crates/project-model/src/sniff_discovery/tests.rs
 new file mode 100644
-index 0000000..9fb74d8
+index 0000000000000000000000000000000000000000..6871b64c6ef21daffb96c86bb51f44289037276b
 --- /dev/null
 +++ b/crates/project-model/src/sniff_discovery/tests.rs
-@@ -0,0 +1,453 @@
+@@ -0,0 +1,752 @@
 +use super::*;
 +use crate::{
 +    ProjectManifest, ProjectWorkspace, ProjectWorkspaceKind,
 +    toolchain_info::{QueryConfig, rustc_cfg, target_data},
 +};
 +use rustc_hash::FxHashMap;
++
++#[test]
++fn actual_unit_graphs_preserve_feature_and_test_contexts_without_building() {
++    let (_dir, root, manifest) = fixture();
++    let initial = fs::read(root.join("Cargo.toml")).unwrap();
++    fs::write(
++        root.join("Cargo.toml"),
++        format!(
++            "{}\n[features]\ndefault = [\"base\"]\nbase = []\nextra = []\n\n[[bin]]\nname = \"extra_binary\"\npath = \"src/bin.rs\"\nrequired-features = [\"extra\"]\n",
++            String::from_utf8(initial).unwrap()
++        ),
++    )
++    .unwrap();
++    fs::write(root.join("src/bin.rs"), "fn main() {}\n").unwrap();
++    let before_manifest = fs::read(root.join("Cargo.toml")).unwrap();
++    let before_lock = fs::read(root.join("Cargo.lock")).unwrap();
++    for features in [
++        CargoFeatures::default(),
++        CargoFeatures::Selected { features: vec![], no_default_features: true },
++        CargoFeatures::All,
++    ] {
++        let mut config = config();
++        config.features = features.clone();
++        let observation = unit_graphs(&manifest, &config, &Sysroot::empty()).unwrap();
++        assert_eq!(observation["compiler_unit_binding_complete"], false);
++        assert_eq!(observation["input_closure_proven"], false);
++        assert!(!observation["selected_target"].as_str().unwrap().is_empty());
++        let graphs = observation["graphs"].as_array().unwrap();
++        assert_eq!(graphs.len(), 2);
++        for (query, graph) in ["build", "test"].into_iter().zip(graphs) {
++            assert_eq!(graph["invocation"]["query"], query);
++            let args = graph["invocation"]["arguments"].as_array().unwrap();
++            for required in ["--locked", "--workspace", "--all-targets", "--unit-graph", "--target"]
++            {
++                assert!(args.contains(&serde_json::json!(required)));
++            }
++            let units = graph["graph"]["units"].as_array().unwrap();
++            let conditional = units.iter().any(|unit| unit["target"]["name"] == "extra_binary");
++            assert_eq!(conditional, matches!(features, CargoFeatures::All));
++            for unit in units {
++                let actual = unit["features"].as_array().unwrap();
++                let expected = match &features {
++                    CargoFeatures::All => vec!["base", "default", "extra"],
++                    CargoFeatures::Selected { no_default_features: true, .. } => vec![],
++                    _ => vec!["base", "default"],
++                };
++                assert_eq!(*actual, serde_json::json!(expected).as_array().unwrap().clone());
++            }
++            if query == "test" {
++                assert!(units.iter().any(|unit| unit["mode"] == "test"));
++                assert!(units.iter().any(|unit| unit["mode"] == "run-custom-build"));
++            }
++        }
++    }
++    assert_eq!(fs::read(root.join("Cargo.toml")).unwrap(), before_manifest);
++    assert_eq!(fs::read(root.join("Cargo.lock")).unwrap(), before_lock);
++    assert!(fs::metadata(root.join("target/debug/build")).is_err());
++}
++
++#[test]
++fn failed_unit_queries_do_not_return_partial_or_recovered_graphs() {
++    let (_dir, root, manifest) = fixture();
++    let mut config = config();
++    config.extra_args = vec!["--profile".into(), "missing_sniff_profile".into()];
++    let error = unit_graphs(&manifest, &config, &Sysroot::empty()).unwrap_err();
++    assert!(format!("{error:#}").contains("unit-graph query failed; no recovery"), "{error:#}");
++    config.extra_args.clear();
++    fs::remove_file(root.join("Cargo.lock")).unwrap();
++    assert!(unit_graphs(&manifest, &config, &Sysroot::empty()).is_err());
++    assert_eq!(
++        fs::symlink_metadata(root.join("Cargo.lock")).unwrap_err().kind(),
++        std::io::ErrorKind::NotFound
++    );
++    assert!(fs::metadata(root.join("target/debug/build")).is_err());
++}
++
++#[test]
++fn unit_query_arguments_cannot_narrow_or_replace_the_census() {
++    for args in [
++        vec!["--package", "one"],
++        vec!["--exclude=one"],
++        vec!["--lib"],
++        vec!["--unit-graph"],
++        vec!["--", "--cfg", "other"],
++        vec!["--profile"],
++        vec!["--profile="],
++        vec!["--profile", "--locked"],
++    ] {
++        assert!(
++            super::units::validate_args(&args.into_iter().map(str::to_owned).collect::<Vec<_>>())
++                .is_err()
++        );
++    }
++    assert!(
++        super::units::validate_args(
++            &["--offline", "--locked", "--profile", "release", "--profile=dev"].map(str::to_owned)
++        )
++        .is_ok()
++    );
++}
++
++fn unit_graph_fixture() -> serde_json::Value {
++    let unit = serde_json::json!({
++        "pkg_id": "owned#unit@0.0.0",
++        "target": {
++            "name": "same", "kind": ["lib"], "crate_types": ["lib"], "edition": "2024",
++            "src_path": if cfg!(windows) { "C:/owned/lib.rs" } else { "/owned/lib.rs" },
++        },
++        "profile": {
++            "name": "dev", "opt_level": "0", "lto": "false", "panic": "unwind",
++            "debug_assertions": true, "overflow_checks": true, "rpath": false, "incremental": false,
++            "codegen_units": null, "debuginfo": 0, "future_option": {"preserved": true},
++        },
++        "platform": null, "mode": "check", "features": [], "dependencies": [],
++        "additional_compiler_field": [1, 2, 3],
++    });
++    serde_json::json!({"version": 1, "units": [unit.clone(), unit], "roots": [0, 1]})
++}
++
++#[test]
++fn identical_unit_objects_and_unknown_fields_keep_original_indices() {
++    let graph = unit_graph_fixture();
++    assert_eq!(graph["units"][0], graph["units"][1]);
++    let observed = super::units::validate_graph(&graph.to_string()).unwrap();
++    assert_eq!(observed, graph);
++    assert_eq!(observed["units"].as_array().unwrap().len(), 2);
++    assert_eq!(observed["roots"], serde_json::json!([0, 1]));
++}
++
++#[test]
++fn invalid_unit_wire_shapes_fail_instead_of_becoming_an_empty_census() {
++    for graph in [
++        serde_json::json!({}),
++        serde_json::json!({"version": 2, "units": [], "roots": []}),
++        serde_json::json!({"version": 1, "units": [], "roots": []}),
++    ] {
++        assert!(super::units::validate_graph(&graph.to_string()).is_err());
++    }
++    for (key, value) in [
++        ("pkg_id", serde_json::json!("")),
++        ("mode", serde_json::json!(null)),
++        ("profile", serde_json::json!([])),
++        ("features", serde_json::json!([false])),
++        ("dependencies", serde_json::json!(null)),
++        ("platform", serde_json::json!({})),
++    ] {
++        let mut graph = unit_graph_fixture();
++        graph["units"][0][key] = value;
++        assert!(super::units::validate_graph(&graph.to_string()).is_err(), "{key}");
++    }
++    let mut graph = unit_graph_fixture();
++    graph["units"][0]["target"]["src_path"] = serde_json::json!("relative/lib.rs");
++    assert!(super::units::validate_graph(&graph.to_string()).is_err());
++}
++
++#[test]
++fn dangling_repeated_or_missing_unit_roots_and_edges_fail() {
++    for roots in [serde_json::json!([0, 2]), serde_json::json!([0, 0]), serde_json::json!([0])] {
++        let mut graph = unit_graph_fixture();
++        graph["roots"] = roots;
++        assert!(super::units::validate_graph(&graph.to_string()).is_err());
++    }
++    for index in [serde_json::json!(2), serde_json::json!(-1), serde_json::json!(0.5)] {
++        let mut graph = unit_graph_fixture();
++        graph["units"][0]["dependencies"] = serde_json::json!([{"index": index}]);
++        assert!(super::units::validate_graph(&graph.to_string()).is_err());
++    }
++}
++
++#[test]
++fn unit_dependency_cycles_fail_but_parallel_edges_are_preserved() {
++    let mut graph = unit_graph_fixture();
++    graph["units"][0]["dependencies"] = serde_json::json!([
++        {"index": 1, "extern_crate_name": "first", "public": true},
++        {"index": 1, "extern_crate_name": "second", "public": false},
++    ]);
++    assert_eq!(super::units::validate_graph(&graph.to_string()).unwrap(), graph);
++    graph["units"][1]["dependencies"] = serde_json::json!([{"index": 0}]);
++    assert!(super::units::validate_graph(&graph.to_string()).is_err());
++}
++
++#[test]
++fn unit_profiles_and_platforms_cannot_be_missing_or_empty() {
++    for profile in [serde_json::json!({}), serde_json::json!({"name": "dev"})] {
++        let mut graph = unit_graph_fixture();
++        graph["units"][0]["profile"] = profile;
++        assert!(super::units::validate_graph(&graph.to_string()).is_err());
++    }
++    for key in [
++        "name",
++        "opt_level",
++        "lto",
++        "panic",
++        "debug_assertions",
++        "overflow_checks",
++        "rpath",
++        "incremental",
++        "codegen_units",
++        "debuginfo",
++    ] {
++        let mut graph = unit_graph_fixture();
++        graph["units"][0]["profile"].as_object_mut().unwrap().remove(key);
++        assert!(super::units::validate_graph(&graph.to_string()).is_err(), "{key}");
++    }
++    for platform in [serde_json::json!(""), serde_json::json!(" ")] {
++        let mut graph = unit_graph_fixture();
++        graph["units"][0]["platform"] = platform;
++        assert!(super::units::validate_graph(&graph.to_string()).is_err());
++    }
++}
++
++#[test]
++fn actual_unit_census_includes_nondefault_members_host_macros_and_custom_profile() {
++    let (_dir, root, manifest) = fixture();
++    fs::write(
++        root.join("Cargo.toml"),
++        r#"[workspace]
++members = ["app", "macros"]
++default-members = ["app"]
++resolver = "3"
++[profile.owned]
++inherits = "dev"
++opt-level = 1
++debug-assertions = false
++overflow-checks = false
++"#,
++    )
++    .unwrap();
++    for package in ["app", "macros"] {
++        fs::create_dir_all(root.join(format!("{package}/src"))).unwrap();
++    }
++    fs::write(
++        root.join("app/Cargo.toml"),
++        r#"[package]
++name = "owned_app"
++version = "0.0.0"
++edition = "2024"
++[dependencies]
++owned_macros = { path = "../macros" }
++"#,
++    )
++    .unwrap();
++    fs::write(root.join("app/src/lib.rs"), "pub fn probe() {}\n").unwrap();
++    fs::write(
++        root.join("app/build.rs"),
++        "fn main() { panic!(\"graph queries must not run this\"); }\n",
++    )
++    .unwrap();
++    fs::write(
++        root.join("macros/Cargo.toml"),
++        r#"[package]
++name = "owned_macros"
++version = "0.0.0"
++edition = "2024"
++[lib]
++proc-macro = true
++[features]
++extra = []
++"#,
++    )
++    .unwrap();
++    fs::write(root.join("macros/src/lib.rs"), "extern crate proc_macro;\n").unwrap();
++    let mut config = config();
++    let mut command = Sysroot::empty().tool(Tool::Cargo, &root, &config.extra_env);
++    command.args(["generate-lockfile", "--offline"]);
++    utf8_stdout(&mut command).unwrap();
++    let before_manifest = fs::read(root.join("Cargo.toml")).unwrap();
++    let before_lock = fs::read(root.join("Cargo.lock")).unwrap();
++    config.features = CargoFeatures::All;
++    config.extra_args = vec!["--profile".into(), "owned".into()];
++    let observed = unit_graphs(&manifest, &config, &Sysroot::empty()).unwrap();
++    for graph in observed["graphs"].as_array().unwrap() {
++        let units = graph["graph"]["units"].as_array().unwrap();
++        let roots = graph["graph"]["roots"].as_array().unwrap();
++        assert!(roots.iter().any(
++            |index| units[index.as_u64().unwrap() as usize]["target"]["name"] == "owned_macros"
++        ));
++        assert!(
++            units.iter().any(|unit| unit["target"]["kind"] == serde_json::json!(["proc-macro"])
++                && unit["platform"].is_null()
++                && unit["features"] == serde_json::json!(["extra"]))
++        );
++        assert!(units.iter().any(|unit| unit["target"]["name"] == "owned_app"
++            && unit["profile"]["name"] == "owned"
++            && unit["profile"]["opt_level"] == "1"
++            && unit["profile"]["debug_assertions"] == false
++            && unit["profile"]["overflow_checks"] == false));
++    }
++    assert_eq!(fs::read(root.join("Cargo.toml")).unwrap(), before_manifest);
++    assert_eq!(fs::read(root.join("Cargo.lock")).unwrap(), before_lock);
++    assert!(fs::metadata(root.join("target/owned/build")).is_err());
++}
 +
 +fn config() -> CargoConfig {
 +    let mut config = CargoConfig { strict_discovery: true, ..Default::default() };
@@ -2646,6 +2943,13 @@ index 0000000..9fb74d8
 +        workspace.rustc_cfg.contains(&CfgAtom::Flag(intern::Symbol::intern("sniff_workspace_cfg")))
 +    );
 +    assert!(workspace.target.is_ok());
++    let units = workspace.sniff_cargo_unit_graphs(&config).unwrap();
++    assert_eq!(units["graphs"].as_array().unwrap().len(), 2);
++    for graph in units["graphs"].as_array().unwrap() {
++        let arguments = graph["invocation"]["arguments"].as_array().unwrap();
++        assert!(arguments.contains(&serde_json::json!("--config")));
++        assert!(arguments.contains(&serde_json::json!(root.join("explicit.toml").as_str())));
++    }
 +    assert!(fs::metadata(root.join("target/debug/build")).is_err());
 +}
 +
@@ -2660,8 +2964,230 @@ index 0000000..9fb74d8
 +        ProjectWorkspace::load(ProjectManifest::CargoToml(manifest), &config, &|_| {}).is_err()
 +    );
 +}
+diff --git a/crates/project-model/src/sniff_discovery/units.rs b/crates/project-model/src/sniff_discovery/units.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..21815b09043472a62886de77d1e98ee8360588c2
+--- /dev/null
++++ b/crates/project-model/src/sniff_discovery/units.rs
+@@ -0,0 +1,216 @@
++//! Cargo's original unit indices are identities within a query, not package/name keys.
++
++use std::collections::BTreeSet;
++
++use anyhow::{Context, ensure};
++use serde_json::{Value, json};
++
++use super::{append_config_args, partition_args, queries};
++use crate::{CargoConfig, CargoFeatures, ManifestPath, Sysroot, utf8_stdout};
++use toolchain::Tool;
++
++pub(crate) fn unit_graphs(
++    manifest: &ManifestPath,
++    config: &CargoConfig,
++    sysroot: &Sysroot,
++) -> anyhow::Result<Value> {
++    ensure!(config.strict_discovery, "Cargo unit observations require strict discovery");
++    let discovered = queries(manifest, config, sysroot)?;
++    let remaining = partition_args(&config.extra_args)?.1;
++    validate_args(&remaining)?;
++    let mut graphs = Vec::new();
++    for query in ["build", "test"] {
++        let mut command = sysroot.tool(Tool::Cargo, manifest.parent(), &config.extra_env);
++        command.env("RUSTC_BOOTSTRAP", "1").args([
++            query,
++            "-Z",
++            "unstable-options",
++            "--unit-graph",
++            "--locked",
++            "--workspace",
++            "--all-targets",
++            "--manifest-path",
++            manifest.as_str(),
++        ]);
++        append_config_args(&mut command, config)?;
++        command.args(&remaining);
++        match &config.features {
++            CargoFeatures::All => {
++                command.arg("--all-features");
++            }
++            CargoFeatures::Selected { features, no_default_features } => {
++                if *no_default_features {
++                    command.arg("--no-default-features");
++                }
++                if !features.is_empty() {
++                    command.arg("--features").arg(features.join(","));
++                }
++            }
++        }
++        command.arg("--target").arg(&discovered.targets[0]);
++        let program = command.get_program().to_str().context("Cargo program is not UTF-8")?;
++        let args = command
++            .get_args()
++            .map(|arg| arg.to_str().context("Cargo argument is not UTF-8"))
++            .collect::<anyhow::Result<Vec<_>>>()?;
++        let invocation = json!({"query": query, "program": program, "arguments": args});
++        let output = utf8_stdout(&mut command).with_context(|| {
++            format!("strict Cargo {query} unit-graph query failed; no recovery")
++        })?;
++        let graph = validate_graph(&output)?;
++        graphs.push(json!({"invocation": invocation, "graph": graph}));
++    }
++    Ok(json!({
++        "schema_version": 1,
++        "cargo_version": discovered.version.to_string(),
++        "working_directory": manifest.parent().as_str(),
++        "selected_target": discovered.targets[0],
++        "compiler_unit_binding_complete": false,
++        "input_closure_proven": false,
++        "graphs": graphs,
++    }))
++}
++
++pub(super) fn validate_args(args: &[String]) -> anyhow::Result<()> {
++    let mut args = args.iter();
++    while let Some(arg) = args.next() {
++        match arg.as_str() {
++            "--locked" | "--offline" | "--frozen" | "--release" => {}
++            "--profile" => {
++                ensure!(
++                    args.next().is_some_and(|value| !value.is_empty() && !value.starts_with('-')),
++                    "Cargo unit query profile is unavailable"
++                );
++            }
++            _ if arg.starts_with("--profile=") && arg.len() > "--profile=".len() => {}
++            _ => anyhow::bail!(
++                "unsupported Cargo unit-query argument {arg:?}; refusing a changed census"
++            ),
++        }
++    }
++    Ok(())
++}
++
++pub(super) fn validate_graph(output: &str) -> anyhow::Result<Value> {
++    let graph: Value = serde_json::from_str(output).context("invalid Cargo unit graph JSON")?;
++    ensure!(graph["version"] == 1, "unsupported Cargo unit graph version");
++    let units = graph["units"].as_array().context("Cargo unit graph has no units array")?;
++    let roots = graph["roots"].as_array().context("Cargo unit graph has no roots array")?;
++    ensure!(!units.is_empty() && !roots.is_empty(), "Cargo unit graph is empty");
++    let mut dependencies = Vec::with_capacity(units.len());
++    for unit in units {
++        ensure!(
++            unit["pkg_id"].as_str().is_some_and(|value| !value.is_empty())
++                && unit["mode"].as_str().is_some_and(|value| !value.is_empty())
++                && unit["profile"].is_object()
++                && unit["target"].is_object(),
++            "Cargo unit identity is unavailable"
++        );
++        let target = &unit["target"];
++        ensure!(
++            target["name"].as_str().is_some_and(|value| !value.is_empty())
++                && target["src_path"].as_str().is_some_and(|value| !value.is_empty())
++                && target["edition"].as_str().is_some_and(|value| !value.is_empty()),
++            "Cargo unit target identity is unavailable"
++        );
++        paths::AbsPathBuf::try_from(target["src_path"].as_str().unwrap())
++            .map_err(|_| anyhow::anyhow!("Cargo unit source path must be absolute"))?;
++        let profile = &unit["profile"];
++        for key in ["name", "opt_level", "lto", "panic"] {
++            ensure!(
++                profile[key].as_str().is_some_and(|value| !value.is_empty()),
++                "Cargo unit profile {key} is unavailable"
++            );
++        }
++        for key in ["debug_assertions", "overflow_checks", "rpath", "incremental"] {
++            ensure!(profile[key].is_boolean(), "Cargo unit profile {key} is unavailable");
++        }
++        ensure!(
++            profile.get("codegen_units").is_some_and(|value| {
++                value.is_null() || value.as_u64().is_some_and(|count| count > 0)
++            }) && profile.get("debuginfo").is_some_and(|value| {
++                value.is_null()
++                    || value.as_u64().is_some()
++                    || value.as_str().is_some_and(|value| !value.is_empty())
++            }),
++            "Cargo unit profile compiler settings are unavailable"
++        );
++        for (value, nonempty) in
++            [(&target["kind"], true), (&target["crate_types"], true), (&unit["features"], false)]
++        {
++            let values = value.as_array().context("Cargo unit string list is unavailable")?;
++            ensure!(
++                (!nonempty || !values.is_empty())
++                    && values
++                        .iter()
++                        .all(|item| item.as_str().is_some_and(|value| !value.is_empty())),
++                "invalid Cargo unit string list"
++            );
++        }
++        ensure!(
++            unit.get("platform").is_some_and(|value| {
++                value.is_null() || value.as_str().is_some_and(|value| !value.trim().is_empty())
++            }),
++            "Cargo unit platform is unavailable"
++        );
++        let edges = unit["dependencies"].as_array().context("Cargo unit edges are unavailable")?;
++        dependencies.push(
++            edges
++                .iter()
++                .map(|edge| {
++                    ensure!(edge.is_object(), "Cargo unit edge is not an object");
++                    index(&edge["index"], units.len())
++                })
++                .collect::<anyhow::Result<Vec<_>>>()?,
++        );
++    }
++    let mut pending =
++        roots.iter().map(|root| index(root, units.len())).collect::<anyhow::Result<Vec<_>>>()?;
++    ensure!(
++        pending.iter().collect::<BTreeSet<_>>().len() == pending.len(),
++        "Cargo unit roots are repeated"
++    );
++    let mut reached = vec![false; units.len()];
++    while let Some(unit) = pending.pop() {
++        if std::mem::replace(&mut reached[unit], true) {
++            continue;
++        }
++        pending.extend(&dependencies[unit]);
++    }
++    ensure!(reached.iter().all(|reached| *reached), "Cargo units are disconnected from all roots");
++    let mut users = vec![Vec::new(); units.len()];
++    let mut remaining = Vec::with_capacity(units.len());
++    for (user, dependencies) in dependencies.iter().enumerate() {
++        remaining.push(dependencies.len());
++        for &dependency in dependencies {
++            users[dependency].push(user);
++        }
++    }
++    let mut ready = remaining
++        .iter()
++        .enumerate()
++        .filter_map(|(index, &count)| (count == 0).then_some(index))
++        .collect::<Vec<_>>();
++    let mut processed = 0;
++    while let Some(unit) = ready.pop() {
++        processed += 1;
++        for &user in &users[unit] {
++            remaining[user] -= 1;
++            if remaining[user] == 0 {
++                ready.push(user);
++            }
++        }
++    }
++    ensure!(processed == units.len(), "Cargo unit graph contains a dependency cycle");
++    // Preserve complete objects, ordering, duplicate wire units, and every edge field.
++    Ok(graph)
++}
++
++fn index(value: &Value, length: usize) -> anyhow::Result<usize> {
++    let index = value
++        .as_u64()
++        .and_then(|index| usize::try_from(index).ok())
++        .context("Cargo unit index is unavailable")?;
++    ensure!(index < length, "Cargo unit index is out of bounds");
++    Ok(index)
++}
 diff --git a/crates/project-model/src/sysroot.rs b/crates/project-model/src/sysroot.rs
-index 546a1e0..83f7e6a 100644
+index 546a1e05a06354ed9893fca424fa5b94e73ab082..83f7e6adaed54c420227df257b56b5873b1973c1 100644
 --- a/crates/project-model/src/sysroot.rs
 +++ b/crates/project-model/src/sysroot.rs
 @@ -95,6 +95,12 @@ impl Sysroot {
@@ -2780,7 +3306,7 @@ index 546a1e0..83f7e6a 100644
 +    }
 +}
 diff --git a/crates/project-model/src/toolchain_info/target_tuple.rs b/crates/project-model/src/toolchain_info/target_tuple.rs
-index 12c64b5..56c76c1 100644
+index 12c64b59288e8a09f0accc9f50cc0462a14d3699..56c76c15fe0f5e12e548a44c1e395f7c2158c584 100644
 --- a/crates/project-model/src/toolchain_info/target_tuple.rs
 +++ b/crates/project-model/src/toolchain_info/target_tuple.rs
 @@ -63,12 +63,10 @@ fn cargo_config_build_target(config: &CargoConfigFile) -> Option<Vec<String>> {
@@ -2799,10 +3325,28 @@ index 12c64b5..56c76c1 100644
          return Ok(None);
      };
 diff --git a/crates/project-model/src/workspace.rs b/crates/project-model/src/workspace.rs
-index 9002b0c..4c4049e 100644
+index 9002b0c3bbf1508f9e2dc72554dd2c44eccbe3f1..a8b72777ae82cddca24b0c143ca937d54a718f81 100644
 --- a/crates/project-model/src/workspace.rs
 +++ b/crates/project-model/src/workspace.rs
-@@ -229,66 +229,96 @@ impl ProjectWorkspace {
+@@ -170,6 +170,17 @@ impl fmt::Debug for ProjectWorkspace {
+ }
+ 
+ impl ProjectWorkspace {
++    /// Observe Cargo's build/test unit graphs without claiming backend unit binding or input closure.
++    pub fn sniff_cargo_unit_graphs(
++        &self,
++        config: &CargoConfig,
++    ) -> anyhow::Result<serde_json::Value> {
++        let ProjectWorkspaceKind::Cargo { cargo, error: None, .. } = &self.kind else {
++            anyhow::bail!("Cargo unit observations require successful full Cargo metadata");
++        };
++        crate::sniff_discovery::unit_graphs(cargo.manifest_path(), config, &self.sysroot)
++    }
++
+     pub fn load(
+         manifest: ProjectManifest,
+         config: &CargoConfig,
+@@ -229,66 +240,96 @@ impl ProjectWorkspace {
              ..
          } = config;
          let workspace_dir = cargo_toml.parent();
@@ -2938,7 +3482,7 @@ index 9002b0c..4c4049e 100644
                  features: features.clone(),
                  targets: targets.clone(),
                  extra_args: extra_args.clone(),
-@@ -310,19 +340,35 @@ impl ProjectWorkspace {
+@@ -310,19 +351,35 @@ impl ProjectWorkspace {
              let rustc_cfg = Builder::new()
                  .name("ProjectWorkspace::rustc_cfg".to_owned())
                  .spawn_scoped(s, || {
@@ -2976,7 +3520,7 @@ index 9002b0c..4c4049e 100644
                  })
                  .expect("failed to spawn thread");
  
-@@ -345,6 +391,7 @@ impl ProjectWorkspace {
+@@ -345,6 +402,7 @@ impl ProjectWorkspace {
                          &rustc_dir,
                          workspace_dir,
                          &CargoMetadataConfig {
@@ -2984,7 +3528,7 @@ index 9002b0c..4c4049e 100644
                              features: crate::CargoFeatures::default(),
                              targets: targets.clone(),
                              extra_args: extra_args.clone(),
-@@ -369,7 +416,11 @@ impl ProjectWorkspace {
+@@ -369,7 +427,11 @@ impl ProjectWorkspace {
                                  workspace_dir,
                                  extra_env,
                                  &sysroot,
@@ -2996,7 +3540,7 @@ index 9002b0c..4c4049e 100644
                              Ok(Box::new((workspace, build_scripts)))
                          }
                          Err(e) => {
-@@ -439,6 +490,12 @@ impl ProjectWorkspace {
+@@ -439,6 +501,12 @@ impl ProjectWorkspace {
              )
          })?;
          let cargo = CargoWorkspace::new(meta, cargo_toml.clone(), cargo_env, false);
@@ -3009,7 +3553,7 @@ index 9002b0c..4c4049e 100644
          if let Some(loaded_sysroot) = loaded_sysroot {
              tracing::info!(src_root = ?sysroot.rust_lib_src_root(), root = %loaded_sysroot, "Loaded sysroot");
              sysroot.set_workspace(loaded_sysroot);
-@@ -584,6 +641,7 @@ impl ProjectWorkspace {
+@@ -584,6 +652,7 @@ impl ProjectWorkspace {
              detached_file,
              dir,
              &CargoMetadataConfig {
@@ -3017,7 +3561,7 @@ index 9002b0c..4c4049e 100644
                  features: config.features.clone(),
                  targets,
                  extra_args: config.extra_args.clone(),
-@@ -1960,6 +2018,7 @@ fn sysroot_metadata_config(
+@@ -1960,6 +2029,7 @@ fn sysroot_metadata_config(
          .collect();
  
      CargoMetadataConfig {
@@ -3026,7 +3570,7 @@ index 9002b0c..4c4049e 100644
          targets,
          // NOTE: Not passing extra_args / metadata_extra_args / config_path here is very
 diff --git a/crates/rust-analyzer/Cargo.toml b/crates/rust-analyzer/Cargo.toml
-index ae0c957..9dd0aea 100644
+index ae0c9571210ac35ea442f95ef005e0bc1239aa01..9dd0aeaf9440146bed3584a5e611eef7fdeab439 100644
 --- a/crates/rust-analyzer/Cargo.toml
 +++ b/crates/rust-analyzer/Cargo.toml
 @@ -38,7 +38,9 @@ rustc-hash.workspace = true
@@ -3053,7 +3597,7 @@ index ae0c957..9dd0aea 100644
  hir.workspace = true
  ide-db.workspace = true
 diff --git a/crates/rust-analyzer/src/cli.rs b/crates/rust-analyzer/src/cli.rs
-index cc0efe9..6b814c3 100644
+index cc0efe9ee93891a319cdd827614d3975f4dbdc11..6b814c31dd534080a10820e04f763fdf8e4f9c88 100644
 --- a/crates/rust-analyzer/src/cli.rs
 +++ b/crates/rust-analyzer/src/cli.rs
 @@ -12,6 +12,10 @@ mod prime_caches;
@@ -3068,7 +3612,7 @@ index cc0efe9..6b814c3 100644
  mod symbols;
  mod unresolved_references;
 diff --git a/crates/rust-analyzer/src/cli/flags.rs b/crates/rust-analyzer/src/cli/flags.rs
-index 0384993..27cbe87 100644
+index 03849938f5984f8ff5f883bbaf6c5278e7114d33..27cbe87cc56aadb3db4bd9521bde3a66ec3a6a3f 100644
 --- a/crates/rust-analyzer/src/cli/flags.rs
 +++ b/crates/rust-analyzer/src/cli/flags.rs
 @@ -189,6 +189,13 @@ xflags::xflags! {
@@ -3096,7 +3640,7 @@ index 0384993..27cbe87 100644
      pub num_threads: Option<usize>,
  }
 diff --git a/crates/rust-analyzer/src/cli/scip.rs b/crates/rust-analyzer/src/cli/scip.rs
-index 3d904e7..1474bfb 100644
+index 3d904e7148e2c416a91d0f2360578b6a4cf55e19..b1884a4e24ec03f6c3f93e8176ae370a6b49c6d8 100644
 --- a/crates/rust-analyzer/src/cli/scip.rs
 +++ b/crates/rust-analyzer/src/cli/scip.rs
 @@ -11,7 +11,6 @@ use ide_db::line_index;
@@ -3136,7 +3680,7 @@ index 3d904e7..1474bfb 100644
          }
          let load_cargo_config = LoadCargoConfig {
              load_out_dirs_from_check: true,
-@@ -56,12 +66,25 @@ impl flags::Scip {
+@@ -56,12 +66,27 @@ impl flags::Scip {
              proc_macro_processes: config.proc_macro_num_processes(),
          };
          let cargo_config = config.cargo(None);
@@ -3146,20 +3690,22 @@ index 3d904e7..1474bfb 100644
 -            &load_cargo_config,
 -            &no_progress,
 -        )?;
-+        let (mut db, vfs, _) = if self.sniff_project_model_output.is_some() {
-+            super::sniff_project_model::load_observed_workspace(
++        let (mut db, vfs, _, cargo_unit_graphs) = if self.sniff_project_model_output.is_some() {
++            let (db, vfs, server, units) = super::sniff_project_model::load_observed_workspace(
 +                &root,
 +                &cargo_config,
 +                &load_cargo_config,
 +                &no_progress,
-+            )?
++            )?;
++            (db, vfs, server, Some(units))
 +        } else {
-+            load_workspace_at(
++            let (db, vfs, server) = load_workspace_at(
 +                root.as_path().as_ref(),
 +                &cargo_config,
 +                &load_cargo_config,
 +                &no_progress,
-+            )?
++            )?;
++            (db, vfs, server, None)
 +        };
 +        let selected_context = requested_context
 +            .as_ref()
@@ -3168,7 +3714,7 @@ index 3d904e7..1474bfb 100644
          let host = AnalysisHost::with_database(db);
          let db = host.raw_database();
          let analysis = host.analysis();
-@@ -72,7 +95,17 @@ impl flags::Scip {
+@@ -72,7 +97,17 @@ impl flags::Scip {
              VendoredLibrariesConfig::Included { workspace_root: &root.clone().into() }
          };
  
@@ -3187,7 +3733,7 @@ index 3d904e7..1474bfb 100644
  
          let metadata = scip_types::Metadata {
              version: scip_types::ProtocolVersion::UnspecifiedProtocolVersion.into(),
-@@ -130,7 +163,14 @@ impl flags::Scip {
+@@ -130,7 +165,14 @@ impl flags::Scip {
              };
  
          // Generates symbols from token monikers.
@@ -3203,7 +3749,7 @@ index 3d904e7..1474bfb 100644
  
          for StaticIndexedFile { file_id, tokens, .. } in si.files {
              symbol_generator.clear_document_local_state();
-@@ -282,9 +322,12 @@ impl flags::Scip {
+@@ -282,9 +324,15 @@ impl flags::Scip {
              }
          }
  
@@ -3211,7 +3757,10 @@ index 3d904e7..1474bfb 100644
 -        scip::write_message_to_file(out_path, index)
 -            .map_err(|err| anyhow::format_err!("Failed to write scip to file: {}", err))?;
 +        if let Some(outputs) = observed_outputs {
-+            outputs.bind_context(selected_context).publish(index, db, &vfs, &root)?;
++            outputs
++                .bind_context(selected_context)
++                .bind_cargo_units(cargo_unit_graphs)
++                .publish(index, db, &vfs, &root)?;
 +        } else {
 +            scip::write_message_to_file(out_path, index)
 +                .map_err(|err| anyhow::format_err!("Failed to write scip to file: {}", err))?;
@@ -3219,7 +3768,7 @@ index 3d904e7..1474bfb 100644
  
          eprintln!("Generating SCIP finished {:?}", now.elapsed());
          Ok(())
-@@ -430,22 +473,90 @@ struct TokenSymbols {
+@@ -430,22 +478,90 @@ struct TokenSymbols {
  struct SymbolGenerator {
      token_to_symbols: FxHashMap<TokenId, Option<TokenSymbols>>,
      local_count: usize,
@@ -3311,7 +3860,7 @@ index 3d904e7..1474bfb 100644
                          enclosing_symbol: None,
                          is_inherent_impl: match &moniker.identifier.description[..] {
                              // inherent impls are represented as impl#[SelfType]
-@@ -463,7 +574,7 @@ impl SymbolGenerator {
+@@ -463,7 +579,7 @@ impl SymbolGenerator {
                              symbol: scip::symbol::format_symbol(local_symbol),
                              enclosing_symbol: enclosing_moniker
                                  .as_ref()
@@ -3320,7 +3869,7 @@ index 3d904e7..1474bfb 100644
                                  .map(scip::symbol::format_symbol),
                              is_inherent_impl: false,
                          }
-@@ -522,6 +633,163 @@ mod test {
+@@ -522,6 +638,163 @@ mod test {
      use test_fixture::ChangeFixture;
      use vfs::VfsPath;
  
@@ -3486,7 +4035,7 @@ index 3d904e7..1474bfb 100644
          let change_fixture = ChangeFixture::parse(ra_fixture);
 diff --git a/crates/rust-analyzer/src/cli/sniff_crate_context.rs b/crates/rust-analyzer/src/cli/sniff_crate_context.rs
 new file mode 100644
-index 0000000..92cbaf4
+index 0000000000000000000000000000000000000000..92cbaf4e0185138365208d4d72defe31265d59ed
 --- /dev/null
 +++ b/crates/rust-analyzer/src/cli/sniff_crate_context.rs
 @@ -0,0 +1,315 @@
@@ -3807,10 +4356,10 @@ index 0000000..92cbaf4
 +}
 diff --git a/crates/rust-analyzer/src/cli/sniff_project_model.rs b/crates/rust-analyzer/src/cli/sniff_project_model.rs
 new file mode 100644
-index 0000000..a7bc8cf
+index 0000000000000000000000000000000000000000..6385571b6c292bce166ba6fc7608529387285a91
 --- /dev/null
 +++ b/crates/rust-analyzer/src/cli/sniff_project_model.rs
-@@ -0,0 +1,891 @@
+@@ -0,0 +1,914 @@
 +//! Observed rust-analyzer contexts. This export does not claim an exhaustive Cargo world domain.
 +
 +use anyhow::{Context, Result, ensure};
@@ -3827,6 +4376,10 @@ index 0000000..a7bc8cf
 +    path::{Path, PathBuf},
 +};
 +use vfs::{AbsPathBuf, Vfs};
++
++#[cfg(test)]
++#[path = "sniff_project_model/native_tests.rs"]
++mod native_tests;
 +
 +#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 +#[serde(tag = "kind", rename_all = "snake_case")]
@@ -3928,6 +4481,7 @@ index 0000000..a7bc8cf
 +    provider_version: String,
 +    declared_world_domain_complete: bool,
 +    input_closure_proven: bool,
++    cargo_unit_graphs: Option<serde_json::Value>,
 +    scip_binding: Option<ScipBinding>,
 +    selected_root_context: Option<CrateIdentity>,
 +    source_bindings: Vec<super::sniff_source_binding::SourceBinding>,
@@ -3939,7 +4493,7 @@ index 0000000..a7bc8cf
 +    cargo: &CargoConfig,
 +    load: &LoadCargoConfig,
 +    progress: &(dyn Fn(String) + Sync),
-+) -> Result<(RootDatabase, Vfs, Option<ProcMacroClient>)> {
++) -> Result<(RootDatabase, Vfs, Option<ProcMacroClient>, serde_json::Value)> {
 +    let manifest = ProjectManifest::discover_single(root)?;
 +    ensure!(
 +        matches!(manifest, ProjectManifest::CargoToml(_)),
@@ -3979,6 +4533,7 @@ index 0000000..a7bc8cf
 +    );
 +    ensure!(!workspace.rustc_cfg.is_empty(), "Rust compiler cfg query is unavailable");
 +    ensure!(load.load_out_dirs_from_check, "build-script context must be loaded");
++    let unit_graphs = workspace.sniff_cargo_unit_graphs(&cargo)?;
 +    let scripts = workspace.run_build_scripts(&cargo, progress)?;
 +    ensure!(
 +        scripts.error().is_none(),
@@ -3986,7 +4541,9 @@ index 0000000..a7bc8cf
 +        scripts.error()
 +    );
 +    workspace.set_build_scripts(scripts);
-+    load_workspace_with_source_snapshots(workspace, &cargo.extra_env, load)
++    let (db, vfs, server) =
++        load_workspace_with_source_snapshots(workspace, &cargo.extra_env, load)?;
++    Ok((db, vfs, server, unit_graphs))
 +}
 +
 +fn identity(krate: Crate, db: &RootDatabase, vfs: &Vfs) -> Result<CrateIdentity> {
@@ -4186,11 +4743,12 @@ index 0000000..a7bc8cf
 +        "ambiguous backend crate context identity"
 +    );
 +    Ok(ObservedModel {
-+        schema_version: 3,
-+        contract: "sniff-rust-observed-crate-contexts-v3-not-world-admission",
++        schema_version: 4,
++        contract: "sniff-rust-observed-crate-contexts-v4-not-world-admission",
 +        provider_version: crate::version::version().to_string(),
 +        declared_world_domain_complete: false,
 +        input_closure_proven: false,
++        cargo_unit_graphs: None,
 +        scip_binding: None,
 +        selected_root_context: None,
 +        source_bindings,
@@ -4202,6 +4760,7 @@ index 0000000..a7bc8cf
 +    scip_path: PathBuf,
 +    model_path: PathBuf,
 +    selected_context: Option<Crate>,
++    cargo_unit_graphs: Option<serde_json::Value>,
 +}
 +
 +fn destination(path: &Path) -> Result<PathBuf> {
@@ -4229,11 +4788,16 @@ index 0000000..a7bc8cf
 +            scip_path == model_path
 +        };
 +        ensure!(!same, "SCIP and observed-context outputs must be distinct");
-+        Ok(Self { scip_path, model_path, selected_context: None })
++        Ok(Self { scip_path, model_path, selected_context: None, cargo_unit_graphs: None })
 +    }
 +
 +    pub(super) fn bind_context(mut self, context: Option<Crate>) -> Self {
 +        self.selected_context = context;
++        self
++    }
++
++    pub(super) fn bind_cargo_units(mut self, graphs: Option<serde_json::Value>) -> Self {
++        self.cargo_unit_graphs = graphs;
 +        self
 +    }
 +
@@ -4250,6 +4814,7 @@ index 0000000..a7bc8cf
 +            }
 +        }
 +        let mut model = observed_model(db, vfs, root)?;
++        model.cargo_unit_graphs = self.cargo_unit_graphs;
 +        super::sniff_source_binding::validate_document_sources(
 +            &index,
 +            &model.source_bindings,
@@ -4426,7 +4991,7 @@ index 0000000..a7bc8cf
 +        let value = serde_json::to_value(&model).unwrap();
 +        let bindings = value["source_bindings"].as_array().expect("missing source commitments");
 +        assert_eq!(bindings.len(), 3);
-+        assert_eq!(value["schema_version"], 3);
++        assert_eq!(value["schema_version"], 4);
 +        for binding in bindings {
 +            assert_eq!(binding["raw_sha256_hex"].as_str().unwrap().len(), 64);
 +            assert_eq!(binding["raw_sha256_hex"], binding["analysis_sha256_hex"]);
@@ -4662,8 +5227,13 @@ index 0000000..a7bc8cf
 +            VfsPath::from(root.join("lib.rs")),
 +            Some(db.file_text(files[0].file_id(&db)).text(&db).as_bytes().to_vec()),
 +        );
++        let units = serde_json::json!({
++            "compiler_unit_binding_complete": false,
++            "graphs": [{"graph": {"units": [{"same": true}, {"same": true}], "roots": [0, 1]}}],
++        });
 +        ObservedOutputs::prepare(&scip_path, &model_path)
 +            .unwrap()
++            .bind_cargo_units(Some(units.clone()))
 +            .publish(scip::types::Index::default(), &db, &vfs, &root)
 +            .unwrap();
 +        let bytes = std::fs::read(&scip_path).unwrap();
@@ -4678,6 +5248,8 @@ index 0000000..a7bc8cf
 +        assert_eq!(value["scip_binding"]["sha256_hex"], sha256);
 +        assert_eq!(value["scip_binding"]["cryptographic_seal"], false);
 +        assert_eq!(value["scip_binding"]["occurrence_context_selection"], "unavailable");
++        assert_eq!(value["cargo_unit_graphs"], units);
++        assert_eq!(value["input_closure_proven"], false);
 +        assert!(ObservedOutputs::prepare(&scip_path, &dir.path().join("new.json")).is_err());
 +        assert_eq!(std::fs::read(&scip_path).unwrap(), bytes);
 +    }
@@ -4702,9 +5274,119 @@ index 0000000..a7bc8cf
 +        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
 +    }
 +}
+diff --git a/crates/rust-analyzer/src/cli/sniff_project_model/native_tests.rs b/crates/rust-analyzer/src/cli/sniff_project_model/native_tests.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..c7efa26f7f42088bd0a0bf767894eb6c078768ab
+--- /dev/null
++++ b/crates/rust-analyzer/src/cli/sniff_project_model/native_tests.rs
+@@ -0,0 +1,104 @@
++use std::{fs, path::PathBuf};
++
++use super::*;
++use rustc_hash::FxHashMap;
++
++fn command(root: &AbsPathBuf, program: &str, args: &[&str]) -> String {
++    let result = toolchain::command(program, root, &FxHashMap::default())
++        .env("CARGO_NET_OFFLINE", "true")
++        .env("CARGO_TARGET_DIR", root.join("target"))
++        .args(args)
++        .output()
++        .unwrap();
++    assert!(result.status.success(), "{program}: {}", String::from_utf8_lossy(&result.stderr));
++    String::from_utf8(result.stdout).unwrap().trim().to_owned()
++}
++
++fn fixture() -> (tempfile::TempDir, AbsPathBuf, PathBuf) {
++    let dir = tempfile::tempdir().unwrap();
++    let root = AbsPathBuf::assert_utf8(dir.path().to_path_buf());
++    fs::create_dir_all(root.join("src")).unwrap();
++    fs::write(root.join("src/lib.rs"), "#![no_std]\npub fn probe() -> u8 { 1 }\n").unwrap();
++    fs::write(root.join("Cargo.toml"), "[workspace]\n[package]\nname = \"owned_unit_export\"\nversion = \"0.0.0\"\nedition = \"2024\"\n").unwrap();
++    command(&root, "cargo", &["generate-lockfile", "--offline"]);
++    let sysroot = command(&root, "rustc", &["--print", "sysroot"]);
++    let library = root.join("owned-core");
++    fs::create_dir_all(library.join("core/src")).unwrap();
++    fs::write(library.join("Cargo.toml"), "[workspace]\nmembers = [\"core\"]\nresolver = \"3\"\n")
++        .unwrap();
++    fs::write(
++        library.join("core/Cargo.toml"),
++        "[package]\nname = \"core\"\nversion = \"0.0.0\"\nedition = \"2024\"\n",
++    )
++    .unwrap();
++    fs::write(library.join("core/src/lib.rs"), "#![no_std]\n").unwrap();
++    command(&library, "cargo", &["generate-lockfile", "--offline"]);
++    let config = dir.path().join("config.json");
++    fs::write(&config, serde_json::to_vec(&serde_json::json!({
++        "cargo": {
++            "sysroot": sysroot,
++            "sysrootSrc": library.as_str(),
++            "extraEnv": {"CARGO_NET_OFFLINE": "true", "CARGO_TARGET_DIR": root.join("target").as_str()},
++        },
++        "procMacro": {"processes": 1},
++    })).unwrap()).unwrap();
++    (dir, root, config)
++}
++
++fn flags(root: &AbsPathBuf, config: PathBuf) -> crate::cli::flags::Scip {
++    crate::cli::flags::Scip {
++        path: PathBuf::from(root.as_str()),
++        output: Some(PathBuf::from(root.join("index.scip").as_str())),
++        config_path: Some(config),
++        sniff_project_model_output: Some(PathBuf::from(root.join("model.json").as_str())),
++        sniff_crate_root: None,
++        sniff_crate_name: None,
++        exclude_vendored_libraries: false,
++        num_threads: Some(1),
++    }
++}
++
++#[test]
++fn actual_scip_cli_publishes_both_compiler_unit_graphs() {
++    let (_dir, root, config) = fixture();
++    let before = fs::read(root.join("Cargo.lock")).unwrap();
++    flags(&root, config).run().unwrap();
++    let model: serde_json::Value =
++        serde_json::from_slice(&fs::read(root.join("model.json")).unwrap()).unwrap();
++    assert_eq!(model["schema_version"], 4);
++    let observation = &model["cargo_unit_graphs"];
++    assert_eq!(observation["compiler_unit_binding_complete"], false);
++    let graphs = observation["graphs"].as_array().unwrap();
++    assert_eq!(graphs.len(), 2);
++    for (query, graph) in ["build", "test"].into_iter().zip(graphs) {
++        assert_eq!(graph["invocation"]["query"], query);
++        assert!(!graph["graph"]["roots"].as_array().unwrap().is_empty());
++        assert!(
++            graph["graph"]["units"]
++                .as_array()
++                .unwrap()
++                .iter()
++                .any(|unit| unit["target"]["name"] == "owned_unit_export")
++        );
++    }
++    use protobuf::Message;
++    let scip =
++        scip::types::Index::parse_from_bytes(&fs::read(root.join("index.scip")).unwrap()).unwrap();
++    assert!(scip.documents.iter().any(|document| document.relative_path == "src/lib.rs"));
++    assert_eq!(model["declared_world_domain_complete"], false);
++    assert_eq!(model["input_closure_proven"], false);
++    assert_eq!(fs::read(root.join("Cargo.lock")).unwrap(), before);
++}
++
++#[test]
++fn failed_locked_cli_query_publishes_neither_output() {
++    let (_dir, root, config) = fixture();
++    fs::remove_file(root.join("Cargo.lock")).unwrap();
++    assert!(flags(&root, config).run().is_err());
++    for name in ["index.scip", "model.json", "Cargo.lock"] {
++        assert_eq!(
++            fs::symlink_metadata(root.join(name)).unwrap_err().kind(),
++            std::io::ErrorKind::NotFound
++        );
++    }
++}
 diff --git a/crates/rust-analyzer/src/cli/sniff_source_binding.rs b/crates/rust-analyzer/src/cli/sniff_source_binding.rs
 new file mode 100644
-index 0000000..fafd194
+index 0000000000000000000000000000000000000000..fafd1944a841789c5f028e47e4b5809b8b0534f3
 --- /dev/null
 +++ b/crates/rust-analyzer/src/cli/sniff_source_binding.rs
 @@ -0,0 +1,264 @@
@@ -4974,7 +5656,7 @@ index 0000000..fafd194
 +}
 diff --git a/crates/rust-analyzer/src/cli/sniff_source_context.rs b/crates/rust-analyzer/src/cli/sniff_source_context.rs
 new file mode 100644
-index 0000000..b8d04c9
+index 0000000000000000000000000000000000000000..b8d04c90a912c7cd4d88f1c78e4a23cbbadd508a
 --- /dev/null
 +++ b/crates/rust-analyzer/src/cli/sniff_source_context.rs
 @@ -0,0 +1,221 @@
@@ -5200,7 +5882,7 @@ index 0000000..b8d04c9
 +    })
 +}
 diff --git a/crates/rust-analyzer/src/config.rs b/crates/rust-analyzer/src/config.rs
-index 3ba0e47..cc6fcdb 100644
+index 3ba0e47f14bcb52452dc7b646689e028305c0621..cc6fcdb10c62c95cfb1e26e85bab536e3219d56d 100644
 --- a/crates/rust-analyzer/src/config.rs
 +++ b/crates/rust-analyzer/src/config.rs
 @@ -2438,6 +2438,7 @@ impl Config {
@@ -5212,7 +5894,7 @@ index 3ba0e47..cc6fcdb 100644
              features: match &self.cargo_features(source_root) {
                  CargoFeaturesDef::All => CargoFeatures::All,
 diff --git a/crates/rust-analyzer/src/main_loop.rs b/crates/rust-analyzer/src/main_loop.rs
-index bd5c5ec..46ec610 100644
+index bd5c5ec87d9687e814761077bfee5cce625148a6..46ec610ead5d32059ef8856ba8a872cf0cba4f1a 100644
 --- a/crates/rust-analyzer/src/main_loop.rs
 +++ b/crates/rust-analyzer/src/main_loop.rs
 @@ -983,6 +983,9 @@ impl GlobalState {
@@ -5226,7 +5908,7 @@ index bd5c5ec..46ec610 100644
                  let _p = tracing::info_span!("GlobalState::handle_vfs_msg{changed/load}").entered();
                  self.debounce_workspace_fetch();
 diff --git a/crates/vfs-notify/Cargo.toml b/crates/vfs-notify/Cargo.toml
-index ce7ea53..68593d9 100644
+index ce7ea53b5373475c87171a8c89597052d76ad10b..68593d9622f34e634defb741f7b51dd66a3de335 100644
 --- a/crates/vfs-notify/Cargo.toml
 +++ b/crates/vfs-notify/Cargo.toml
 @@ -24,5 +24,9 @@ vfs.workspace = true
@@ -5240,7 +5922,7 @@ index ce7ea53..68593d9 100644
  [lints]
  workspace = true
 diff --git a/crates/vfs-notify/src/lib.rs b/crates/vfs-notify/src/lib.rs
-index 6465a85..cd5f6de 100644
+index 6465a85d2d29b6a632330345792b711f5242e0a0..cd5f6def3f22438c527d43288e8f3d07e2361e77 100644
 --- a/crates/vfs-notify/src/lib.rs
 +++ b/crates/vfs-notify/src/lib.rs
 @@ -21,10 +21,14 @@ use rustc_hash::FxHashSet;
@@ -5536,7 +6218,7 @@ index 6465a85..cd5f6de 100644
  }
 diff --git a/crates/vfs-notify/src/load_error_tests.rs b/crates/vfs-notify/src/load_error_tests.rs
 new file mode 100644
-index 0000000..67495ca
+index 0000000000000000000000000000000000000000..67495cab5885f6c4ccbd4f2be1f5b6b092e8d015
 --- /dev/null
 +++ b/crates/vfs-notify/src/load_error_tests.rs
 @@ -0,0 +1,237 @@
@@ -5778,7 +6460,7 @@ index 0000000..67495ca
 +    }
 +}
 diff --git a/crates/vfs/src/lib.rs b/crates/vfs/src/lib.rs
-index 8d2c65f..0f31c48 100644
+index 8d2c65f79163ad7c58c2e98d6743badb38a695c0..0f31c48ba88dd9e6a5097ef8be53f775cc060864 100644
 --- a/crates/vfs/src/lib.rs
 +++ b/crates/vfs/src/lib.rs
 @@ -1,7 +1,8 @@
@@ -5874,7 +6556,7 @@ index 8d2c65f..0f31c48 100644
      fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
          f.debug_struct("Vfs").field("n_files", &self.data.len()).finish()
 diff --git a/crates/vfs/src/loader.rs b/crates/vfs/src/loader.rs
-index 97e46ae..cbbeb7e 100644
+index 97e46ae894294787c41b3f8c716b43981c1c672e..cbbeb7e65882942a46b30fde38b076cc99953826 100644
 --- a/crates/vfs/src/loader.rs
 +++ b/crates/vfs/src/loader.rs
 @@ -1,5 +1,5 @@
@@ -5906,7 +6588,7 @@ index 97e46ae..cbbeb7e 100644
              }
 diff --git a/crates/vfs/src/source_snapshot_tests.rs b/crates/vfs/src/source_snapshot_tests.rs
 new file mode 100644
-index 0000000..32fee4b
+index 0000000000000000000000000000000000000000..32fee4b7ed75655969cd7c46cea06b920c87b705
 --- /dev/null
 +++ b/crates/vfs/src/source_snapshot_tests.rs
 @@ -0,0 +1,83 @@
