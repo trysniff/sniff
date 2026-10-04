@@ -613,6 +613,14 @@ pub use release::{
     write_source_exposure_known_id_candidates_new, write_source_exposure_known_ids_new,
 };
 
+#[cfg(feature = "sniffbench-frame")]
+pub use release::{
+    SourceExposureCandidateCollectionAudit, SourceExposureCollectionPage,
+    SourceExposureCollectionScope, VerifiedSourceExposureCandidateCollection,
+    derive_source_exposure_candidate_collection, read_source_exposure_candidate_collection,
+    verify_source_exposure_candidate_collection, write_source_exposure_candidate_collection_new,
+};
+
 pub use release::{
     SMALL_PRIOR_IDENTITIES_QUERY, SmallPriorRepositoryWitness, SmallPriorTemporalProof,
     derive_small_prior_temporal_proof, validate_small_prior_temporal_proof,

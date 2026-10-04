@@ -34,6 +34,8 @@ pub use commitment::{
 #[path = "benchmark_history_v3_candidate_replay.rs"]
 mod replay;
 
+#[cfg(feature = "sniffbench-frame")]
+pub(super) use replay::replay_collection_for_binding;
 use replay::validate_collection_with_source;
 pub use replay::{
     validate_historical_v3_candidate_collection,
@@ -85,6 +87,35 @@ pub(super) enum CandidateSource<'a> {
 #[cfg(test)]
 pub(crate) fn historical_v3_candidate_query_sha256_for_tests() -> String {
     sha256(GRAPHQL_QUERY.as_bytes())
+}
+
+#[cfg(all(test, feature = "sniffbench-frame"))]
+pub(super) fn seal_synthetic_candidate_page(
+    request: HistoricalV3CandidatePageRequest,
+    response: &[u8],
+) -> Result<HistoricalV3CandidatePageCheckpoint, String> {
+    seal_page_checkpoint(seal_page_request(request)?, response)
+}
+
+#[cfg(all(test, feature = "sniffbench-frame"))]
+pub(super) fn synthetic_candidate_partitions(
+    protocol: &HistoricalV3Protocol,
+    repositories: &[HistoricalV3CandidateRepository],
+) -> Vec<HistoricalV3CandidatePartition> {
+    initial_partitions(protocol, repositories)
+        .unwrap()
+        .into_iter()
+        .collect()
+}
+
+#[cfg(all(test, feature = "sniffbench-frame"))]
+pub(super) fn synthetic_candidate_split(
+    partition: &HistoricalV3CandidatePartition,
+) -> (
+    HistoricalV3CandidatePartition,
+    HistoricalV3CandidatePartition,
+) {
+    split_partition(partition).unwrap()
 }
 
 pub async fn collect_historical_v3_candidates<T: HistoricalV3CandidatePageTransport>(

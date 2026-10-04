@@ -13,6 +13,25 @@ MAX_ARTIFACT_BYTES = 128 * 1024 * 1024
 HASH_CHUNK_BYTES = 1024 * 1024
 PREFIX = "benchmark::release::"
 PROOFS = {
+    "source-exposure-collection": (
+        PREFIX + "source_exposure_collection::",
+        (
+            "tests::six_language_raw_page_replay_preserves_census_revisions_and_nonclaims",
+            "tests::rehashed_audit_mutations_cannot_issue_capabilities_or_historical_claims",
+            "tests::rehashed_identity_revision_and_order_changes_do_not_replace_raw_pages",
+            "tests::mixed_binding_protocol_and_capture_chains_fail_closed",
+            "tests::page_counts_cursors_duplicates_and_split_substitutions_fail",
+            "tests::missing_changed_raw_response_and_duplicate_json_never_replay",
+            "tests::structural_roundtrip_is_create_new_and_requires_original_replay",
+            "tests::physical_page_bytes_are_bound_even_when_decoded_content_is_unchanged",
+            "tests::carrier_page_count_limit_is_enforced_before_replay",
+            "tests::audit_commit_reserves_digest_and_persisted_newline_exactly",
+            "tests::pagination::split_and_paginated_v10_pages_replay_original_metadata",
+            "tests::pagination::paginated_v10_cursor_and_duplicate_pr_chains_fail",
+            "reader::tests::unsafe_missing_and_oversized_pages_have_no_reader_fallback",
+            "reader::tests::count_and_aggregate_budgets_fail_before_reading_or_truncation",
+        ), False,
+    ),
     "prior-query-bytes": (
         PREFIX + "history_v3_prior_query_replay::tests::",
         (
@@ -261,7 +280,7 @@ def run_proof(proof, cargo="cargo"):
     expected = {scope + name for name in names}
     selection = [scope + names[0], "--exact"] if len(names) == 1 else [scope]
     command = [cargo, "test", "--lib", "--locked"]
-    if proof in {"prior-v2", "prior-coverage", "source-exposure-known-ids"}:
+    if proof in {"prior-v2", "prior-coverage", "source-exposure-known-ids", "source-exposure-collection"}:
         command += ["--features", "sniffbench-frame"]
     command += [selection[0], "--"]
     harness = selection[1:] + (["--ignored"] if ignored else [])

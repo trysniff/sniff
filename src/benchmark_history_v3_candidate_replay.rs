@@ -1,21 +1,22 @@
 use super::{
     CandidateSource, HISTORICAL_V3_CANDIDATE_REQUEST_SCHEMA_VERSION,
     HistoricalV3CandidateCollection, HistoricalV3CandidateIdentity,
-    HistoricalV3CandidatePageRequest, HistoricalV3CandidatePartition,
-    HistoricalV3CandidatePartitionRecord, HistoricalV3PriorBenchmarkIdentitySeal,
-    HistoricalV3Protocol, HistoricalV3PublicIdCensusArtifact, HistoricalV3PublicIdCensusV2Artifact,
+    HistoricalV3CandidatePageCheckpoint, HistoricalV3CandidatePageRequest,
+    HistoricalV3CandidatePartition, HistoricalV3CandidatePartitionRecord,
+    HistoricalV3CandidateRepository, HistoricalV3PriorBenchmarkIdentitySeal, HistoricalV3Protocol,
+    HistoricalV3PublicIdCensusArtifact, HistoricalV3PublicIdCensusV2Artifact,
     HistoricalV3SourceBindingAudit, HistoricalV3SourceFrameArtifact, MAX_SEARCH_RESULTS, PAGE_SIZE,
     REQUEST_CONTRACT, candidate_repositories, decode_page, initial_partitions,
     prepare_historical_v3_stream_task, read_committed_page_checkpoint, seal_page_request,
-    split_partition, validate_manifest_fields, validate_page_checkpoint,
+    split_partition, validate_historical_v3_candidate_manifest_commitment,
+    validate_manifest_fields, validate_page_checkpoint,
 };
 use std::collections::HashSet;
 use std::path::Path;
 
 struct ReplayContext<'a> {
     protocol: &'a HistoricalV3Protocol,
-    source_binding_audit: &'a HistoricalV3SourceBindingAudit,
-    state_root: &'a Path,
+    binding_sha256: &'a str,
     query_document_sha256: &'a str,
 }
 
@@ -84,11 +85,32 @@ pub(super) fn validate_collection_with_source(
     let expected_repositories =
         candidate_repositories(protocol, prior_identities, source, source_binding_audit)?;
     validate_manifest_fields(protocol, source_binding_audit, &collection.manifest)?;
+    replay_collection_for_binding(
+        protocol,
+        &source_binding_audit.audit_sha256,
+        &expected_repositories,
+        collection,
+        &mut |hash| read_committed_page_checkpoint(state_root, hash),
+    )
+}
+
+/// Pure replay only. The caller must establish its own typed binding and IO policy.
+pub(crate) fn replay_collection_for_binding(
+    protocol: &HistoricalV3Protocol,
+    binding_sha256: &str,
+    expected_repositories: &[HistoricalV3CandidateRepository],
+    collection: &HistoricalV3CandidateCollection,
+    reader: &mut dyn FnMut(&str) -> Result<HistoricalV3CandidatePageCheckpoint, String>,
+) -> Result<(), String> {
+    validate_historical_v3_candidate_manifest_commitment(protocol, &collection.manifest)?;
+    if collection.manifest.source_binding_audit_sha256 != binding_sha256 {
+        return Err("candidate collection does not bind its verified context".into());
+    }
     if collection.manifest.repositories != expected_repositories {
         return Err("historical-v3 candidate repository census changed".to_string());
     }
 
-    let mut expected_partitions = initial_partitions(protocol, &expected_repositories)?;
+    let mut expected_partitions = initial_partitions(protocol, expected_repositories)?;
     let mut checkpoint_sha256s = Vec::new();
     let mut candidates = Vec::new();
     let mut candidate_keys = HashSet::new();
@@ -107,11 +129,11 @@ pub(super) fn validate_collection_with_source(
                 if partition != &expected_partition || *issue_count <= MAX_SEARCH_RESULTS {
                     return Err("historical-v3 candidate split record changed".to_string());
                 }
-                let checkpoint = read_committed_page_checkpoint(state_root, probe_request_sha256)?;
+                let checkpoint = reader(probe_request_sha256)?;
                 validate_page_checkpoint(&checkpoint.request, &checkpoint)?;
                 validate_first_request(
                     protocol,
-                    source_binding_audit,
+                    binding_sha256,
                     &expected_partition,
                     &collection.manifest.query_document_sha256,
                     &checkpoint.request,
@@ -148,14 +170,14 @@ pub(super) fn validate_collection_with_source(
                 let replayed = replay_complete_partition(
                     &ReplayContext {
                         protocol,
-                        source_binding_audit,
-                        state_root,
+                        binding_sha256,
                         query_document_sha256: &collection.manifest.query_document_sha256,
                     },
                     &expected_partition,
                     *issue_count,
                     page_request_sha256s,
                     &mut checkpoint_sha256s,
+                    reader,
                 )?;
                 if replayed.len() != *candidate_count {
                     return Err("historical-v3 candidate partition census changed".to_string());
@@ -194,6 +216,7 @@ fn replay_complete_partition(
     issue_count: usize,
     request_sha256s: &[String],
     checkpoint_sha256s: &mut Vec<String>,
+    reader: &mut dyn FnMut(&str) -> Result<HistoricalV3CandidatePageCheckpoint, String>,
 ) -> Result<Vec<HistoricalV3CandidateIdentity>, String> {
     if request_sha256s.len() > MAX_SEARCH_RESULTS.div_ceil(PAGE_SIZE) {
         return Err("historical-v3 candidate partition exceeded 1,000 results".to_string());
@@ -202,13 +225,13 @@ fn replay_complete_partition(
     let mut previous_cursor = None;
     let mut cursors = HashSet::new();
     for (offset, request_sha256) in request_sha256s.iter().enumerate() {
-        let checkpoint = read_committed_page_checkpoint(context.state_root, request_sha256)?;
+        let checkpoint = reader(request_sha256)?;
         validate_page_checkpoint(&checkpoint.request, &checkpoint)?;
         let expected = seal_page_request(HistoricalV3CandidatePageRequest {
             schema_version: HISTORICAL_V3_CANDIDATE_REQUEST_SCHEMA_VERSION,
             request_contract: REQUEST_CONTRACT.to_string(),
             protocol_sha256: context.protocol.protocol_sha256.clone(),
-            source_binding_audit_sha256: context.source_binding_audit.audit_sha256.clone(),
+            source_binding_audit_sha256: context.binding_sha256.to_string(),
             query_document_sha256: context.query_document_sha256.to_string(),
             partition: partition.clone(),
             page_number: offset + 1,
@@ -243,7 +266,7 @@ fn replay_complete_partition(
 
 fn validate_first_request(
     protocol: &HistoricalV3Protocol,
-    source_binding_audit: &HistoricalV3SourceBindingAudit,
+    binding_sha256: &str,
     partition: &HistoricalV3CandidatePartition,
     query_document_sha256: &str,
     request: &HistoricalV3CandidatePageRequest,
@@ -252,7 +275,7 @@ fn validate_first_request(
         schema_version: HISTORICAL_V3_CANDIDATE_REQUEST_SCHEMA_VERSION,
         request_contract: REQUEST_CONTRACT.to_string(),
         protocol_sha256: protocol.protocol_sha256.clone(),
-        source_binding_audit_sha256: source_binding_audit.audit_sha256.clone(),
+        source_binding_audit_sha256: binding_sha256.to_string(),
         query_document_sha256: query_document_sha256.to_string(),
         partition: partition.clone(),
         page_number: 1,

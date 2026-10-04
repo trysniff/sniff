@@ -1,8 +1,8 @@
 use super::*;
 use crate::benchmark::release::history_v3_temporal_coverage::synthetic_verified_coverage;
 use crate::benchmark::release::{
-    SourceExposureKnownIdCandidateAudit, read_source_exposure_known_id_candidates,
-    write_source_exposure_known_id_candidates_new,
+    HistoricalV3Protocol, SourceExposureKnownIdCandidateAudit,
+    read_source_exposure_known_id_candidates, write_source_exposure_known_id_candidates_new,
 };
 use std::fs;
 
@@ -10,6 +10,20 @@ use std::fs;
 mod fixtures;
 pub(crate) use fixtures::exercise_real_coverage;
 use fixtures::{bind, fixture, pipeline, verify};
+
+pub(crate) fn synthetic_verified_candidate_pipeline() -> (
+    HistoricalV3Protocol,
+    crate::benchmark::release::VerifiedSourceExposureCandidateFrames,
+    crate::benchmark::release::VerifiedSourceExposureKnownIdCandidates,
+) {
+    let (base, coverage) = fixture();
+    let ledger = derive_source_exposure_known_ids(&base, &coverage).unwrap();
+    let known = verify_source_exposure_known_ids(&base, &coverage, &ledger).unwrap();
+    let pipeline = pipeline(&base);
+    let saved = bind(&base, &coverage, &known, &pipeline).unwrap();
+    let verified = verify(&base, &coverage, &known, &pipeline, &saved).unwrap();
+    (pipeline.protocol, pipeline.frames, verified)
+}
 
 #[test]
 fn known_ids_preserve_all_obligations_and_no_id_unknowns_without_historical_claims() {
