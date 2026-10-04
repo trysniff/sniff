@@ -139,7 +139,7 @@ fn require_parent_binding(parent: &Path, identity: &Handle) -> Result<(), String
     Ok(())
 }
 
-fn encode_bounded(value: &impl Serialize, limit: u64) -> Result<Vec<u8>, String> {
+pub(super) fn encode_bounded(value: &impl Serialize, limit: u64) -> Result<Vec<u8>, String> {
     let mut writer = BoundedBuffer {
         bytes: Vec::new(),
         limit,

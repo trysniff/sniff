@@ -110,6 +110,33 @@ probe-only attribution. This is not all REST IDs, complete retention of every
 observed ID, a historical snapshot or proof that boundary metadata was unobserved.
 Prior metadata/source observation lineage and blinding disclosure remain required.
 
+## Candidate census and recorded-name binding
+
+The separate candidate-frame audit consumes both opaque verified base and
+recorded-observation ledgers; an asserted ledger hash or base-only audit cannot
+substitute. It independently replays the original census manifest/captures/
+frames/null ledger, applies the complete frozen-plus-recorded name union, and
+retains numeric repository IDs, creation timestamps and original frame row
+coordinates. `source_row_index` is zero-based within the committed CSV data rows, excluding
+the header; filtering earlier rows never renumbers surviving coordinates.
+Frozen and additional recorded exclusions are counted separately without overlap
+inflation. All pilot/recorded method exclusions carry forward.
+
+Saved audits have a 256 MiB bound including their digest and final newline, use
+create-new pinned-parent output, and issue a distinct opaque verified capability
+only after comparison of every field against replay. Structural JSON reads,
+checksums and persisted asserted flags are not credentials. Missing original
+census bytes, wrong ledger commitments, changed inherited recipes and mixed
+legacy claim encodings fail without a fallback.
+
+Scope is `census_creation_and_recorded_name_exclusions_only`; candidate admission
+and publication remain false, historical proof `not_issued`. IDs and creation
+dates here are reconstructed from retained census responses, not independently
+signed GitHub/historical testimony. Unknown observations remain excluded; a
+surviving name is not proof of no unrecorded exposure, identity/alias disjointness,
+no source reuse, observation completeness or correct blinding. Even verified
+candidate frames cannot unlock the legacy historical publication path.
+
 ## Remaining v10 admission
 
 The base ledger alone cannot establish eligibility or authorize publication.

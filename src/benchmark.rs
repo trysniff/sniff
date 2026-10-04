@@ -580,6 +580,14 @@ pub use release::{
 };
 
 pub use release::{
+    SourceExposureCandidateFrame, SourceExposureCandidateFrameAudit,
+    SourceExposureCandidateFrameScope, SourceExposureCensusCandidate,
+    VerifiedSourceExposureCandidateFrames, bind_source_exposure_candidate_frames,
+    read_source_exposure_candidate_frames, verify_source_exposure_candidate_frames,
+    write_source_exposure_candidate_frames_new,
+};
+
+pub use release::{
     SMALL_PRIOR_IDENTITIES_QUERY, SmallPriorRepositoryWitness, SmallPriorTemporalProof,
     derive_small_prior_temporal_proof, validate_small_prior_temporal_proof,
 };

@@ -511,6 +511,14 @@ mod source_exposure_observation_records;
 mod source_exposure_observations;
 pub use source_exposure_observations::*;
 
+#[path = "benchmark_source_exposure_candidate_schema.rs"]
+mod source_exposure_candidate_schema;
+pub use source_exposure_candidate_schema::*;
+
+#[path = "benchmark_source_exposure_candidate_frames.rs"]
+mod source_exposure_candidate_frames;
+pub use source_exposure_candidate_frames::*;
+
 #[cfg(feature = "sniffbench-frame")]
 #[path = "benchmark_history_v3_temporal_coverage.rs"]
 mod history_v3_temporal_coverage;

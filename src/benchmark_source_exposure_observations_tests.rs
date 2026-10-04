@@ -24,7 +24,7 @@ impl Fixture {
         }
     }
 
-    fn rewrite(&mut self) {
+    pub(crate) fn rewrite(&mut self) {
         self.catalog.observations = self
             .records
             .iter()

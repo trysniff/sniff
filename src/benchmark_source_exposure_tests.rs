@@ -277,6 +277,9 @@ fn verifies_real_frozen_source_exposure_ledger() {
         manifest: &manifest,
         artifact_root: census_root.path(),
     };
+    super::super::source_exposure_candidate_frames::tests::exercise_verified_base(
+        &verified, &inherited, &artifact,
+    );
     let audit =
         super::super::bind_source_exposure_base_frames(&protocol, &verified, &artifact).unwrap();
     super::super::validate_source_exposure_base_binding_audit(

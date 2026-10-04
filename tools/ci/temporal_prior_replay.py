@@ -13,6 +13,26 @@ MAX_ARTIFACT_BYTES = 128 * 1024 * 1024
 HASH_CHUNK_BYTES = 1024 * 1024
 PREFIX = "benchmark::release::"
 PROOFS = {
+    "source-exposure-candidates": (
+        PREFIX + "source_exposure_candidate_frames::tests::",
+        (
+            "six_language_replay_retains_identity_coordinates_and_nonclaims",
+            "frozen_and_recorded_exclusions_are_additive_without_double_counting",
+            "unknown_partial_transfer_stays_excluded_with_all_method_exclusions",
+            "raw_suffix_names_are_not_bare_name_exclusion_aliases",
+            "mismatched_verified_ledgers_and_legacy_recipes_cannot_bind",
+            "rehashed_audit_field_mutations_are_not_original_replay",
+            "missing_changed_original_census_evidence_has_no_fallback",
+            "strict_creation_requires_the_unchanged_cutoff_and_window",
+            "empty_candidate_sets_preserve_six_frames_exclusions_and_unknown_population",
+            "excluding_earlier_rows_never_renumbers_surviving_source_coordinates",
+            "storage::bounded_commit_reserves_the_digest_and_persisted_newline_exactly",
+            "storage::create_new_roundtrip_is_structural_until_original_replay",
+            "storage::duplicate_unknown_mixed_and_legacy_claim_encodings_are_refused",
+            "storage::saved_io_rejects_missing_directory_oversized_and_relative_inputs",
+            "storage::stored_rehashed_admission_and_publication_flags_never_issue_trust",
+        ), False,
+    ),
     "census-frame-identity": (
         PREFIX + "public_id_census_frame::tests::",
         (
