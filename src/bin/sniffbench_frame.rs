@@ -11,6 +11,7 @@ use std::io::{Error as IoError, ErrorKind};
 use std::path::PathBuf;
 
 mod sniffbench_frame_run;
+mod sniffbench_frame_source_exposure;
 mod sniffbench_frame_temporal;
 mod sniffbench_frame_temporal_coverage;
 
@@ -24,6 +25,16 @@ struct Args {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Derive a non-admitting base source-exposure ledger from frozen exclusions.
+    DeriveSourceExposureLedger {
+        #[command(flatten)]
+        args: sniffbench_frame_source_exposure::SourceExposureArgs,
+    },
+    /// Independently replay a saved base ledger; never issues historical proof.
+    ValidateSourceExposureLedger {
+        #[command(flatten)]
+        args: sniffbench_frame_source_exposure::SourceExposureArgs,
+    },
     /// Build a create-new frame from the exact pinned local Parquet shards.
     Collect {
         protocol: PathBuf,
@@ -305,6 +316,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
         }
         Command::DerivePriorV2TemporalProof { args } => sniffbench_frame_temporal::issue(args)?,
+        Command::DeriveSourceExposureLedger { args } => {
+            sniffbench_frame_source_exposure::derive(args)?
+        }
+        Command::ValidateSourceExposureLedger { args } => {
+            sniffbench_frame_source_exposure::validate(args)?
+        }
         Command::ValidatePriorV2TemporalProof { args } => {
             sniffbench_frame_temporal::validate(args)?
         }

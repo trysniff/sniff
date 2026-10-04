@@ -13,6 +13,10 @@ MAX_ARTIFACT_BYTES = 128 * 1024 * 1024
 HASH_CHUNK_BYTES = 1024 * 1024
 PREFIX = "benchmark::release::"
 PROOFS = {
+    "source-exposure": (
+        PREFIX + "source_exposure::tests::",
+        ("verifies_real_frozen_source_exposure_ledger",), True,
+    ),
     "prior-union": (
         PREFIX + "history_v3_prior_artifacts::tests::",
         ("verifies_the_real_frozen_prior_repository_union",), True,

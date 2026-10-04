@@ -7,6 +7,59 @@ use sniff::benchmark::{
 };
 
 #[test]
+fn source_exposure_commands_require_every_original_input_and_output_path() {
+    for command in [
+        "derive-source-exposure-ledger",
+        "validate-source-exposure-ledger",
+    ] {
+        let arguments = [
+            "sniffbench-frame",
+            command,
+            "source",
+            "frame",
+            "exclusions",
+            "selection",
+            "pilots",
+            "ledger",
+        ];
+        assert!(Args::try_parse_from(arguments).is_ok());
+        for end in 2..arguments.len() {
+            assert!(Args::try_parse_from(&arguments[..end]).is_err());
+        }
+    }
+}
+
+#[test]
+fn source_exposure_routes_are_explicit_and_keep_original_path_positions() {
+    for command in [
+        "derive-source-exposure-ledger",
+        "validate-source-exposure-ledger",
+    ] {
+        let parsed = Args::try_parse_from([
+            "sniffbench-frame",
+            command,
+            "source",
+            "frame",
+            "exclusions",
+            "selection",
+            "pilots",
+            "ledger",
+        ])
+        .unwrap();
+        let args = match (command, parsed.command) {
+            ("derive-source-exposure-ledger", Command::DeriveSourceExposureLedger { args })
+            | ("validate-source-exposure-ledger", Command::ValidateSourceExposureLedger { args }) => {
+                args
+            }
+            _ => panic!("wrong explicit command route"),
+        };
+        assert_eq!(args.artifact_root, PathBuf::from("source"));
+        assert_eq!(args.pilot_assignments, PathBuf::from("pilots"));
+        assert_eq!(args.ledger, PathBuf::from("ledger"));
+    }
+}
+
+#[test]
 fn prior_temporal_coverage_commands_require_all_eight_paths() {
     for command in [
         "derive-prior-temporal-coverage",

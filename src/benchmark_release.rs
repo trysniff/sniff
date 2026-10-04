@@ -474,6 +474,16 @@ mod history_v3_temporal_coverage_schema;
 
 pub use history_v3_temporal_coverage_schema::*;
 
+#[path = "benchmark_source_exposure_schema.rs"]
+mod source_exposure_schema;
+
+pub use source_exposure_schema::*;
+
+#[path = "benchmark_source_exposure.rs"]
+mod source_exposure;
+
+pub use source_exposure::*;
+
 #[cfg(feature = "sniffbench-frame")]
 #[path = "benchmark_history_v3_temporal_coverage.rs"]
 mod history_v3_temporal_coverage;
