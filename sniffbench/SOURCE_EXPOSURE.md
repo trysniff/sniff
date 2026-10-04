@@ -137,6 +137,30 @@ surviving name is not proof of no unrecorded exposure, identity/alias disjointne
 no source reuse, observation completeness or correct blinding. Even verified
 candidate frames cannot unlock the legacy historical publication path.
 
+## Source-backed known repository IDs
+
+The known-ID ledger requires both verified frozen exclusions and an opaque
+temporal-coverage capability issued by original-input replay. Coverage replay
+does not mean every historical entity is witnessed. Only retained ID-bearing
+witnesses contribute repository IDs; selected-PR witnesses lacking a repository
+ID and unresolved-original-entity obligations remain explicit. All original
+obligations, partition coordinates, known witness provenance, frozen names and
+pilot-method exclusions are preserved, including repeated-ID memberships.
+
+A separate candidate audit checks the exact verified census/observation chain
+against those known IDs without using current names as identity evidence. A
+known pre-cutoff ID in the post-cutoff census contradicts creation evidence and
+fails the binding, even with a different current name. Missing historical IDs
+are not recovered by current API lookups, invented from PR identifiers, or
+treated as no exposure. Conflicting numeric/node IDs or creation witnesses fail.
+
+Saved ledger/audit replay compares every field. Structural JSON reads, digests,
+and asserted publication flags never issue capabilities. Persistence remains
+bounded, pinned-parent and create-new. Scope is
+`source_backed_known_repository_ids_only`; historical proof is `not_issued`,
+candidate admission and publication remain false. This is not proof of alias
+continuity, complete identity disjointness, or universal non-exposure.
+
 ## Remaining v10 admission
 
 The base ledger alone cannot establish eligibility or authorize publication.

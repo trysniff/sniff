@@ -369,6 +369,7 @@ jobs:
           python tools/ci/temporal_prior_replay.py test census-frame-identity
           python tools/ci/temporal_prior_replay.py test census-population-scope
           python tools/ci/temporal_prior_replay.py test source-exposure-candidates
+          python tools/ci/temporal_prior_replay.py test source-exposure-known-ids
 
   native-go-worlds:
     name: go-worlds-${{ matrix.os }}

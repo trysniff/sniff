@@ -534,11 +534,13 @@ pub use release::{
 
 #[cfg(feature = "sniffbench-frame")]
 pub use release::{
-    HistoricalV3PriorTemporalCoverageInputs, derive_frozen_historical_v3_prior_temporal_coverage,
+    HistoricalV3PriorTemporalCoverageInputs, VerifiedHistoricalV3PriorTemporalCoverage,
+    derive_frozen_historical_v3_prior_temporal_coverage,
     derive_frozen_historical_v3_prior_v2_temporal_proof,
     read_historical_v3_prior_temporal_coverage,
     validate_frozen_historical_v3_prior_temporal_coverage,
     validate_frozen_historical_v3_prior_v2_temporal_proof,
+    verify_frozen_historical_v3_prior_temporal_coverage,
     write_historical_v3_prior_temporal_coverage_new,
 };
 
@@ -585,6 +587,20 @@ pub use release::{
     VerifiedSourceExposureCandidateFrames, bind_source_exposure_candidate_frames,
     read_source_exposure_candidate_frames, verify_source_exposure_candidate_frames,
     write_source_exposure_candidate_frames_new,
+};
+
+pub use release::{
+    SourceExposureKnownIdCandidateAudit, SourceExposureKnownIdLedger, SourceExposureKnownIdScope,
+    SourceExposureKnownRepositoryId,
+};
+
+#[cfg(feature = "sniffbench-frame")]
+pub use release::{
+    VerifiedSourceExposureKnownIdCandidates, VerifiedSourceExposureKnownIds,
+    bind_source_exposure_known_id_candidates, derive_source_exposure_known_ids,
+    read_source_exposure_known_id_candidates, read_source_exposure_known_ids,
+    verify_source_exposure_known_id_candidates, verify_source_exposure_known_ids,
+    write_source_exposure_known_id_candidates_new, write_source_exposure_known_ids_new,
 };
 
 pub use release::{

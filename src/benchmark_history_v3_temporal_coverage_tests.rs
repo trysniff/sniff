@@ -359,5 +359,20 @@ fn verifies_real_source_replayed_temporal_coverage() {
     assert_eq!(coverage.fully_witnessed_repository_count, 679);
     assert_eq!(coverage.unresolved_repository_count, 600);
     assert!(!coverage.publication_qualified);
-    validate_frozen_historical_v3_prior_temporal_coverage(&inputs, &coverage).unwrap();
+    let verified = verify_frozen_historical_v3_prior_temporal_coverage(&inputs, &coverage).unwrap();
+    assert_eq!(verified.coverage(), &coverage);
+    assert_eq!(
+        coverage.coverage_sha256,
+        "e10d4184bf9026d39074ab3426f5d6ce485bf891a79ef23688379caea603865d"
+    );
+    super::super::source_exposure_known_ids::tests::exercise_real_coverage(&inputs, &verified);
+}
+
+pub(crate) fn synthetic_coverage_fixture() -> (
+    HistoricalV3PriorBenchmarkIdentitySeal,
+    VerifiedHistoricalV3PriorTemporalCoverage,
+) {
+    let (seal, v2, blind, small) = fixture();
+    let coverage = assemble_coverage(&seal, &v2, &blind, &small).unwrap();
+    (seal, synthetic_verified_coverage(coverage))
 }

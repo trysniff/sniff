@@ -519,6 +519,22 @@ pub use source_exposure_candidate_schema::*;
 mod source_exposure_candidate_frames;
 pub use source_exposure_candidate_frames::*;
 
+#[path = "benchmark_source_exposure_known_id_schema.rs"]
+mod source_exposure_known_id_schema;
+pub use source_exposure_known_id_schema::*;
+
+#[cfg(feature = "sniffbench-frame")]
+#[path = "benchmark_source_exposure_known_ids.rs"]
+mod source_exposure_known_ids;
+#[cfg(feature = "sniffbench-frame")]
+pub use source_exposure_known_ids::*;
+
+#[cfg(feature = "sniffbench-frame")]
+#[path = "benchmark_source_exposure_known_id_binding.rs"]
+mod source_exposure_known_id_binding;
+#[cfg(feature = "sniffbench-frame")]
+pub use source_exposure_known_id_binding::*;
+
 #[cfg(feature = "sniffbench-frame")]
 #[path = "benchmark_history_v3_temporal_coverage.rs"]
 mod history_v3_temporal_coverage;

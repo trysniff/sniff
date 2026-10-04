@@ -32,6 +32,24 @@ pub struct HistoricalV3PriorTemporalCoverageInputs<'a> {
     pub source_repository: &'a Path,
 }
 
+/// Replay integrity only, not proof that every historical entity is witnessed.
+pub struct VerifiedHistoricalV3PriorTemporalCoverage {
+    coverage: HistoricalV3PriorTemporalCoverage,
+}
+
+impl VerifiedHistoricalV3PriorTemporalCoverage {
+    pub fn coverage(&self) -> &HistoricalV3PriorTemporalCoverage {
+        &self.coverage
+    }
+}
+
+#[cfg(test)]
+pub(super) fn synthetic_verified_coverage(
+    coverage: HistoricalV3PriorTemporalCoverage,
+) -> VerifiedHistoricalV3PriorTemporalCoverage {
+    VerifiedHistoricalV3PriorTemporalCoverage { coverage }
+}
+
 /// Replays each available original source; missing historical-v1 proof is explicit.
 /// No saved-name observation or caller-supplied proof can issue covered rows.
 pub fn derive_frozen_historical_v3_prior_temporal_coverage(
@@ -64,8 +82,16 @@ pub fn validate_frozen_historical_v3_prior_temporal_coverage(
     inputs: &HistoricalV3PriorTemporalCoverageInputs<'_>,
     coverage: &HistoricalV3PriorTemporalCoverage,
 ) -> Result<(), String> {
+    verify_frozen_historical_v3_prior_temporal_coverage(inputs, coverage).map(|_| ())
+}
+
+pub fn verify_frozen_historical_v3_prior_temporal_coverage(
+    inputs: &HistoricalV3PriorTemporalCoverageInputs<'_>,
+    coverage: &HistoricalV3PriorTemporalCoverage,
+) -> Result<VerifiedHistoricalV3PriorTemporalCoverage, String> {
     let expected = derive_frozen_historical_v3_prior_temporal_coverage(inputs)?;
-    require_coverage_match(coverage, &expected)
+    require_coverage_match(coverage, &expected)?;
+    Ok(VerifiedHistoricalV3PriorTemporalCoverage { coverage: expected })
 }
 
 fn require_coverage_match(
@@ -230,4 +256,4 @@ fn sha256(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 #[path = "benchmark_history_v3_temporal_coverage_tests.rs"]
-mod tests;
+pub(crate) mod tests;

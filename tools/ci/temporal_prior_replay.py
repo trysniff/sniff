@@ -13,6 +13,21 @@ MAX_ARTIFACT_BYTES = 128 * 1024 * 1024
 HASH_CHUNK_BYTES = 1024 * 1024
 PREFIX = "benchmark::release::"
 PROOFS = {
+    "source-exposure-known-ids": (
+        PREFIX + "source_exposure_known_ids::tests::",
+        (
+            "known_ids_preserve_all_obligations_and_no_id_unknowns_without_historical_claims",
+            "known_ids_reject_mismatched_base_and_original_membership_coordinates",
+            "known_ids_reject_zero_future_or_conflicting_numeric_node_and_creation_witnesses",
+            "rehashed_known_id_ledger_omissions_substitutions_and_flags_never_issue_trust",
+            "six_language_id_binding_preserves_frames_methods_unknowns_and_nonadmission",
+            "different_current_name_cannot_hide_a_known_id_creation_contradiction",
+            "candidate_binding_rejects_mismatched_capabilities_and_legacy_protocol",
+            "rehashed_candidate_audit_fields_cannot_issue_admission_or_publication",
+            "strict_structural_storage_is_create_new_and_never_a_credential",
+            "known_id_commit_bound_reserves_hash_and_final_newline",
+        ), False,
+    ),
     "source-exposure-candidates": (
         PREFIX + "source_exposure_candidate_frames::tests::",
         (
@@ -213,7 +228,7 @@ def run_proof(proof, cargo="cargo"):
     expected = {scope + name for name in names}
     selection = [scope + names[0], "--exact"] if len(names) == 1 else [scope]
     command = [cargo, "test", "--lib", "--locked"]
-    if proof in {"prior-v2", "prior-coverage"}:
+    if proof in {"prior-v2", "prior-coverage", "source-exposure-known-ids"}:
         command += ["--features", "sniffbench-frame"]
     command += [selection[0], "--"]
     harness = selection[1:] + (["--ignored"] if ignored else [])
