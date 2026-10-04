@@ -421,6 +421,9 @@ fn record_ast_callable(
     is_exported: bool,
     owner_type: Option<String>,
 ) {
+    if !extractor.method_budget.allow_next() {
+        return;
+    }
     let lines = extractor.source.lines().collect::<Vec<_>>();
     if lines.is_empty() {
         return;

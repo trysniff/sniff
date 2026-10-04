@@ -11,6 +11,7 @@ pub(super) struct OxcExtractor<'a> {
     pub line_index: LineIndex,
     pub file_path: String,
     pub methods: Vec<MethodRecord>,
+    pub method_budget: MethodBudget,
     pub definitions: Vec<SymbolDefinition>,
     pub imports: Vec<ImportRecord>,
     pub exports: Vec<ExportRecord>,
@@ -101,12 +102,19 @@ impl<'a> OxcExtractor<'a> {
         kind: SymbolKind,
         owner_type: Option<String>,
     ) {
+        if self.method_budget.is_exceeded() {
+            return;
+        }
         let start_line = self.line_for_offset(span.start);
         let end_offset = span.end.saturating_sub(1).max(span.start);
         let end_line = self.line_for_offset(end_offset);
         if self.methods.iter().any(|method| {
             method.name == name && method.start_line == start_line && method.end_line == end_line
         }) {
+            return;
+        }
+
+        if !self.method_budget.allow_next() {
             return;
         }
 
@@ -269,6 +277,9 @@ impl<'a> OxcExtractor<'a> {
 
 impl<'a> Visit<'a> for OxcExtractor<'a> {
     fn visit_function(&mut self, function: &Function<'a>, flags: Option<ScopeFlags>) {
+        if self.method_budget.is_exceeded() {
+            return;
+        }
         let is_nested = self.callable_depth > 0;
         let name = function
             .id
@@ -320,6 +331,9 @@ impl<'a> Visit<'a> for OxcExtractor<'a> {
     }
 
     fn visit_arrow_expression(&mut self, expression: &ArrowFunctionExpression<'a>) {
+        if self.method_budget.is_exceeded() {
+            return;
+        }
         let is_nested = self.callable_depth > 0;
         let name = self
             .current_name_hint
@@ -451,6 +465,9 @@ impl<'a> Visit<'a> for OxcExtractor<'a> {
     }
 
     fn visit_method_definition(&mut self, definition: &MethodDefinition<'a>) {
+        if self.method_budget.is_exceeded() {
+            return;
+        }
         let Some(name) = definition.key.static_name().map(|name| name.to_string()) else {
             walk::walk_method_definition(self, definition);
             return;

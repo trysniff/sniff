@@ -511,6 +511,14 @@ mod source_exposure_observation_records;
 mod source_exposure_observations;
 pub use source_exposure_observations::*;
 
+#[path = "benchmark_source_exposure_retained_schema.rs"]
+mod source_exposure_retained_schema;
+pub use source_exposure_retained_schema::*;
+
+#[path = "benchmark_source_exposure_retained_sources.rs"]
+mod source_exposure_retained_sources;
+pub use source_exposure_retained_sources::*;
+
 #[path = "benchmark_source_exposure_candidate_schema.rs"]
 mod source_exposure_candidate_schema;
 pub use source_exposure_candidate_schema::*;

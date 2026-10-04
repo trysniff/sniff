@@ -8,6 +8,7 @@ pub(super) struct RustExtractor<'a> {
     pub source: &'a str,
     pub file_path: String,
     pub methods: Vec<MethodRecord>,
+    pub method_budget: MethodBudget,
     pub definitions: Vec<SymbolDefinition>,
     pub imports: Vec<ImportRecord>,
     pub exports: Vec<ExportRecord>,
@@ -97,6 +98,9 @@ impl<'a> RustExtractor<'a> {
         // truth for callable boundaries rather than trying to balance Rust syntax.
         helpers::record_rust_ast_modules_and_uses(self, file);
         helpers::record_rust_ast_callables(self, file);
+        if self.method_budget.is_exceeded() {
+            return;
+        }
         helpers::record_rust_ast_callable_values(self, file);
         helpers::record_rust_ast_token_references(self, file);
     }

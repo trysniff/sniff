@@ -46,6 +46,7 @@ pub(crate) fn extract_methods(
     source_bytes: &[u8],
     adapter: &LanguageAdapter,
     file_path: &str,
+    budget: &mut MethodBudget,
 ) -> Vec<MethodRecord> {
     let source = String::from_utf8_lossy(source_bytes);
     let lines: Vec<&str> = source.lines().collect();
@@ -54,6 +55,9 @@ pub(crate) fn extract_methods(
     while i < lines.len() {
         let trimmed = lines[i].trim();
         if let Some((recv, name, param_count)) = defs::parse_func_name(trimmed) {
+            if !budget.allow_next() {
+                break;
+            }
             let end = super::shared::scan_block_end(&lines, i);
             let refs = lines[i..=end]
                 .iter()

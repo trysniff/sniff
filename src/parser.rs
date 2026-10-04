@@ -24,6 +24,14 @@ pub fn parse_source_checked(file_path: &str, source_bytes: &[u8]) -> Result<File
     parser_impl::parse_source_checked(file_path, source_bytes)
 }
 
+pub(crate) fn parse_source_checked_with_method_limit(
+    file_path: &str,
+    source_bytes: &[u8],
+    maximum_methods: usize,
+) -> Result<FileRecord, String> {
+    parser_impl::parse_source_checked_with_method_limit(file_path, source_bytes, maximum_methods)
+}
+
 pub fn parse_file_symbols(file_path: &str) -> LocalFileSymbols {
     parser_impl::parse_file_symbols(file_path)
 }

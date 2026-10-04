@@ -161,6 +161,46 @@ bounded, pinned-parent and create-new. Scope is
 candidate admission and publication remain false. This is not proof of alias
 continuity, complete identity disjointness, or universal non-exposure.
 
+## Retained-source file index v1
+
+`sniffbench-source-exposure-retained-source-index-v1` requires verified frozen
+base/observation ledgers and a committed `sniffbench-source-exposure-retained-file-catalog-v1`.
+The catalog supplies repository-relative source paths for every available blob
+occurrence, in original observation/blob order. Artifact references, commitments
+and recorded repository names come from the verified observations, never an
+asserted catalog hash or current-name identity lookup. Omissions, duplicates,
+invented coordinates, unsafe paths or missing/changed original bytes fail.
+
+The existing checked six-language parser derives methods from exact retained
+UTF-8 source bytes. Unsupported archives/fragments require a separate decoder
+contract; no opaque or empty-source fallback is provided. The index retains
+file digests, parser-selected method-byte digests/ranges/ordinals, every frozen
+membership, all exclusions and complete original observations including unknown
+times and unavailable/partial captures. A file without methods is still known
+retained source; a catalog with no available blobs is not no-exposure proof.
+
+The fixed rule is `exact_nonempty_file_and_parsed_method_bytes_v1`, not normalized
+or semantic equivalence. Resource bounds:4MiB catalog,16MiB/file,128MiB aggregate
+replay,16384methods/file,32MiB saved index including digest/newline. Overflow fails
+without truncation. Saved outputs use bounded pinned-parent create-new IO; only
+independent original-byte derivation and full saved comparison issue a capability.
+The method budget is enforced during extraction, before creating an excess
+method record/source copy; overflow fails the call, never returns a partial
+census. Existing unbounded parser entry points retain their behavior. These
+input/extraction bounds are not OS-enforced parser memory or CPU isolation.
+The committed parser recipe is `checked_bounded_methods_v1`. Python uses the
+same validated RustPython AST and visits nested sync/async definitions; this
+does not rewrite legacy unbounded/historical line-scanner censuses. Candidate
+method fingerprints must replay this exact versioned recipe, not interchange
+it with a legacy census. Original file bytes remain independently committed.
+
+Scope is `recorded_retained_source_files_only`, knowledge remains incomplete,
+historical proof `not_issued`, candidate admission/publication false. This index
+does not bind candidate source to immutable repository IDs/revisions, adjudicate
+reuse, establish capture completeness or satisfy blinding/stop/scoring gates.
+An exact match may establish known overlap; no match cannot establish universal
+non-exposure. Historical identity gaps remain unchanged.
+
 ## Remaining v10 admission
 
 The base ledger alone cannot establish eligibility or authorize publication.

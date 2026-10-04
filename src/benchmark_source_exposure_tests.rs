@@ -253,6 +253,7 @@ fn verifies_real_frozen_source_exposure_ledger() {
     let verified = verify_frozen_source_exposure_ledger(&inputs, &saved).unwrap();
     assert_eq!(verified.ledger(), &saved);
     assert_eq!(verified.prior_seal().seal_sha256, saved.prior_seal_sha256);
+    super::super::source_exposure_retained_sources::tests::exercise_verified_base(&verified);
     assert_eq!(
         saved.ledger_sha256,
         "4c4074893e06756917df011108ed57823214d1b0c84d400d1faea91c94105d03"

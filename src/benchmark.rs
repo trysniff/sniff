@@ -582,6 +582,16 @@ pub use release::{
 };
 
 pub use release::{
+    SourceExposureRetainedFile, SourceExposureRetainedFileCatalog,
+    SourceExposureRetainedFileDescriptor, SourceExposureRetainedMatchRule,
+    SourceExposureRetainedMethod, SourceExposureRetainedParserRecipe, SourceExposureRetainedScope,
+    SourceExposureRetainedSourceIndex, SourceExposureRetainedSourceInputs,
+    VerifiedSourceExposureRetainedSourceIndex, derive_source_exposure_retained_index,
+    read_source_exposure_retained_index, verify_source_exposure_retained_index,
+    write_source_exposure_retained_index_new,
+};
+
+pub use release::{
     SourceExposureCandidateFrame, SourceExposureCandidateFrameAudit,
     SourceExposureCandidateFrameScope, SourceExposureCensusCandidate,
     VerifiedSourceExposureCandidateFrames, bind_source_exposure_candidate_frames,

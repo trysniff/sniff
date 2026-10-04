@@ -110,7 +110,11 @@ fn collect_functions(
     file_path: &str,
     methods: &mut Vec<MethodRecord>,
     owner_stack: &mut Vec<(String, bool)>,
+    budget: &mut MethodBudget,
 ) {
+    if budget.is_exceeded() {
+        return;
+    }
     match node.kind() {
         "class_declaration"
         | "object_declaration"
@@ -125,7 +129,7 @@ fn collect_functions(
                 owner_stack.push((owner, owner_is_external));
                 let mut cursor = node.walk();
                 for child in node.children(&mut cursor) {
-                    collect_functions(child, source, file_path, methods, owner_stack);
+                    collect_functions(child, source, file_path, methods, owner_stack, budget);
                 }
                 owner_stack.pop();
                 return;
@@ -135,6 +139,9 @@ fn collect_functions(
             let Some(name) = name_for_node(node, source) else {
                 return;
             };
+            if !budget.allow_next() {
+                return;
+            }
             if name == "Composable" {
                 let mut fallback_cursor = node.walk();
                 for child in node.children(&mut fallback_cursor) {
@@ -207,7 +214,7 @@ fn collect_functions(
 
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        collect_functions(child, source, file_path, methods, owner_stack);
+        collect_functions(child, source, file_path, methods, owner_stack, budget);
     }
 }
 
@@ -216,11 +223,19 @@ pub(crate) fn extract_methods(
     source_bytes: &[u8],
     adapter: &LanguageAdapter,
     file_path: &str,
+    budget: &mut MethodBudget,
 ) -> Vec<MethodRecord> {
     let source = String::from_utf8_lossy(source_bytes);
     let mut methods = Vec::new();
     let mut owner_stack = Vec::new();
-    collect_functions(root, &source, file_path, &mut methods, &mut owner_stack);
+    collect_functions(
+        root,
+        &source,
+        file_path,
+        &mut methods,
+        &mut owner_stack,
+        budget,
+    );
     let _ = adapter;
     methods
 }

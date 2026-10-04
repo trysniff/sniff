@@ -13,6 +13,28 @@ MAX_ARTIFACT_BYTES = 128 * 1024 * 1024
 HASH_CHUNK_BYTES = 1024 * 1024
 PREFIX = "benchmark::release::"
 PROOFS = {
+    "source-exposure-retained": (
+        PREFIX + "source_exposure_retained_sources::tests::",
+        (
+            "six_language_original_bytes_replay_file_and_method_fingerprints",
+            "all_exclusions_unknown_content_and_partial_transfers_remain_explicit",
+            "catalog_omissions_duplicates_reordering_and_invented_coordinates_fail",
+            "missing_changed_and_empty_original_bytes_never_replay",
+            "catalog_contract_base_and_observation_commitments_cannot_be_substituted",
+            "unsupported_invalid_utf8_and_syntax_have_no_empty_index_fallback",
+            "no_methods_or_no_available_blobs_do_not_mean_no_exposure",
+            "repeated_content_preserves_each_original_observation_occurrence",
+            "rehashed_saved_index_mutations_never_issue_verified_capabilities",
+            "method_count_bound_is_exact_and_never_truncates_original_methods",
+            "all_six_language_extractors_enforce_limits_without_changing_unbounded_results",
+            "nested_callable_budgets_fail_instead_of_issuing_partial_censuses",
+            "versioned_python_ast_census_includes_nested_async_without_rewriting_legacy_seals",
+            "storage::structural_roundtrip_is_create_new_and_requires_independent_original_replay",
+            "storage::strict_json_rejects_duplicate_unknown_and_mixed_claim_fields",
+            "storage::confined_paths_invalid_hashes_relative_roots_and_saved_paths_fail",
+            "storage::replay_byte_budget_and_output_digest_newline_bounds_are_exact",
+        ), False,
+    ),
     "source-exposure-known-ids": (
         PREFIX + "source_exposure_known_ids::tests::",
         (

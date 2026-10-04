@@ -62,6 +62,22 @@ pub(in crate::parser) fn parse_source_checked(
     file_path: &str,
     source_bytes: &[u8],
 ) -> Result<FileRecord, String> {
+    parse_source_with_limit_checked(file_path, source_bytes, None)
+}
+
+pub(in crate::parser) fn parse_source_checked_with_method_limit(
+    file_path: &str,
+    source_bytes: &[u8],
+    maximum_methods: usize,
+) -> Result<FileRecord, String> {
+    parse_source_with_limit_checked(file_path, source_bytes, Some(maximum_methods))
+}
+
+fn parse_source_with_limit_checked(
+    file_path: &str,
+    source_bytes: &[u8],
+    maximum_methods: Option<usize>,
+) -> Result<FileRecord, String> {
     let path = Path::new(file_path);
     let ext = path
         .extension()
@@ -69,13 +85,22 @@ pub(in crate::parser) fn parse_source_checked(
         .ok_or_else(|| format!("source file has no supported extension: {file_path}"))?;
     let adapter = languages::get_adapter(ext)
         .ok_or_else(|| format!("unsupported source extension for {file_path}"))?;
-    parse_source_with_adapter_checked(file_path, source_bytes, &adapter)
+    parse_source_with_adapter_and_limit_checked(file_path, source_bytes, &adapter, maximum_methods)
 }
 
 fn parse_source_with_adapter_checked(
     file_path: &str,
     source_bytes: &[u8],
     adapter: &LanguageAdapter,
+) -> Result<FileRecord, String> {
+    parse_source_with_adapter_and_limit_checked(file_path, source_bytes, adapter, None)
+}
+
+fn parse_source_with_adapter_and_limit_checked(
+    file_path: &str,
+    source_bytes: &[u8],
+    adapter: &LanguageAdapter,
+    maximum_methods: Option<usize>,
 ) -> Result<FileRecord, String> {
     let source = std::str::from_utf8(source_bytes)
         .map_err(|err| format!("source file is not valid UTF-8 {file_path}: {err}"))?
@@ -86,7 +111,12 @@ fn parse_source_with_adapter_checked(
         language: adapter.name.clone(),
         methods: Vec::new(),
     };
-    methods::parse_methods_for_language(&mut record, file_path, adapter)?;
+    methods::parse_methods_for_language_with_limit(
+        &mut record,
+        file_path,
+        adapter,
+        maximum_methods,
+    )?;
     if is_python_stub(file_path) {
         record.methods.clear();
     }

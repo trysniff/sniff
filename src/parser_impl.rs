@@ -7,6 +7,13 @@ use crate::types::{
 use std::collections::HashSet;
 use std::path::Path;
 
+#[path = "parser_impl_method_budget.rs"]
+mod method_budget;
+use method_budget::MethodBudget;
+
+#[path = "parser_impl_python_bounded_methods.rs"]
+mod python_bounded_methods;
+
 #[path = "parser_impl_file.rs"]
 mod file;
 #[path = "parser_impl/go_extractor.rs"]
@@ -30,7 +37,7 @@ mod shared;
 
 pub(in crate::parser) use file::{
     parse_file, parse_file_checked, parse_file_symbols, parse_file_symbols_checked,
-    parse_source_checked, parse_source_symbols_checked,
+    parse_source_checked, parse_source_checked_with_method_limit, parse_source_symbols_checked,
 };
 pub(super) use line_index::LineIndex;
 
