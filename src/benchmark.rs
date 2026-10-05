@@ -649,6 +649,14 @@ pub use release::{
     verify_source_exposure_retained_overlap, write_source_exposure_retained_overlap_new,
 };
 
+#[cfg(feature = "sniffbench-frame")]
+pub use release::{
+    SourceExposureReviewCensusAudit, SourceExposureReviewFile, SourceExposureReviewParserRecipe,
+    SourceExposureReviewSnapshot, SourceExposureReviewUnit, VerifiedSourceExposureReviewCensus,
+    derive_source_exposure_review_census, read_source_exposure_review_census,
+    verify_source_exposure_review_census, write_source_exposure_review_census_new,
+};
+
 pub use release::{
     SMALL_PRIOR_IDENTITIES_QUERY, SmallPriorRepositoryWitness, SmallPriorTemporalProof,
     derive_small_prior_temporal_proof, validate_small_prior_temporal_proof,

@@ -590,6 +590,18 @@ mod source_exposure_overlap;
 pub use source_exposure_overlap::*;
 
 #[cfg(feature = "sniffbench-frame")]
+#[path = "benchmark_source_exposure_review_schema.rs"]
+mod source_exposure_review_schema;
+#[cfg(feature = "sniffbench-frame")]
+pub use source_exposure_review_schema::*;
+
+#[cfg(feature = "sniffbench-frame")]
+#[path = "benchmark_source_exposure_review_census.rs"]
+mod source_exposure_review_census;
+#[cfg(feature = "sniffbench-frame")]
+pub use source_exposure_review_census::*;
+
+#[cfg(feature = "sniffbench-frame")]
 #[path = "benchmark_history_v3_temporal_coverage.rs"]
 mod history_v3_temporal_coverage;
 

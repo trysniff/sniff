@@ -15,6 +15,7 @@ fn parse_js_ts_symbols(source_text: &str, file_path: &str) -> LocalFileSymbols {
         file_path: file_path.to_string(),
         methods: Vec::new(),
         method_budget: MethodBudget::default(),
+        preserve_method_occurrences: false,
         definitions: Vec::new(),
         imports: Vec::new(),
         exports: Vec::new(),

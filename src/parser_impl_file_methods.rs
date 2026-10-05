@@ -1,10 +1,19 @@
 use super::*;
 use std::path::Path;
 
+pub(super) fn parse_js_ts_review_methods(
+    record: &mut FileRecord,
+    file_path: &str,
+    maximum: Option<usize>,
+) -> Result<(), String> {
+    parse_js_ts_file_methods(record, file_path, maximum, true)
+}
+
 fn parse_js_ts_file_methods(
     record: &mut FileRecord,
     file_path: &str,
     maximum: Option<usize>,
+    preserve_method_occurrences: bool,
 ) -> Result<(), String> {
     let allocator = oxc_allocator::Allocator::default();
     let source_type = oxc_span::SourceType::from_path(Path::new(file_path)).unwrap_or_default();
@@ -25,6 +34,7 @@ fn parse_js_ts_file_methods(
         file_path: file_path.to_string(),
         methods: Vec::new(),
         method_budget: MethodBudget::new(maximum),
+        preserve_method_occurrences,
         definitions: Vec::new(),
         imports: Vec::new(),
         exports: Vec::new(),
@@ -197,7 +207,7 @@ pub(crate) fn parse_methods_for_language_with_limit(
     maximum: Option<usize>,
 ) -> Result<(), String> {
     match adapter.name.as_str() {
-        "javascript" | "typescript" => parse_js_ts_file_methods(record, file_path, maximum),
+        "javascript" | "typescript" => parse_js_ts_file_methods(record, file_path, maximum, false),
         "python" => parse_python_file_methods(record, file_path, maximum),
         "rust" => parse_rust_file_methods(record, file_path, maximum),
         "kotlin" => parse_kotlin_file_methods(record, file_path, adapter, maximum),

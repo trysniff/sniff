@@ -18,6 +18,8 @@ mod schema;
 pub use schema::*;
 #[path = "benchmark_source_exposure_export_files.rs"]
 mod files;
+#[path = "benchmark_source_exposure_export_read.rs"]
+mod read;
 
 const CONTRACT: &str = "sniffbench-source-exposure-candidate-export-v1";
 const MAX_AUDIT: u64 = 128 * 1024 * 1024;
@@ -33,6 +35,28 @@ pub struct VerifiedSourceExposureCandidateExport {
 impl VerifiedSourceExposureCandidateExport {
     pub fn audit(&self) -> &SourceExposureCandidateExportAudit {
         &self.audit
+    }
+
+    pub(crate) fn read_file(
+        &self,
+        revision: SourceExposureRevisionKind,
+        path: &str,
+    ) -> Result<Vec<u8>, String> {
+        files::validate_root_binding(&self.directory, self.store.path())?;
+        let snapshot = self
+            .audit
+            .snapshots
+            .iter()
+            .find(|s| s.revision == revision)
+            .ok_or("candidate export revision is absent")?;
+        let receipt = snapshot
+            .files
+            .iter()
+            .find(|f| f.repository_path == path)
+            .ok_or("candidate export file is absent")?;
+        let bytes = read::from_revision(&self.directory, snapshot, receipt)?;
+        files::validate_root_binding(&self.directory, self.store.path())?;
+        Ok(bytes)
     }
 
     pub fn require_posix_modes(&self) -> Result<(), String> {

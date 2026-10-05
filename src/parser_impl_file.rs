@@ -62,12 +62,29 @@ pub(in crate::parser) fn parse_file_for_review_checked(
     file_path: &str,
 ) -> Result<FileRecord, String> {
     let (source_bytes, adapter) = load_file_context_checked(file_path)?;
-    parse_review_with_adapter_checked(file_path, &source_bytes, &adapter)
+    parse_review_with_adapter_checked(file_path, &source_bytes, &adapter, None)
 }
 
 pub(in crate::parser) fn parse_source_for_review_checked(
     file_path: &str,
     source_bytes: &[u8],
+) -> Result<FileRecord, String> {
+    parse_review_source_with_limit_checked(file_path, source_bytes, None)
+}
+
+#[cfg(any(test, feature = "sniffbench-frame"))]
+pub(in crate::parser) fn parse_source_for_review_checked_with_method_limit(
+    file_path: &str,
+    source_bytes: &[u8],
+    maximum_methods: usize,
+) -> Result<FileRecord, String> {
+    parse_review_source_with_limit_checked(file_path, source_bytes, Some(maximum_methods))
+}
+
+fn parse_review_source_with_limit_checked(
+    file_path: &str,
+    source_bytes: &[u8],
+    maximum_methods: Option<usize>,
 ) -> Result<FileRecord, String> {
     let extension = Path::new(file_path)
         .extension()
@@ -75,16 +92,25 @@ pub(in crate::parser) fn parse_source_for_review_checked(
         .ok_or_else(|| format!("source file has no supported extension: {file_path}"))?;
     let adapter = languages::get_adapter(extension)
         .ok_or_else(|| format!("unsupported source extension for {file_path}"))?;
-    parse_review_with_adapter_checked(file_path, source_bytes, &adapter)
+    parse_review_with_adapter_checked(file_path, source_bytes, &adapter, maximum_methods)
 }
 
 fn parse_review_with_adapter_checked(
     file_path: &str,
     source_bytes: &[u8],
     adapter: &LanguageAdapter,
+    maximum_methods: Option<usize>,
 ) -> Result<FileRecord, String> {
-    if adapter.name != "python" {
-        return parse_source_with_adapter_checked(file_path, source_bytes, adapter);
+    if !matches!(
+        adapter.name.as_str(),
+        "python" | "javascript" | "typescript"
+    ) {
+        return parse_source_with_adapter_and_limit_checked(
+            file_path,
+            source_bytes,
+            adapter,
+            maximum_methods,
+        );
     }
     let source = std::str::from_utf8(source_bytes)
         .map_err(|err| format!("source file is not valid UTF-8 {file_path}: {err}"))?;
@@ -94,7 +120,21 @@ fn parse_review_with_adapter_checked(
         language: adapter.name.clone(),
         methods: Vec::new(),
     };
-    python_review_methods::extract(&mut record)?;
+    if matches!(adapter.name.as_str(), "javascript" | "typescript") {
+        methods::parse_js_ts_review_methods(&mut record, file_path, maximum_methods)?;
+        return Ok(record);
+    }
+    if is_python_stub(file_path) && maximum_methods.is_some() {
+        rustpython_parser::parse(source, rustpython_parser::Mode::Module, file_path)
+            .map_err(|error| format!("failed to parse {file_path}: {error}"))?;
+        return Ok(record);
+    }
+    match maximum_methods {
+        Some(maximum) => {
+            python_review_methods::extract_with_method_limit(&mut record, Some(maximum))?
+        }
+        None => python_review_methods::extract(&mut record)?,
+    }
     if is_python_stub(file_path) {
         record.methods.clear();
     }

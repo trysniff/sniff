@@ -15,6 +15,38 @@ MAX_ARTIFACT_BYTES = 128 * 1024 * 1024
 HASH_CHUNK_BYTES = 1024 * 1024
 PREFIX = "benchmark::release::"
 PROOFS = {
+    "prior-coverage-inputs": (
+        PREFIX + "history_v3_temporal_coverage::original_inputs::tests::",
+        ("requires_explicit_original_bytes_without_packaged_or_ambient_fallback",), False,
+    ),
+    "production-review-limits": (
+        "parser::review_limit_tests::",
+        (
+            "six_language_exact_limit_matches_unbounded_review",
+            "python_match_nested_and_exports_do_not_use_legacy_visitor",
+            "methodless_and_stub_sources_never_need_a_clean_fallback",
+            "invalid_source_and_unsupported_paths_fail_with_a_limit",
+            "zero_budget_rejects_first_unit_without_partial_success",
+            "same_line_js_ts_review_occurrences_are_not_legacy_line_fingerprints",
+        ), False,
+    ),
+    "source-exposure-review-census": (
+        PREFIX + "source_exposure_review_census::tests::",
+        (
+            "sha1_complete_parser_census_has_no_compiler_or_historical_credit",
+            "sha256_complete_parser_census_has_no_compiler_or_historical_credit",
+            "conditional_and_nested_python_units_are_not_legacy_fingerprints",
+            "same_line_identical_units_preserve_occurrence_identity",
+            "ignored_sources_and_stub_contracts_remain_explicit",
+            "raw_crlf_and_executable_source_bytes_remain_exact",
+            "root_drift_blocks_fresh_saved_and_borrowed_record_access",
+            "pinned_read_rejects_parent_redirection_even_for_matching_bytes",
+            "boundaries::rehashed_saved_units_chain_counts_and_claims_never_issue_trust",
+            "boundaries::strict_saved_storage_is_structural_and_create_new",
+            "boundaries::source_and_retained_unit_byte_limits_fail_without_truncation",
+            "boundaries::audit_digest_and_newline_are_inside_exact_bound",
+        ), False,
+    ),
     "source-exposure-export": (
         PREFIX + "source_exposure_source::export::",
         (
@@ -342,17 +374,17 @@ def run_proof(proof, cargo="cargo"):
     expected = {scope + name for name in names}
     selection = [scope + names[0], "--exact"] if len(names) == 1 else [scope]
     command = [cargo, "test", "--lib", "--locked"]
-    if proof in {"prior-v2", "prior-coverage", "source-exposure-known-ids", "source-exposure-collection", "source-exposure-source", "source-exposure-overlap", "source-exposure-export"}:
+    if proof in {"prior-v2", "prior-coverage", "prior-coverage-inputs", "source-exposure-known-ids", "source-exposure-collection", "source-exposure-source", "source-exposure-overlap", "source-exposure-export", "source-exposure-review-census"}:
         command += ["--features", "sniffbench-frame"]
     command += [selection[0], "--"]
     harness = selection[1:] + (["--ignored"] if ignored else [])
     environment = os.environ.copy()
-    if proof in {"source-exposure-source", "source-exposure-overlap", "source-exposure-export"}:
+    if proof in {"source-exposure-source", "source-exposure-overlap", "source-exposure-export", "source-exposure-review-census"}:
         git = shutil.which("git")
         if git is None:
             raise ValueError("native source proof requires installed trusted Git")
         environment["SNIFF_SOURCE_TEST_GIT_PATH"] = str(Path(git).resolve(strict=True))
-    process_environment = {"env": environment} if proof in {"source-exposure-source", "source-exposure-overlap", "source-exposure-export"} else {}
+    process_environment = {"env": environment} if proof in {"source-exposure-source", "source-exposure-overlap", "source-exposure-export", "source-exposure-review-census"} else {}
     inventory = subprocess.run(
         command + harness + ["--list"], check=True, capture_output=True, text=True, **process_environment,
     )

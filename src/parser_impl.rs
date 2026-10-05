@@ -38,6 +38,8 @@ mod rust;
 #[path = "parser_impl/block_scan.rs"]
 mod shared;
 
+#[cfg(any(test, feature = "sniffbench-frame"))]
+pub(in crate::parser) use file::parse_source_for_review_checked_with_method_limit;
 pub(in crate::parser) use file::{
     parse_file, parse_file_checked, parse_file_for_review_checked, parse_file_symbols,
     parse_file_symbols_checked, parse_source_checked, parse_source_checked_with_method_limit,

@@ -1,6 +1,5 @@
 use super::{MAX_EXPORTED_BYTES, SourceExposureExportFile, SourceExposureExportSnapshot, io};
 use crate::benchmark::release::source_exposure_output::require_portable_relative_path;
-use crate::benchmark::release::source_seal::artifact_io::open_plain_file;
 use crate::benchmark::release::{
     SourceExposureCandidateSourceAudit, SourceExposureGitTreeEntry, SourceExposureRevisionKind,
 };
@@ -8,7 +7,7 @@ use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
 use cap_std::fs::{Dir, OpenOptions};
 use same_file::Handle;
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::Path;
 
 pub(super) fn revision_name(revision: SourceExposureRevisionKind) -> &'static str {
@@ -222,39 +221,7 @@ pub(super) fn validate_snapshot(
                 let receipt = expected
                     .get(path.as_str())
                     .ok_or("candidate export contains an extra file")?;
-                let file = open_plain_file(
-                    &parent,
-                    Path::new(name),
-                    receipt.byte_count,
-                    "candidate export file",
-                )?;
-                let metadata = file.metadata().map_err(|error| error.to_string())?;
-                if !metadata.is_file() || metadata.len() != receipt.byte_count {
-                    return Err("candidate export file kind or size changed".into());
-                }
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let mode = metadata.permissions().mode() & 0o7777;
-                    if mode
-                        != if receipt.mode == "100755" {
-                            0o755
-                        } else {
-                            0o644
-                        }
-                    {
-                        return Err("candidate export executable mode changed".into());
-                    }
-                }
-                let mut bytes = Vec::new();
-                file.take(receipt.byte_count + 1)
-                    .read_to_end(&mut bytes)
-                    .map_err(|error| error.to_string())?;
-                if bytes.len() as u64 != receipt.byte_count
-                    || io::sha256(&bytes) != receipt.original_artifact.artifact_sha256
-                {
-                    return Err("candidate export bytes changed".into());
-                }
+                super::read::from_parent(&parent, name, receipt)?;
                 seen.insert(path);
             }
         }

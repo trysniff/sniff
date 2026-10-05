@@ -12,6 +12,7 @@ pub(super) struct OxcExtractor<'a> {
     pub file_path: String,
     pub methods: Vec<MethodRecord>,
     pub method_budget: MethodBudget,
+    pub preserve_method_occurrences: bool,
     pub definitions: Vec<SymbolDefinition>,
     pub imports: Vec<ImportRecord>,
     pub exports: Vec<ExportRecord>,
@@ -108,9 +109,15 @@ impl<'a> OxcExtractor<'a> {
         let start_line = self.line_for_offset(span.start);
         let end_offset = span.end.saturating_sub(1).max(span.start);
         let end_line = self.line_for_offset(end_offset);
-        if self.methods.iter().any(|method| {
-            method.name == name && method.start_line == start_line && method.end_line == end_line
-        }) {
+        // Sealed legacy fingerprints collapse line coordinates; review must
+        // retain distinct AST occurrences even when their names/lines coincide.
+        if !self.preserve_method_occurrences
+            && self.methods.iter().any(|method| {
+                method.name == name
+                    && method.start_line == start_line
+                    && method.end_line == end_line
+            })
+        {
             return;
         }
 

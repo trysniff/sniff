@@ -284,6 +284,9 @@ jobs:
           python tools/ci/temporal_prior_replay.py test source-exposure-collection
           python tools/ci/temporal_prior_replay.py test source-exposure-source
           python tools/ci/temporal_prior_replay.py test source-exposure-export
+          python tools/ci/temporal_prior_replay.py test production-review-limits
+          python tools/ci/temporal_prior_replay.py test source-exposure-review-census
+          python tools/ci/temporal_prior_replay.py test prior-coverage-inputs
           python tools/ci/temporal_prior_replay.py test source-exposure-overlap
       - name: Replay the pinned Scorecard publication witness
         shell: bash
@@ -423,6 +426,8 @@ jobs:
       - name: Verify packaged execution contract matches the release artifact
         run: cmp src/benchmark_assets/historical-v2-execution-harness.json sniffbench/historical-v2-execution-harness.json
       - run: cargo package --locked --target-dir target/package-check
+      - name: Verify the packaged benchmark feature implementation
+        run: cargo package --locked --all-features --target-dir target/package-check
       - name: Keep benchmark data out except pinned v2 contracts
         run: |
           unexpected="$({ cargo package --locked --list | tr '\\' '/'; } \

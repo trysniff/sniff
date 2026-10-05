@@ -15,12 +15,8 @@ use std::path::Path;
 
 const CONTRACT: &str = "sniffbench-historical-v3-prior-temporal-coverage-v1";
 const MAX_COVERAGE_BYTES: u64 = 16 * 1024 * 1024;
-const POLICY: &[u8] = include_bytes!("../sniffbench/non-blind-v1-selection-policy.json");
-const EXCLUSIONS: &[u8] = include_bytes!("../sniffbench/historical-v2-prior-exclusions.json");
-const BLIND_RESPONSE: &[u8] =
-    include_bytes!("../sniffbench/historical-v3-blind-prior-identities-response.json");
-const SMALL_RESPONSE: &[u8] =
-    include_bytes!("../sniffbench/historical-v3-small-prior-identities-response.json");
+#[path = "benchmark_history_v3_temporal_inputs.rs"]
+mod original_inputs;
 
 pub struct HistoricalV3PriorTemporalCoverageInputs<'a> {
     pub artifact_root: &'a Path,
@@ -55,11 +51,13 @@ pub(super) fn synthetic_verified_coverage(
 pub fn derive_frozen_historical_v3_prior_temporal_coverage(
     inputs: &HistoricalV3PriorTemporalCoverageInputs<'_>,
 ) -> Result<HistoricalV3PriorTemporalCoverage, String> {
-    let blind = derive_blind_prior_temporal_proof(inputs.blind_source_seal, BLIND_RESPONSE)?;
+    let [policy, exclusions, blind_response, small_response] =
+        original_inputs::read(inputs.source_repository, MAX_COVERAGE_BYTES)?;
+    let blind = derive_blind_prior_temporal_proof(inputs.blind_source_seal, &blind_response)?;
     let small = derive_small_prior_temporal_proof(
-        POLICY,
-        EXCLUSIONS,
-        SMALL_RESPONSE,
+        &policy,
+        &exclusions,
+        &small_response,
         inputs.source_repository,
     )?;
     let seal = derive_frozen_historical_v3_prior_identity_seal(

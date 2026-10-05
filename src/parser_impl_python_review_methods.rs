@@ -2,6 +2,13 @@ use super::*;
 use rustpython_ast::{Arguments, Constant, Expr, Operator, Stmt, Visitor, text_size::TextRange};
 
 pub(super) fn extract(record: &mut FileRecord) -> Result<(), String> {
+    extract_with_method_limit(record, None)
+}
+
+pub(super) fn extract_with_method_limit(
+    record: &mut FileRecord,
+    maximum: Option<usize>,
+) -> Result<(), String> {
     let parsed = rustpython_parser::parse(
         &record.source,
         rustpython_parser::Mode::Module,
@@ -21,10 +28,15 @@ pub(super) fn extract(record: &mut FileRecord) -> Result<(), String> {
         exports: explicit_exports(&module.body),
         scopes: Vec::new(),
         methods: Vec::new(),
+        budget: MethodBudget::new(maximum),
     };
     for statement in module.body {
+        if visitor.budget.is_exceeded() {
+            break;
+        }
         visitor.visit_stmt(statement);
     }
+    visitor.budget.finish()?;
     record.methods = visitor.methods;
     Ok(())
 }
@@ -41,6 +53,7 @@ struct ReviewMethods<'a> {
     exports: Option<HashSet<String>>,
     scopes: Vec<Scope>,
     methods: Vec<MethodRecord>,
+    budget: MethodBudget,
 }
 
 impl ReviewMethods<'_> {
@@ -61,7 +74,10 @@ impl ReviewMethods<'_> {
         }
     }
 
-    fn record(&mut self, name: &str, range: TextRange, args: &Arguments) {
+    fn record(&mut self, name: &str, range: TextRange, args: &Arguments) -> bool {
+        if !self.budget.allow_next() {
+            return false;
+        }
         let start = self
             .line_index
             .line_starts
@@ -95,6 +111,7 @@ impl ReviewMethods<'_> {
             references: Vec::new(),
             real_ref_count: 0,
         });
+        true
     }
 }
 
@@ -103,25 +120,35 @@ impl Visitor for ReviewMethods<'_> {
         // RustPython's generic case visitor is empty; its statement bodies
         // must be traversed explicitly to keep the named-callable census complete.
         for statement in node.body {
+            if self.budget.is_exceeded() {
+                break;
+            }
             self.visit_stmt(statement);
         }
     }
 
     fn visit_stmt_function_def(&mut self, node: rustpython_ast::StmtFunctionDef) {
-        self.record(node.name.as_str(), node.range, &node.args);
+        if !self.record(node.name.as_str(), node.range, &node.args) {
+            return;
+        }
         self.scopes.push(Scope::Callable);
         self.generic_visit_stmt_function_def(node);
         self.scopes.pop();
     }
 
     fn visit_stmt_async_function_def(&mut self, node: rustpython_ast::StmtAsyncFunctionDef) {
-        self.record(node.name.as_str(), node.range, &node.args);
+        if !self.record(node.name.as_str(), node.range, &node.args) {
+            return;
+        }
         self.scopes.push(Scope::Callable);
         self.generic_visit_stmt_async_function_def(node);
         self.scopes.pop();
     }
 
     fn visit_stmt_class_def(&mut self, node: rustpython_ast::StmtClassDef) {
+        if self.budget.is_exceeded() {
+            return;
+        }
         let public = self.public(node.name.as_str());
         self.scopes.push(Scope::Class { public });
         self.generic_visit_stmt_class_def(node);
