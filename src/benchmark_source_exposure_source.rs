@@ -22,6 +22,10 @@ mod trees;
 const CONTRACT: &str = "sniffbench-source-exposure-candidate-source-v1";
 const CATALOG_CONTRACT: &str = "sniffbench-source-exposure-git-object-catalog-v1";
 
+#[path = "benchmark_source_exposure_export.rs"]
+mod export;
+pub use export::*;
+
 pub struct SourceExposureCandidateSourceInputs<'a> {
     pub artifact_root: &'a Path,
     pub catalog_artifact: &'a SourceExposureObservationArtifact,
@@ -44,6 +48,14 @@ pub fn derive_source_exposure_candidate_source(
     collection: &VerifiedSourceExposureCandidateCollection,
     inputs: &SourceExposureCandidateSourceInputs<'_>,
 ) -> Result<SourceExposureCandidateSourceAudit, String> {
+    derive_with_store(protocol, collection, inputs).map(|(audit, _)| audit)
+}
+
+fn derive_with_store(
+    protocol: &HistoricalV3Protocol,
+    collection: &VerifiedSourceExposureCandidateCollection,
+    inputs: &SourceExposureCandidateSourceInputs<'_>,
+) -> Result<(SourceExposureCandidateSourceAudit, runtime::GitStore), String> {
     validate_historical_v3_protocol(protocol)?;
     io::require_root(inputs.artifact_root, "candidate source artifact root")?;
     let bytes = io::read_committed(
@@ -98,7 +110,7 @@ pub fn derive_source_exposure_candidate_source(
         audit_sha256: String::new(),
     };
     audit.audit_sha256 = bounded_commit(&audit, io::MAX_AUDIT)?;
-    Ok(audit)
+    Ok((audit, git))
 }
 
 pub fn verify_source_exposure_candidate_source(

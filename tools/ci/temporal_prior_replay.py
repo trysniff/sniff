@@ -15,6 +15,25 @@ MAX_ARTIFACT_BYTES = 128 * 1024 * 1024
 HASH_CHUNK_BYTES = 1024 * 1024
 PREFIX = "benchmark::release::"
 PROOFS = {
+    "source-exposure-export": (
+        PREFIX + "source_exposure_source::export::",
+        (
+            "tests::sha1_complete_six_language_and_binary_tree_exports_replay",
+            "tests::sha256_complete_six_language_and_binary_tree_exports_replay",
+            "tests::rehashed_saved_chain_scope_and_coordinates_cannot_issue_roots",
+            "tests::original_source_drift_cannot_refresh_verified_capability",
+            "tests::changed_extra_missing_and_empty_directory_content_fail",
+            "tests::snapshot_link_redirection_never_issues_intact_roots",
+            "tests::non_source_symlinks_require_evidence_not_regular_file_fallback",
+            "tests::non_source_gitlinks_require_evidence_not_empty_directory_fallback",
+            "tests::strict_saved_storage_is_create_new_and_structural_only",
+            "tests::executable_and_crlf_bytes_are_preserved_without_checkout_filters",
+            "files::boundaries::portable_casefold_prefix_and_unsupported_entries_fail_before_writes",
+            "files::boundaries::tree_and_export_byte_bounds_fail_instead_of_truncating",
+            "files::boundaries::audit_digest_and_newline_limit_is_reserved",
+            "files::boundaries::replacement_race_rejects_non_regular_files_without_blocking",
+        ), False,
+    ),
     "source-exposure-overlap": (
         PREFIX + "source_exposure_overlap::tests::",
         (
@@ -323,17 +342,17 @@ def run_proof(proof, cargo="cargo"):
     expected = {scope + name for name in names}
     selection = [scope + names[0], "--exact"] if len(names) == 1 else [scope]
     command = [cargo, "test", "--lib", "--locked"]
-    if proof in {"prior-v2", "prior-coverage", "source-exposure-known-ids", "source-exposure-collection", "source-exposure-source", "source-exposure-overlap"}:
+    if proof in {"prior-v2", "prior-coverage", "source-exposure-known-ids", "source-exposure-collection", "source-exposure-source", "source-exposure-overlap", "source-exposure-export"}:
         command += ["--features", "sniffbench-frame"]
     command += [selection[0], "--"]
     harness = selection[1:] + (["--ignored"] if ignored else [])
     environment = os.environ.copy()
-    if proof in {"source-exposure-source", "source-exposure-overlap"}:
+    if proof in {"source-exposure-source", "source-exposure-overlap", "source-exposure-export"}:
         git = shutil.which("git")
         if git is None:
             raise ValueError("native source proof requires installed trusted Git")
         environment["SNIFF_SOURCE_TEST_GIT_PATH"] = str(Path(git).resolve(strict=True))
-    process_environment = {"env": environment} if proof in {"source-exposure-source", "source-exposure-overlap"} else {}
+    process_environment = {"env": environment} if proof in {"source-exposure-source", "source-exposure-overlap", "source-exposure-export"} else {}
     inventory = subprocess.run(
         command + harness + ["--list"], check=True, capture_output=True, text=True, **process_environment,
     )

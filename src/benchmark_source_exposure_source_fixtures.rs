@@ -39,7 +39,7 @@ impl SourceFixture {
         mode: &str,
         empty: bool,
     ) -> Self {
-        Self::build(format, mode, empty, None, None)
+        Self::build(format, mode, empty, None, None, None)
     }
 
     pub(crate) fn with_source(bytes: &[u8]) -> Self {
@@ -48,6 +48,7 @@ impl SourceFixture {
             "100644",
             false,
             Some(bytes),
+            None,
             None,
         )
     }
@@ -60,7 +61,29 @@ impl SourceFixture {
             VerifiedSourceExposureKnownIdCandidates,
         ),
     ) -> Self {
-        Self::build(format, "100644", false, None, Some(pipeline))
+        Self::build(format, "100644", false, None, Some(pipeline), None)
+    }
+
+    pub(crate) fn with_extra(path: &str, mode: &str, bytes: &[u8]) -> Self {
+        Self::build(
+            SourceExposureGitObjectFormat::Sha1,
+            "100644",
+            false,
+            None,
+            None,
+            Some((path, mode, bytes)),
+        )
+    }
+
+    pub(crate) fn with_mode_and_source(mode: &str, bytes: &[u8]) -> Self {
+        Self::build(
+            SourceExposureGitObjectFormat::Sha1,
+            mode,
+            false,
+            Some(bytes),
+            None,
+            None,
+        )
     }
 
     fn build(
@@ -73,11 +96,12 @@ impl SourceFixture {
             VerifiedSourceExposureCandidateFrames,
             VerifiedSourceExposureKnownIdCandidates,
         )>,
+        extra: Option<(&str, &str, &[u8])>,
     ) -> Self {
         let scratch = tempfile::tempdir().unwrap();
         let git = trusted_git();
         let store = runtime::GitStore::new(&git, scratch.path(), format).unwrap();
-        let sources: [(&str, &[u8]); 7] = [
+        let mut sources: Vec<(&str, &[u8])> = vec![
             (
                 "src/value.go",
                 b"package value\nfunc Value() int { return 1 }\n",
@@ -89,13 +113,25 @@ impl SourceFixture {
             ("src/value.ts", b"function value(): number { return 1; }\n"),
             ("note.dat", b"\0\x01"),
         ];
+        if let Some((path, _, bytes)) = extra {
+            sources.push((path, bytes));
+        }
         for (path, mut source) in sources {
             if path.ends_with(".go")
                 && let Some(bytes) = override_go
             {
                 source = bytes;
             }
-            let oid = if path.ends_with(".go") && mode == "160000" {
+            let file_mode =
+                if let Some((extra_path, extra_mode, _)) = extra.filter(|entry| entry.0 == path) {
+                    assert_eq!(extra_path, path);
+                    extra_mode
+                } else if path.ends_with(".go") {
+                    mode
+                } else {
+                    "100644"
+                };
+            let oid = if file_mode == "160000" {
                 let tree = text(
                     store
                         .run(
@@ -116,11 +152,6 @@ impl SourceFixture {
                         )
                         .unwrap(),
                 )
-            };
-            let file_mode = if path.ends_with(".go") {
-                mode
-            } else {
-                "100644"
             };
             store
                 .run(

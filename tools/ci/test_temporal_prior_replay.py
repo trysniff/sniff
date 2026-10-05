@@ -113,8 +113,8 @@ class TemporalReplayTests(unittest.TestCase):
                 if not ignored:
                     self.assertEqual(run.call_args_list[1].args[0][-2:], ["--ignored", "--list"])
                 self.assertEqual(inventory[0], "selected-cargo")
-                self.assertEqual("--features" in inventory, proof in {"prior-v2", "prior-coverage", "source-exposure-known-ids", "source-exposure-collection", "source-exposure-source", "source-exposure-overlap"})
-                if proof in {"prior-v2", "prior-coverage", "source-exposure-known-ids", "source-exposure-collection", "source-exposure-source", "source-exposure-overlap"}:
+                self.assertEqual("--features" in inventory, proof in {"prior-v2", "prior-coverage", "source-exposure-known-ids", "source-exposure-collection", "source-exposure-source", "source-exposure-overlap", "source-exposure-export"})
+                if proof in {"prior-v2", "prior-coverage", "source-exposure-known-ids", "source-exposure-collection", "source-exposure-source", "source-exposure-overlap", "source-exposure-export"}:
                     self.assertEqual(inventory[inventory.index("--features") + 1], "sniffbench-frame")
                 self.assertEqual(inventory[:-1], execution[:-2])
                 self.assertEqual(inventory[-1], "--list")
@@ -122,13 +122,13 @@ class TemporalReplayTests(unittest.TestCase):
                 self.assertEqual("--ignored" in inventory, ignored)
                 self.assertEqual("--exact" in inventory, len(names) == 1)
                 self.assertTrue(all(call.kwargs["check"] for call in run.call_args_list))
-                if proof in {"source-exposure-source", "source-exposure-overlap"}:
+                if proof in {"source-exposure-source", "source-exposure-overlap", "source-exposure-export"}:
                     self.assertTrue(all(call.kwargs["env"]["SNIFF_SOURCE_TEST_GIT_PATH"] == str(Path("/trusted/git")) for call in run.call_args_list))
 
     @patch.object(replay.subprocess, "run")
     @patch.object(replay.shutil, "which", return_value=None)
     def test_source_proof_requires_git_and_never_skips(self, which, run):
-        for proof in ["source-exposure-source", "source-exposure-overlap"]:
+        for proof in ["source-exposure-source", "source-exposure-overlap", "source-exposure-export"]:
             with self.assertRaisesRegex(ValueError, "requires installed trusted Git"):
                 replay.run_proof(proof)
         run.assert_not_called()

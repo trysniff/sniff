@@ -635,6 +635,14 @@ pub use release::{
 
 #[cfg(feature = "sniffbench-frame")]
 pub use release::{
+    SourceExposureCandidateExportAudit, SourceExposureExportFile, SourceExposureExportModeFidelity,
+    SourceExposureExportScope, SourceExposureExportSnapshot, VerifiedSourceExposureCandidateExport,
+    export_source_exposure_candidate, read_source_exposure_candidate_export,
+    verify_source_exposure_candidate_export, write_source_exposure_candidate_export_new,
+};
+
+#[cfg(feature = "sniffbench-frame")]
+pub use release::{
     SourceExposureExactOverlap, SourceExposureOverlapDisposition, SourceExposureOverlapScope,
     SourceExposureRetainedOverlapAudit, VerifiedSourceExposureRetainedOverlap,
     derive_source_exposure_retained_overlap, read_source_exposure_retained_overlap,

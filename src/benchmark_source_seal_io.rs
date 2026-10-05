@@ -69,8 +69,24 @@ fn verify_binding(
     Ok(())
 }
 
-fn open_plain_file(directory: &Dir, path: &Path, limit: u64, label: &str) -> Result<File, String> {
+pub(crate) fn open_plain_file(
+    directory: &Dir,
+    path: &Path,
+    limit: u64,
+    label: &str,
+) -> Result<File, String> {
     open_plain_file_after_inspection(directory, path, limit, label, || {})
+}
+
+#[cfg(all(test, feature = "sniffbench-frame"))]
+pub(crate) fn open_plain_file_after_inspection_for_test(
+    directory: &Dir,
+    path: &Path,
+    limit: u64,
+    label: &str,
+    before_open: impl FnOnce(),
+) -> Result<File, String> {
+    open_plain_file_after_inspection(directory, path, limit, label, before_open)
 }
 
 fn open_plain_file_after_inspection(
