@@ -17,6 +17,9 @@ use std::path::{Path, PathBuf};
 #[cfg(target_os = "macos")]
 use std::process::Command;
 use std::time::Duration;
+#[cfg(test)]
+#[path = "tests/semantic_indexer_python_review.rs"]
+mod python_review_tests;
 #[cfg(windows)]
 use std::time::{SystemTime, UNIX_EPOCH};
 

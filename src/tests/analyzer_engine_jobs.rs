@@ -198,10 +198,22 @@ async fn python_nested_methods_have_independent_durable_records_and_resume_witho
         in_tok: AtomicUsize::new(0),
         out_tok: AtomicUsize::new(0),
     });
-    let result =
-        super::run_review_jobs_with_records(analyzer, jobs, None, context, Some(&path), None, None)
-            .await
-            .unwrap();
+    let result = super::run_review_jobs_with_records(
+        analyzer,
+        jobs,
+        None,
+        context,
+        Some(&path),
+        None,
+        Some(0.0),
+    )
+    .await
+    .unwrap();
+    assert_eq!(result.verdicts.len(), 4);
+    assert!(result.verdicts.iter().all(|verdict| {
+        verdict.tier == FindingTier::Clean
+            && verdict.reason == "Synthetic saved verdict; not a real model judgment"
+    }));
     assert_eq!(result.method_records.len(), 4);
     assert_eq!(
         result

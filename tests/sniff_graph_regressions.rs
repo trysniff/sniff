@@ -382,6 +382,7 @@ fn real_sniff_graph_preserves_rust_call_identity_and_test_evidence() {
         "src/parser_impl_file_methods.rs",
         "src/parser_impl_file_symbols.rs",
         "src/parser_impl_python_bounded_methods.rs",
+        "src/parser_impl_python_review_methods.rs",
     ] {
         let source = fs::read_to_string(root.join(file)).expect("read known LineIndex caller");
         for (line, text) in source.lines().enumerate() {
@@ -413,5 +414,9 @@ fn real_sniff_graph_preserves_rust_call_identity_and_test_evidence() {
     assert!(has_caller(
         line_index,
         "src/parser_impl_python_bounded_methods.rs"
+    ));
+    assert!(has_caller(
+        line_index,
+        "src/parser_impl_python_review_methods.rs"
     ));
 }
