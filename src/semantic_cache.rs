@@ -9,9 +9,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
-const CACHE_FORMAT_VERSION: u32 = 3;
+const CACHE_FORMAT_VERSION: u32 = 4;
 const MAX_ARTIFACT_BYTES: u64 = 64 * 1024 * 1024;
-const INDEX_CONTRACT: &str = concat!("source-index-v3/", env!("CARGO_PKG_VERSION"));
+const INDEX_CONTRACT: &str = concat!("source-index-v4/", env!("CARGO_PKG_VERSION"));
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CacheDisposition {
@@ -67,6 +67,16 @@ impl SemanticIndexCache {
             return Ok((artifact.symbols, CacheDisposition::Hit));
         }
 
+        let expected = crate::parser::parse_source_for_review_checked(
+            &file.file_path,
+            file.source.as_bytes(),
+        )?;
+        if method_inventory_hash(file)? != method_inventory_hash(&expected)? {
+            return Err(format!(
+                "method inventory does not match the current review census for {}",
+                file.file_path
+            ));
+        }
         let symbols = crate::parser::parse_file_symbols_checked(&file.file_path)
             .map_err(|error| format!("symbol parse failed for {}: {error}", file.file_path))?;
         verify_source_snapshot(file)?;
@@ -106,7 +116,8 @@ impl SemanticIndexCache {
         }
 
         let file_path_text = file_path.to_string_lossy();
-        let file_record = crate::parser::parse_file_checked(&file_path_text)?;
+        let file_record =
+            crate::parser::parse_source_for_review_checked(&file_path_text, source.as_bytes())?;
         let symbols = crate::parser::parse_file_symbols_checked(&file_path_text)
             .map_err(|error| format!("symbol parse failed for {file_path_text}: {error}"))?;
         verify_source_snapshot(&file_record)?;
@@ -173,6 +184,16 @@ fn semantic_payload_hash(
     Ok(format!("{:x}", Sha256::digest(payload)))
 }
 
+fn method_inventory_hash(file: &FileRecord) -> Result<String, String> {
+    let mut methods = file.methods.clone();
+    for method in &mut methods {
+        method.file_path.clear();
+    }
+    let bytes = serde_json::to_vec(&methods)
+        .map_err(|error| format!("failed to hash review method inventory: {error}"))?;
+    Ok(format!("{:x}", Sha256::digest(bytes)))
+}
+
 fn artifact_key(path: &Path, source_hash: &str) -> Result<String, String> {
     let extension = path
         .extension()
@@ -190,6 +211,16 @@ fn artifact_key(path: &Path, source_hash: &str) -> Result<String, String> {
 }
 
 fn verify_source_snapshot(file: &FileRecord) -> Result<(), String> {
+    if file
+        .methods
+        .iter()
+        .any(|method| method.file_path != file.file_path)
+    {
+        return Err(format!(
+            "method inventory belongs to a different source file: {}",
+            file.file_path
+        ));
+    }
     let current = fs::read_to_string(&file.file_path).map_err(|error| {
         format!(
             "failed to verify source snapshot {}: {error}",
@@ -245,6 +276,7 @@ fn validate_artifact(
         || artifact.payload_hash != semantic_payload_hash(&artifact.file_record, &artifact.symbols)?
         || !artifact.language.eq_ignore_ascii_case(&file.language)
         || artifact.file_record.source != file.source
+        || method_inventory_hash(&artifact.file_record)? != method_inventory_hash(file)?
     {
         return Err(format!(
             "semantic cache artifact identity mismatch at {}; remove the artifact and rerun",

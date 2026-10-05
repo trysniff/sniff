@@ -28,7 +28,7 @@ pub(super) async fn parse_files(
                     .load_or_build_file(std::path::Path::new(&fp_clone))
                     .map(|(record, _)| record)
             } else {
-                crate::parser::parse_file_checked(&fp_clone)
+                crate::parser::parse_file_for_review_checked(&fp_clone)
             }
         })
         .await
@@ -239,6 +239,55 @@ mod tests {
         assert_eq!(files[0].methods.len(), 1);
         assert_eq!(disposition, CacheDisposition::Hit);
         fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test]
+    async fn python_nested_review_census_is_identical_in_cached_uncached_and_evidence_routes() {
+        let root = tempfile::tempdir().unwrap();
+        let source_dir = root.path().join("src");
+        let tests_dir = root.path().join("tests");
+        fs::create_dir_all(&source_dir).unwrap();
+        fs::create_dir_all(&tests_dir).unwrap();
+        let source = "def outer():\n    async def inner():\n        return 1\n    return inner\n";
+        fs::write(source_dir.join("api.py"), source).unwrap();
+        fs::write(tests_dir.join("test_api.py"), source).unwrap();
+        let cache = SemanticIndexCache::at(root.path().join("cache"));
+        let config = ResolvedConfig::default();
+        let uncached = scan_files(root.path().to_str().unwrap(), &config)
+            .await
+            .unwrap();
+        let built = scan_files_with_cache(root.path().to_str().unwrap(), &config, Some(&cache))
+            .await
+            .unwrap();
+        let hit = scan_files_with_cache(root.path().to_str().unwrap(), &config, Some(&cache))
+            .await
+            .unwrap();
+        assert_eq!(uncached.len(), 1);
+        assert_eq!(uncached[0].methods.len(), 2);
+        assert_eq!(
+            serde_json::to_value(&uncached).unwrap(),
+            serde_json::to_value(built).unwrap()
+        );
+        assert_eq!(
+            serde_json::to_value(uncached).unwrap(),
+            serde_json::to_value(hit).unwrap()
+        );
+        let evidence = super::scan_evidence_files_with_cache(
+            root.path().to_str().unwrap(),
+            &config,
+            Some(&cache),
+        )
+        .await
+        .unwrap();
+        assert_eq!(evidence.len(), 1);
+        assert_eq!(evidence[0].methods.len(), 2);
+        let evidence_uncached = scan_evidence_files(root.path().to_str().unwrap(), &config)
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(evidence).unwrap(),
+            serde_json::to_value(evidence_uncached).unwrap()
+        );
     }
 
     #[tokio::test]

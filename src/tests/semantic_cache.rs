@@ -39,6 +39,110 @@ fn artifacts(root: &Path) -> Vec<PathBuf> {
 }
 
 #[test]
+fn python_review_cache_preserves_nested_census_and_rejects_legacy_producer() {
+    let root = tempfile::tempdir().unwrap();
+    let source_path = root.path().join("example.py");
+    fs::write(
+        &source_path,
+        "def outer():\n    async def inner():\n        return 1\n    return inner\n",
+    )
+    .unwrap();
+    let path = source_path.to_str().unwrap();
+    let legacy = crate::parser::parse_file_checked(path).unwrap();
+    let current = crate::parser::parse_file_for_review_checked(path).unwrap();
+    let cache = SemanticIndexCache::at(root.path().join("cache"));
+    assert_eq!(legacy.methods.len(), 1);
+    assert_eq!(current.methods.len(), 2);
+    assert!(
+        cache
+            .load_or_build(&legacy)
+            .unwrap_err()
+            .contains("current review census")
+    );
+    assert!(artifacts(&cache.root).is_empty());
+    let (built, first) = cache.load_or_build_file(&source_path).unwrap();
+    let (hit, second) = cache.load_or_build_file(&source_path).unwrap();
+    assert_eq!(first, CacheDisposition::Built);
+    assert_eq!(second, CacheDisposition::Hit);
+    assert_eq!(
+        serde_json::to_value(&built).unwrap(),
+        serde_json::to_value(&current).unwrap()
+    );
+    assert_eq!(
+        serde_json::to_value(hit).unwrap(),
+        serde_json::to_value(&current).unwrap()
+    );
+    assert_eq!(
+        cache.load_or_build(&current).unwrap().1,
+        CacheDisposition::Hit
+    );
+    assert!(
+        cache
+            .load_or_build(&legacy)
+            .unwrap_err()
+            .contains("identity mismatch")
+    );
+}
+
+#[test]
+fn legacy_v3_cache_stays_intact_but_is_not_a_current_inventory() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("example.py");
+    let source = "def outer():\n    def inner(): return 1\n    return inner\n";
+    fs::write(&path, source).unwrap();
+    let cache = SemanticIndexCache::at(root.path().join("cache"));
+    let source_hash = sha256_text(source);
+    let old_key = sha256_text(&format!(
+        "source-index-v3/{}\0py\0{source_hash}",
+        env!("CARGO_PKG_VERSION")
+    ));
+    let old_path = cache.artifact_path(&old_key);
+    fs::create_dir_all(old_path.parent().unwrap()).unwrap();
+    let old_file = crate::parser::parse_file_checked(path.to_str().unwrap()).unwrap();
+    let symbols = crate::parser::parse_file_symbols_checked(path.to_str().unwrap()).unwrap();
+    let old = SemanticArtifact {
+        format_version: 3,
+        index_contract: format!("source-index-v3/{}", env!("CARGO_PKG_VERSION")),
+        source_hash,
+        payload_hash: semantic_payload_hash(&old_file, &symbols).unwrap(),
+        language: "python".into(),
+        file_record: old_file,
+        symbols,
+    };
+    let bytes = serde_json::to_vec(&old).unwrap();
+    fs::write(&old_path, &bytes).unwrap();
+    let (current, disposition) = cache.load_or_build_file(&path).unwrap();
+    assert_eq!(disposition, CacheDisposition::Built);
+    assert_eq!(current.methods.len(), 2);
+    assert_eq!(fs::read(&old_path).unwrap(), bytes);
+    let new_key = artifact_key(&path, &old.source_hash).unwrap();
+    assert_ne!(old_key, new_key);
+    let new_path = cache.artifact_path(&new_key);
+    assert_eq!(read_artifact(&new_path).unwrap().format_version, 4);
+    fs::write(new_path, bytes).unwrap();
+    assert!(
+        cache
+            .load_or_build_file(&path)
+            .unwrap_err()
+            .contains("identity mismatch")
+    );
+}
+
+#[test]
+fn supplied_inventory_cannot_rebind_a_method_from_another_source_file() {
+    let (root, mut record, cache) = fixture("foreign-method");
+    record.methods[0].file_path = "other.rs".into();
+    assert!(
+        cache
+            .load_or_build(&record)
+            .unwrap_err()
+            .contains("different source file")
+    );
+    assert!(artifacts(&cache.root).is_empty());
+    fs::remove_dir_all(root).ok();
+}
+
+#[test]
 fn unchanged_source_reuses_content_addressed_semantic_artifact() {
     let (root, record, cache) = fixture("reuse");
     let (built, first) = cache.load_or_build(&record).unwrap();

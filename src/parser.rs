@@ -24,6 +24,18 @@ pub fn parse_source_checked(file_path: &str, source_bytes: &[u8]) -> Result<File
     parser_impl::parse_source_checked(file_path, source_bytes)
 }
 
+/// Production review census. Legacy entry points retain their sealed recipes.
+pub fn parse_file_for_review_checked(file_path: &str) -> Result<FileRecord, String> {
+    parser_impl::parse_file_for_review_checked(file_path)
+}
+
+pub fn parse_source_for_review_checked(
+    file_path: &str,
+    source_bytes: &[u8],
+) -> Result<FileRecord, String> {
+    parser_impl::parse_source_for_review_checked(file_path, source_bytes)
+}
+
 pub(crate) fn parse_source_checked_with_method_limit(
     file_path: &str,
     source_bytes: &[u8],

@@ -58,6 +58,49 @@ pub(in crate::parser) fn parse_file_checked(file_path: &str) -> Result<FileRecor
     parse_source_with_adapter_checked(file_path, &source_bytes, &adapter)
 }
 
+pub(in crate::parser) fn parse_file_for_review_checked(
+    file_path: &str,
+) -> Result<FileRecord, String> {
+    let (source_bytes, adapter) = load_file_context_checked(file_path)?;
+    parse_review_with_adapter_checked(file_path, &source_bytes, &adapter)
+}
+
+pub(in crate::parser) fn parse_source_for_review_checked(
+    file_path: &str,
+    source_bytes: &[u8],
+) -> Result<FileRecord, String> {
+    let extension = Path::new(file_path)
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .ok_or_else(|| format!("source file has no supported extension: {file_path}"))?;
+    let adapter = languages::get_adapter(extension)
+        .ok_or_else(|| format!("unsupported source extension for {file_path}"))?;
+    parse_review_with_adapter_checked(file_path, source_bytes, &adapter)
+}
+
+fn parse_review_with_adapter_checked(
+    file_path: &str,
+    source_bytes: &[u8],
+    adapter: &LanguageAdapter,
+) -> Result<FileRecord, String> {
+    if adapter.name != "python" {
+        return parse_source_with_adapter_checked(file_path, source_bytes, adapter);
+    }
+    let source = std::str::from_utf8(source_bytes)
+        .map_err(|err| format!("source file is not valid UTF-8 {file_path}: {err}"))?;
+    let mut record = FileRecord {
+        file_path: file_path.into(),
+        source: source.into(),
+        language: adapter.name.clone(),
+        methods: Vec::new(),
+    };
+    python_review_methods::extract(&mut record)?;
+    if is_python_stub(file_path) {
+        record.methods.clear();
+    }
+    Ok(record)
+}
+
 pub(in crate::parser) fn parse_source_checked(
     file_path: &str,
     source_bytes: &[u8],

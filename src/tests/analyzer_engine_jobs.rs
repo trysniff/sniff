@@ -91,6 +91,136 @@ fn record_outcome(
     )
 }
 
+#[tokio::test]
+async fn python_nested_methods_have_independent_durable_records_and_resume_without_api_calls() {
+    let file = crate::parser::parse_source_for_review_checked("src/nested.py",
+        b"def outer():\n    def same(): return 1\n    return same\ndef other():\n    async def same(): return 2\n    return same\n").unwrap();
+    let jobs = file
+        .methods
+        .iter()
+        .enumerate()
+        .map(|(index, method)| {
+            let mut job = method_job(&method.source);
+            let ReviewJob::Method {
+                index: job_index,
+                method: job_method,
+                dossier,
+                ..
+            } = &mut job
+            else {
+                unreachable!()
+            };
+            *job_index = index;
+            *job_method = method.clone();
+            dossier.full_file = file.source.clone().into();
+            job
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(jobs.len(), 4);
+    let keys = jobs
+        .iter()
+        .map(ReviewJob::journal_unit_id)
+        .collect::<HashSet<_>>();
+    assert_eq!(keys.len(), 4);
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("reviews.jsonl");
+    let context = "review_contract=test\nmodel=test";
+    let hash = semantic_index_hash(&jobs);
+    let mut store = JournalStore::load(&path, &hash, context).unwrap();
+    let mut outcomes = Vec::new();
+    for (index, job) in jobs.iter().enumerate() {
+        let ReviewJob::Method { method, .. } = job else {
+            unreachable!()
+        };
+        let key = job.journal_unit_id();
+        let verdict = LLMVerdict {
+            verdict_type: "method".into(),
+            file_path: method.file_path.clone(),
+            method_name: Some(method.name.clone()),
+            check_type: "method".into(),
+            smelly: false,
+            tier: FindingTier::Clean,
+            cohesive: None,
+            name_accurate: None,
+            evidence: String::new(),
+            reason: "Synthetic saved verdict; not a real model judgment".into(),
+            loc: method.loc,
+            start_line: method.start_line,
+            end_line: method.end_line,
+        };
+        let outcome = ReviewOutcome {
+            index,
+            method_record: Some(durable_record(job, &key, &verdict)),
+            verdict: Some(verdict),
+            in_tok: 0,
+            out_tok: 0,
+            cached_in_tok: 0,
+            retry_on_resume: false,
+            persisted: false,
+        };
+        record_outcome(&mut store, key, &outcome).unwrap();
+        outcomes.push(outcome);
+    }
+    let expected = jobs
+        .iter()
+        .map(|job| {
+            let ReviewJob::Method { method, .. } = job else {
+                unreachable!()
+            };
+            (job.journal_unit_id(), (method.clone(), job.source_hash()))
+        })
+        .collect::<HashMap<_, _>>();
+    let legacy_outcomes = outcomes
+        .iter()
+        .filter(|outcome| outcome.index == 0 || outcome.index == 2)
+        .map(|outcome| ReviewOutcome {
+            index: outcome.index,
+            verdict: outcome.verdict.clone(),
+            method_record: outcome.method_record.clone(),
+            in_tok: 0,
+            out_tok: 0,
+            cached_in_tok: 0,
+            retry_on_resume: false,
+            persisted: true,
+        })
+        .collect::<Vec<_>>();
+    assert!(
+        validate_method_coverage(&expected, &legacy_outcomes).is_err(),
+        "an outer-only legacy ledger is incomplete"
+    );
+    validate_method_coverage(&expected, &outcomes).unwrap();
+    drop(store);
+    let mut config = ResolvedConfig::default();
+    config.llm.endpoint = "http://127.0.0.1:9".into();
+    let client = Arc::new(LLMClient::new(config, None));
+    let analyzer = Arc::new(Analyzer {
+        llm_client: client,
+        in_tok: AtomicUsize::new(0),
+        out_tok: AtomicUsize::new(0),
+    });
+    let result =
+        super::run_review_jobs_with_records(analyzer, jobs, None, context, Some(&path), None, None)
+            .await
+            .unwrap();
+    assert_eq!(result.method_records.len(), 4);
+    assert_eq!(
+        result
+            .method_records
+            .iter()
+            .map(|record| record.unit_id.clone())
+            .collect::<HashSet<_>>()
+            .len(),
+        4
+    );
+    assert_eq!(
+        JournalStore::load(&path, &hash, context)
+            .unwrap()
+            .completed
+            .len(),
+        4
+    );
+}
+
 #[test]
 fn journal_round_trip_preserves_completed_verdicts() {
     let path = temp_journal_path();

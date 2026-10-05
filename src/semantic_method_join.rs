@@ -8,6 +8,10 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
+#[cfg(test)]
+#[path = "tests/semantic_method_join_python_review.rs"]
+mod python_review_tests;
+
 #[path = "semantic_method_join_rust_ranges.rs"]
 mod rust_ranges;
 
