@@ -22,6 +22,13 @@ The root must be inside the repository. Missing or ambiguous backend matches
 fail; selection is not a name-based symbol resolver. Unrelated reverse-dependent
 crates are removed before analysis snapshots, without rewriting retained inputs.
 
+Selected-context SCIP also indexes workspace files introduced by item-list
+`include!` expansions when the file has one unambiguous compiler source
+association. Definitions in those files do not need an external caller to
+enter the index. Competing associations and other workspace include fragment
+kinds are rejected on this path rather than silently omitted. This does not
+change ordinary SCIP output or establish a complete compiler-world census.
+
 Both output destinations must be new files in existing directories. The command
 refuses degraded primary/sysroot Cargo metadata, stitched sysroots, unavailable
 toolchain/target information, and failed build-script context. Invalid SCIP

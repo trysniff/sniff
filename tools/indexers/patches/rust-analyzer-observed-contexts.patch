@@ -188,7 +188,7 @@ index 1a480d6911fecb49b7adf96c43a893a49763d266..c80d1a0a491064fd9abb2457d316b43f
   "vfs",
   "walkdir",
 diff --git a/crates/ide/src/static_index.rs b/crates/ide/src/static_index.rs
-index 9e8d772cb3d124b72d2248a5c8bc8ea2ebffb63d..57cff082c2bd9562d10fd092d3c2181a7f127062 100644
+index 9e8d772cb3d124b72d2248a5c8bc8ea2ebffb63d..2e87fbde5ce3d488ec995dffbfa6e5f86ba51183 100644
 --- a/crates/ide/src/static_index.rs
 +++ b/crates/ide/src/static_index.rs
 @@ -32,6 +32,7 @@ pub struct StaticIndex<'a> {
@@ -241,8 +241,9 @@ index 9e8d772cb3d124b72d2248a5c8bc8ea2ebffb63d..57cff082c2bd9562d10fd092d3c2181a
 +}
 +
  impl<'a> StaticIndex<'a> {
-     fn add_file(&mut self, file_id: FileId) {
+-    fn add_file(&mut self, file_id: FileId) {
 -        let current_crate = crates_for(self.db, file_id).pop().map(Into::into);
++    fn add_file(&mut self, file_id: FileId, is_included: bool) {
          let folds = self.analysis.folding_ranges(file_id, true).unwrap();
          // hovers
          let sema = hir::Semantics::new(self.db);
@@ -262,6 +263,15 @@ index 9e8d772cb3d124b72d2248a5c8bc8ea2ebffb63d..57cff082c2bd9562d10fd092d3c2181a
                      documentation: documentation_for_definition(&sema, def, scope_node),
                      hover: Some(hover_for_definition(
                          &sema,
+@@ -244,7 +273,7 @@ impl<'a> StaticIndex<'a> {
+             result.tokens.push((range, id));
+         };
+
+-        if let Some(module) = sema.file_to_module_def(file_id) {
++        if !is_included && let Some(module) = sema.file_to_module_def(file_id) {
+             let def = Definition::Module(module);
+             let range = root.text_range();
+             add_token(def, range, &root);
 @@ -253,6 +282,12 @@ impl<'a> StaticIndex<'a> {
          for token in tokens {
              let range = token.text_range();
@@ -275,36 +285,85 @@ index 9e8d772cb3d124b72d2248a5c8bc8ea2ebffb63d..57cff082c2bd9562d10fd092d3c2181a
              match hir::attach_db(self.db, || get_definitions(&sema, token.clone())) {
                  Some(defs) => {
                      for (def, _) in defs {
-@@ -268,6 +303,21 @@ impl<'a> StaticIndex<'a> {
+@@ -268,39 +303,65 @@ impl<'a> StaticIndex<'a> {
      pub fn compute(
          analysis: &'a Analysis,
          vendored_libs_config: VendoredLibrariesConfig<'_>,
 +    ) -> StaticIndex<'a> {
-+        Self::compute_inner(analysis, vendored_libs_config, false)
++        Self::compute_inner(analysis, vendored_libs_config, false, &[])
 +    }
 +
 +    pub fn compute_with_all_macro_associations(
 +        analysis: &'a Analysis,
 +        vendored_libs_config: VendoredLibrariesConfig<'_>,
 +    ) -> StaticIndex<'a> {
-+        Self::compute_inner(analysis, vendored_libs_config, true)
++        Self::compute_inner(analysis, vendored_libs_config, true, &[])
++    }
++
++    /// Index item includes already bound to a unique source context by the caller.
++    pub fn compute_with_owned_item_includes(
++        analysis: &'a Analysis,
++        vendored_libs_config: VendoredLibrariesConfig<'_>,
++        includes: &[FileId],
++    ) -> StaticIndex<'a> {
++        Self::compute_inner(analysis, vendored_libs_config, true, includes)
 +    }
 +
 +    fn compute_inner(
 +        analysis: &'a Analysis,
 +        vendored_libs_config: VendoredLibrariesConfig<'_>,
 +        all_macro_associations: bool,
++        includes: &[FileId],
      ) -> StaticIndex<'a> {
          let db = &analysis.db;
          hir::attach_db(db, || {
-@@ -291,6 +341,7 @@ impl<'a> StaticIndex<'a> {
+-            let work = all_modules(db).into_iter().filter(|module| {
+-                let file_id = module.definition_source_file_id(db).original_file(db);
+-                let source_root =
+-                    db.file_source_root(file_id.file_id(&analysis.db)).source_root_id(db);
++            let indexable = |file_id| {
++                let source_root = db.file_source_root(file_id).source_root_id(db);
+                 let source_root = db.source_root(source_root).source_root(db);
+                 let is_vendored = match vendored_libs_config {
+                     VendoredLibrariesConfig::Included { workspace_root } => source_root
+-                        .path_for_file(&file_id.file_id(&analysis.db))
++                        .path_for_file(&file_id)
+                         .is_some_and(|module_path| module_path.starts_with(workspace_root)),
+                     VendoredLibrariesConfig::Excluded => false,
+                 };
+
+                 !source_root.is_library || is_vendored
+-            });
++            };
+             let mut this = StaticIndex {
+                 files: vec![],
+                 tokens: Default::default(),
                  analysis,
                  db,
                  def_map: Default::default(),
 +                all_macro_associations,
              };
              let mut visited_files = FxHashSet::default();
-             for module in work {
+-            for module in work {
+-                let file_id =
+-                    module.definition_source_file_id(db).original_file(db).file_id(&analysis.db);
+-                if visited_files.contains(&file_id) {
+-                    continue;
++            for module in all_modules(db) {
++                let file_id = module.definition_source_file_id(db).original_file(db).file_id(db);
++                if indexable(file_id) && visited_files.insert(file_id) {
++                    this.add_file(file_id, false);
++                }
++            }
++            for &file_id in includes {
++                if indexable(file_id) && visited_files.insert(file_id) {
++                    this.add_file(file_id, true);
+                 }
+-                this.add_file(file_id);
+-                visited_files.insert(file_id);
+             }
+             this
+         })
 diff --git a/crates/load-cargo/Cargo.toml b/crates/load-cargo/Cargo.toml
 index 7b5e51fba5f187ad0f30cc565e96d200ed3a6bc3..c3796fabbcf0e4b41e1a7eab7a107248ef41e889 100644
 --- a/crates/load-cargo/Cargo.toml
@@ -3640,7 +3699,7 @@ index 03849938f5984f8ff5f883bbaf6c5278e7114d33..27cbe87cc56aadb3db4bd9521bde3a66
      pub num_threads: Option<usize>,
  }
 diff --git a/crates/rust-analyzer/src/cli/scip.rs b/crates/rust-analyzer/src/cli/scip.rs
-index 3d904e7148e2c416a91d0f2360578b6a4cf55e19..b1884a4e24ec03f6c3f93e8176ae370a6b49c6d8 100644
+index 3d904e7148e2c416a91d0f2360578b6a4cf55e19..75126fb1bed9d0b4c93b4d341aab5e178c9a5dbb 100644
 --- a/crates/rust-analyzer/src/cli/scip.rs
 +++ b/crates/rust-analyzer/src/cli/scip.rs
 @@ -11,7 +11,6 @@ use ide_db::line_index;
@@ -3651,7 +3710,31 @@ index 3d904e7148e2c416a91d0f2360578b6a4cf55e19..b1884a4e24ec03f6c3f93e8176ae370a
  use vfs::FileId;
  
  use crate::{
-@@ -28,6 +27,18 @@ impl flags::Scip {
+@@ -20,6 +19,23 @@ use crate::{
+     line_index::{LineEndings, LineIndex, PositionEncoding},
+ };
+
++fn selected_static_index<'a>(
++    analysis: &'a ide::Analysis,
++    db: &RootDatabase,
++    vfs: &vfs::Vfs,
++    root: &vfs::AbsPathBuf,
++    vendored_libs_config: VendoredLibrariesConfig<'_>,
++) -> anyhow::Result<StaticIndex<'a>> {
++    let sources = super::sniff_source_context::source_associations(db);
++    let includes = sources.owned_item_includes(db, vfs, root)?;
++    let index =
++        StaticIndex::compute_with_owned_item_includes(analysis, vendored_libs_config, &includes);
++    for file in &index.files {
++        super::sniff_crate_context::document_owner_with_counts(db, file.file_id, &sources.counts)?;
++    }
++    Ok(index)
++}
++
+ impl flags::Scip {
+     pub fn run(self) -> anyhow::Result<()> {
+         eprintln!("Generating SCIP start...");
+@@ -28,6 +44,18 @@ impl flags::Scip {
          let no_progress = &|s| eprintln!("rust-analyzer: Loading {s}");
          let root =
              vfs::AbsPathBuf::assert_utf8(std::env::current_dir()?.join(&self.path)).normalize();
@@ -3670,7 +3753,7 @@ index 3d904e7148e2c416a91d0f2360578b6a4cf55e19..b1884a4e24ec03f6c3f93e8176ae370a
  
          let mut config = crate::config::Config::new(
              root.clone(),
-@@ -45,8 +56,7 @@ impl flags::Scip {
+@@ -45,8 +73,7 @@ impl flags::Scip {
              let error_sink;
              (config, error_sink, _) = config.apply_change(change);
  
@@ -3680,7 +3763,7 @@ index 3d904e7148e2c416a91d0f2360578b6a4cf55e19..b1884a4e24ec03f6c3f93e8176ae370a
          }
          let load_cargo_config = LoadCargoConfig {
              load_out_dirs_from_check: true,
-@@ -56,12 +66,27 @@ impl flags::Scip {
+@@ -56,12 +83,27 @@ impl flags::Scip {
              proc_macro_processes: config.proc_macro_num_processes(),
          };
          let cargo_config = config.cargo(None);
@@ -3714,26 +3797,20 @@ index 3d904e7148e2c416a91d0f2360578b6a4cf55e19..b1884a4e24ec03f6c3f93e8176ae370a
          let host = AnalysisHost::with_database(db);
          let db = host.raw_database();
          let analysis = host.analysis();
-@@ -72,7 +97,17 @@ impl flags::Scip {
+@@ -72,7 +114,11 @@ impl flags::Scip {
              VendoredLibrariesConfig::Included { workspace_root: &root.clone().into() }
          };
  
 -        let si = StaticIndex::compute(&analysis, vendored_libs_config);
 +        let si = if selected_context.is_some() {
-+            StaticIndex::compute_with_all_macro_associations(&analysis, vendored_libs_config)
++            selected_static_index(&analysis, db, &vfs, &root, vendored_libs_config)?
 +        } else {
 +            StaticIndex::compute(&analysis, vendored_libs_config)
 +        };
-+        if selected_context.is_some() {
-+            let counts = super::sniff_source_context::association_counts(db);
-+            for file in &si.files {
-+                super::sniff_crate_context::document_owner_with_counts(db, file.file_id, &counts)?;
-+            }
-+        }
  
          let metadata = scip_types::Metadata {
              version: scip_types::ProtocolVersion::UnspecifiedProtocolVersion.into(),
-@@ -130,7 +165,14 @@ impl flags::Scip {
+@@ -130,7 +176,14 @@ impl flags::Scip {
              };
  
          // Generates symbols from token monikers.
@@ -3749,7 +3826,7 @@ index 3d904e7148e2c416a91d0f2360578b6a4cf55e19..b1884a4e24ec03f6c3f93e8176ae370a
  
          for StaticIndexedFile { file_id, tokens, .. } in si.files {
              symbol_generator.clear_document_local_state();
-@@ -282,9 +324,15 @@ impl flags::Scip {
+@@ -282,9 +335,15 @@ impl flags::Scip {
              }
          }
  
@@ -3768,7 +3845,7 @@ index 3d904e7148e2c416a91d0f2360578b6a4cf55e19..b1884a4e24ec03f6c3f93e8176ae370a
  
          eprintln!("Generating SCIP finished {:?}", now.elapsed());
          Ok(())
-@@ -430,22 +478,90 @@ struct TokenSymbols {
+@@ -430,22 +489,90 @@ struct TokenSymbols {
  struct SymbolGenerator {
      token_to_symbols: FxHashMap<TokenId, Option<TokenSymbols>>,
      local_count: usize,
@@ -3860,7 +3937,7 @@ index 3d904e7148e2c416a91d0f2360578b6a4cf55e19..b1884a4e24ec03f6c3f93e8176ae370a
                          enclosing_symbol: None,
                          is_inherent_impl: match &moniker.identifier.description[..] {
                              // inherent impls are represented as impl#[SelfType]
-@@ -463,7 +579,7 @@ impl SymbolGenerator {
+@@ -463,7 +590,7 @@ impl SymbolGenerator {
                              symbol: scip::symbol::format_symbol(local_symbol),
                              enclosing_symbol: enclosing_moniker
                                  .as_ref()
@@ -3869,10 +3946,100 @@ index 3d904e7148e2c416a91d0f2360578b6a4cf55e19..b1884a4e24ec03f6c3f93e8176ae370a
                                  .map(scip::symbol::format_symbol),
                              is_inherent_impl: false,
                          }
-@@ -522,6 +638,163 @@ mod test {
+@@ -522,6 +649,253 @@ mod test {
      use test_fixture::ChangeFixture;
      use vfs::VfsPath;
  
++    fn item_include_fixture(
++        invocations: &str,
++    ) -> (AnalysisHost, vfs::Vfs, vfs::AbsPathBuf, [FileId; 2]) {
++        use ide_db::base_db::SourceDatabase;
++        use test_fixture::WithFixture;
++
++        let code = format!(
++            "//- /src/lib.rs crate:main\n#[rustc_builtin_macro] macro_rules! include {{ () => {{}} }}\n{invocations}\n//- /src/generated.rs\npub fn generated() {{}}\npub fn uncalled() {{}}\n"
++        );
++        let (mut db, files) = RootDatabase::with_many_files(&code);
++        let root =
++            vfs::AbsPathBuf::assert_utf8(std::env::temp_dir().join("sniff-scip-item-include"));
++        let mut vfs = vfs::Vfs::with_source_snapshots();
++        let ids = [files[0].file_id(&db), files[1].file_id(&db)];
++        for (id, path) in ids.into_iter().zip(["src/lib.rs", "src/generated.rs"]) {
++            let path = VfsPath::from(root.join(path));
++            vfs.set_file_contents(
++                path.clone(),
++                Some(db.file_text(id).text(&db).as_bytes().to_vec()),
++            );
++            assert_eq!(vfs.file_id(&path).unwrap().0, id);
++        }
++        super::super::sniff_crate_context::select_crate(
++            &mut db,
++            &vfs,
++            &root.join("src/lib.rs"),
++            "main",
++        )
++        .unwrap();
++        (AnalysisHost::with_database(db), vfs, root, ids)
++    }
++
++    #[test]
++    fn selected_item_include_indexes_definitions_and_calls_without_changing_ordinary_index() {
++        let (host, vfs, root, [library, included]) =
++            item_include_fixture("include!(\"generated.rs\");\npub fn caller() { generated(); }");
++        let analysis = host.analysis();
++        let ordinary = StaticIndex::compute(&analysis, VendoredLibrariesConfig::Excluded);
++        assert!(ordinary.files.iter().all(|file| file.file_id != included));
++        let index = selected_static_index(
++            &analysis,
++            host.raw_database(),
++            &vfs,
++            &root,
++            VendoredLibrariesConfig::Excluded,
++        )
++        .unwrap();
++        assert_eq!(index.files.iter().filter(|file| file.file_id == included).count(), 1);
++        for name in ["generated", "uncalled"] {
++            let token = index
++                .tokens
++                .iter_ref()
++                .find_map(|(_, token)| {
++                    (token.display_name.as_deref() == Some(name)
++                        && token.definition.is_some_and(|site| site.file_id == included))
++                    .then_some(token)
++                })
++                .expect("included definition with physical source range");
++            assert!(
++                token
++                    .references
++                    .iter()
++                    .any(|site| site.is_definition && site.range.file_id == included)
++            );
++            assert_eq!(
++                token
++                    .references
++                    .iter()
++                    .any(|site| !site.is_definition && site.range.file_id == library),
++                name == "generated",
++            );
++        }
++    }
++
++    #[test]
++    fn selected_item_include_refuses_two_associations_for_one_source() {
++        let (host, vfs, root, _) = item_include_fixture(
++            "mod first { include!(\"generated.rs\"); }\nmod second { include!(\"generated.rs\"); }",
++        );
++        let error = selected_static_index(
++            &host.analysis(),
++            host.raw_database(),
++            &vfs,
++            &root,
++            VendoredLibrariesConfig::Excluded,
++        )
++        .unwrap_err();
++        assert!(error.to_string().contains("competing source associations"));
++    }
++
 +    #[test]
 +    fn nested_document_paths_are_canonical_in_observed_output() {
 +        use ide_db::base_db::SourceDatabase;
@@ -5656,10 +5823,10 @@ index 0000000000000000000000000000000000000000..fafd1944a841789c5f028e47e4b5809b
 +}
 diff --git a/crates/rust-analyzer/src/cli/sniff_source_context.rs b/crates/rust-analyzer/src/cli/sniff_source_context.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..b8d04c90a912c7cd4d88f1c78e4a23cbbadd508a
+index 0000000000000000000000000000000000000000..43af5b11a549aa6976fcb3d04da700468b5f870b
 --- /dev/null
 +++ b/crates/rust-analyzer/src/cli/sniff_source_context.rs
-@@ -0,0 +1,221 @@
+@@ -0,0 +1,260 @@
 +//! Compiler-owned source associations, including body/block maps and include expansions.
 +
 +use hir::{Crate, MacroCallId, Module};
@@ -5676,7 +5843,7 @@ index 0000000000000000000000000000000000000000..b8d04c90a912c7cd4d88f1c78e4a23cb
 +    FxHashMap, FxHashSet,
 +    base_db::{EditionedFileId, SourceDatabase},
 +};
-+use vfs::FileId;
++use vfs::{AbsPathBuf, FileId, Vfs};
 +
 +#[derive(Default)]
 +pub(super) struct CrateSources {
@@ -5687,6 +5854,45 @@ index 0000000000000000000000000000000000000000..b8d04c90a912c7cd4d88f1c78e4a23cb
 +pub(super) struct SourceAssociations {
 +    pub(super) counts: FxHashMap<FileId, usize>,
 +    pub(super) crates: FxHashMap<Crate, CrateSources>,
++}
++
++impl SourceAssociations {
++    pub(super) fn owned_item_includes(
++        &self,
++        db: &RootDatabase,
++        vfs: &Vfs,
++        root: &AbsPathBuf,
++    ) -> anyhow::Result<Vec<FileId>> {
++        use hir_expand::{ExpandTo, MacroCallKind};
++
++        let mut files = Vec::new();
++        for source in self.crates.values() {
++            for (file, calls) in &source.included_files {
++                let id = file.file_id(db);
++                if !vfs.file_path(id).as_path().is_some_and(|path| path.starts_with(root)) {
++                    continue;
++                }
++                let mut calls = calls.iter().copied();
++                let Some(call) = calls.next() else {
++                    anyhow::bail!("indexed include has no source association: {id:?}");
++                };
++                anyhow::ensure!(
++                    calls.next().is_none() && self.counts.get(&id) == Some(&1),
++                    "indexed include has competing source associations: {id:?}"
++                );
++                anyhow::ensure!(
++                    matches!(
++                        call.loc(db).kind,
++                        MacroCallKind::FnLike { expand_to: ExpandTo::Items, .. }
++                    ),
++                    "selected SCIP source does not support this include fragment: {id:?}"
++                );
++                files.push(id);
++            }
++        }
++        files.sort_unstable();
++        Ok(files)
++    }
 +}
 +
 +pub(super) fn included_parse_errors(
