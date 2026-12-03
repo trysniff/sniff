@@ -587,6 +587,8 @@ fn native_acl_path(path: &Path) -> PathBuf {
     if text.starts_with(r"\\?\") {
         return path.to_path_buf();
     }
+    // Extended-length Win32 paths do not translate ordinary slash separators.
+    let text = text.replace('/', "\\");
     if let Some(rest) = text.strip_prefix(r"\\") {
         return PathBuf::from(format!(r"\\?\UNC\{rest}"));
     }
@@ -1869,6 +1871,20 @@ mod tests {
             .join("cmd.exe");
 
         revoke_acl(&cmd, &sid).unwrap();
+    }
+
+    #[test]
+    fn native_acl_reads_accept_slash_separators_in_absolute_paths() {
+        let root = tempfile::tempdir().unwrap();
+        let normalized = super::normalize_windows_path(root.path().canonicalize().unwrap());
+        let slash_form = PathBuf::from(normalized.to_string_lossy().replace('\\', "/"));
+        let capability = CapabilitySid::derive(super::PERSISTENT_READ_CAPABILITY).unwrap();
+        assert_eq!(
+            persistent_acl_exists(&slash_form, capability.sid, super::FILE_GENERIC_READ_ACCESS)
+                .unwrap(),
+            persistent_acl_exists(&normalized, capability.sid, super::FILE_GENERIC_READ_ACCESS)
+                .unwrap()
+        );
     }
 
     #[test]

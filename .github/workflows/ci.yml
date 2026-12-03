@@ -101,6 +101,9 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
         proof: ${{ fromJSON(needs.blind-prior-archive-preflight.outputs.library_proofs) }}
+        include:
+          - os: windows-latest
+            proof: gradle-kotlin-compilation
     runs-on: ${{ matrix.os }}
     timeout-minutes: ${{ matrix.proof == 'go-project-model' && 360 || 90 }}
     steps:
@@ -122,8 +125,20 @@ jobs:
             "${scope}selected_gradle_reports_its_version_in_the_runtime_sandbox: test"
           cargo test --lib --locked "$scope" -- --ignored --test-threads=1 --nocapture
       - name: Require the exact native proof with immediate diagnostics
+        if: matrix.proof != 'gradle-kotlin-compilation'
         shell: bash
         run: python tools/ci/run_native_unit_tests.py --library-proof '${{ matrix.proof }}'
+      - name: Require the full Kotlin compilation and publication model on Windows
+        if: matrix.proof == 'gradle-kotlin-compilation'
+        shell: bash
+        run: |
+          set -euo pipefail
+          proof=benchmark::release::intentional_boundary_project_model_gradle::tests::real_gradle_tooling_model_commits_kotlin_publication_and_compilation_facts
+          inventory="$(cargo test --lib --locked "$proof" -- --exact --ignored --list)"
+          test "$(printf '%s\n' "$inventory" | grep ': test$')" = "$proof: test"
+          log="$(mktemp)"
+          cargo test --lib --locked "$proof" -- --exact --ignored --test-threads=1 --nocapture | tee "$log"
+          grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9.]+s$' "$log"
 
   native-dogfood:
     name: dogfood-${{ matrix.os }}-${{ matrix.group }}
