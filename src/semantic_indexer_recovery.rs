@@ -20,6 +20,7 @@ static EXTERNAL_WORKSPACE_COUNTER: AtomicU64 = AtomicU64::new(0);
 pub(super) const INDEXER_CACHE_DIR: &str = ".sniff-indexer-cache";
 pub(super) const INDEXER_TEMP_DIR: &str = ".sniff-indexer-tmp";
 pub(super) const INDEXER_REPOSITORY_WORKSPACE: &str = "repository-workspace";
+pub(super) const GO_BUILD_CACHE_DIR: &str = "go-build";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -115,6 +116,36 @@ impl SemanticIndexerRecoveryGuard {
         sync_directory(&self.root)
     }
 
+    #[cfg(windows)]
+    pub(super) fn retire_go_build_cache(&self, execution_root: &Path) -> Result<(), String> {
+        self.require_current_marker()?;
+        let owned = self.execution_root()?;
+        if execution_root != owned {
+            return Err("Go build cache is outside the admitted semantic workspace".into());
+        }
+        let runtime = owned
+            .parent()
+            .ok_or("owned Go execution root has no parent")?;
+        if !plain_go_cache_directory(runtime)? || !plain_go_cache_directory(&owned)? {
+            return Err("owned Go execution workspace disappeared".into());
+        }
+        require_external_workspace_ownership(&self.root, &self.marker)?;
+        let private = owned.join(INDEXER_TEMP_DIR);
+        if !plain_go_cache_directory(&private)? {
+            return Ok(());
+        }
+        let cache = private.join(GO_BUILD_CACHE_DIR);
+        if plain_go_cache_directory(&cache)? {
+            fs::remove_dir_all(&cache).map_err(|error| {
+                format!(
+                    "failed to retire owned Go build cache {}: {error}",
+                    cache.display()
+                )
+            })?;
+        }
+        Ok(())
+    }
+
     pub(super) fn finish(self) -> Result<(), String> {
         self.require_current_marker()?;
         cleanup_generated_paths(&self.root, &self.marker)?;
@@ -163,6 +194,35 @@ impl SemanticIndexerRecoveryGuard {
     fn execution_root(&self) -> Result<PathBuf, String> {
         Ok(external_runtime_path(&self.root, &self.marker)?.join(INDEXER_REPOSITORY_WORKSPACE))
     }
+}
+
+#[cfg(windows)]
+fn plain_go_cache_directory(path: &Path) -> Result<bool, String> {
+    use std::os::windows::fs::MetadataExt;
+
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => {
+            return Err(format!(
+                "failed to inspect Go build cache path {}: {error}",
+                path.display()
+            ));
+        }
+    };
+    if !metadata.is_dir()
+        || metadata.file_type().is_symlink()
+        || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        || normalize_windows_path(fs::canonicalize(path).map_err(|error| error.to_string())?)
+            != path
+    {
+        return Err(format!(
+            "Go build cache path is not a plain owned directory: {}",
+            path.display()
+        ));
+    }
+    Ok(true)
 }
 
 pub(crate) fn recover_interrupted_semantic_indexing(root: &Path) -> Result<bool, String> {
@@ -746,6 +806,59 @@ fn sync_directory(path: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn go_world_cache_retirement_keeps_source_and_dependency_inputs() {
+        let root = tempfile::tempdir().unwrap();
+        let guard = SemanticIndexerRecoveryGuard::begin(root.path()).unwrap();
+        let execution = guard.prepare_indexer_run().unwrap();
+        fs::create_dir(&execution).unwrap();
+        // A new scope has no cache to retire.
+        guard.retire_go_build_cache(&execution).unwrap();
+        let private = execution.join(INDEXER_TEMP_DIR);
+        let cache = private.join(GO_BUILD_CACHE_DIR);
+        let module = private.join("go/pkg/mod/source.go");
+        let source = execution.join("main.go");
+        fs::create_dir_all(cache.join("ab")).unwrap();
+        fs::create_dir_all(module.parent().unwrap()).unwrap();
+        fs::write(cache.join("ab/action"), b"generated").unwrap();
+        fs::write(&module, b"dependency input").unwrap();
+        fs::write(&source, b"repository input").unwrap();
+        guard.retire_go_build_cache(&execution).unwrap();
+        assert!(!cache.exists());
+        assert_eq!(fs::read(&module).unwrap(), b"dependency input");
+        assert_eq!(fs::read(&source).unwrap(), b"repository input");
+        guard.finish().unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn go_world_cache_retirement_refuses_foreign_root_and_non_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let foreign = tempfile::tempdir().unwrap();
+        let guard = SemanticIndexerRecoveryGuard::begin(root.path()).unwrap();
+        let execution = guard.prepare_indexer_run().unwrap();
+        fs::create_dir(&execution).unwrap();
+        assert!(
+            guard
+                .retire_go_build_cache(foreign.path())
+                .unwrap_err()
+                .contains("outside")
+        );
+        let private = execution.join(INDEXER_TEMP_DIR);
+        fs::create_dir(&private).unwrap();
+        let cache = private.join(GO_BUILD_CACHE_DIR);
+        fs::write(&cache, b"unexpected file").unwrap();
+        assert!(
+            guard
+                .retire_go_build_cache(&execution)
+                .unwrap_err()
+                .contains("plain owned directory")
+        );
+        assert_eq!(fs::read(&cache).unwrap(), b"unexpected file");
+        guard.finish().unwrap();
+    }
 
     #[test]
     fn finish_removes_only_paths_created_after_the_marker() {

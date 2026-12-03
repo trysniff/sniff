@@ -126,11 +126,35 @@ fn qualified_normal_world_rejects_unparsed_neighbor_source_mutation() {
     plan.dimensions
         .insert("source_snapshot_sha256".to_string(), expected.clone());
     verify_discovered_world_inputs(&inputs, &execution, &plan).unwrap();
+    let mut sibling = variant_plan("sibling", &["main.go"], &[]);
+    sibling
+        .dimensions
+        .insert("source_snapshot_sha256".to_string(), expected.clone());
+    let terminal_plans = [plan.clone(), sibling.clone()];
+    verify_discovered_world_boundary(&inputs, &execution, &terminal_plans).unwrap();
+    sibling
+        .dimensions
+        .insert("source_snapshot_sha256".to_string(), digest('b'));
+    let conflict = verify_discovered_world_boundary(&inputs, &execution, &[plan.clone(), sibling])
+        .unwrap_err();
+    assert_eq!(
+        conflict.phase,
+        SemanticIndexerRunPhase::IntegrityVerification
+    );
+    assert!(conflict.detail.contains("source snapshot"));
+
     fs::write(
         execution.join("neighbor.go"),
         "package model\nfunc neighbor() int { return 3 }\n",
     )
     .unwrap();
+    let changed =
+        verify_discovered_world_boundary(&inputs, &execution, &terminal_plans).unwrap_err();
+    assert_eq!(
+        changed.phase,
+        SemanticIndexerRunPhase::IntegrityVerification
+    );
+    assert!(changed.detail.contains("source snapshot"));
     let compiler_failure = indexer_failure(
         inputs.spec,
         SemanticIndexerRunFailureKind::IncompleteOutput,

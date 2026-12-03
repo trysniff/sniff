@@ -37,6 +37,9 @@ pub(crate) use outcome::*;
 #[path = "semantic_indexer_repository_snapshot.rs"]
 mod repository_snapshot;
 
+#[path = "semantic_indexer_runtime_image.rs"]
+mod runtime_image;
+
 #[path = "semantic_indexer_source_snapshot.rs"]
 mod source_snapshot;
 use source_snapshot::source_integrity_digest_at;
@@ -1714,24 +1717,12 @@ fn runtime_file_identities(paths: &[PathBuf]) -> Result<Vec<RuntimeFileIdentity>
             ));
         }
 
-        let mut digest = Sha256::new();
-        let mut bytes_read = 0u64;
-        let mut buffer = [0u8; 64 * 1024];
-        loop {
-            let count = file.read(&mut buffer).map_err(|error| {
-                format!(
-                    "failed to hash executable runtime {}: {error}",
-                    path.display()
-                )
-            })?;
-            if count == 0 {
-                break;
-            }
-            bytes_read = bytes_read
-                .checked_add(count as u64)
-                .ok_or_else(|| "executable runtime hash byte count overflowed".to_string())?;
-            digest.update(&buffer[..count]);
-        }
+        let digest = runtime_image::sha256_exact(&mut file, length).map_err(|error| {
+            format!(
+                "failed to hash executable runtime {}: {error}",
+                path.display()
+            )
+        })?;
         let length_after = file
             .metadata()
             .map_err(|error| {
@@ -1741,16 +1732,16 @@ fn runtime_file_identities(paths: &[PathBuf]) -> Result<Vec<RuntimeFileIdentity>
                 )
             })?
             .len();
-        if bytes_read != length || length_after != length {
-            return Err(format!(
+        let sha256 = digest.filter(|_| length_after == length).ok_or_else(|| {
+            format!(
                 "executable runtime changed while its identity was being verified: {}",
                 path.display()
-            ));
-        }
+            )
+        })?;
         identities.push(RuntimeFileIdentity {
             path,
             length,
-            sha256: format!("{:x}", digest.finalize()),
+            sha256,
         });
     }
     Ok(identities)
@@ -3065,7 +3056,7 @@ fn go_sandbox_environment(root: &Path, go_root: &Path) -> Vec<(String, String)> 
                 root,
                 &root
                     .join(INDEXER_TEMP_DIR)
-                    .join("go-build")
+                    .join(recovery::GO_BUILD_CACHE_DIR)
                     .to_string_lossy(),
             ),
         ),

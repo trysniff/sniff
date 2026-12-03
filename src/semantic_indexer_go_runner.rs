@@ -17,6 +17,10 @@ use crate::semantic_indexer_runner::progress::{
 use serde::Serialize;
 use std::time::{Duration, Instant};
 
+#[path = "semantic_indexer_go_world_boundary.rs"]
+mod world_boundary;
+pub(super) use world_boundary::require_discovery_commitment;
+
 use super::go_commands::{
     GoScipExecution, GoUnitTiming, discover_go_build_context, go_output_validation_failure,
     package_inventory_invocation, resolve_go_variant_context, run_go_scip, run_go_tool,
@@ -190,6 +194,18 @@ async fn run_required_go_indexer_variants_with_limits(
         let mut variants = BTreeMap::new();
         let mut selected_documents = BTreeSet::new();
         for (world_ordinal, plan) in execution_plans.into_iter().enumerate() {
+            #[cfg(windows)]
+            inputs
+                .recovery
+                .retire_go_build_cache(&execution_root)
+                .map_err(|detail| {
+                    indexer_failure(
+                        inputs.spec,
+                        SemanticIndexerRunFailureKind::InfrastructureFailed,
+                        SemanticIndexerRunPhase::Preparation,
+                        detail,
+                    )
+                })?;
             verify_discovered_world_inputs(inputs, &execution_root, plan)?;
             let world = run_go_compiler_world(
                 inputs,
@@ -227,9 +243,7 @@ async fn run_required_go_indexer_variants_with_limits(
         Ok(set)
     }
     .await;
-    let integrity_result = plans
-        .iter()
-        .try_for_each(|plan| verify_discovered_world_inputs(inputs, &execution_root, plan));
+    let integrity_result = verify_discovered_world_boundary(inputs, &execution_root, plans);
     let run_result = combine_typed_run_and_integrity(run_result, integrity_result);
     let run_result = combine_typed_run_and_integrity(
         run_result,
@@ -320,27 +334,36 @@ fn verify_discovered_world_inputs(
     execution_root: &Path,
     plan: &SemanticIndexerVariantPlan,
 ) -> Result<(), SemanticIndexerRunFailure> {
-    if let Some(expected) = plan.dimensions.get("compiler_runtime_sha256") {
-        let actual = runtime_identity_sha256(inputs.spec, execution_root, inputs.installed)
-            .map_err(|detail| go_integrity_failure(inputs.spec, detail))?;
-        require_discovery_commitment("compiler runtime", expected, &actual)
-            .map_err(|detail| go_integrity_failure(inputs.spec, detail))?;
-    }
-    if let Some(expected) = plan.dimensions.get("source_snapshot_sha256") {
-        require_discovery_commitment(
-            "source snapshot",
-            expected,
-            inputs.repository_content_sha256,
-        )
-        .map_err(|detail| go_integrity_failure(inputs.spec, detail))?;
-        for root in [inputs.root, execution_root] {
-            let actual = repository_snapshot::repository_content_digest(root)
-                .map_err(|detail| go_integrity_failure(inputs.spec, detail))?;
-            require_discovery_commitment("source snapshot", expected, &actual)
-                .map_err(|detail| go_integrity_failure(inputs.spec, detail))?;
-        }
-    }
-    Ok(())
+    verify_discovered_world_boundary(inputs, execution_root, std::slice::from_ref(plan))
+}
+
+fn verify_discovered_world_boundary(
+    inputs: &GoIndexerRunInputs<'_>,
+    execution_root: &Path,
+    plans: &[SemanticIndexerVariantPlan],
+) -> Result<(), SemanticIndexerRunFailure> {
+    let claims = plans.iter().map(|plan| world_boundary::WorldInputClaims {
+        runtime: plan
+            .dimensions
+            .get("compiler_runtime_sha256")
+            .map(String::as_str),
+        source: plan
+            .dimensions
+            .get("source_snapshot_sha256")
+            .map(String::as_str),
+    });
+    world_boundary::verify(
+        claims,
+        inputs.repository_content_sha256,
+        || runtime_identity_sha256(inputs.spec, execution_root, inputs.installed),
+        |root| {
+            repository_snapshot::repository_content_digest(match root {
+                world_boundary::SourceRoot::Original => inputs.root,
+                world_boundary::SourceRoot::Staged => execution_root,
+            })
+        },
+    )
+    .map_err(|detail| go_integrity_failure(inputs.spec, detail))
 }
 
 fn verify_discovered_dependency_inputs(
@@ -357,19 +380,6 @@ fn verify_discovered_dependency_inputs(
         .map_err(|detail| go_integrity_failure(inputs.spec, detail))?;
     require_discovery_commitment("dependency inputs", expected, &actual)
         .map_err(|detail| go_integrity_failure(inputs.spec, detail))
-}
-
-pub(super) fn require_discovery_commitment(
-    kind: &str,
-    expected: &str,
-    actual: &str,
-) -> Result<(), String> {
-    if expected != actual {
-        return Err(format!(
-            "Go {kind} changed between project discovery and qualified execution"
-        ));
-    }
-    Ok(())
 }
 
 fn go_integrity_failure(
