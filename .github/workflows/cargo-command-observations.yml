@@ -69,7 +69,7 @@ jobs:
           $items = Get-Content compile.jsonl | ForEach-Object { $_ | ConvertFrom-Json }
           foreach ($proof in @(
             @{ Path='src/cargo/lib.rs'; Args=@('core::compiler::sniff_observations::tests::'); Counts=@{ 'core::compiler::sniff_observations::tests::'=4 }; Total=4 },
-            @{ Path='tests/testsuite/main.rs'; Args=@('sniff_observations::', 'build_analysis::', 'unit_graph::', '--skip', 'build_analysis::log_msg_timing_info_section_timings'); Counts=@{ 'sniff_observations::'=9; 'build_analysis::'=9; 'unit_graph::'=2 }; Total=20 }
+            @{ Path='tests/testsuite/main.rs'; Args=@('sniff_observations::', 'build_analysis::', 'unit_graph::', '--skip', 'build_analysis::log_msg_timing_info_section_timings'); Counts=@{ 'sniff_observations::'=12; 'build_analysis::'=9; 'unit_graph::'=2 }; Total=23 }
           )) {
             $expected = [IO.Path]::GetFullPath((Join-Path $env:CARGO_OBSERVATION_SOURCE $proof.Path)).Replace('\', '/')
             $artifacts = @($items | Where-Object {
@@ -100,7 +100,7 @@ jobs:
         shell: pwsh
         run: |
           Set-Location $env:CARGO_OBSERVATION_SOURCE
-          rustfmt +1.96.0 --edition 2024 --config skip_children=true --check src/cargo/core/compiler/custom_build.rs src/cargo/core/compiler/mod.rs src/cargo/core/compiler/sniff_observations.rs src/cargo/core/compiler/unit_graph.rs src/cargo/ops/cargo_compile/mod.rs src/cargo/ops/cargo_run.rs src/cargo/ops/cargo_test.rs tests/testsuite/main.rs tests/testsuite/sniff_observations.rs
+          rustfmt +1.96.0 --edition 2024 --config skip_children=true --check src/cargo/core/compiler/custom_build.rs src/cargo/core/compiler/fingerprint/dep_info.rs src/cargo/core/compiler/fingerprint/mod.rs src/cargo/core/compiler/mod.rs src/cargo/core/compiler/sniff_observations.rs src/cargo/core/compiler/unit_graph.rs src/cargo/ops/cargo_compile/mod.rs src/cargo/ops/cargo_run.rs src/cargo/ops/cargo_test.rs tests/testsuite/main.rs tests/testsuite/sniff_observations.rs
           if ($LASTEXITCODE -ne 0) { throw 'Cargo observation formatting failed' }
           cargo +1.96.0 clippy --locked -p cargo --lib --test testsuite -- -D warnings
           if ($LASTEXITCODE -ne 0) { throw 'Strict Cargo observation Clippy failed' }

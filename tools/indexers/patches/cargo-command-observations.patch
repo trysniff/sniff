@@ -1,5 +1,5 @@
 diff --git a/src/cargo/core/compiler/custom_build.rs b/src/cargo/core/compiler/custom_build.rs
-index f4f77b709..d5590e7b1 100644
+index f4f77b7095057bb39f6ade77f79961abba671259..d5590e7b1380f6a03980b2223786d179338f4034 100644
 --- a/src/cargo/core/compiler/custom_build.rs
 +++ b/src/cargo/core/compiler/custom_build.rs
 @@ -456,6 +456,10 @@ fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResul
@@ -13,8 +13,59 @@ index f4f77b709..d5590e7b1 100644
      if build_runner.bcx.ws.gctx().extra_verbose() {
          cmd.display_env_vars();
      }
+diff --git a/src/cargo/core/compiler/fingerprint/dep_info.rs b/src/cargo/core/compiler/fingerprint/dep_info.rs
+index 324f4b8c37dd7ad9334e2082179318012a7b2a6a..edb01db1b68016100b2f4a9146e37a245955a5b5 100644
+--- a/src/cargo/core/compiler/fingerprint/dep_info.rs
++++ b/src/cargo/core/compiler/fingerprint/dep_info.rs
+@@ -297,8 +297,34 @@ pub fn translate_dep_info(
+     rustc_cmd: &ProcessBuilder,
+     allow_package: bool,
+     env_config: &Arc<HashMap<String, OsString>>,
++) -> CargoResult<()> {
++    translate_dep_info_observed(
++        rustc_dep_info,
++        cargo_dep_info,
++        rustc_cwd,
++        pkg_root,
++        build_root,
++        rustc_cmd,
++        allow_package,
++        env_config,
++        |_| Ok(()),
++    )
++}
++
++#[allow(clippy::too_many_arguments)]
++pub(crate) fn translate_dep_info_observed(
++    rustc_dep_info: &Path,
++    cargo_dep_info: &Path,
++    rustc_cwd: &Path,
++    pkg_root: &Path,
++    build_root: &Path,
++    rustc_cmd: &ProcessBuilder,
++    allow_package: bool,
++    env_config: &Arc<HashMap<String, OsString>>,
++    observe: impl FnOnce(&RustcDepInfo) -> CargoResult<()>,
+ ) -> CargoResult<()> {
+     let depinfo = parse_rustc_dep_info(rustc_dep_info)?;
++    observe(&depinfo)?;
+ 
+     let build_root = crate::util::try_canonicalize(build_root)?;
+     let pkg_root = crate::util::try_canonicalize(pkg_root)?;
+diff --git a/src/cargo/core/compiler/fingerprint/mod.rs b/src/cargo/core/compiler/fingerprint/mod.rs
+index 2b803c45e48f24e2489078f1418dec7687e36b57..ef9aac518de12b1a664d665238c45223d254040e 100644
+--- a/src/cargo/core/compiler/fingerprint/mod.rs
++++ b/src/cargo/core/compiler/fingerprint/mod.rs
+@@ -417,6 +417,7 @@ pub use self::dep_info::Checksum;
+ pub use self::dep_info::parse_dep_info;
+ pub use self::dep_info::parse_rustc_dep_info;
+ pub use self::dep_info::translate_dep_info;
++pub(super) use self::dep_info::translate_dep_info_observed;
+ pub use self::dirty_reason::DirtyReason;
+ pub use self::rustdoc::RustdocFingerprint;
+ 
 diff --git a/src/cargo/core/compiler/mod.rs b/src/cargo/core/compiler/mod.rs
-index a3178cb40..c5efda28d 100644
+index a3178cb40abd7e304e348d60daab3ae01eeac3d3..4ffdfc93b9de1289666d0a363e575b06bdf86a00 100644
 --- a/src/cargo/core/compiler/mod.rs
 +++ b/src/cargo/core/compiler/mod.rs
 @@ -46,6 +46,7 @@ mod lto;
@@ -50,7 +101,36 @@ index a3178cb40..c5efda28d 100644
                  &mut |line| {
                      on_stderr_line(
                          state,
-@@ -999,6 +1002,7 @@ fn rustdoc(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResult<W
+@@ -485,7 +488,7 @@ fn rustc(
+         debug_assert_eq!(output_options.errors_seen, 0);
+ 
+         if rustc_dep_info_loc.exists() {
+-            fingerprint::translate_dep_info(
++            fingerprint::translate_dep_info_observed(
+                 &rustc_dep_info_loc,
+                 &dep_info_loc,
+                 &cwd,
+@@ -495,6 +498,19 @@ fn rustc(
+                 // Do not track source files in the fingerprint for registry dependencies.
+                 is_local,
+                 &env_config,
++                |dep_info| {
++                    if let Some(index) = sniff_index {
++                        sniff_observations::emit_dependency_inputs(
++                            state,
++                            index,
++                            &cwd,
++                            &rustc_dep_info_loc,
++                            &dep_info.files,
++                            &dep_info.env,
++                        )?;
++                    }
++                    Ok(())
++                },
+             )
+             .with_context(|| {
+                 internal(format!(
+@@ -999,6 +1015,7 @@ fn rustdoc(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResult<W
      let is_local = unit.is_local();
      let env_config = Arc::clone(build_runner.bcx.gctx.env_config()?);
      let rustdoc_depinfo_enabled = build_runner.bcx.gctx.cli_unstable().rustdoc_depinfo;
@@ -58,7 +138,7 @@ index a3178cb40..c5efda28d 100644
  
      let mut output_options = OutputOptions::for_dirty(build_runner, unit);
      let script_metadatas = build_runner.find_build_script_metadatas(unit);
-@@ -1064,12 +1068,13 @@ fn rustdoc(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResult<W
+@@ -1064,12 +1081,13 @@ fn rustdoc(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResult<W
              debug!("removing pre-existing doc directory {:?}", crate_dir);
              paths::remove_dir_all(crate_dir)?;
          }
@@ -73,7 +153,7 @@ index a3178cb40..c5efda28d 100644
                  &mut |line| {
                      on_stderr_line(
                          state,
-@@ -2097,10 +2102,13 @@ struct ManifestErrorContext {
+@@ -2097,10 +2115,13 @@ struct ManifestErrorContext {
  fn on_stdout_line(
      state: &JobState<'_, '_>,
      line: &str,
@@ -92,20 +172,21 @@ index a3178cb40..c5efda28d 100644
  
 diff --git a/src/cargo/core/compiler/sniff_observations.rs b/src/cargo/core/compiler/sniff_observations.rs
 new file mode 100644
-index 000000000..a31258bdb
+index 0000000000000000000000000000000000000000..0064327c72c2e15b24a2890bb4d1cc0a879ad3b0
 --- /dev/null
 +++ b/src/cargo/core/compiler/sniff_observations.rs
-@@ -0,0 +1,304 @@
+@@ -0,0 +1,383 @@
 +//! Opt-in prepared commands retain Cargo's own same-session unit indices.
 +
-+use std::collections::BTreeMap;
++use std::collections::{BTreeMap, HashMap};
 +use std::ffi::OsStr;
++use std::path::{Path, PathBuf};
 +
 +use anyhow::{Context as _, ensure};
 +use cargo_util::ProcessBuilder;
 +use serde::Serialize;
 +
-+use super::{BuildContext, Unit, UnitIndex, job_queue::JobState};
++use super::{BuildContext, Unit, UnitIndex, fingerprint::Checksum, job_queue::JobState};
 +use crate::CargoResult;
 +use crate::util::GlobalContext;
 +use crate::util::machine_message::Message;
@@ -245,6 +326,84 @@ index 000000000..a31258bdb
 +        scope_child_command(command);
 +        state.stdout(prepared(index, tool, command)?.to_json_string())?;
 +    }
++    Ok(())
++}
++
++#[derive(Serialize)]
++struct DependencyInputs<'a> {
++    schema_version: u32,
++    unit_index: UnitIndex,
++    working_directory: &'a str,
++    dep_info_path: &'a str,
++    files: Vec<DependencyFile<'a>>,
++    environment_presence: BTreeMap<&'a str, bool>,
++    compiler_invocation_returned_success: bool,
++    input_closure_proven: bool,
++}
++
++#[derive(Serialize)]
++struct DependencyFile<'a> {
++    path: &'a str,
++    checksum: Option<DependencyChecksum<'a>>,
++}
++
++#[derive(Serialize)]
++struct DependencyChecksum<'a> {
++    byte_length: u64,
++    digest: &'a Checksum,
++}
++
++impl Message for DependencyInputs<'_> {
++    fn reason(&self) -> &str {
++        "sniff-compiler-dependency-inputs"
++    }
++}
++
++pub(super) fn emit_dependency_inputs<'a>(
++    state: &JobState<'_, '_>,
++    unit_index: UnitIndex,
++    cwd: &'a Path,
++    dep_info_path: &'a Path,
++    files: &'a HashMap<PathBuf, Option<(u64, Checksum)>>,
++    env: &'a [(String, Option<String>)],
++) -> CargoResult<()> {
++    let mut files = files
++        .iter()
++        .map(|(path, checksum)| {
++            Ok(DependencyFile {
++                path: text(path.as_os_str())?,
++                checksum: checksum
++                    .as_ref()
++                    .map(|(byte_length, digest)| DependencyChecksum {
++                        byte_length: *byte_length,
++                        digest,
++                    }),
++            })
++        })
++        .collect::<CargoResult<Vec<_>>>()?;
++    files.sort_unstable_by_key(|entry| entry.path);
++    let mut environment_presence = BTreeMap::new();
++    for (name, value) in env {
++        ensure!(
++            environment_presence
++                .insert(name.as_str(), value.is_some())
++                .is_none(),
++            "Sniff dep-info repeats an environment dependency"
++        );
++    }
++    state.stdout(
++        DependencyInputs {
++            schema_version: 2,
++            unit_index,
++            working_directory: text(cwd.as_os_str())?,
++            dep_info_path: text(dep_info_path.as_os_str())?,
++            files,
++            environment_presence,
++            compiler_invocation_returned_success: true,
++            input_closure_proven: false,
++        }
++        .to_json_string(),
++    )?;
 +    Ok(())
 +}
 +
@@ -401,10 +560,10 @@ index 000000000..a31258bdb
 +    }
 +}
 diff --git a/src/cargo/core/compiler/unit_graph.rs b/src/cargo/core/compiler/unit_graph.rs
-index 944b062cd..c88b9abd8 100644
+index 944b062cddf6cb617e93a31d72e9d4a8ccb7675a..f2122a50ae98e00caf62cdb0376acc6fe0766033 100644
 --- a/src/cargo/core/compiler/unit_graph.rs
 +++ b/src/cargo/core/compiler/unit_graph.rs
-@@ -96,6 +96,48 @@ pub fn emit_serialized_unit_graph(
+@@ -96,6 +96,64 @@ pub fn emit_serialized_unit_graph(
      unit_graph: &UnitGraph,
      gctx: &GlobalContext,
  ) -> CargoResult<()> {
@@ -427,6 +586,11 @@ index 944b062cd..c88b9abd8 100644
 +        );
 +    }
 +    #[derive(serde::Serialize)]
++    struct CompileSemantics {
++        rustc_test_world: bool,
++        target_harness_enabled: bool,
++    }
++    #[derive(serde::Serialize)]
 +    struct Observation<'a> {
 +        reason: &'static str,
 +        schema_version: u32,
@@ -434,14 +598,25 @@ index 944b062cd..c88b9abd8 100644
 +        compiler_execution_proven: bool,
 +        input_closure_proven: bool,
 +        graph: SerializedUnitGraph<'a>,
++        unit_compile_semantics: Vec<CompileSemantics>,
 +    }
++    let graph = serialized_unit_graph(root_units, unit_graph, gctx);
++    let unit_compile_semantics = graph
++        .units
++        .iter()
++        .map(|unit| CompileSemantics {
++            rustc_test_world: unit.mode.is_rustc_test(),
++            target_harness_enabled: unit.target.harness(),
++        })
++        .collect();
 +    gctx.shell().print_json(&Observation {
 +        reason: "sniff-unit-graph",
-+        schema_version: 1,
-+        contract: "sniff-cargo-prepared-commands-v1-not-world-admission",
++        schema_version: 2,
++        contract: "sniff-cargo-prepared-commands-v2-not-world-admission",
 +        compiler_execution_proven: false,
 +        input_closure_proven: false,
-+        graph: serialized_unit_graph(root_units, unit_graph, gctx),
++        graph,
++        unit_compile_semantics,
 +    })
 +}
 +
@@ -453,7 +628,7 @@ index 944b062cd..c88b9abd8 100644
      let mut units: Vec<(&Unit, &Vec<UnitDep>)> = unit_graph.iter().collect();
      units.sort_unstable();
      // Create a map for quick lookup for dependencies.
-@@ -143,9 +185,9 @@ pub fn emit_serialized_unit_graph(
+@@ -143,9 +201,9 @@ pub fn emit_serialized_unit_graph(
          })
          .collect();
  
@@ -466,7 +641,7 @@ index 944b062cd..c88b9abd8 100644
 +    }
  }
 diff --git a/src/cargo/ops/cargo_compile/mod.rs b/src/cargo/ops/cargo_compile/mod.rs
-index acc5239ec..507ed7b0b 100644
+index acc5239ec9ece1defa1b12a43ae3522c6ccb5668..507ed7b0b03768e69ed3cb82ec78d349eba6bc3c 100644
 --- a/src/cargo/ops/cargo_compile/mod.rs
 +++ b/src/cargo/ops/cargo_compile/mod.rs
 @@ -185,6 +185,16 @@ pub fn compile_ws<'a>(
@@ -487,7 +662,7 @@ index acc5239ec..507ed7b0b 100644
          unit_graph::emit_serialized_unit_graph(&bcx.roots, &bcx.unit_graph, ws.gctx())?;
          return Compilation::new(&bcx);
 diff --git a/src/cargo/ops/cargo_run.rs b/src/cargo/ops/cargo_run.rs
-index 240865ec5..86eac44f8 100644
+index 240865ec5e5d9d2c4ae0eb8e481b9572449d58f7..86eac44f8629a4cc473cff3d53322ee5d024c40d 100644
 --- a/src/cargo/ops/cargo_run.rs
 +++ b/src/cargo/ops/cargo_run.rs
 @@ -15,6 +15,7 @@ pub fn run(
@@ -499,7 +674,7 @@ index 240865ec5..86eac44f8 100644
      if options.filter.contains_glob_patterns() {
          anyhow::bail!("`cargo run` does not support glob patterns on target selection")
 diff --git a/src/cargo/ops/cargo_test.rs b/src/cargo/ops/cargo_test.rs
-index 42cb5b0aa..d76c5415e 100644
+index 42cb5b0aaa5fd1f91871a7af26665cb8508f79d0..d76c5415efbd8fbfbb0d6df29115a4da5268fd62 100644
 --- a/src/cargo/ops/cargo_test.rs
 +++ b/src/cargo/ops/cargo_test.rs
 @@ -65,6 +65,10 @@ impl UnitTestError {
@@ -525,7 +700,7 @@ index 42cb5b0aa..d76c5415e 100644
  
      if options.no_run {
 diff --git a/tests/testsuite/main.rs b/tests/testsuite/main.rs
-index 16971afb7..f9c8e0c9a 100644
+index 16971afb7161c3e27f8b46cf6f39856b2980b4ea..f9c8e0c9ac409589d283cfcc36c697f883e77261 100644
 --- a/tests/testsuite/main.rs
 +++ b/tests/testsuite/main.rs
 @@ -183,6 +183,7 @@ mod sbom;
@@ -538,10 +713,10 @@ index 16971afb7..f9c8e0c9a 100644
  mod standard_lib;
 diff --git a/tests/testsuite/sniff_observations.rs b/tests/testsuite/sniff_observations.rs
 new file mode 100644
-index 000000000..d37b7573a
+index 0000000000000000000000000000000000000000..847fe20daa5ed051794eb163ae1db01af5dbf917
 --- /dev/null
 +++ b/tests/testsuite/sniff_observations.rs
-@@ -0,0 +1,393 @@
+@@ -0,0 +1,588 @@
 +//! Native tests for opt-in Cargo command observations.
 +
 +use crate::prelude::*;
@@ -587,7 +762,12 @@ index 000000000..d37b7573a
 +            .iter()
 +            .filter(|message| message["reason"] == "sniff-compiler-command")
 +            .collect();
++        let dep_inputs: Vec<_> = messages
++            .iter()
++            .filter(|message| message["reason"] == "sniff-compiler-dependency-inputs")
++            .collect();
 +        assert!(!commands.is_empty());
++        assert_eq!(commands.len(), dep_inputs.len());
 +        let mut owned = 0;
 +        let mut tests = 0;
 +        let mut seen = std::collections::BTreeSet::new();
@@ -613,6 +793,27 @@ index 000000000..d37b7573a
 +            assert!(args.iter().any(|arg| arg.as_str().is_some_and(|arg| arg
 +                == source.to_str().unwrap()
 +                || arg.replace('\\', "/") == relative)));
++            let matching: Vec<_> = dep_inputs
++                .iter()
++                .filter(|inputs| inputs["unit_index"] == command["unit_index"])
++                .collect();
++            assert_eq!(matching.len(), 1);
++            let inputs = matching[0];
++            assert_eq!(inputs["working_directory"], command["working_directory"]);
++            assert_eq!(inputs["schema_version"], 2);
++            assert_eq!(inputs["compiler_invocation_returned_success"], true);
++            assert_eq!(inputs["input_closure_proven"], false);
++            let files = inputs["files"].as_array().unwrap();
++            assert!(files.iter().any(|file| {
++                file["path"].as_str().is_some_and(|path| {
++                    path == source.to_str().unwrap() || path.replace('\\', "/") == relative
++                })
++            }));
++            assert!(
++                files
++                    .iter()
++                    .all(|file| file.get("checksum").is_some_and(serde_json::Value::is_null))
++            );
 +            if unit["target"]["name"] == "owned_command" {
 +                owned += 1;
 +                assert!(
@@ -624,6 +825,8 @@ index 000000000..d37b7573a
 +                        .any(|pair| pair[0] == "--cfg" && pair[1] == "feature=\"owned\"")
 +                );
 +                assert_eq!(command["environment_changes"]["OWNED_VALUE"], "exact value");
++                assert_eq!(inputs["environment_presence"]["OWNED_VALUE"], true);
++                assert!(!inputs.to_string().contains("exact value"));
 +                let is_test = unit["mode"] == "test";
 +                assert_eq!(args.iter().any(|arg| arg == "--test"), is_test);
 +                tests += usize::from(is_test);
@@ -648,6 +851,47 @@ index 000000000..d37b7573a
 +    let stdout = String::from_utf8(output.stdout).unwrap();
 +    assert!(!stdout.contains("sniff-unit-graph"));
 +    assert!(!stdout.contains("sniff-compiler-command"));
++    assert!(!stdout.contains("sniff-compiler-dependency-inputs"));
++}
++
++#[cargo_test]
++fn failed_compiler_command_does_not_emit_dependency_inputs() {
++    let p = project()
++        .file("src/lib.rs", "pub fn bad() -> usize { \"wrong type\" }")
++        .build();
++    let output = p
++        .cargo("build --offline --message-format=json")
++        .env("SNIFF_CARGO_COMPILER_OBSERVATIONS", "1")
++        .with_status(101)
++        .with_stderr_data(str![[r#"
++[COMPILING] foo v0.0.1 ([ROOT]/foo)
++[ERROR] could not compile `foo` (lib) due to 1 previous error
++
++"#]])
++        .run();
++    let messages: Vec<serde_json::Value> = String::from_utf8(output.stdout)
++        .unwrap()
++        .lines()
++        .map(|line| serde_json::from_str(line).unwrap())
++        .collect();
++    assert!(
++        messages
++            .iter()
++            .any(|row| row["reason"] == "sniff-compiler-command")
++    );
++    assert!(messages.iter().any(|row| {
++        row["reason"] == "compiler-message" && row["message"]["code"]["code"] == "E0308"
++    }));
++    assert!(
++        messages
++            .iter()
++            .any(|row| row["reason"] == "build-finished" && row["success"] == false)
++    );
++    assert!(
++        !messages
++            .iter()
++            .any(|row| row["reason"] == "sniff-compiler-dependency-inputs")
++    );
 +}
 +
 +#[cargo_test]
@@ -934,4 +1178,130 @@ index 000000000..d37b7573a
 +            .windows(2)
 +            .any(|pair| pair[0] == "--cfg" && pair[1] == "owned_doc")
 +    );
++}
++
++#[cargo_test]
++fn sniff_retains_compiler_sha256_for_exact_crlf_source_bytes() {
++    use cargo_util::Sha256;
++
++    const SOURCE: &str = "pub fn value() -> usize { 7 }\r\n";
++    let p = project()
++        .file(
++            "Cargo.toml",
++            "[package]\nname = \"sniff_checksum_proof\"\nversion = \"0.0.0\"\nedition = \"2024\"\n",
++        )
++        .file(
++            "Cargo.lock",
++            "version = 4\n\n[[package]]\nname = \"sniff_checksum_proof\"\nversion = \"0.0.0\"\n",
++        )
++        .file("src/lib.rs", SOURCE)
++        .build();
++    let output = p
++        .cargo("build --lib --locked --offline --message-format=json")
++        .env("SNIFF_CARGO_COMPILER_OBSERVATIONS", "1")
++        .env("RUSTC_BOOTSTRAP", "1")
++        .env("RUSTFLAGS", "-Z checksum-hash-algorithm=sha256")
++        .run();
++    let records: Vec<serde_json::Value> = String::from_utf8(output.stdout)
++        .unwrap()
++        .lines()
++        .map(|line| serde_json::from_str(line).unwrap())
++        .collect();
++    let prepared: Vec<_> = records
++        .iter()
++        .filter(|row| row["reason"] == "sniff-compiler-command")
++        .collect();
++    let dependencies: Vec<_> = records
++        .iter()
++        .filter(|row| row["reason"] == "sniff-compiler-dependency-inputs")
++        .collect();
++    assert_eq!(prepared.len(), 1);
++    assert_eq!(dependencies.len(), 1);
++    assert_eq!(prepared[0]["unit_index"], dependencies[0]["unit_index"]);
++    assert!(
++        prepared[0]["arguments"]
++            .as_array()
++            .unwrap()
++            .windows(2)
++            .any(|pair| { pair[0] == "-Z" && pair[1] == "checksum-hash-algorithm=sha256" })
++    );
++    assert_eq!(dependencies[0]["schema_version"], 2);
++    assert_eq!(dependencies[0]["input_closure_proven"], false);
++    let files = dependencies[0]["files"].as_array().unwrap();
++    assert_eq!(files.len(), 1);
++    let path = files[0]["path"].as_str().unwrap();
++    assert!(path.replace('\\', "/").ends_with("src/lib.rs"));
++    let checksum = &files[0]["checksum"];
++    let expected = Sha256::new().update(SOURCE.as_bytes()).finish_hex();
++    assert_eq!(checksum["byte_length"], SOURCE.len());
++    assert_eq!(checksum["digest"], format!("sha256={expected}"));
++    let plain = SOURCE.replace("\r\n", "\n");
++    assert_ne!(
++        expected,
++        Sha256::new().update(plain.as_bytes()).finish_hex()
++    );
++}
++
++#[cargo_test]
++fn sniff_retains_the_test_role_of_a_harness_free_check() {
++    let p = project()
++        .file(
++            "Cargo.toml",
++            "[package]\nname = \"sniff_harness_proof\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[[test]]\nname = \"owned\"\npath = \"tests/owned.rs\"\nharness = false\n",
++        )
++        .file(
++            "Cargo.lock",
++            "version = 4\n\n[[package]]\nname = \"sniff_harness_proof\"\nversion = \"0.0.0\"\n",
++        )
++        .file("src/lib.rs", "pub const VALUE: usize = 7;\n")
++        .file("tests/owned.rs", "#[cfg(not(test))]\ncompile_error!(\"missing test cfg\");\nfn main() { let _ = sniff_harness_proof::VALUE; }\n")
++        .build();
++    let output = p
++        .cargo("check --test owned --locked --offline --message-format=json")
++        .env("SNIFF_CARGO_COMPILER_OBSERVATIONS", "1")
++        .run();
++    let records: Vec<serde_json::Value> = String::from_utf8(output.stdout)
++        .unwrap()
++        .lines()
++        .map(|line| serde_json::from_str(line).unwrap())
++        .collect();
++    let graph = records
++        .iter()
++        .find(|row| row["reason"] == "sniff-unit-graph")
++        .unwrap();
++    assert_eq!(graph["schema_version"], 2);
++    assert_eq!(graph["graph"]["version"], 1);
++    let roots = graph["graph"]["roots"].as_array().unwrap();
++    let units = graph["graph"]["units"].as_array().unwrap();
++    let semantics = graph["unit_compile_semantics"].as_array().unwrap();
++    assert_eq!(roots.len(), 1);
++    assert_eq!(units.len(), 2);
++    assert_eq!(semantics.len(), units.len());
++    let index = roots[0].as_u64().unwrap() as usize;
++    assert_eq!(units[index]["mode"], "check");
++    assert_eq!(semantics[index]["rustc_test_world"], true);
++    assert_eq!(semantics[index]["target_harness_enabled"], false);
++    assert_eq!(semantics[1 - index]["rustc_test_world"], false);
++    let prepared = records
++        .iter()
++        .find(|row| row["reason"] == "sniff-compiler-command" && row["unit_index"] == roots[0])
++        .unwrap();
++    let args = prepared["arguments"].as_array().unwrap();
++    assert!(
++        args.windows(2)
++            .any(|pair| pair[0] == "--cfg" && pair[1] == "test")
++    );
++    assert!(!args.iter().any(|argument| argument == "--test"));
++    let inputs = records
++        .iter()
++        .find(|row| {
++            row["reason"] == "sniff-compiler-dependency-inputs" && row["unit_index"] == roots[0]
++        })
++        .unwrap();
++    assert!(inputs["files"].as_array().unwrap().iter().any(|file| {
++        file["path"]
++            .as_str()
++            .is_some_and(|path| path.replace('\\', "/").ends_with("tests/owned.rs"))
++            && file.get("checksum").is_some_and(serde_json::Value::is_null)
++    }));
 +}
