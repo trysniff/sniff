@@ -890,6 +890,11 @@ pub(super) fn render_repository_facts(
             facts.push(note.clone());
         }
     }
+    if let Some(complexity_notes) = lookup_complexity_notes(index, file, method) {
+        for note in complexity_notes {
+            facts.push(note.clone());
+        }
+    }
 
     RepositoryFacts {
         rendered: facts.join("\n"),

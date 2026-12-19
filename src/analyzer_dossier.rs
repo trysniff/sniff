@@ -67,6 +67,7 @@ pub(super) struct DossierRepositoryIndex<'a> {
     cochange: CoChangeIndex,
     invariants: InvariantIndex,
     boundaries: BoundaryIndex,
+    complexity: ComplexityIndex,
     python_unused_arg_lint_enforced: bool,
 }
 
@@ -313,6 +314,8 @@ pub(super) fn build_dossier_repository_index<'a>(
         &test_runner_methods,
         &twins_by_method,
     );
+    let complexity =
+        build_complexity_index(file_records, &files_by_lower_path, &test_runner_methods);
     let python_unused_arg_lint_enforced =
         repo_enforces_python_unused_arg_lint(Path::new(&graph.project_root));
 
@@ -340,6 +343,7 @@ pub(super) fn build_dossier_repository_index<'a>(
         cochange,
         invariants,
         boundaries,
+        complexity,
         python_unused_arg_lint_enforced,
     }
 }
@@ -1190,6 +1194,8 @@ mod boundaries;
 mod chains;
 #[path = "analyzer_dossier_cochange.rs"]
 mod cochange;
+#[path = "analyzer_dossier_complexity.rs"]
+mod complexity;
 #[path = "analyzer_dossier_echo_chambers.rs"]
 mod echo_chambers;
 #[path = "analyzer_dossier_invariants.rs"]
@@ -1215,6 +1221,7 @@ use chains::{
     ChainFinding, ChainMethodKey, build_chain_and_abstraction_index, lookup_chain_findings,
 };
 use cochange::{CoChangeIndex, build_cochange_index, lookup_cochange_notes};
+use complexity::{ComplexityIndex, build_complexity_index, lookup_complexity_notes};
 use echo_chambers::{EchoChamberIndex, build_echo_chamber_index, lookup_echo_chamber_findings};
 use invariants::{InvariantIndex, build_invariant_index, lookup_invariant_notes};
 pub(super) use proofs::{

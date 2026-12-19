@@ -32,6 +32,7 @@ pub(crate) fn extract_candidate_subsystem_rollups(
     collect_cochange_rollups(index, &reviewed_paths, &mut rollups);
     collect_invariant_rollups(index, &reviewed_paths, &mut rollups);
     collect_boundary_rollups(index, &reviewed_paths, &mut rollups);
+    collect_complexity_rollups(index, &reviewed_paths, &mut rollups);
     rollups
 }
 
@@ -77,6 +78,7 @@ pub(crate) fn finalize_subsystem_rollups(
                 | SubsystemRollupKind::WriteOnlyConfigOrState
                 | SubsystemRollupKind::DriftedParallelBoundary
                 | SubsystemRollupKind::BypassedCentralWrapper
+                | SubsystemRollupKind::MixedConcernEntanglement
                 | SubsystemRollupKind::DtoEchoChamber
                 | SubsystemRollupKind::ShotgunSurgeryCoupling => true,
                 // Keep drift pairs and forwarding chains only when backed by an actual finding,
@@ -1022,6 +1024,128 @@ fn collect_boundary_rollups(
                 cluster.sink.label(),
                 cluster.canonical.method_name,
             ),
+        });
+    }
+}
+
+fn collect_complexity_rollups(
+    index: &DossierRepositoryIndex<'_>,
+    reviewed_paths: &HashSet<String>,
+    rollups: &mut Vec<SubsystemRollup>,
+) {
+    for finding in &index.complexity.mode_flags {
+        if !reviewed_paths.contains(&finding.method.file_path.to_lowercase()) {
+            continue;
+        }
+        rollups.push(SubsystemRollup {
+            kind: SubsystemRollupKind::MixedConcernEntanglement,
+            title: format!(
+                "Constant-switched mode flag `{}` in `{}` :: `{}`",
+                finding.param_name,
+                short_path(&finding.method.file_path),
+                finding.method.method_name
+            ),
+            members: vec![SubsystemRollupMember {
+                file_path: finding.method.file_path.clone(),
+                method_name: finding.method.method_name.clone(),
+                start_line: finding.method.start_line,
+            }],
+            linked_findings: Vec::new(),
+            what_it_does_today: format!(
+                "`{}:{}` :: `{}` branches on boolean flag `{}` ({}), and 100% of resolved callers pass constant literals ({} true, {} false).",
+                short_path(&finding.method.file_path),
+                finding.method.start_line,
+                finding.method.method_name,
+                finding.param_name,
+                finding.branch_summary,
+                finding.true_callers,
+                finding.false_callers,
+            ),
+            simplification_tradeoff: format!(
+                "Splitting the two modes into explicit functions removes control coupling and makes side effects obvious at call sites unless `{}` is part of a stable external API.",
+                finding.param_name,
+            ),
+        });
+    }
+
+    for finding in &index.complexity.hidden_effects {
+        if !reviewed_paths.contains(&finding.method.file_path.to_lowercase()) {
+            continue;
+        }
+        rollups.push(SubsystemRollup {
+            kind: SubsystemRollupKind::MixedConcernEntanglement,
+            title: format!(
+                "Hidden side-effect leak in {} `{}` :: `{}`",
+                finding.contract_role,
+                short_path(&finding.method.file_path),
+                finding.method.method_name
+            ),
+            members: vec![SubsystemRollupMember {
+                file_path: finding.method.file_path.clone(),
+                method_name: finding.method.method_name.clone(),
+                start_line: finding.method.start_line,
+            }],
+            linked_findings: Vec::new(),
+            what_it_does_today: format!(
+                "`{}:{}` :: `{}` presents a {} contract yet performs [{}] ({}).",
+                short_path(&finding.method.file_path),
+                finding.method.start_line,
+                finding.method.method_name,
+                finding.contract_role,
+                finding.leaked_effects.join(", "),
+                finding.effect_origin,
+            ),
+            simplification_tradeoff: "Moving persistent writes or process exits out of pure/query functions (or renaming to reflect the mutation) prevents surprising side effects during read/validation paths.".to_string(),
+        });
+    }
+
+    for finding in &index.complexity.swallowed_soup {
+        let in_scope = reviewed_paths.contains(&finding.method.file_path.to_lowercase())
+            || finding
+                .related_caller
+                .as_ref()
+                .is_some_and(|c| reviewed_paths.contains(&c.file_path.to_lowercase()));
+        if !in_scope {
+            continue;
+        }
+        let mut members = vec![SubsystemRollupMember {
+            file_path: finding.method.file_path.clone(),
+            method_name: finding.method.method_name.clone(),
+            start_line: finding.method.start_line,
+        }];
+        let caller_clause = if let Some(caller) = &finding.related_caller {
+            members.push(SubsystemRollupMember {
+                file_path: caller.file_path.clone(),
+                method_name: caller.method_name.clone(),
+                start_line: caller.start_line,
+            });
+            format!(
+                " Its caller `{}:{}` :: `{}` then stacks another broad catch/fallback around it.",
+                short_path(&caller.file_path),
+                caller.start_line,
+                caller.method_name
+            )
+        } else {
+            String::new()
+        };
+        rollups.push(SubsystemRollup {
+            kind: SubsystemRollupKind::MixedConcernEntanglement,
+            title: format!(
+                "Swallowed-error soup ({}) in `{}` :: `{}`",
+                finding.kind,
+                short_path(&finding.method.file_path),
+                finding.method.method_name
+            ),
+            members,
+            linked_findings: Vec::new(),
+            what_it_does_today: format!(
+                "`{}:{}` :: `{}`: {}.{caller_clause}",
+                short_path(&finding.method.file_path),
+                finding.method.start_line,
+                finding.method.method_name,
+                finding.detail,
+            ),
+            simplification_tradeoff: "Letting failures propagate (or catching only narrow expected exception types with explicit handling) removes silent failure masking and redundant defensive fallbacks.".to_string(),
         });
     }
 }
