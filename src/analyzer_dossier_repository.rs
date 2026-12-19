@@ -880,6 +880,11 @@ pub(super) fn render_repository_facts(
             facts.push(note.clone());
         }
     }
+    if let Some(invariant_notes) = lookup_invariant_notes(index, file, method) {
+        for note in invariant_notes {
+            facts.push(note.clone());
+        }
+    }
 
     RepositoryFacts {
         rendered: facts.join("\n"),

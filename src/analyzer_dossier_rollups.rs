@@ -30,6 +30,7 @@ pub(crate) fn extract_candidate_subsystem_rollups(
     collect_state_machine_rollups(index, &reviewed_paths, &mut rollups);
     collect_echo_chamber_rollups(index, &reviewed_paths, &mut rollups);
     collect_cochange_rollups(index, &reviewed_paths, &mut rollups);
+    collect_invariant_rollups(index, &reviewed_paths, &mut rollups);
     rollups
 }
 
@@ -71,6 +72,8 @@ pub(crate) fn finalize_subsystem_rollups(
                 SubsystemRollupKind::TransitiveTestOnlySubgraph => rollup.members.len() >= 4,
                 SubsystemRollupKind::StructuralTwinFamily => rollup.members.len() >= 3,
                 SubsystemRollupKind::ScatteredStateMachine
+                | SubsystemRollupKind::SiblingGuardOutlier
+                | SubsystemRollupKind::WriteOnlyConfigOrState
                 | SubsystemRollupKind::DtoEchoChamber
                 | SubsystemRollupKind::ShotgunSurgeryCoupling => true,
                 // Keep drift pairs and forwarding chains only when backed by an actual finding,
@@ -756,6 +759,131 @@ fn collect_cochange_rollups(
             linked_findings: Vec::new(),
             what_it_does_today: structural_detail,
             simplification_tradeoff: "Empirical co-change paired with structural duplication or scattered state indicates changes must be kept in lockstep across both files; extracting the shared rule into one source of truth removes shotgun-surgery maintenance tax unless each file owns an intentionally independent contract.".to_string(),
+        });
+    }
+}
+
+fn collect_invariant_rollups(
+    index: &DossierRepositoryIndex<'_>,
+    reviewed_paths: &HashSet<String>,
+    rollups: &mut Vec<SubsystemRollup>,
+) {
+    for group in &index.invariants.sibling_outliers {
+        let in_scope = group
+            .outliers
+            .iter()
+            .any(|m| reviewed_paths.contains(&m.file_path.to_lowercase()))
+            || group
+                .guarded_siblings
+                .iter()
+                .any(|m| reviewed_paths.contains(&m.file_path.to_lowercase()));
+        if !in_scope {
+            continue;
+        }
+        let members: Vec<SubsystemRollupMember> = group
+            .outliers
+            .iter()
+            .chain(group.guarded_siblings.iter().take(4))
+            .map(|m| SubsystemRollupMember {
+                file_path: m.file_path.clone(),
+                method_name: m.method_name.clone(),
+                start_line: m.start_line,
+            })
+            .collect();
+        let outlier_labels: Vec<String> = group
+            .outliers
+            .iter()
+            .map(|m| {
+                format!(
+                    "`{}:{}` :: `{}`",
+                    short_path(&m.file_path),
+                    m.start_line,
+                    m.method_name
+                )
+            })
+            .collect();
+        let guard_def_clause = group
+            .guard_definition
+            .as_ref()
+            .map(|d| format!(" (`{d}`)"))
+            .unwrap_or_default();
+        rollups.push(SubsystemRollup {
+            kind: SubsystemRollupKind::SiblingGuardOutlier,
+            title: format!(
+                "Sibling missing-guard outlier: `{}` omitted in `{}` ({}/{} siblings guard)",
+                group.guard_name,
+                group.group_label,
+                group.guarded_siblings.len(),
+                group.total_siblings
+            ),
+            members,
+            linked_findings: Vec::new(),
+            what_it_does_today: format!(
+                "{} of {} sibling handlers in `{}` call `{}`{guard_def_clause}, while {} omit(s) it.",
+                group.guarded_siblings.len(),
+                group.total_siblings,
+                group.group_label,
+                group.guard_name,
+                outlier_labels.join(", "),
+            ),
+            simplification_tradeoff: format!(
+                "Verify whether {} intentionally bypasses `{}` (for example, an unauthenticated/public route or upstream-guaranteed input); otherwise enforcing `{}` consistently closes the drift across sibling handlers.",
+                outlier_labels.join(", "),
+                group.guard_name,
+                group.guard_name,
+            ),
+        });
+    }
+
+    for finding in &index.invariants.write_only_states {
+        if !reviewed_paths.contains(&finding.file_path.to_lowercase()) {
+            continue;
+        }
+        let members: Vec<SubsystemRollupMember> = finding
+            .writer_methods
+            .iter()
+            .map(|m| SubsystemRollupMember {
+                file_path: m.file_path.clone(),
+                method_name: m.method_name.clone(),
+                start_line: m.start_line,
+            })
+            .collect();
+        let lines = finding
+            .write_lines
+            .iter()
+            .take(5)
+            .map(|l| format!("L{l}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let test_clause = if finding.test_read_count > 0 {
+            format!(
+                " (read only in {} test reference(s))",
+                finding.test_read_count
+            )
+        } else {
+            String::new()
+        };
+        rollups.push(SubsystemRollup {
+            kind: SubsystemRollupKind::WriteOnlyConfigOrState,
+            title: format!(
+                "Write-only {}: `{}` in `{}`",
+                finding.kind.label(),
+                finding.field_name,
+                short_path(&finding.file_path)
+            ),
+            members,
+            linked_findings: Vec::new(),
+            what_it_does_today: format!(
+                "`{}` in `{}` is written at [{}] across {} method(s), with 0 production reads in the scanned repository{test_clause}.",
+                finding.field_name,
+                short_path(&finding.file_path),
+                lines,
+                finding.writer_methods.len(),
+            ),
+            simplification_tradeoff: format!(
+                "Removing dead-plumbed writes to `{}` eliminates unused state maintenance unless it is consumed dynamically (reflection/serialization/debugger inspection) or reserved for an active external contract.",
+                finding.field_name,
+            ),
         });
     }
 }

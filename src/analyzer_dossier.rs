@@ -65,6 +65,7 @@ pub(super) struct DossierRepositoryIndex<'a> {
     callee_summaries_by_method: HashMap<SummaryMethodKey, Vec<CalleeSummaryEntry>>,
     echo_chambers: EchoChamberIndex,
     cochange: CoChangeIndex,
+    invariants: InvariantIndex,
     python_unused_arg_lint_enforced: bool,
 }
 
@@ -303,6 +304,8 @@ pub(super) fn build_dossier_repository_index<'a>(
         &twins_by_method,
         &state_machines_by_method,
     );
+    let invariants =
+        build_invariant_index(file_records, &files_by_lower_path, &test_runner_methods);
     let python_unused_arg_lint_enforced =
         repo_enforces_python_unused_arg_lint(Path::new(&graph.project_root));
 
@@ -328,6 +331,7 @@ pub(super) fn build_dossier_repository_index<'a>(
         callee_summaries_by_method,
         echo_chambers,
         cochange,
+        invariants,
         python_unused_arg_lint_enforced,
     }
 }
@@ -1178,6 +1182,8 @@ mod chains;
 mod cochange;
 #[path = "analyzer_dossier_echo_chambers.rs"]
 mod echo_chambers;
+#[path = "analyzer_dossier_invariants.rs"]
+mod invariants;
 #[path = "analyzer_dossier_proofs.rs"]
 mod proofs;
 #[path = "analyzer_dossier_reachability.rs"]
@@ -1199,6 +1205,7 @@ use chains::{
 };
 use cochange::{CoChangeIndex, build_cochange_index, lookup_cochange_notes};
 use echo_chambers::{EchoChamberIndex, build_echo_chamber_index, lookup_echo_chamber_findings};
+use invariants::{InvariantIndex, build_invariant_index, lookup_invariant_notes};
 pub(super) use proofs::{
     duplicated_branch_construct, python_parameter_discard_block,
     rejected_non_exhaustive_duplicate_branch,

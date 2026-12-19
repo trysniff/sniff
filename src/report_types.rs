@@ -203,6 +203,8 @@ pub struct RunStats {
 pub enum SubsystemRollupKind {
     DeadInternalSubgraph,
     CrossFileDriftPair,
+    SiblingGuardOutlier,
+    WriteOnlyConfigOrState,
     StructuralTwinFamily,
     TransitiveTestOnlySubgraph,
     ForwardingChain,
@@ -216,6 +218,8 @@ impl SubsystemRollupKind {
         match self {
             Self::DeadInternalSubgraph => "Dead internal subgraph",
             Self::CrossFileDriftPair => "Cross-file contract drift & twin",
+            Self::SiblingGuardOutlier => "Sibling missing-guard outlier",
+            Self::WriteOnlyConfigOrState => "Write-only config or state",
             Self::StructuralTwinFamily => "Structural twin family",
             Self::TransitiveTestOnlySubgraph => "Test-only production subgraph",
             Self::ForwardingChain => "Multi-hop forwarding chain",
