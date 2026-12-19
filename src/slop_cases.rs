@@ -527,11 +527,28 @@ fn case_from_method_record(record: &MethodReviewRecord) -> SlopCase {
 }
 
 pub fn case_evidence_matches_record(case: &SlopCase, record: &MethodReviewRecord) -> bool {
-    case.affected_units.len() == 1
-        && case.affected_units[0] == record.unit_id
-        && case.evidence.iter().all(|evidence| {
-            evidence.unit_id == record.unit_id
-                && evidence.file_path == record.file_path
+    if !case
+        .affected_units
+        .iter()
+        .any(|unit| unit == &record.unit_id)
+    {
+        return false;
+    }
+    if !case
+        .evidence
+        .iter()
+        .all(|evidence| case.affected_units.contains(&evidence.unit_id))
+    {
+        return false;
+    }
+    let matching: Vec<&CaseEvidence> = case
+        .evidence
+        .iter()
+        .filter(|evidence| evidence.unit_id == record.unit_id)
+        .collect();
+    !matching.is_empty()
+        && matching.into_iter().all(|evidence| {
+            evidence.file_path == record.file_path
                 && evidence.method_name == record.method_name
                 && record.evidence.iter().any(|source_evidence| {
                     source_evidence

@@ -150,11 +150,13 @@ fn validate_case_report_contract(run_report: &RunReport) -> Result<(), String> {
             FindingTier::Slop | FindingTier::KindaSlop
         )
     }) {
-        let Some(case) = run_report
-            .slop_cases
-            .iter()
-            .find(|case| case.case_id == record.unit_id)
-        else {
+        let Some(case) = run_report.slop_cases.iter().find(|case| {
+            case.case_id == record.unit_id
+                || case
+                    .affected_units
+                    .iter()
+                    .any(|unit| unit == &record.unit_id)
+        }) else {
             return Err(format!(
                 "case report gate rejected {}::{}: missing typed case {}",
                 record.file_path, record.method_name, record.unit_id
@@ -1359,5 +1361,78 @@ mod tests {
         assert!(md.contains("**What it does today:** An unreachable 2-method publishing island."));
         assert!(md.contains("**Simplification tradeoff:** Retiring the island together"));
         assert!(md.contains("_build_publishers"));
+    }
+
+    #[test]
+    fn report_gate_accepts_collapsed_reciprocal_twin_case_covering_both_method_records() {
+        let mk_rec = |unit_id: &str, file_path: &str, reason: &str| {
+            let mut verdict = method_verdict(FindingTier::KindaSlop);
+            verdict.file_path = file_path.to_string();
+            verdict.method_name = Some("parseExpectedRevision".to_string());
+            verdict.reason = reason.to_string();
+            crate::report_types::MethodReviewRecord {
+                unit_id: unit_id.to_string(),
+                source_hash: "0".repeat(64),
+                file_path: file_path.to_string(),
+                method_name: "parseExpectedRevision".to_string(),
+                start_line: 27,
+                end_line: 33,
+                loc: 7,
+                verdict,
+                pattern: "duplicated_semantics".to_string(),
+                intent: "Parse expected revision.".to_string(),
+                contract_status: "unnecessary".to_string(),
+                contract_impact: "Internal helper.".to_string(),
+                simplification: "Extract shared helper.".to_string(),
+                dependency_impact: "Internal callers only.".to_string(),
+                necessity_check: "Exact duplicate.".to_string(),
+                change_scope: "local".to_string(),
+                behavior_status: "identical".to_string(),
+                missing_evidence: vec![],
+                evidence: vec![crate::report_types::MethodEvidenceRecord {
+                    start_line: 27,
+                    end_line: 33,
+                    quote: "function parseExpectedRevision(raw: unknown) {}".to_string(),
+                }],
+            }
+        };
+
+        let rec_a = mk_rec(
+            "unit-a",
+            "worker/src/core/registry-mutations.ts",
+            "Exact duplicate of parseExpectedRevision in platform-overrides-mutations.ts. Simplification: extract shared helper. Contract impact: signature unchanged. Dependency proof: internal callers only. Necessity proof: verbatim duplicate.",
+        );
+        let rec_b = mk_rec(
+            "unit-b",
+            "worker/src/core/platform-overrides-mutations.ts",
+            "Exact duplicate of parseExpectedRevision in registry-mutations.ts. Simplification: extract shared helper. Contract impact: signature unchanged. Dependency proof: internal callers only. Necessity proof: verbatim duplicate.",
+        );
+
+        let seeded = crate::slop_cases::seed_method_cases(&[rec_a.clone(), rec_b.clone()]);
+        let collapsed = crate::slop_cases::collapse_reciprocal_twin_cases(seeded);
+        assert_eq!(collapsed.len(), 1);
+
+        let report = RunReport {
+            file_verdicts: vec![],
+            static_flags: vec![],
+            llm_verdicts: vec![rec_a.verdict.clone(), rec_b.verdict.clone()],
+            method_review_records: vec![rec_a, rec_b],
+            slop_cases: collapsed,
+            subsystem_rollups: vec![],
+            stats: RunStats {
+                files_scanned: 2,
+                methods_analyzed: 2,
+                method_reviews_expected: 2,
+                method_reviews_completed: 2,
+                ..RunStats::default()
+            },
+        };
+
+        let out_path = temp_report_path();
+        write_markdown_report(&report, &out_path, "$0.00").unwrap();
+        let md = fs::read_to_string(&out_path).unwrap();
+        let _ = fs::remove_file(&out_path);
+        assert!(md.contains("registry-mutations.ts"));
+        assert!(md.contains("platform-overrides-mutations.ts"));
     }
 }
