@@ -215,3 +215,41 @@ async fn normal_scan_preserves_implicit_jsconfig_compiler_defaults() {
     assert_eq!(evidence.contexts.len(), 1);
     assert!(!root.path().join(".sniff-indexer-recovery.json").exists());
 }
+
+#[tokio::test]
+#[ignore = "requires the installed checksum-pinned scip-typescript runtime, Node.js, and native sandbox"]
+async fn normal_scan_accepts_root_relative_tsconfig_base_url_and_paths() {
+    let root = TempDir::new().unwrap();
+    write(
+        root.path(),
+        "tsconfig.json",
+        r#"{"compilerOptions":{"baseUrl":"./","rootDir":".","paths":{"~/*":["src/*"]}},"include":["src/**/*"]}"#,
+    );
+    write(
+        root.path(),
+        "src/helper.ts",
+        "export function helper(): number { return 7; }\n",
+    );
+    write(
+        root.path(),
+        "src/index.ts",
+        "import { helper } from '~/helper.js';\nexport function run(): number { return helper(); }\n",
+    );
+    let files = ["src/helper.ts", "src/index.ts"]
+        .iter()
+        .map(|path| {
+            crate::parser::parse_file_checked(root.path().join(path).to_str().unwrap()).unwrap()
+        })
+        .collect::<Vec<_>>();
+    let outcome = run_required_indexers_with_discovered_worlds(root.path(), &files, &files)
+        .await
+        .unwrap();
+    assert!(outcome.failures.is_empty(), "{:?}", outcome.failures);
+    let evidence = crate::semantic_method_join::build_compiler_method_evidence(
+        root.path(),
+        &files,
+        &outcome.indexes,
+    )
+    .unwrap();
+    assert_eq!(evidence.contexts.len(), 2);
+}

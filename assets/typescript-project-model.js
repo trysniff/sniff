@@ -100,6 +100,15 @@ function repositoryPath(absolute, label) {
   return relative.split(path.sep).join('/');
 }
 
+function repositoryPathOrRoot(absolute, label) {
+  const resolved = path.resolve(absolute);
+  const relative = path.relative(root, resolved);
+  if (relative === '') {
+    return '<repo>';
+  }
+  return `<repo>/${repositoryPath(resolved, label)}`;
+}
+
 function normalizeCompilerValue(value, label) {
   if (value === null || typeof value === 'boolean' || typeof value === 'number') {
     return value;
@@ -108,7 +117,7 @@ function normalizeCompilerValue(value, label) {
     if (!path.isAbsolute(value)) {
       return value;
     }
-    return `<repo>/${repositoryPath(value, label)}`;
+    return repositoryPathOrRoot(value, label);
   }
   if (Array.isArray(value)) {
     return value.map((item, index) => normalizeCompilerValue(item, `${label}[${index}]`));

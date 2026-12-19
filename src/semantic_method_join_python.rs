@@ -180,12 +180,7 @@ pub(super) fn excluded_reason(file: &FileRecord, method: &MethodRecord) -> Optio
         conditional_duplicate_names: HashSet::new(),
         found: None,
     };
-    for statement in module.body {
-        visitor.visit_stmt(statement);
-        if visitor.found.is_some() {
-            break;
-        }
-    }
+    visitor.visit_block(module.body);
     visitor.found
 }
 
@@ -209,6 +204,30 @@ struct PythonExclusionVisitor<'a> {
 }
 
 impl PythonExclusionVisitor<'_> {
+    fn visit_block(&mut self, statements: Vec<Stmt>) {
+        let previous_context = self.excluded_context.clone();
+        for statement in statements {
+            let early_exit_reason = match &statement {
+                Stmt::If(if_node)
+                    if self.excluded_context.is_none()
+                        && block_unconditionally_exits(&if_node.body)
+                        && if_node.orelse.is_empty() =>
+                {
+                    conditional_if_reason(&if_node.test)
+                }
+                _ => None,
+            };
+            self.visit_stmt(statement);
+            if self.found.is_some() {
+                break;
+            }
+            if let Some(reason) = early_exit_reason {
+                self.excluded_context = Some(reason);
+            }
+        }
+        self.excluded_context = previous_context;
+    }
+
     fn start_line(&self, range: TextRange) -> usize {
         self.line_starts
             .partition_point(|offset| *offset <= u32::from(range.start()) as usize)
@@ -243,22 +262,20 @@ impl PythonExclusionVisitor<'_> {
 
 impl Visitor for PythonExclusionVisitor<'_> {
     fn visit_match_case(&mut self, node: rustpython_ast::MatchCase) {
-        for statement in node.body {
-            self.visit_stmt(statement);
-        }
+        self.visit_block(node.body);
     }
 
     fn visit_stmt_function_def(&mut self, node: rustpython_ast::StmtFunctionDef) {
         self.check_function(node.name.as_str(), node.range, &node.decorator_list);
         if self.found.is_none() {
-            self.generic_visit_stmt_function_def(node);
+            self.visit_block(node.body);
         }
     }
 
     fn visit_stmt_async_function_def(&mut self, node: rustpython_ast::StmtAsyncFunctionDef) {
         self.check_function(node.name.as_str(), node.range, &node.decorator_list);
         if self.found.is_none() {
-            self.generic_visit_stmt_async_function_def(node);
+            self.visit_block(node.body);
         }
     }
 
@@ -271,11 +288,9 @@ impl Visitor for PythonExclusionVisitor<'_> {
         let duplicate_names = duplicate_branch_function_names(&node);
         self.conditional_duplicate_names.extend(duplicate_names);
 
-        for statement in node.body {
-            self.visit_stmt(statement);
-        }
-        for statement in node.orelse {
-            self.visit_stmt(statement);
+        self.visit_block(node.body);
+        if self.found.is_none() {
+            self.visit_block(node.orelse);
         }
 
         self.excluded_context = previous_context;
@@ -388,6 +403,10 @@ fn collect_if_chain_branches(node: &rustpython_ast::StmtIf, branches: &mut Vec<H
     }
 }
 
+fn block_unconditionally_exits(statements: &[Stmt]) -> bool {
+    matches!(statements.last(), Some(Stmt::Raise(_) | Stmt::Return(_)))
+}
+
 fn direct_function_names(statements: &[Stmt]) -> HashSet<String> {
     let mut names = HashSet::new();
     for statement in statements {
@@ -402,4 +421,47 @@ fn direct_function_names(statements: &[Stmt]) -> HashSet<String> {
         }
     }
     names
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn marks_nested_function_after_early_exit_platform_guard_as_excluded() {
+        let src = r#"import sys
+
+def _launch_with_pipe():
+    if sys.platform == "win32":
+        raise NotImplementedError("posix only")
+    def place_pipe() -> None:
+        pass
+    return place_pipe
+"#;
+        let file = FileRecord {
+            file_path: "agent_reach/runtime/browser_watcher.py".to_string(),
+            language: "python".to_string(),
+            source: src.to_string(),
+            methods: vec![],
+        };
+        let nested = MethodRecord {
+            file_path: file.file_path.clone(),
+            name: "place_pipe".to_string(),
+            source: "def place_pipe() -> None:\n    pass".to_string(),
+            loc: 2,
+            start_line: 6,
+            end_line: 7,
+            is_exported: false,
+            language: "python".to_string(),
+            nesting_depth: 1,
+            param_count: 0,
+            references: vec![],
+            real_ref_count: 0,
+        };
+        let reason = excluded_reason(&file, &nested);
+        assert!(
+            reason.is_some(),
+            "nested def after `if sys.platform == \"win32\": raise` should be marked compiler-excluded"
+        );
+    }
 }
