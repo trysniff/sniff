@@ -830,12 +830,20 @@ fn lcs_len(left: &[String], right: &[String]) -> usize {
     prev[right.len()]
 }
 
-fn cf_counts(tags: &[CfTag]) -> BTreeMap<CfTag, usize> {
-    let mut counts = BTreeMap::new();
-    for &tag in tags {
-        *counts.entry(tag).or_default() += 1;
-    }
-    counts
+fn is_statement_level_if(preview: &str) -> bool {
+    let trimmed = preview.trim_start();
+    let trimmed = trimmed
+        .strip_prefix('}')
+        .map(str::trim_start)
+        .unwrap_or(trimmed);
+    let trimmed = trimmed
+        .strip_prefix("else")
+        .map(str::trim_start)
+        .unwrap_or(trimmed);
+    trimmed.starts_with("if ")
+        || trimmed.starts_with("if(")
+        || trimmed.starts_with("elif ")
+        || trimmed.starts_with("elif(")
 }
 
 fn has_semantic_anchor(left: &MethodFingerprint, right: &MethodFingerprint) -> bool {
@@ -906,9 +914,20 @@ fn is_generic_identifier(ident: &str) -> bool {
         )
 }
 
+fn guard_cf_counts(fp: &MethodFingerprint) -> BTreeMap<CfTag, usize> {
+    let mut counts = BTreeMap::new();
+    for occ in &fp.cf_occurrences {
+        if occ.tag == CfTag::If && !is_statement_level_if(&occ.preview) {
+            continue;
+        }
+        *counts.entry(occ.tag).or_default() += 1;
+    }
+    counts
+}
+
 fn has_meaningful_guard_drift(left: &MethodFingerprint, right: &MethodFingerprint) -> bool {
-    let left_counts = cf_counts(&left.cf_tags);
-    let right_counts = cf_counts(&right.cf_tags);
+    let left_counts = guard_cf_counts(left);
+    let right_counts = guard_cf_counts(right);
     let branch_or_error_diff = [
         CfTag::If,
         CfTag::Try,
@@ -932,8 +951,8 @@ fn has_meaningful_guard_drift(left: &MethodFingerprint, right: &MethodFingerprin
 }
 
 fn summarize_guard_drift(subject: &MethodFingerprint, sibling: &MethodFingerprint) -> String {
-    let subj_counts = cf_counts(&subject.cf_tags);
-    let sib_counts = cf_counts(&sibling.cf_tags);
+    let subj_counts = guard_cf_counts(subject);
+    let sib_counts = guard_cf_counts(sibling);
     let mut sibling_extra = Vec::new();
     let mut subject_extra = Vec::new();
     for tag in [
@@ -952,7 +971,11 @@ fn summarize_guard_drift(subject: &MethodFingerprint, sibling: &MethodFingerprin
             let sample = sibling
                 .cf_occurrences
                 .iter()
-                .filter(|occ| occ.tag == tag && !occ.preview.is_empty())
+                .filter(|occ| {
+                    occ.tag == tag
+                        && !occ.preview.is_empty()
+                        && (tag != CfTag::If || is_statement_level_if(&occ.preview))
+                })
                 .map(|occ| format!("L{}: `{}`", occ.line, truncate_preview(&occ.preview, 72)))
                 .take(2)
                 .collect::<Vec<_>>();
@@ -1092,5 +1115,51 @@ fn build_twin_record(
         diff_summary: summarize_token_diff(subject, sibling),
         guard_drift_details,
         cross_file_snippet,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parser::parse_source_checked;
+
+    #[test]
+    fn inline_ternary_in_constructor_adapters_does_not_trigger_guard_drift() {
+        let bili_src = r#"
+def _api_video_item(v: dict, text=None) -> dict:
+    return make_item(
+        title=v.get("title"),
+        url=f"https://www.bilibili.com/video/{v.get('bvid')}" if v.get("bvid") else None,
+        author=(v.get("owner") or {}).get("name"),
+        published_at=unix_to_iso(v.get("pubdate")),
+        text=v.get("desc") if text is None else text,
+        raw={k: v.get(k) for k in ("bvid", "aid", "duration", "stat", "tname")},
+    )
+"#;
+        let gh_src = r#"
+def _repo_item(repo: dict, readme: str | None = None) -> dict:
+    return make_item(
+        title=repo.get("full_name"),
+        url=repo.get("html_url"),
+        author=(repo.get("owner") or {}).get("login"),
+        published_at=repo.get("created_at"),
+        text=readme or repo.get("description"),
+        raw={k: repo.get(k) for k in ("description", "stargazers_count", "forks_count", "language")}
+        | {"license": (repo.get("license") or {}).get("spdx_id")},
+    )
+"#;
+        let files = vec![
+            parse_source_checked("agent_reach/channels/bilibili.py", bili_src.as_bytes()).unwrap(),
+            parse_source_checked("agent_reach/channels/github.py", gh_src.as_bytes()).unwrap(),
+        ];
+        let twins = build_structural_twin_index(&files, &HashSet::new());
+        let has_guard_drift = twins
+            .values()
+            .flatten()
+            .any(|twin| twin.kind == TwinKind::GuardDrift);
+        assert!(
+            !has_guard_drift,
+            "inline ternary expressions in separate constructor adapters must not flag GuardDrift: {twins:?}"
+        );
     }
 }

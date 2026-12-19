@@ -331,6 +331,13 @@ fn is_thin_pure_forwarder(file: &FileRecord, method: &MethodRecord, target_name:
     if has_unary_negation(&joined) {
         return false;
     }
+    // Reject type-narrowing cast boundary wrappers (e.g. `sink(props as unknown as Record<string, unknown>)`).
+    if joined.contains(" as unknown")
+        || joined.contains(" as any")
+        || joined.contains(" as Record<")
+    {
+        return false;
+    }
     // Reject hardcoded string literals or collection literals (preset/partial-application helpers).
     if joined.contains('"')
         || joined.contains('\'')

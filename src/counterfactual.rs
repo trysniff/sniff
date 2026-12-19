@@ -403,27 +403,12 @@ fn split_proof_cases(
     dossier_facts: Option<&std::collections::BTreeMap<String, String>>,
     max_prompt_chars: usize,
 ) -> Result<Vec<Vec<SlopCase>>, String> {
-    let mut chunks = Vec::new();
-    let mut current = Vec::new();
+    // Evaluate each finding in its own proof prompt so model-generated edits
+    // and verification notes can never cross-wire between unrelated case IDs.
+    let mut chunks = Vec::with_capacity(cases.len());
     for case in cases {
-        let mut candidate = current.clone();
-        candidate.push(case.clone());
-        if render_proof_prompt_with_compiler(&candidate, files, compiler_contexts, dossier_facts)?
-            .len()
-            <= max_prompt_chars
-        {
-            current = candidate;
-            continue;
-        }
-        if current.is_empty() {
-            return Err(format!(
-                "counterfactual case {} exceeds configured prompt limit {}; increase the limit explicitly",
-                case.case_id, max_prompt_chars
-            ));
-        }
-        chunks.push(current);
-        current = vec![case.clone()];
-        if render_proof_prompt_with_compiler(&current, files, compiler_contexts, dossier_facts)?
+        let single = vec![case.clone()];
+        if render_proof_prompt_with_compiler(&single, files, compiler_contexts, dossier_facts)?
             .len()
             > max_prompt_chars
         {
@@ -432,9 +417,7 @@ fn split_proof_cases(
                 case.case_id, max_prompt_chars
             ));
         }
-    }
-    if !current.is_empty() {
-        chunks.push(current);
+        chunks.push(single);
     }
     Ok(chunks)
 }
@@ -1902,6 +1885,20 @@ mod tests {
             prompt.contains("     2 |     if _is_shell_mode(cfg):"),
             "expected numbered caller site line in CALLER_METHOD:\n{prompt}"
         );
+    }
+
+    #[test]
+    fn split_proof_cases_isolates_each_case_into_its_own_chunk() {
+        let case_a = case();
+        let mut case_b = case();
+        case_b.case_id = "case-b".to_string();
+        let chunks =
+            super::split_proof_cases(&[case_a, case_b], &[file()], None, None, 100_000).unwrap();
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[0].len(), 1);
+        assert_eq!(chunks[0][0].case_id, "case-a");
+        assert_eq!(chunks[1].len(), 1);
+        assert_eq!(chunks[1][0].case_id, "case-b");
     }
 
     #[test]
