@@ -447,23 +447,25 @@ fn collect_forwarding_chain_rollups(
     }
 }
 
+struct StateMachineRollupAcc {
+    total_files: usize,
+    writer_count: usize,
+    reader_count: usize,
+    written: Vec<String>,
+    checked: Vec<String>,
+    checked_only: Vec<String>,
+    written_only: Vec<String>,
+    transitions: Vec<String>,
+    unguarded_bypasses: Vec<String>,
+    members: Vec<SubsystemRollupMember>,
+}
+
 fn collect_state_machine_rollups(
     index: &DossierRepositoryIndex<'_>,
     reviewed_paths: &HashSet<String>,
     rollups: &mut Vec<SubsystemRollup>,
 ) {
-    let mut by_field = BTreeMap::<
-        String,
-        (
-            usize,
-            usize,
-            usize,
-            Vec<String>,
-            Vec<String>,
-            Vec<String>,
-            Vec<SubsystemRollupMember>,
-        ),
-    >::new();
+    let mut by_field = BTreeMap::<String, StateMachineRollupAcc>::new();
     let mut path_display = HashMap::<String, String>::new();
     for file in index.file_records {
         path_display.insert(file.file_path.to_lowercase(), file.file_path.clone());
@@ -483,66 +485,90 @@ fn collect_state_machine_rollups(
             start_line: *start_line,
         };
         for finding in findings {
-            if let StateMachineFinding::ScatteredStateField {
-                field_name,
-                total_files,
-                writer_count,
-                reader_count,
-                all_written_values,
-                all_checked_values,
-                checked_not_written,
-                ..
-            } = finding
-            {
-                let entry = by_field.entry(field_name.clone()).or_insert_with(|| {
-                    (
-                        *total_files,
-                        *writer_count,
-                        *reader_count,
-                        all_written_values.clone(),
-                        all_checked_values.clone(),
-                        checked_not_written.clone(),
-                        Vec::new(),
-                    )
-                });
-                if !entry.6.contains(&member) {
-                    entry.6.push(member.clone());
+            if let StateMachineFinding::ScatteredStateField(scattered) = finding {
+                let qualified_name = match &scattered.owner_type {
+                    Some(owner) => format!("{owner}.{}", scattered.field_name),
+                    None => scattered.field_name.clone(),
+                };
+                let entry =
+                    by_field
+                        .entry(qualified_name)
+                        .or_insert_with(|| StateMachineRollupAcc {
+                            total_files: scattered.total_files,
+                            writer_count: scattered.writer_count,
+                            reader_count: scattered.reader_count,
+                            written: scattered.all_written_values.clone(),
+                            checked: scattered.all_checked_values.clone(),
+                            checked_only: scattered.checked_not_written.clone(),
+                            written_only: scattered.written_not_checked.clone(),
+                            transitions: scattered.transitions.clone(),
+                            unguarded_bypasses: scattered.unguarded_bypass_writes.clone(),
+                            members: Vec::new(),
+                        });
+                if !entry.members.contains(&member) {
+                    entry.members.push(member.clone());
                 }
             }
         }
     }
 
-    for (
-        field_name,
-        (total_files, writer_count, reader_count, written, checked, checked_only, mut members),
-    ) in by_field
-    {
-        members.sort_by(|a, b| {
+    for (qualified_name, mut acc) in by_field {
+        acc.members.sort_by(|a, b| {
             a.file_path
                 .cmp(&b.file_path)
                 .then_with(|| a.start_line.cmp(&b.start_line))
         });
-        let checked_only_note = if checked_only.is_empty() {
+        let transitions_note = if acc.transitions.is_empty() {
+            String::new()
+        } else {
+            format!(" Transitions: {}.", acc.transitions.join("; "))
+        };
+        let bypass_note = if acc.unguarded_bypasses.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " Unguarded bypass writes: {}.",
+                acc.unguarded_bypasses.join("; ")
+            )
+        };
+        let checked_only_note = if acc.checked_only.is_empty() {
             String::new()
         } else {
             format!(
                 " Checked-only values not literally assigned in scanned production files: [{}].",
-                checked_only.join(", ")
+                acc.checked_only.join(", ")
             )
+        };
+        let written_only_note = if acc.written_only.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " Written-only values never branched on in scanned production files: [{}].",
+                acc.written_only.join(", ")
+            )
+        };
+        let tradeoff = if !acc.unguarded_bypasses.is_empty() {
+            "Funneling mutations through one transition helper ensures every write enforces the same precondition guard (confirm whether unguarded writers rely on a database/lock guard or are genuine bypasses before changing them)."
+        } else {
+            "Centralizing state transitions or typing the enum makes valid lifecycle states explicit; verify whether any checked-only values arrive from external APIs/storage before pruning branches."
         };
         rollups.push(SubsystemRollup {
             kind: SubsystemRollupKind::ScatteredStateMachine,
             title: format!(
-                "Scattered workflow state `{field_name}` across {total_files} production files"
+                "Scattered workflow state `{qualified_name}` across {} production files",
+                acc.total_files
             ),
-            members,
+            members: acc.members,
             linked_findings: Vec::new(),
             what_it_does_today: format!(
-                "`{field_name}` is written by {writer_count} method(s) (values: [{}]) and branched on by {reader_count} method(s) (values: [{}]) across {total_files} files.{checked_only_note}",
-                written.join(", "),
-                checked.join(", ")
+                "`{qualified_name}` is written by {} method(s) (values: [{}]) and branched on by {} method(s) (values: [{}]) across {} files.{transitions_note}{bypass_note}{checked_only_note}{written_only_note}",
+                acc.writer_count,
+                acc.written.join(", "),
+                acc.reader_count,
+                acc.checked.join(", "),
+                acc.total_files
             ),
-            simplification_tradeoff: "Centralizing state transitions or typing the enum makes valid lifecycle states explicit; verify whether any checked-only values arrive from external APIs/storage before pruning branches.".to_string(),
+            simplification_tradeoff: tradeoff.to_string(),
         });
     }
 }

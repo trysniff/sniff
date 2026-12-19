@@ -289,7 +289,8 @@ pub(super) fn build_dossier_repository_index<'a>(
         &test_runner_methods,
         &private_js_ts_package_files,
     );
-    let state_machines_by_method = build_state_machine_index(file_records, &test_runner_methods);
+    let state_machines_by_method =
+        build_state_machine_index(Some(graph), file_records, &test_runner_methods);
     let callee_summaries_by_method =
         build_callee_summary_index(file_records, &files_by_lower_path, &test_runner_methods);
 

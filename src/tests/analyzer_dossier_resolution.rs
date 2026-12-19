@@ -1905,11 +1905,14 @@ fn live_repository_reports_state_machines_and_summaries() {
     for ((path, name, line), items) in &index.state_machines_by_method {
         for item in items {
             match item {
-                super::super::state_machines::StateMachineFinding::ScatteredStateField {
-                    field_name,
-                    ..
-                } => {
-                    if scattered_fields.insert(field_name.clone()) {
+                super::super::state_machines::StateMachineFinding::ScatteredStateField(
+                    scattered,
+                ) => {
+                    let key = match &scattered.owner_type {
+                        Some(owner) => format!("{owner}.{}", scattered.field_name),
+                        None => scattered.field_name.clone(),
+                    };
+                    if scattered_fields.insert(key) {
                         scattered_rows.push(format!("{path}:{line} `{name}` => {}", item.render()));
                     }
                 }
