@@ -66,6 +66,7 @@ pub(super) struct DossierRepositoryIndex<'a> {
     echo_chambers: EchoChamberIndex,
     cochange: CoChangeIndex,
     invariants: InvariantIndex,
+    boundaries: BoundaryIndex,
     python_unused_arg_lint_enforced: bool,
 }
 
@@ -306,6 +307,12 @@ pub(super) fn build_dossier_repository_index<'a>(
     );
     let invariants =
         build_invariant_index(file_records, &files_by_lower_path, &test_runner_methods);
+    let boundaries = build_boundary_index(
+        file_records,
+        &files_by_lower_path,
+        &test_runner_methods,
+        &twins_by_method,
+    );
     let python_unused_arg_lint_enforced =
         repo_enforces_python_unused_arg_lint(Path::new(&graph.project_root));
 
@@ -332,6 +339,7 @@ pub(super) fn build_dossier_repository_index<'a>(
         echo_chambers,
         cochange,
         invariants,
+        boundaries,
         python_unused_arg_lint_enforced,
     }
 }
@@ -1176,6 +1184,8 @@ fn contains_quoted_identifier_literal(line: &str, identifier: &str) -> bool {
 mod repository;
 use repository::*;
 
+#[path = "analyzer_dossier_boundaries.rs"]
+mod boundaries;
 #[path = "analyzer_dossier_chains.rs"]
 mod chains;
 #[path = "analyzer_dossier_cochange.rs"]
@@ -1200,6 +1210,7 @@ mod twins;
 mod type_redundancy;
 #[path = "analyzer_dossier_unused_params.rs"]
 mod unused_params;
+use boundaries::{BoundaryIndex, build_boundary_index, lookup_boundary_notes};
 use chains::{
     ChainFinding, ChainMethodKey, build_chain_and_abstraction_index, lookup_chain_findings,
 };

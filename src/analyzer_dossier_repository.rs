@@ -885,6 +885,11 @@ pub(super) fn render_repository_facts(
             facts.push(note.clone());
         }
     }
+    if let Some(boundary_notes) = lookup_boundary_notes(index, file, method) {
+        for note in boundary_notes {
+            facts.push(note.clone());
+        }
+    }
 
     RepositoryFacts {
         rendered: facts.join("\n"),

@@ -31,6 +31,7 @@ pub(crate) fn extract_candidate_subsystem_rollups(
     collect_echo_chamber_rollups(index, &reviewed_paths, &mut rollups);
     collect_cochange_rollups(index, &reviewed_paths, &mut rollups);
     collect_invariant_rollups(index, &reviewed_paths, &mut rollups);
+    collect_boundary_rollups(index, &reviewed_paths, &mut rollups);
     rollups
 }
 
@@ -74,6 +75,8 @@ pub(crate) fn finalize_subsystem_rollups(
                 SubsystemRollupKind::ScatteredStateMachine
                 | SubsystemRollupKind::SiblingGuardOutlier
                 | SubsystemRollupKind::WriteOnlyConfigOrState
+                | SubsystemRollupKind::DriftedParallelBoundary
+                | SubsystemRollupKind::BypassedCentralWrapper
                 | SubsystemRollupKind::DtoEchoChamber
                 | SubsystemRollupKind::ShotgunSurgeryCoupling => true,
                 // Keep drift pairs and forwarding chains only when backed by an actual finding,
@@ -883,6 +886,141 @@ fn collect_invariant_rollups(
             simplification_tradeoff: format!(
                 "Removing dead-plumbed writes to `{}` eliminates unused state maintenance unless it is consumed dynamically (reflection/serialization/debugger inspection) or reserved for an active external contract.",
                 finding.field_name,
+            ),
+        });
+    }
+}
+
+fn collect_boundary_rollups(
+    index: &DossierRepositoryIndex<'_>,
+    reviewed_paths: &HashSet<String>,
+    rollups: &mut Vec<SubsystemRollup>,
+) {
+    for pair in &index.boundaries.drifted_boundaries {
+        let canonical_in = reviewed_paths.contains(&pair.canonical.file_path.to_lowercase());
+        let drifted_in = reviewed_paths.contains(&pair.drifted.file_path.to_lowercase());
+        if !canonical_in && !drifted_in {
+            continue;
+        }
+        let leaf_clause = pair
+            .shared_twin_leaf
+            .as_ref()
+            .map(|leaf| format!(" (sharing identical helper twin {leaf})"))
+            .unwrap_or_default();
+        let extra_clause = if pair.drifted_only_guards.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " Conversely, `{}` enforces [{}] absent from `{}`.",
+                pair.drifted.method_name,
+                pair.drifted_only_guards.join(", "),
+                pair.canonical.method_name
+            )
+        };
+        rollups.push(SubsystemRollup {
+            kind: SubsystemRollupKind::DriftedParallelBoundary,
+            title: format!(
+                "Drifted parallel {} boundary: `{}` vs `{}`",
+                pair.archetype.label(),
+                short_path(&pair.drifted.file_path),
+                short_path(&pair.canonical.file_path)
+            ),
+            members: vec![
+                SubsystemRollupMember {
+                    file_path: pair.canonical.file_path.clone(),
+                    method_name: pair.canonical.method_name.clone(),
+                    start_line: pair.canonical.start_line,
+                },
+                SubsystemRollupMember {
+                    file_path: pair.drifted.file_path.clone(),
+                    method_name: pair.drifted.method_name.clone(),
+                    start_line: pair.drifted.start_line,
+                },
+            ],
+            linked_findings: Vec::new(),
+            what_it_does_today: format!(
+                "`{}:{}` :: `{}` and `{}:{}` :: `{}` both implement {}{leaf_clause} without reusing one canonical helper. `{}` enforces [{}] that `{}` omits.{extra_clause}",
+                short_path(&pair.canonical.file_path),
+                pair.canonical.start_line,
+                pair.canonical.method_name,
+                short_path(&pair.drifted.file_path),
+                pair.drifted.start_line,
+                pair.drifted.method_name,
+                pair.archetype.label(),
+                pair.canonical.method_name,
+                pair.canonical_only_guards.join(", "),
+                pair.drifted.method_name,
+            ),
+            simplification_tradeoff: format!(
+                "Routing `{}` through `{}` (or unifying the shared {} rules in one module) eliminates parallel boundary drift and ensures every call site enforces the same guards; confirm any intentionally distinct error type or normalization requirement first.",
+                pair.drifted.method_name,
+                pair.canonical.method_name,
+                pair.archetype.label(),
+            ),
+        });
+    }
+
+    for cluster in &index.boundaries.bypassed_wrappers {
+        let in_scope = reviewed_paths.contains(&cluster.canonical.file_path.to_lowercase())
+            || cluster
+                .bypasses
+                .iter()
+                .any(|b| reviewed_paths.contains(&b.method.file_path.to_lowercase()));
+        if !in_scope {
+            continue;
+        }
+        let mut members = vec![SubsystemRollupMember {
+            file_path: cluster.canonical.file_path.clone(),
+            method_name: cluster.canonical.method_name.clone(),
+            start_line: cluster.canonical.start_line,
+        }];
+        let mut bypass_summaries = Vec::new();
+        for bypass in cluster.bypasses.iter().take(6) {
+            bypass_summaries.push(format!(
+                "`{}:{}` :: `{}` (omits [{}])",
+                short_path(&bypass.method.file_path),
+                bypass.method.start_line,
+                bypass.method.method_name,
+                bypass.missing_policies.join(", ")
+            ));
+        }
+        if cluster.bypasses.len() > 6 {
+            bypass_summaries.push(format!("+{} more site(s)", cluster.bypasses.len() - 6));
+        }
+        for bypass in &cluster.bypasses {
+            members.push(SubsystemRollupMember {
+                file_path: bypass.method.file_path.clone(),
+                method_name: bypass.method.method_name.clone(),
+                start_line: bypass.method.start_line,
+            });
+        }
+        rollups.push(SubsystemRollup {
+            kind: SubsystemRollupKind::BypassedCentralWrapper,
+            title: format!(
+                "Bypassed central `{}` wrapper `{}` ({} bypass site{})",
+                cluster.sink.label(),
+                cluster.canonical.method_name,
+                cluster.bypasses.len(),
+                if cluster.bypasses.len() == 1 { "" } else { "s" }
+            ),
+            members,
+            linked_findings: Vec::new(),
+            what_it_does_today: format!(
+                "`{}:{}` :: `{}` wraps `{}` across {} production file(s) with policies [{}], while {} sibling site(s) call raw `{}` directly: {}.",
+                short_path(&cluster.canonical.file_path),
+                cluster.canonical.start_line,
+                cluster.canonical.method_name,
+                cluster.sink.label(),
+                cluster.canonical_caller_files,
+                cluster.canonical_policies.join(", "),
+                cluster.bypasses.len(),
+                cluster.sink.label(),
+                bypass_summaries.join("; "),
+            ),
+            simplification_tradeoff: format!(
+                "Routing direct `{}` call sites through `{}` keeps timeout, size-cap, truncation, and error-handling policies uniform; keep a raw call only where the site genuinely needs a different transport contract (e.g. streaming download, bootstrap, or custom protocol).",
+                cluster.sink.label(),
+                cluster.canonical.method_name,
             ),
         });
     }
