@@ -397,8 +397,12 @@ fn detect_hidden_side_effects(
                 if effect == "exits_process" && origin != "direct" {
                     continue;
                 }
-                // Ignore read-only `load_for_scan` / journal bootstrap that intentionally initializes its own manifest.
-                if effect == "fs_write" && origin.contains("ensure_") {
+                // Ignore temp/sandbox cleanup or manifest initializers (`ensure_*`, `*temp*`, `run_case_tests`).
+                if effect == "fs_write"
+                    && (origin.contains("ensure_")
+                        || origin.to_lowercase().contains("temp")
+                        || origin.contains("run_case_tests"))
+                {
                     continue;
                 }
                 leaked.push(effect.to_string());
@@ -650,6 +654,16 @@ fn classify_pure_or_read_role(
         return None;
     }
 
+    // Skip functions whose own signature explicitly accepts an output destination (`output_path`, `out_dir`, `dest`).
+    let sig_lower = extract_signature_line(&pm.method.source).to_lowercase();
+    if sig_lower.contains("output_path")
+        || sig_lower.contains("out_path")
+        || sig_lower.contains("out_dir")
+        || sig_lower.contains("output_file")
+    {
+        return None;
+    }
+
     // Explicitly exclude common stateful/imperative names that happen to start with pure/read prefixes.
     const EXCLUDED_NAMES: &[&str] = &[
         "parse_args",
@@ -731,6 +745,7 @@ fn classify_pure_or_read_role(
     if matches_prefix_with_boundary(&name, READ_QUERY_PREFIXES)
         && !name.contains("create")
         && !name.contains("init")
+        && !name.contains("build")
         && !name.contains("save")
         && !name.contains("write")
         && !name.contains("update")
