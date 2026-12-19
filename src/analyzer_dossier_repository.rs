@@ -858,6 +858,11 @@ pub(super) fn render_repository_facts(
             facts.push(redundancy.render());
         }
     }
+    if let Some(echo_findings) = lookup_echo_chamber_findings(index, file, method) {
+        for finding in echo_findings {
+            facts.push(finding.render());
+        }
+    }
 
     RepositoryFacts {
         rendered: facts.join("\n"),

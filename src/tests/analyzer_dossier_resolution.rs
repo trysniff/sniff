@@ -2001,3 +2001,60 @@ fn live_repository_reports_type_proven_redundancies() {
         eprintln!("  {row}");
     }
 }
+
+#[test]
+#[ignore = "set SNIFF_LIVE_DOSSIER_REPO to inspect DTO / translation echo chambers offline"]
+fn live_repository_reports_echo_chambers() {
+    let repo = std::env::var("SNIFF_LIVE_DOSSIER_REPO")
+        .expect("set SNIFF_LIVE_DOSSIER_REPO to a repository path");
+    let config =
+        crate::config_loader::resolve_config(std::path::Path::new(&repo)).expect("resolve config");
+    let paths = crate::walker::walk(&repo, &config).expect("walk files");
+    let mut files = Vec::new();
+    let mut test_runner_methods = std::collections::HashSet::new();
+    for path in paths {
+        if let Ok(record) = crate::parser::parse_file_checked(&path) {
+            let lower = record.file_path.to_lowercase();
+            for line in crate::scorer::method::cfg_test_method_lines(&record) {
+                test_runner_methods.insert((lower.clone(), line));
+            }
+            files.push(record);
+        }
+    }
+    let started = std::time::Instant::now();
+    let idx = super::super::echo_chambers::build_echo_chamber_index(&files, &test_runner_methods);
+    let elapsed_ms = started.elapsed().as_millis();
+    eprintln!(
+        "DTO ECHO CHAMBER AUDIT: repo={repo} files={} clusters={} mapper_findings={} elapsed_ms={elapsed_ms}",
+        files.len(),
+        idx.clusters.len(),
+        idx.by_method.len()
+    );
+    for cluster in &idx.clusters {
+        let names: Vec<&str> = cluster
+            .type_members
+            .iter()
+            .map(|t| t.name.as_str())
+            .collect();
+        eprintln!(
+            "  CLUSTER: {} ({}% overlap, {} types, {} mappers) fields=[{}]",
+            names.join(" <-> "),
+            cluster.overlap_pct,
+            cluster.type_members.len(),
+            cluster.mappers.len(),
+            cluster.shared_fields.join(", ")
+        );
+        for t in &cluster.type_members {
+            eprintln!(
+                "    TYPE: {} @ {}:{} ({} fields)",
+                t.name, t.file_path, t.start_line, t.field_count
+            );
+        }
+        for m in &cluster.mappers {
+            eprintln!(
+                "    MAPPER: {} @ {}:{} ({}/{} 1:1)",
+                m.method_name, m.file_path, m.start_line, m.passthrough_fields, m.total_fields
+            );
+        }
+    }
+}

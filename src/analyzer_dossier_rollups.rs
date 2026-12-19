@@ -27,6 +27,7 @@ pub(crate) fn extract_candidate_subsystem_rollups(
     collect_twin_rollups(index, &reviewed_paths, &mut rollups);
     collect_forwarding_chain_rollups(index, &reviewed_paths, &mut rollups);
     collect_state_machine_rollups(index, &reviewed_paths, &mut rollups);
+    collect_echo_chamber_rollups(index, &reviewed_paths, &mut rollups);
     rollups
 }
 
@@ -67,7 +68,8 @@ pub(crate) fn finalize_subsystem_rollups(
                 SubsystemRollupKind::DeadInternalSubgraph => rollup.members.len() >= 2,
                 SubsystemRollupKind::TransitiveTestOnlySubgraph => rollup.members.len() >= 4,
                 SubsystemRollupKind::StructuralTwinFamily => rollup.members.len() >= 3,
-                SubsystemRollupKind::ScatteredStateMachine => true,
+                SubsystemRollupKind::ScatteredStateMachine
+                | SubsystemRollupKind::DtoEchoChamber => true,
                 // Keep drift pairs and forwarding chains only when backed by an actual finding,
                 // so intentional distinct domain twins or public facades judged Clean never spam.
                 SubsystemRollupKind::CrossFileDriftPair | SubsystemRollupKind::ForwardingChain => {
@@ -569,6 +571,107 @@ fn collect_state_machine_rollups(
                 acc.total_files
             ),
             simplification_tradeoff: tradeoff.to_string(),
+        });
+    }
+}
+
+fn collect_echo_chamber_rollups(
+    index: &DossierRepositoryIndex<'_>,
+    reviewed_paths: &HashSet<String>,
+    rollups: &mut Vec<SubsystemRollup>,
+) {
+    for cluster in &index.echo_chambers.clusters {
+        let in_scope = cluster
+            .type_members
+            .iter()
+            .any(|t| reviewed_paths.contains(&t.file_path.to_lowercase()))
+            || cluster
+                .mappers
+                .iter()
+                .any(|m| reviewed_paths.contains(&m.file_path.to_lowercase()));
+        if !in_scope {
+            continue;
+        }
+        let type_labels: Vec<String> = cluster
+            .type_members
+            .iter()
+            .map(|t| {
+                format!(
+                    "`{}` ({}:{})",
+                    t.name,
+                    short_path(&t.file_path),
+                    t.start_line
+                )
+            })
+            .collect();
+        let type_names: Vec<String> = cluster
+            .type_members
+            .iter()
+            .map(|t| t.name.clone())
+            .collect();
+        let mut members: Vec<SubsystemRollupMember> = cluster
+            .mappers
+            .iter()
+            .map(|m| SubsystemRollupMember {
+                file_path: m.file_path.clone(),
+                method_name: m.method_name.clone(),
+                start_line: m.start_line,
+            })
+            .collect();
+        if members.is_empty() {
+            for t in &cluster.type_members {
+                members.push(SubsystemRollupMember {
+                    file_path: t.file_path.clone(),
+                    method_name: t.name.clone(),
+                    start_line: t.start_line,
+                });
+            }
+        }
+        let mapper_note = if cluster.mappers.is_empty() {
+            "No mechanical mapper was matched directly, but three or more internal record definitions repeat the same schema across separate files.".to_string()
+        } else {
+            let preview: Vec<String> = cluster
+                .mappers
+                .iter()
+                .take(4)
+                .map(|m| {
+                    format!(
+                        "`{}:{}` :: `{}` ({}/{} fields copied 1:1)",
+                        short_path(&m.file_path),
+                        m.start_line,
+                        m.method_name,
+                        m.passthrough_fields,
+                        m.total_fields
+                    )
+                })
+                .collect();
+            format!("Mechanical 1:1 mappers: {}.", preview.join(", "))
+        };
+        let title = if cluster.mappers.is_empty() {
+            format!(
+                "Repeated parallel record schemas: {} ({}% field overlap)",
+                type_names.join(" <-> "),
+                cluster.overlap_pct
+            )
+        } else {
+            format!(
+                "DTO echo chamber: {} ({}% schema overlap)",
+                type_names.join(" <-> "),
+                cluster.overlap_pct
+            )
+        };
+        rollups.push(SubsystemRollup {
+            kind: SubsystemRollupKind::DtoEchoChamber,
+            title,
+            members,
+            linked_findings: Vec::new(),
+            what_it_does_today: format!(
+                "Parallel internal types {} share {}% of their fields ([{}]). {mapper_note}",
+                type_labels.join(", "),
+                cluster.overlap_pct,
+                cluster.shared_fields.join(", ")
+            ),
+            simplification_tradeoff: "Collapsing redundant internal layers removes mechanical 1:1 mapping boilerplate and keeps schema changes single-point; keep separate types only where an external wire contract, storage schema, or security projection truly diverges.".to_string(),
         });
     }
 }

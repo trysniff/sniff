@@ -63,6 +63,7 @@ pub(super) struct DossierRepositoryIndex<'a> {
     chains_by_method: HashMap<ChainMethodKey, Vec<ChainFinding>>,
     state_machines_by_method: HashMap<StateMachineMethodKey, Vec<StateMachineFinding>>,
     callee_summaries_by_method: HashMap<SummaryMethodKey, Vec<CalleeSummaryEntry>>,
+    echo_chambers: EchoChamberIndex,
 }
 
 impl<'a> DossierRepositoryIndex<'a> {
@@ -293,6 +294,7 @@ pub(super) fn build_dossier_repository_index<'a>(
         build_state_machine_index(Some(graph), file_records, &test_runner_methods);
     let callee_summaries_by_method =
         build_callee_summary_index(file_records, &files_by_lower_path, &test_runner_methods);
+    let echo_chambers = build_echo_chamber_index(file_records, &test_runner_methods);
 
     DossierRepositoryIndex {
         graph,
@@ -314,6 +316,7 @@ pub(super) fn build_dossier_repository_index<'a>(
         chains_by_method,
         state_machines_by_method,
         callee_summaries_by_method,
+        echo_chambers,
     }
 }
 
@@ -1124,6 +1127,8 @@ use repository::*;
 
 #[path = "analyzer_dossier_chains.rs"]
 mod chains;
+#[path = "analyzer_dossier_echo_chambers.rs"]
+mod echo_chambers;
 #[path = "analyzer_dossier_proofs.rs"]
 mod proofs;
 #[path = "analyzer_dossier_reachability.rs"]
@@ -1143,6 +1148,7 @@ mod unused_params;
 use chains::{
     ChainFinding, ChainMethodKey, build_chain_and_abstraction_index, lookup_chain_findings,
 };
+use echo_chambers::{EchoChamberIndex, build_echo_chamber_index, lookup_echo_chamber_findings};
 pub(super) use proofs::{
     duplicated_branch_construct, python_parameter_discard_block,
     rejected_non_exhaustive_duplicate_branch,
