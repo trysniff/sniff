@@ -2,6 +2,17 @@
 
 All notable changes to Sniff will be documented here.
 
+## 0.4.0 - 2026-12-19
+
+- Upgrade scattered state-machine analysis to partition workflow fields by owning type and value domain, extract guarded state transitions, and flag unguarded bypass writes without conflating unrelated fields that share generic names like `status`.
+- Add type-proven redundancy detection to flag non-nullable null/None checks, redundant `typeof`/`Array.isArray`/`isinstance` guards, definitely-initialized local checks, and duplicate dominating guards while respecting runtime boundaries.
+- Add DTO and translation echo-chamber detection to surface parallel internal record schemas and 1:1 mechanical field-copying mappers in method dossiers and `## Subsystem Rollups`, excluding external wire/ORM boundaries and security projections.
+- Add empirical `git` co-change shotgun-surgery coupling combining commit history with structural twins, guard drift, and scattered workflow state machines.
+- Collapse reciprocal two-file exact-twin advisory findings into a single linked card showing both locations together.
+- Respect Python unused-argument linter rules (Ruff `ARG` / Pyright `reportUnusedParameter`) and protocol/callback contracts when evaluating `_ = (...)` parameter-discard blocks.
+- Update `pin-project-lite` (`0.2.19`) to replace a yanked lockfile version.
+- Simplify `README.md` for crates.io readability, replace private repository references with public open-source benchmarks, and add crate-level CLI documentation for docs.rs.
+
 ## 0.3.0 - 2026-12-19
 
 - Add compiler-backed semantic indexing (`sniff indexers`) in isolated sandboxes with a persistent cache so repeat and scoped runs skip re-indexing.
