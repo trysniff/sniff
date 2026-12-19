@@ -5,6 +5,7 @@ pub(super) fn render_repository_facts(
     method: &MethodRecord,
     index: &DossierRepositoryIndex<'_>,
     compiler_returned_surface: bool,
+    compiler_context: Option<&str>,
 ) -> RepositoryFacts {
     let graph = index.graph;
     let file_records = index.file_records;
@@ -851,6 +852,11 @@ pub(super) fn render_repository_facts(
     }
     if let Some(callee_summaries) = lookup_callee_summaries(index, file, method) {
         facts.push(render_callee_summaries(callee_summaries));
+    }
+    if !method_test_runner_contract {
+        for redundancy in detect_type_proven_redundancies(file, method, compiler_context) {
+            facts.push(redundancy.render());
+        }
     }
 
     RepositoryFacts {

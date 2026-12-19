@@ -1960,3 +1960,44 @@ fn live_repository_reports_state_machines_and_summaries() {
         eprintln!("  {row}");
     }
 }
+
+#[test]
+#[ignore = "set SNIFF_LIVE_DOSSIER_REPO to inspect type-proven redundancies offline"]
+fn live_repository_reports_type_proven_redundancies() {
+    let repo = std::env::var("SNIFF_LIVE_DOSSIER_REPO")
+        .expect("set SNIFF_LIVE_DOSSIER_REPO to a repository path");
+    let config =
+        crate::config_loader::resolve_config(std::path::Path::new(&repo)).expect("resolve config");
+    let files = crate::walker::walk(&repo, &config).expect("walk files");
+    let mut rows = Vec::new();
+    let mut method_count = 0usize;
+    let started = std::time::Instant::now();
+    for path in &files {
+        if let Ok(record) = crate::parser::parse_file_checked(path) {
+            for method in &record.methods {
+                method_count += 1;
+                for finding in super::super::type_redundancy::detect_type_proven_redundancies(
+                    &record, method, None,
+                ) {
+                    rows.push(format!(
+                        "{}:{} `{}` => {}",
+                        record.file_path,
+                        method.start_line,
+                        method.name,
+                        finding.render()
+                    ));
+                }
+            }
+        }
+    }
+    rows.sort();
+    let elapsed_ms = started.elapsed().as_millis();
+    eprintln!(
+        "TYPE-PROVEN REDUNDANCY AUDIT: repo={repo} files={} methods={method_count} findings={} elapsed_ms={elapsed_ms}",
+        files.len(),
+        rows.len()
+    );
+    for row in rows.iter().take(40) {
+        eprintln!("  {row}");
+    }
+}

@@ -402,7 +402,7 @@ pub(super) fn build_method_dossier_with_index(
     index: &DossierRepositoryIndex<'_>,
     callees: Vec<Reference>,
 ) -> MethodDossier {
-    build_method_dossier_with_surface(file, method, index, callees, false)
+    build_method_dossier_with_surface(file, method, index, callees, false, None)
 }
 
 pub(super) fn build_method_dossier_with_surface(
@@ -411,6 +411,7 @@ pub(super) fn build_method_dossier_with_surface(
     index: &DossierRepositoryIndex<'_>,
     callees: Vec<Reference>,
     compiler_returned_surface: bool,
+    compiler_context: Option<&str>,
 ) -> MethodDossier {
     let graph = index.graph;
     let symbols = graph.files.get(&file.file_path);
@@ -422,7 +423,13 @@ pub(super) fn build_method_dossier_with_surface(
     let symbol_facts = symbols
         .map(|symbols| render_symbol_facts(symbols, method))
         .unwrap_or_else(|| "symbol graph: no parsed symbol record for this file".to_string());
-    let repository_facts = render_repository_facts(file, method, index, compiler_returned_surface);
+    let repository_facts = render_repository_facts(
+        file,
+        method,
+        index,
+        compiler_returned_surface,
+        compiler_context,
+    );
     let boundary_requirements = boundary_requirements(file, method, &repository_facts);
     let context = format!(
         "Method dossier:\n\
@@ -1129,6 +1136,8 @@ mod state_machines;
 mod summaries;
 #[path = "analyzer_dossier_twins.rs"]
 mod twins;
+#[path = "analyzer_dossier_type_redundancy.rs"]
+mod type_redundancy;
 #[path = "analyzer_dossier_unused_params.rs"]
 mod unused_params;
 use chains::{
@@ -1153,6 +1162,7 @@ use summaries::{
     render_callee_summaries,
 };
 use twins::{StructuralTwin, TwinMethodKey, build_structural_twin_index};
+use type_redundancy::detect_type_proven_redundancies;
 use unused_params::unused_method_parameters;
 
 fn git_history(graph: &SymbolGraph, file_path: &str, method_name: &str) -> (String, bool) {

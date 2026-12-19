@@ -309,12 +309,22 @@ pub async fn analyze_with_client_and_graph_and_journal_with_context_and_records(
             );
             let compiler_returned_surface =
                 compiler_returned_callables.is_some_and(|methods| methods.contains(&context_key));
+            let compiler_context = match compiler_method_contexts {
+                Some(contexts) => Some(contexts.get(&context_key).ok_or_else(|| {
+                    format!(
+                        "compiler semantic context is missing for {}::{}:{}",
+                        method.file_path, method.name, method.start_line
+                    )
+                })?),
+                None => None,
+            };
             let mut dossier = dossier::build_method_dossier_with_surface(
                 file,
                 method,
                 &dossier_index,
                 callee_context,
                 compiler_returned_surface,
+                compiler_context.map(String::as_str),
             );
             dossier_proof_facts.insert(
                 context_key.clone(),
@@ -326,13 +336,7 @@ pub async fn analyze_with_client_and_graph_and_journal_with_context_and_records(
                     method.real_ref_count
                 ),
             );
-            if let Some(contexts) = compiler_method_contexts {
-                let compiler_context = contexts.get(&context_key).ok_or_else(|| {
-                    format!(
-                        "compiler semantic context is missing for {}::{}:{}",
-                        method.file_path, method.name, method.start_line
-                    )
-                })?;
+            if let Some(compiler_context) = compiler_context {
                 dossier
                     .context
                     .push_str("\n\nCompiler-resolved semantic facts:\n");
