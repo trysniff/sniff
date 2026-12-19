@@ -821,6 +821,18 @@ pub(super) fn render_repository_facts(
             "closed-world stale discarded-parameter signature proof: not established".to_string()
         }
     });
+    if explicit_parameter_discard
+        && stale_discard_signature_proof.is_none()
+        && (has_protocol_contract
+            || has_callback_contract
+            || has_compatibility_contract
+            || index.python_unused_arg_lint_enforced)
+    {
+        facts.push(
+            "parameter-discard lint/protocol contract: established (signature is constrained by a protocol/callback contract or repository unused-argument lint rules such as Ruff ARG / Pyright reportUnusedParameter; keeping `_ = (...)` avoids breaking linter or contract compliance)"
+                .to_string(),
+        );
+    }
     let unused_parameters = unused_method_parameters(method);
     if !unused_parameters.is_empty() {
         facts.push(format!(
@@ -861,6 +873,11 @@ pub(super) fn render_repository_facts(
     if let Some(echo_findings) = lookup_echo_chamber_findings(index, file, method) {
         for finding in echo_findings {
             facts.push(finding.render());
+        }
+    }
+    if let Some(cochange_notes) = lookup_cochange_notes(index, file, method) {
+        for note in cochange_notes {
+            facts.push(note.clone());
         }
     }
 

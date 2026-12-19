@@ -214,6 +214,9 @@ async fn refine_parameter_discard_if_needed(
     let Some(discard_block) = discard_block else {
         return Ok((review, 0, 0));
     };
+    if file_context.contains("parameter-discard lint/protocol contract: established") {
+        return Ok((review, 0, 0));
+    }
     if let Some(callback) = on_progress {
         callback(ReviewProgress::RetryingEvidence {
             label: format!(

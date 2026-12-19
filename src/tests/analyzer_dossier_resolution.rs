@@ -2058,3 +2058,42 @@ fn live_repository_reports_echo_chambers() {
         }
     }
 }
+
+#[test]
+#[ignore = "set SNIFF_LIVE_DOSSIER_REPO to inspect git co-change shotgun-surgery couplings offline"]
+fn live_repository_reports_cochange_coupling() {
+    let repo = std::env::var("SNIFF_LIVE_DOSSIER_REPO")
+        .expect("set SNIFF_LIVE_DOSSIER_REPO to a repository path");
+    let config =
+        crate::config_loader::resolve_config(std::path::Path::new(&repo)).expect("resolve config");
+    let paths = crate::walker::walk(&repo, &config).expect("walk files");
+    let mut files = Vec::new();
+    for path in paths {
+        if let Ok(record) = crate::parser::parse_file_checked(&path) {
+            files.push(record);
+        }
+    }
+    let mut graph = SymbolGraph::new(&repo);
+    for file in &files {
+        if let Ok(symbols) = crate::parser::parse_file_symbols_checked(&file.file_path) {
+            graph.add_file(symbols);
+        }
+    }
+    graph.resolve_all();
+    let started = std::time::Instant::now();
+    let index = super::super::build_dossier_repository_index(&graph, &files);
+    let elapsed_ms = started.elapsed().as_millis();
+    eprintln!(
+        "CO-CHANGE COUPLING AUDIT: repo={repo} files={} couplings={} method_notes={} python_unused_arg_lint={} elapsed_ms={elapsed_ms}",
+        files.len(),
+        index.cochange.couplings.len(),
+        index.cochange.by_method.len(),
+        index.python_unused_arg_lint_enforced
+    );
+    for c in &index.cochange.couplings {
+        eprintln!(
+            "  PAIR: {} <-> {} (cochanges={}, conf={}%, jaccard={}%) reason={:?}",
+            c.file_a, c.file_b, c.cochange_commits, c.confidence_pct, c.jaccard_pct, c.reason
+        );
+    }
+}

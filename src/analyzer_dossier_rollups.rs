@@ -1,5 +1,6 @@
 use super::DossierRepositoryIndex;
 use super::chains::ChainFinding;
+use super::cochange::CoChangeReason;
 use super::reachability::ReachabilityFinding;
 use super::state_machines::StateMachineFinding;
 use super::twins::TwinKind;
@@ -28,6 +29,7 @@ pub(crate) fn extract_candidate_subsystem_rollups(
     collect_forwarding_chain_rollups(index, &reviewed_paths, &mut rollups);
     collect_state_machine_rollups(index, &reviewed_paths, &mut rollups);
     collect_echo_chamber_rollups(index, &reviewed_paths, &mut rollups);
+    collect_cochange_rollups(index, &reviewed_paths, &mut rollups);
     rollups
 }
 
@@ -69,7 +71,8 @@ pub(crate) fn finalize_subsystem_rollups(
                 SubsystemRollupKind::TransitiveTestOnlySubgraph => rollup.members.len() >= 4,
                 SubsystemRollupKind::StructuralTwinFamily => rollup.members.len() >= 3,
                 SubsystemRollupKind::ScatteredStateMachine
-                | SubsystemRollupKind::DtoEchoChamber => true,
+                | SubsystemRollupKind::DtoEchoChamber
+                | SubsystemRollupKind::ShotgunSurgeryCoupling => true,
                 // Keep drift pairs and forwarding chains only when backed by an actual finding,
                 // so intentional distinct domain twins or public facades judged Clean never spam.
                 SubsystemRollupKind::CrossFileDriftPair | SubsystemRollupKind::ForwardingChain => {
@@ -672,6 +675,87 @@ fn collect_echo_chamber_rollups(
                 cluster.shared_fields.join(", ")
             ),
             simplification_tradeoff: "Collapsing redundant internal layers removes mechanical 1:1 mapping boilerplate and keeps schema changes single-point; keep separate types only where an external wire contract, storage schema, or security projection truly diverges.".to_string(),
+        });
+    }
+}
+
+fn collect_cochange_rollups(
+    index: &DossierRepositoryIndex<'_>,
+    reviewed_paths: &HashSet<String>,
+    rollups: &mut Vec<SubsystemRollup>,
+) {
+    for coupling in &index.cochange.couplings {
+        let a_in = reviewed_paths.contains(&coupling.file_a.to_lowercase());
+        let b_in = reviewed_paths.contains(&coupling.file_b.to_lowercase());
+        if !a_in && !b_in {
+            continue;
+        }
+        let members: Vec<SubsystemRollupMember> = coupling
+            .focus_methods
+            .iter()
+            .map(
+                |(file_path, method_name, start_line)| SubsystemRollupMember {
+                    file_path: file_path.clone(),
+                    method_name: method_name.clone(),
+                    start_line: *start_line,
+                },
+            )
+            .collect();
+        let structural_detail = match &coupling.reason {
+            CoChangeReason::StructuralTwin {
+                method_pairs,
+                has_guard_drift: true,
+            } => format!(
+                "They share diverging guard-drift twin(s) [{}] and were edited together in {} commits ({}% co-change confidence, {}% symmetric Jaccard).",
+                method_pairs.join(", "),
+                coupling.cochange_commits,
+                coupling.confidence_pct,
+                coupling.jaccard_pct
+            ),
+            CoChangeReason::StructuralTwin {
+                method_pairs,
+                has_guard_drift: false,
+            } => format!(
+                "They share cross-file structural twin(s) [{}] and were edited together in {} commits ({}% co-change confidence, {}% symmetric Jaccard).",
+                method_pairs.join(", "),
+                coupling.cochange_commits,
+                coupling.confidence_pct,
+                coupling.jaccard_pct
+            ),
+            CoChangeReason::ScatteredStateMachine { fields } => format!(
+                "Both files mutate/branch on scattered workflow state field(s) [{}] and changed together in {} commits ({}% co-change confidence, {}% symmetric Jaccard).",
+                fields.join(", "),
+                coupling.cochange_commits,
+                coupling.confidence_pct,
+                coupling.jaccard_pct
+            ),
+            CoChangeReason::HiddenMirrorCoupling => format!(
+                "Neither file directly imports the other, yet they changed together in {} commits ({}% of `{}`, {}% of `{}`; {}% symmetric Jaccard).",
+                coupling.cochange_commits,
+                (coupling.cochange_commits * 100)
+                    .checked_div(coupling.commits_a)
+                    .unwrap_or(0),
+                short_path(&coupling.file_a),
+                (coupling.cochange_commits * 100)
+                    .checked_div(coupling.commits_b)
+                    .unwrap_or(0),
+                short_path(&coupling.file_b),
+                coupling.jaccard_pct
+            ),
+        };
+        rollups.push(SubsystemRollup {
+            kind: SubsystemRollupKind::ShotgunSurgeryCoupling,
+            title: format!(
+                "Shotgun-surgery coupling: `{}` <-> `{}` ({} co-changes, {}% confidence)",
+                short_path(&coupling.file_a),
+                short_path(&coupling.file_b),
+                coupling.cochange_commits,
+                coupling.confidence_pct
+            ),
+            members,
+            linked_findings: Vec::new(),
+            what_it_does_today: structural_detail,
+            simplification_tradeoff: "Empirical co-change paired with structural duplication or scattered state indicates changes must be kept in lockstep across both files; extracting the shared rule into one source of truth removes shotgun-surgery maintenance tax unless each file owns an intentionally independent contract.".to_string(),
         });
     }
 }

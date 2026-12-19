@@ -227,12 +227,14 @@ pub(super) async fn run_llm_checks(
     .await?;
     let mut verdicts = analysis.verdicts;
     let mut method_records = analysis.method_records;
-    let proofed_method_cases = proof
-        .cases
-        .iter()
-        .filter(|case| method_case_ids.contains(&case.case_id))
-        .cloned()
-        .collect::<Vec<_>>();
+    let proofed_method_cases = crate::slop_cases::collapse_reciprocal_twin_cases(
+        proof
+            .cases
+            .iter()
+            .filter(|case| method_case_ids.contains(&case.case_id))
+            .cloned()
+            .collect::<Vec<_>>(),
+    );
     // Unverified edits remain Advisory (Slop/KindaSlop at P0); only cases
     // actively disproved by verification checks (tier == Unresolved) are
     // demoted out of the recommended findings.

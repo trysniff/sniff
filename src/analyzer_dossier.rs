@@ -64,6 +64,8 @@ pub(super) struct DossierRepositoryIndex<'a> {
     state_machines_by_method: HashMap<StateMachineMethodKey, Vec<StateMachineFinding>>,
     callee_summaries_by_method: HashMap<SummaryMethodKey, Vec<CalleeSummaryEntry>>,
     echo_chambers: EchoChamberIndex,
+    cochange: CoChangeIndex,
+    python_unused_arg_lint_enforced: bool,
 }
 
 impl<'a> DossierRepositoryIndex<'a> {
@@ -295,6 +297,14 @@ pub(super) fn build_dossier_repository_index<'a>(
     let callee_summaries_by_method =
         build_callee_summary_index(file_records, &files_by_lower_path, &test_runner_methods);
     let echo_chambers = build_echo_chamber_index(file_records, &test_runner_methods);
+    let cochange = build_cochange_index(
+        graph,
+        file_records,
+        &twins_by_method,
+        &state_machines_by_method,
+    );
+    let python_unused_arg_lint_enforced =
+        repo_enforces_python_unused_arg_lint(Path::new(&graph.project_root));
 
     DossierRepositoryIndex {
         graph,
@@ -317,7 +327,44 @@ pub(super) fn build_dossier_repository_index<'a>(
         state_machines_by_method,
         callee_summaries_by_method,
         echo_chambers,
+        cochange,
+        python_unused_arg_lint_enforced,
     }
+}
+
+fn repo_enforces_python_unused_arg_lint(project_root: &Path) -> bool {
+    if project_root.as_os_str().is_empty() {
+        return false;
+    }
+    for name in ["pyproject.toml", "ruff.toml", ".ruff.toml"] {
+        if let Ok(content) = std::fs::read_to_string(project_root.join(name)) {
+            let has_ruff = name.contains("ruff") || content.contains("[tool.ruff");
+            if has_ruff
+                && (content.contains("\"ARG\"")
+                    || content.contains("'ARG'")
+                    || content.contains("\"ARG0")
+                    || content.contains("'ARG0")
+                    || content.contains("\"ALL\"")
+                    || content.contains("'ALL'"))
+            {
+                return true;
+            }
+            if content.contains("reportUnusedParameter")
+                && !content.contains("reportUnusedParameter = \"none\"")
+                && !content.contains("reportUnusedParameter = false")
+            {
+                return true;
+            }
+        }
+    }
+    if let Ok(content) = std::fs::read_to_string(project_root.join("pyrightconfig.json"))
+        && content.contains("\"reportUnusedParameter\"")
+        && !content.contains("\"reportUnusedParameter\": \"none\"")
+        && !content.contains("\"reportUnusedParameter\": false")
+    {
+        return true;
+    }
+    false
 }
 
 fn nearest_js_ts_package_is_private(project_root: &str, file_path: &str) -> bool {
@@ -1127,6 +1174,8 @@ use repository::*;
 
 #[path = "analyzer_dossier_chains.rs"]
 mod chains;
+#[path = "analyzer_dossier_cochange.rs"]
+mod cochange;
 #[path = "analyzer_dossier_echo_chambers.rs"]
 mod echo_chambers;
 #[path = "analyzer_dossier_proofs.rs"]
@@ -1148,6 +1197,7 @@ mod unused_params;
 use chains::{
     ChainFinding, ChainMethodKey, build_chain_and_abstraction_index, lookup_chain_findings,
 };
+use cochange::{CoChangeIndex, build_cochange_index, lookup_cochange_notes};
 use echo_chambers::{EchoChamberIndex, build_echo_chamber_index, lookup_echo_chamber_findings};
 pub(super) use proofs::{
     duplicated_branch_construct, python_parameter_discard_block,

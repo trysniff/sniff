@@ -208,6 +208,7 @@ pub enum SubsystemRollupKind {
     ForwardingChain,
     ScatteredStateMachine,
     DtoEchoChamber,
+    ShotgunSurgeryCoupling,
 }
 
 impl SubsystemRollupKind {
@@ -220,6 +221,7 @@ impl SubsystemRollupKind {
             Self::ForwardingChain => "Multi-hop forwarding chain",
             Self::ScatteredStateMachine => "Scattered workflow state machine",
             Self::DtoEchoChamber => "DTO / translation echo chamber",
+            Self::ShotgunSurgeryCoupling => "Empirical shotgun-surgery coupling",
         }
     }
 }

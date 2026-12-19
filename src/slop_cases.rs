@@ -98,6 +98,96 @@ pub struct CaseAdjudication {
     pub merge_into_case_id: Option<String>,
 }
 
+/// Collapse reciprocal 2-file exact-twin Advisory cards into a single linked pair
+/// when two separate `CopyPasteDuplication` cases in distinct files explicitly cite
+/// each other as duplicates. Verified edits are never collapsed so no patch is lost.
+pub fn collapse_reciprocal_twin_cases(cases: Vec<SlopCase>) -> Vec<SlopCase> {
+    let n = cases.len();
+    let mut consumed = vec![false; n];
+    let mut collapsed = Vec::with_capacity(n);
+
+    for i in 0..n {
+        if consumed[i] {
+            continue;
+        }
+        let mut current = cases[i].clone();
+        if is_collapsible_twin_card(&current) {
+            for j in (i + 1)..n {
+                if consumed[j] || !is_collapsible_twin_card(&cases[j]) {
+                    continue;
+                }
+                if are_reciprocal_twin_cards(&current, &cases[j]) {
+                    merge_reciprocal_twin(&mut current, &cases[j]);
+                    consumed[j] = true;
+                    break;
+                }
+            }
+        }
+        collapsed.push(current);
+    }
+    collapsed
+}
+
+fn is_collapsible_twin_card(case: &SlopCase) -> bool {
+    matches!(case.tier, FindingTier::Slop | FindingTier::KindaSlop)
+        && matches!(
+            case.pattern,
+            SlopPattern::DuplicatedSemantics | SlopPattern::ParallelReinvention
+        )
+        && case.evidence.len() == 1
+        && case.counterfactual_edits.is_empty()
+}
+
+fn are_reciprocal_twin_cards(left: &SlopCase, right: &SlopCase) -> bool {
+    let (Some(ev_l), Some(ev_r)) = (left.evidence.first(), right.evidence.first()) else {
+        return false;
+    };
+    let path_l = ev_l.file_path.replace('\\', "/").to_lowercase();
+    let path_r = ev_r.file_path.replace('\\', "/").to_lowercase();
+    if path_l == path_r {
+        return false;
+    }
+    let base_l = path_l.rsplit('/').next().unwrap_or(&path_l);
+    let base_r = path_r.rsplit('/').next().unwrap_or(&path_r);
+    let name_l = ev_l.method_name.trim_start_matches('_').to_lowercase();
+    let name_r = ev_r.method_name.trim_start_matches('_').to_lowercase();
+
+    let text_l = format!("{} {}", left.mechanism, left.counterfactual).to_lowercase();
+    let text_r = format!("{} {}", right.mechanism, right.counterfactual).to_lowercase();
+
+    let left_cites_right = text_l.contains(base_r)
+        && (text_l.contains(&ev_r.method_name.to_lowercase()) || name_l == name_r);
+    let right_cites_left = text_r.contains(base_l)
+        && (text_r.contains(&ev_l.method_name.to_lowercase()) || name_l == name_r);
+    left_cites_right && right_cites_left
+}
+
+fn merge_reciprocal_twin(target: &mut SlopCase, other: &SlopCase) {
+    if matches!(other.tier, FindingTier::Slop) {
+        target.tier = FindingTier::Slop;
+    }
+    if other.proof_level > target.proof_level {
+        target.proof_level = other.proof_level;
+    }
+    for ev in &other.evidence {
+        if !target.evidence.contains(ev) {
+            target.evidence.push(ev.clone());
+        }
+    }
+    for unit in &other.affected_units {
+        if !target.affected_units.contains(unit) {
+            target.affected_units.push(unit.clone());
+        }
+    }
+    for prov in &other.provenance {
+        if !target.provenance.contains(prov) {
+            target.provenance.push(prov.clone());
+        }
+    }
+    target.provenance.sort();
+    target.provenance.dedup();
+}
+
 /// Merge only byte-for-byte equivalent cases produced by overlapping
 /// synthesis units. Similar-looking cases are intentionally left separate;
 /// semantic merging belongs to an explicit model judgment, not a heuristic.
@@ -458,7 +548,8 @@ pub fn case_evidence_matches_record(case: &SlopCase, record: &MethodReviewRecord
 mod tests {
     use super::{
         CaseDecision, CounterfactualDecision, ProofLevel, case_evidence_matches_record,
-        deduplicate_cases, parse_case_adjudications, parse_case_proofs, seed_method_cases,
+        collapse_reciprocal_twin_cases, deduplicate_cases, parse_case_adjudications,
+        parse_case_proofs, seed_method_cases,
     };
     use crate::product_contract::SlopPattern;
     use crate::report_types::{LLMVerdict, MethodEvidenceRecord, MethodReviewRecord};
@@ -650,5 +741,34 @@ mod tests {
 
         assert_eq!(parsed[1].decision, CaseDecision::Merge);
         assert_eq!(parsed[1].merge_into_case_id.as_deref(), Some("unit-1"));
+    }
+
+    #[test]
+    fn collapses_reciprocal_two_file_exact_twin_advisory_cards_into_one_pair() {
+        let mut a =
+            seed_method_cases(&[record(FindingTier::KindaSlop, "duplicated_semantics")])[0].clone();
+        a.case_id = "unit-a".to_string();
+        a.evidence[0].file_path = "worker/src/core/registry-mutations.ts".to_string();
+        a.evidence[0].method_name = "parseExpectedRevision".to_string();
+        a.mechanism =
+            "Exact duplicate of parseExpectedRevision in platform-overrides-mutations.ts."
+                .to_string();
+        a.affected_units = vec!["unit-a".to_string()];
+
+        let mut b = a.clone();
+        b.case_id = "unit-b".to_string();
+        b.evidence[0].file_path = "worker/src/core/platform-overrides-mutations.ts".to_string();
+        b.mechanism =
+            "Exact duplicate of parseExpectedRevision in registry-mutations.ts.".to_string();
+        b.affected_units = vec!["unit-b".to_string()];
+
+        let collapsed = collapse_reciprocal_twin_cases(vec![a, b]);
+        assert_eq!(
+            collapsed.len(),
+            1,
+            "expected reciprocal twin pair to collapse"
+        );
+        assert_eq!(collapsed[0].evidence.len(), 2);
+        assert_eq!(collapsed[0].affected_units, vec!["unit-a", "unit-b"]);
     }
 }
