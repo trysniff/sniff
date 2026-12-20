@@ -895,6 +895,11 @@ pub(super) fn render_repository_facts(
             facts.push(note.clone());
         }
     }
+    if let Some(assumption_notes) = lookup_assumption_notes(index, file, method) {
+        for note in assumption_notes {
+            facts.push(note.clone());
+        }
+    }
     if let Some(cast_boundary_note) = typed_cast_boundary_wrapper_note(method) {
         facts.push(cast_boundary_note);
     }

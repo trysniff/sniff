@@ -33,6 +33,7 @@ pub(crate) fn extract_candidate_subsystem_rollups(
     collect_invariant_rollups(index, &reviewed_paths, &mut rollups);
     collect_boundary_rollups(index, &reviewed_paths, &mut rollups);
     collect_complexity_rollups(index, &reviewed_paths, &mut rollups);
+    collect_assumption_rollups(index, &reviewed_paths, &mut rollups);
     rollups
 }
 
@@ -81,6 +82,7 @@ pub(crate) fn finalize_subsystem_rollups(
                 | SubsystemRollupKind::DriftedParallelBoundary
                 | SubsystemRollupKind::BypassedCentralWrapper
                 | SubsystemRollupKind::ExternalCallPolicyOutlier
+                | SubsystemRollupKind::AssumptionMismatch
                 | SubsystemRollupKind::MixedConcernEntanglement
                 | SubsystemRollupKind::DtoEchoChamber
                 | SubsystemRollupKind::ShotgunSurgeryCoupling => true,
@@ -1358,6 +1360,207 @@ fn collect_complexity_rollups(
                 finding.detail,
             ),
             simplification_tradeoff: "Letting failures propagate (or catching only narrow expected exception types with explicit handling) removes silent failure masking and redundant defensive fallbacks.".to_string(),
+        });
+    }
+}
+
+fn collect_assumption_rollups(
+    index: &DossierRepositoryIndex<'_>,
+    reviewed_paths: &HashSet<String>,
+    rollups: &mut Vec<SubsystemRollup>,
+) {
+    for group in &index.assumptions.ignored_returns {
+        let in_scope = reviewed_paths.contains(&group.callee.file_path.to_lowercase())
+            || group
+                .discarding_callers
+                .iter()
+                .any(|(m, _)| reviewed_paths.contains(&m.file_path.to_lowercase()));
+        if !in_scope {
+            continue;
+        }
+        let mut members = vec![SubsystemRollupMember {
+            file_path: group.callee.file_path.clone(),
+            method_name: group.callee.method_name.clone(),
+            start_line: group.callee.start_line,
+        }];
+        let mut discarding_labels = Vec::new();
+        for (caller, line) in &group.discarding_callers {
+            members.push(SubsystemRollupMember {
+                file_path: caller.file_path.clone(),
+                method_name: caller.method_name.clone(),
+                start_line: caller.start_line,
+            });
+            discarding_labels.push(format!(
+                "`{}:{}` :: `{}` (L{line})",
+                short_path(&caller.file_path),
+                caller.start_line,
+                caller.method_name
+            ));
+        }
+        rollups.push(SubsystemRollup {
+            kind: SubsystemRollupKind::AssumptionMismatch,
+            title: format!(
+                "Ignored return value from `{}` ({}/{} callers use it)",
+                group.callee.method_name,
+                group.using_callers.len(),
+                group.total_callers
+            ),
+            members,
+            linked_findings: Vec::new(),
+            what_it_does_today: format!(
+                "{} of {} callers of pure/value-returning `{}:{}` :: `{}` use its return value, while {} discard(s) it as a bare statement.",
+                group.using_callers.len(),
+                group.total_callers,
+                short_path(&group.callee.file_path),
+                group.callee.start_line,
+                group.callee.method_name,
+                discarding_labels.join(", "),
+            ),
+            simplification_tradeoff: format!(
+                "Verify whether {} mistakenly assumes `{}` throws or mutates in place; check or assign the return value if it carries validation or computed state.",
+                discarding_labels.join(", "),
+                group.callee.method_name,
+            ),
+        });
+    }
+
+    for leak in &index.assumptions.sentinel_leaks {
+        if !reviewed_paths.contains(&leak.method.file_path.to_lowercase()) {
+            continue;
+        }
+        rollups.push(SubsystemRollup {
+            kind: SubsystemRollupKind::AssumptionMismatch,
+            title: format!(
+                "Unchecked `-1` sentinel `{}` in `{}` :: `{}`",
+                leak.var_name,
+                short_path(&leak.method.file_path),
+                leak.method.method_name
+            ),
+            members: vec![SubsystemRollupMember {
+                file_path: leak.method.file_path.clone(),
+                method_name: leak.method.method_name.clone(),
+                start_line: leak.method.start_line,
+            }],
+            linked_findings: Vec::new(),
+            what_it_does_today: format!(
+                "`{}:{}` :: `{}` assigns `{}` from `{}` at L{} (which returns `-1` when not found) and indexes/slices with `{}` at L{} without a `-1` / `>= 0` guard.",
+                short_path(&leak.method.file_path),
+                leak.method.start_line,
+                leak.method.method_name,
+                leak.var_name,
+                leak.call_kind,
+                leak.assign_line,
+                leak.var_name,
+                leak.use_line,
+            ),
+            simplification_tradeoff: format!(
+                "Checking `{0} >= 0` (or `{0} != -1`) before indexing/slicing prevents silent wrap-around or off-by-one slicing when the delimiter is absent.",
+                leak.var_name,
+            ),
+        });
+    }
+
+    for mismatch in &index.assumptions.unit_mismatches {
+        let in_scope = reviewed_paths.contains(&mismatch.caller.file_path.to_lowercase())
+            || reviewed_paths.contains(&mismatch.callee.file_path.to_lowercase());
+        if !in_scope {
+            continue;
+        }
+        rollups.push(SubsystemRollup {
+            kind: SubsystemRollupKind::AssumptionMismatch,
+            title: format!(
+                "Unit/scale mismatch: `{}` ({}) -> `{}` ({})",
+                mismatch.arg_expr, mismatch.arg_unit, mismatch.param_name, mismatch.param_unit
+            ),
+            members: vec![
+                SubsystemRollupMember {
+                    file_path: mismatch.caller.file_path.clone(),
+                    method_name: mismatch.caller.method_name.clone(),
+                    start_line: mismatch.caller.start_line,
+                },
+                SubsystemRollupMember {
+                    file_path: mismatch.callee.file_path.clone(),
+                    method_name: mismatch.callee.method_name.clone(),
+                    start_line: mismatch.callee.start_line,
+                },
+            ],
+            linked_findings: Vec::new(),
+            what_it_does_today: format!(
+                "`{}:L{}` :: `{}` passes `{}` ({}) directly to `{}:{}` :: `{}` parameter `{}` ({}) with no unit conversion.",
+                short_path(&mismatch.caller.file_path),
+                mismatch.call_line,
+                mismatch.caller.method_name,
+                mismatch.arg_expr,
+                mismatch.arg_unit,
+                short_path(&mismatch.callee.file_path),
+                mismatch.callee.start_line,
+                mismatch.callee.method_name,
+                mismatch.param_name,
+                mismatch.param_unit,
+            ),
+            simplification_tradeoff: format!(
+                "Converting `{}` from {} to {} (or renaming the variable/parameter if misnamed) eliminates silent magnitude bugs.",
+                mismatch.arg_expr, mismatch.arg_unit, mismatch.param_unit,
+            ),
+        });
+    }
+
+    for group in &index.assumptions.caller_preconditions {
+        let in_scope = reviewed_paths.contains(&group.callee.file_path.to_lowercase())
+            || group
+                .unguarded_callers
+                .iter()
+                .any(|m| reviewed_paths.contains(&m.file_path.to_lowercase()));
+        if !in_scope {
+            continue;
+        }
+        let mut members = vec![SubsystemRollupMember {
+            file_path: group.callee.file_path.clone(),
+            method_name: group.callee.method_name.clone(),
+            start_line: group.callee.start_line,
+        }];
+        let mut outlier_labels = Vec::new();
+        for caller in &group.unguarded_callers {
+            members.push(SubsystemRollupMember {
+                file_path: caller.file_path.clone(),
+                method_name: caller.method_name.clone(),
+                start_line: caller.start_line,
+            });
+            outlier_labels.push(format!(
+                "`{}:{}` :: `{}`",
+                short_path(&caller.file_path),
+                caller.start_line,
+                caller.method_name
+            ));
+        }
+        rollups.push(SubsystemRollup {
+            kind: SubsystemRollupKind::AssumptionMismatch,
+            title: format!(
+                "Caller precondition outlier: `{}` omitted before `{}` ({}/{} callers guard)",
+                group.guard_label,
+                group.callee.method_name,
+                group.guarded_callers.len(),
+                group.total_callers
+            ),
+            members,
+            linked_findings: Vec::new(),
+            what_it_does_today: format!(
+                "{} of {} callers of `{}:{}` :: `{}` run `{}` before calling it, while {} call(s) it without `{}`.",
+                group.guarded_callers.len(),
+                group.total_callers,
+                short_path(&group.callee.file_path),
+                group.callee.start_line,
+                group.callee.method_name,
+                group.guard_label,
+                outlier_labels.join(", "),
+                group.guard_label,
+            ),
+            simplification_tradeoff: format!(
+                "Verify whether {} relies on an upstream guarantee; otherwise enforcing `{}` (or moving the guard inside `{}`) closes the caller-side precondition gap.",
+                outlier_labels.join(", "),
+                group.guard_label,
+                group.callee.method_name,
+            ),
         });
     }
 }

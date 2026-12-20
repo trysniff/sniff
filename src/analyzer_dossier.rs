@@ -68,6 +68,7 @@ pub(super) struct DossierRepositoryIndex<'a> {
     invariants: InvariantIndex,
     boundaries: BoundaryIndex,
     complexity: ComplexityIndex,
+    assumptions: AssumptionIndex,
     python_unused_arg_lint_enforced: bool,
 }
 
@@ -316,6 +317,8 @@ pub(super) fn build_dossier_repository_index<'a>(
     );
     let complexity =
         build_complexity_index(file_records, &files_by_lower_path, &test_runner_methods);
+    let assumptions =
+        build_assumption_index(file_records, &files_by_lower_path, &test_runner_methods);
     let python_unused_arg_lint_enforced =
         repo_enforces_python_unused_arg_lint(Path::new(&graph.project_root));
 
@@ -344,6 +347,7 @@ pub(super) fn build_dossier_repository_index<'a>(
         invariants,
         boundaries,
         complexity,
+        assumptions,
         python_unused_arg_lint_enforced,
     }
 }
@@ -1188,6 +1192,8 @@ fn contains_quoted_identifier_literal(line: &str, identifier: &str) -> bool {
 mod repository;
 use repository::*;
 
+#[path = "analyzer_dossier_assumptions.rs"]
+mod assumptions;
 #[path = "analyzer_dossier_boundaries.rs"]
 mod boundaries;
 #[path = "analyzer_dossier_chains.rs"]
@@ -1216,6 +1222,7 @@ mod twins;
 mod type_redundancy;
 #[path = "analyzer_dossier_unused_params.rs"]
 mod unused_params;
+use assumptions::{AssumptionIndex, build_assumption_index, lookup_assumption_notes};
 use boundaries::{BoundaryIndex, build_boundary_index, lookup_boundary_notes};
 use chains::{
     ChainFinding, ChainMethodKey, build_chain_and_abstraction_index, lookup_chain_findings,
