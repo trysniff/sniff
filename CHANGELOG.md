@@ -2,6 +2,16 @@
 
 All notable changes to Sniff will be documented here.
 
+## 0.5.0 - 2026-12-20
+
+- Add **Bypassed Central Wrapper** and **Drifted Parallel Boundary** detection to surface sibling call sites bypassing canonical HTTP/subprocess policy wrappers (such as omitting size-cap, truncation, timeout, or error-classification guards) and cross-file re-implementations of security/validation boundaries (URL/SSRF, path containment, auth headers) with exact omitted guard diffs.
+- Add **Sibling Missing-Guard Outlier** and **Write-Only Private State** detection to surface handler groups where a strong majority enforces a guard that 1–2 siblings skip, and private instance fields or module state written in production with zero production reads.
+- Add provable **Complexity & Mixed-Concern** detection (without raw LOC or cyclomatic-complexity thresholds): constant-switched boolean mode flags (100% constant callers passing both values across divergent branches), hidden persistent side-effect/exit leaks in pure/read functions, and broad silent error swallows over mutations or multi-hop fallback cascades.
+- Isolate counterfactual proofs to one finding per prompt (`split_proof_cases`) so verification notes and edits never cross-wire between cases.
+- Bump the review contract version (`semantic-method-v34`) so existing `.sniff-journal.jsonl` files from `0.4.0` upgrade cleanly without reusing stale verdicts or mixing proof chunk counts.
+- Support root-relative TypeScript `tsconfig.json` `"baseUrl": "./"` and `"rootDir": "."` options as `<repo>`, and mark nested Python `def`s after early-exit `sys.platform` / `sys.version_info` guards as compiler-excluded during SCIP join.
+- Tighten wrapper and `GuardDrift` precision by protecting type-narrowing cast-boundary wrappers and restricting guard-drift conditional counting to statement-level `if`/`elif` guards.
+
 ## 0.4.0 - 2026-12-19
 
 - Upgrade scattered state-machine analysis to partition workflow fields by owning type and value domain, extract guarded state transitions, and flag unguarded bypass writes without conflating unrelated fields that share generic names like `status`.

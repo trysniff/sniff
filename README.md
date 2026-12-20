@@ -1,6 +1,6 @@
 <div align="center">
   <h1>Sniff</h1>
-  <p><strong>Exhaustive, compiler-backed slop finder for real codebases.</strong></p>
+  <p><strong>Compiler-backed slop finder for fast-moving codebases.</strong></p>
   <p>
     <a href="https://crates.io/crates/sniff-cli"><img src="https://img.shields.io/crates/v/sniff-cli.svg" alt="crates.io version"></a>
     <a href="https://docs.rs/sniff-cli"><img src="https://img.shields.io/docsrs/sniff-cli.svg" alt="docs.rs"></a>
@@ -8,7 +8,7 @@
   </p>
 </div>
 
-Sniff combines pinned compiler semantic indexes, whole-repository structural graphs, and exhaustive LLM method reviews to find **slop**:
+Sniff is a daily repo driver for codebases moving at AI speed — combining pinned compiler semantic indexes, whole-repository structural graphs, and exhaustive LLM method reviews to find **slop** that works locally and passes tests, yet quietly bloats or drifts the repository:
 
 > Unnecessary or misleading implementation machinery that superficially
 > satisfies a task while transferring disproportionate comprehension,
@@ -31,12 +31,11 @@ not part of the active validation scope.
 
 ## What Sniff Catches
 
-Rather than flagging style nits, Sniff indexes the full repository first so every method review sees its real callers, callees, exports, and architectural context:
+Rather than flagging style nits or raw function lengths, Sniff indexes the full repository first so every review sees real callers, callees, exports, and whole-repo boundaries across three provable buckets:
 
-- **Dead code & unreachable islands:** dead internal subgraphs, test-only production subgraphs, leftover variables, and unused parameters.
-- **Needless indirection & layer tax:** multi-hop pass-through forwarding chains, single-implementation abstractions with no test seam, DTO / translation echo chambers, and 1:1 mechanical mappers.
-- **Cross-file duplication & contract drift:** structural twins and diverging guard/error-handling rules across sibling copies, paired with empirical `git` co-change coupling.
-- **Implicit workflow state & redundant guards:** scattered state-machine fields partitioned by owner type (with guarded transitions and unguarded bypass writes) and compiler-proven redundant null/type checks.
+- **Leftover & dead local machinery:** dead internal subgraphs, test-only production subgraphs, unused parameters, abandoned compatibility wrappers, multi-hop pass-through chains, single-implementation abstractions with no test seam, DTO echo chambers, and compiler-proven redundant null/type checks.
+- **Repo-blind bypasses, drift & dead-plumbed state:** bypassed central HTTP/subprocess wrappers (citing exact omitted policies like size caps or truncation guards), drifted parallel security/validation boundaries (such as parallel SSRF or path checks missing canonical guards), sibling handler missing-guard outliers, write-only private state, scattered workflow state machines, and empirical `git` co-change shotgun-surgery coupling.
+- **Provably tangled / mixed-concern code:** constant-switched boolean mode flags (where 100% of callers pass constant literals across divergent branches), hidden persistent side-effect or process-exit leaks inside pure/read functions, and broad silent error swallows over mutations or multi-hop fallback cascades.
 
 Every report opens with **Subsystem Rollups** (explaining what each cluster does today and the simplification tradeoff), followed by findings ranked **Verified edit** first, **Advisory — manual verification needed** second, and **Rejected by Checks** separately so unverified or failing patches are never silently hidden or recommended.
 
@@ -104,6 +103,7 @@ Recent full-repository runs on public open-source repositories using `deepseek-f
 | --- | --- | --- | ---: | ---: | ---: | --- |
 | [`unjs/ofetch`](https://github.com/unjs/ofetch) | TypeScript | `1dbc37f` | 28 / 28 | 15.7s | $0.02 | 1 real (`$fetchRaw` dead `abortTimeout`), 0 FP |
 | [`psf/requests`](https://github.com/psf/requests) | Python | `76dfda3` | 268 / 268 | 59.4s | $0.17 | 2 real (`_urllib3_request_context` dead param, `MockResponse.getheaders` missing `return`), 0 FP |
+| [`Panniantong/Agent-Reach`](https://github.com/Panniantong/Agent-Reach) | Python | `3bf3f00` | 499 / 499 | 1m28s | $0.40 | 3 real + drifted parallel SSRF boundary rollup (`normalize_public_http_url` vs `_assert_safe_public_url`), 0 FP |
 
 Run `sniff --estimate` on your own repo before committing to a scan; scans estimated above `$1`, two hours, or 2,000 methods ask for confirmation unless `--yes` is passed.
 

@@ -1,6 +1,8 @@
 //! # Sniff (`sniff-cli`)
 //!
-//! Sniff is an exhaustive, compiler-backed slop finder for real codebases.
+//! Sniff is a compiler-backed slop finder for fast-moving codebases — combining
+//! pinned compiler semantic indexes, whole-repository structural & boundary
+//! graphs, and exhaustive LLM method reviews.
 //!
 //! **This crate is distributed primarily as the `sniff` CLI binary.** Its
 //! internal library modules are exposed only for integration tests and are not
