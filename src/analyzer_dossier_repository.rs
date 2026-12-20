@@ -895,6 +895,9 @@ pub(super) fn render_repository_facts(
             facts.push(note.clone());
         }
     }
+    if let Some(cast_boundary_note) = typed_cast_boundary_wrapper_note(method) {
+        facts.push(cast_boundary_note);
+    }
 
     RepositoryFacts {
         rendered: facts.join("\n"),
@@ -906,6 +909,47 @@ pub(super) fn render_repository_facts(
         repository_private_unused_candidate,
         stale_discard_signature_proof,
     }
+}
+
+fn typed_cast_boundary_wrapper_note(method: &MethodRecord) -> Option<String> {
+    if !matches!(method.language.as_str(), "typescript" | "javascript") {
+        return None;
+    }
+    if method.loc > 8 || method.real_ref_count < 2 {
+        return None;
+    }
+    let has_widening_cast = method.source.contains(" as unknown as ")
+        || method.source.contains(" as Record<string, unknown>")
+        || method.source.contains(" as any");
+    if !has_widening_cast {
+        return None;
+    }
+    // Check that the signature constrains at least one parameter to a named PascalCase domain type.
+    let header = method
+        .source
+        .split('{')
+        .next()
+        .unwrap_or(method.source.as_str());
+    let open = header.find('(')?;
+    let close = header[open + 1..].find(')')? + open + 1;
+    let params = &header[open + 1..close];
+    let has_domain_param_type = params.split(',').any(|param| {
+        param.split_once(':').is_some_and(|(_, ty)| {
+            let trimmed = ty.trim();
+            trimmed
+                .chars()
+                .next()
+                .is_some_and(|ch| ch.is_ascii_uppercase())
+                && !trimmed.starts_with("Record<")
+        })
+    });
+    if !has_domain_param_type {
+        return None;
+    }
+    Some(format!(
+        "typed cast-boundary wrapper contract: established — narrows an untyped sink to a strict domain type and isolates an unsafe cast across {} resolved call site(s) (treat as clean boundary unless the cast itself is redundant)",
+        method.real_ref_count
+    ))
 }
 
 fn go_owner_contract_evidence(
@@ -1401,4 +1445,28 @@ pub(super) fn source_window(file: &FileRecord, line_index: usize) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+#[cfg(test)]
+mod repository_helper_tests {
+    use super::*;
+    use crate::parser::parse_source_checked;
+
+    #[test]
+    fn typed_cast_boundary_wrapper_note_flags_domain_narrowing_cast_wrapper() {
+        let src = r#"
+function captureToolCall(props: ToolCallProperties): void {
+  captureEvent("tool_called", props as unknown as Record<string, unknown>);
+}
+"#;
+        let mut file = parse_source_checked("src/telemetry/capture.ts", src.as_bytes()).unwrap();
+        let method = &mut file.methods[0];
+        method.real_ref_count = 3;
+        let note = typed_cast_boundary_wrapper_note(method).expect("expected cast-boundary note");
+        assert!(note.contains("typed cast-boundary wrapper contract: established"));
+
+        // Single caller shouldn't trigger the multi-site boundary exemption.
+        method.real_ref_count = 1;
+        assert!(typed_cast_boundary_wrapper_note(method).is_none());
+    }
 }

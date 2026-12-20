@@ -76,6 +76,7 @@ pub(crate) fn finalize_subsystem_rollups(
                 SubsystemRollupKind::ScatteredStateMachine
                 | SubsystemRollupKind::SiblingGuardOutlier
                 | SubsystemRollupKind::WriteOnlyConfigOrState
+                | SubsystemRollupKind::DriftedEnumUnion
                 | SubsystemRollupKind::DriftedParallelBoundary
                 | SubsystemRollupKind::BypassedCentralWrapper
                 | SubsystemRollupKind::MixedConcernEntanglement
@@ -889,6 +890,65 @@ fn collect_invariant_rollups(
                 "Removing dead-plumbed writes to `{}` eliminates unused state maintenance unless it is consumed dynamically (reflection/serialization/debugger inspection) or reserved for an active external contract.",
                 finding.field_name,
             ),
+        });
+    }
+
+    for pair in &index.invariants.drifted_enums {
+        let a_in = reviewed_paths.contains(&pair.file_a.to_lowercase());
+        let b_in = reviewed_paths.contains(&pair.file_b.to_lowercase());
+        if !a_in && !b_in {
+            continue;
+        }
+        let mut diff_parts = Vec::new();
+        if !pair.only_in_a.is_empty() {
+            diff_parts.push(format!(
+                "only in `{}`: [{}]",
+                pair.name_a,
+                pair.only_in_a.join(", ")
+            ));
+        }
+        if !pair.only_in_b.is_empty() {
+            diff_parts.push(format!(
+                "only in `{}`: [{}]",
+                pair.name_b,
+                pair.only_in_b.join(", ")
+            ));
+        }
+        rollups.push(SubsystemRollup {
+            kind: SubsystemRollupKind::DriftedEnumUnion,
+            title: format!(
+                "Drifted enum / string-union set: `{}` ({}) <-> `{}` ({})",
+                pair.name_a,
+                short_path(&pair.file_a),
+                pair.name_b,
+                short_path(&pair.file_b)
+            ),
+            members: vec![
+                SubsystemRollupMember {
+                    file_path: pair.file_a.clone(),
+                    method_name: pair.name_a.clone(),
+                    start_line: pair.line_a,
+                },
+                SubsystemRollupMember {
+                    file_path: pair.file_b.clone(),
+                    method_name: pair.name_b.clone(),
+                    start_line: pair.line_b,
+                },
+            ],
+            linked_findings: Vec::new(),
+            what_it_does_today: format!(
+                "`{}:{}` :: `{}` and `{}:{}` :: `{}` share {} string variant(s) ([{}]) but have drifted ({}).",
+                short_path(&pair.file_a),
+                pair.line_a,
+                pair.name_a,
+                short_path(&pair.file_b),
+                pair.line_b,
+                pair.name_b,
+                pair.shared_variants.len(),
+                pair.shared_variants.iter().take(6).cloned().collect::<Vec<_>>().join(", "),
+                diff_parts.join("; "),
+            ),
+            simplification_tradeoff: "Reconciling or deriving both definitions from a single canonical enum/schema prevents silent contract mismatches when new variants are added or renamed; keep separate lists only if one layer intentionally restricts the allowed variant subset.".to_string(),
         });
     }
 }

@@ -8,11 +8,17 @@ const PRIVATE_COMPONENTS: &[&str] = &[
     ".git",
     ".hg",
     ".svn",
+    ".mypy_cache",
+    ".next",
+    ".pytest_cache",
+    ".ruff_cache",
     ".sniff",
     ".sniff-indexer-cache",
     ".sniff-indexer-recovery.json",
     ".sniff-indexer-tmp",
     ".sniff-journal.jsonl",
+    ".turbo",
+    "__pycache__",
     "sniff-report.md",
 ];
 
@@ -94,7 +100,10 @@ fn digest_directory(
                 path.display()
             )
         })?;
-        if is_private_path(relative) || (generated_index && relative == Path::new("index.scip")) {
+        if is_private_path(relative)
+            || is_cargo_target_dir(&path)
+            || (generated_index && relative == Path::new("index.scip"))
+        {
             continue;
         }
         let metadata = fs::symlink_metadata(&path).map_err(|error| {
@@ -158,7 +167,7 @@ fn copy_directory(source: &Path, target: &Path, root: &Path) -> Result<(), Strin
                 source_path.display()
             )
         })?;
-        if is_private_path(relative) {
+        if is_private_path(relative) || is_cargo_target_dir(&source_path) {
             continue;
         }
         let target_path = target.join(entry.file_name());
@@ -225,6 +234,13 @@ fn sorted_entries(directory: &Path) -> Result<Vec<fs::DirEntry>, String> {
         })?;
     entries.sort_by_key(fs::DirEntry::file_name);
     Ok(entries)
+}
+
+fn is_cargo_target_dir(path: &Path) -> bool {
+    path.file_name() == Some(OsStr::new("target"))
+        && path
+            .parent()
+            .is_some_and(|parent| parent.join("Cargo.toml").is_file())
 }
 
 fn is_private_path(path: &Path) -> bool {
@@ -449,6 +465,45 @@ mod tests {
         let after = repository_content_digest(repository.path()).unwrap();
 
         assert_eq!(before, after);
+    }
+
+    #[test]
+    fn snapshot_ignores_cargo_target_dir_and_cache_dirs_but_keeps_non_cargo_target() {
+        let repository = tempfile::tempdir().unwrap();
+        std::fs::write(
+            repository.path().join("Cargo.toml"),
+            "[package]\nname = \"x\"\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(repository.path().join("src/target")).unwrap();
+        std::fs::write(
+            repository.path().join("src/target/mod.rs"),
+            "pub fn ok() {}\n",
+        )
+        .unwrap();
+        let before = repository_content_digest(repository.path()).unwrap();
+
+        std::fs::create_dir_all(repository.path().join("target/debug")).unwrap();
+        std::fs::write(repository.path().join("target/debug/huge.bin"), "ignored\n").unwrap();
+        std::fs::create_dir_all(repository.path().join("src/__pycache__")).unwrap();
+        std::fs::write(
+            repository
+                .path()
+                .join("src/__pycache__/mod.cpython-312.pyc"),
+            "bytecode\n",
+        )
+        .unwrap();
+        let after = repository_content_digest(repository.path()).unwrap();
+        assert_eq!(before, after);
+
+        // Mutating non-Cargo `src/target/mod.rs` MUST change the digest.
+        std::fs::write(
+            repository.path().join("src/target/mod.rs"),
+            "pub fn changed() {}\n",
+        )
+        .unwrap();
+        let mutated = repository_content_digest(repository.path()).unwrap();
+        assert_ne!(before, mutated);
     }
 
     #[cfg(unix)]

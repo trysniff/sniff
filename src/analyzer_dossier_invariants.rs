@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 const MAX_SIBLING_OUTLIER_GROUPS: usize = 6;
 const MAX_WRITE_ONLY_FIELDS: usize = 8;
+const MAX_DRIFTED_ENUM_PAIRS: usize = 6;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct InvariantMethodRef {
@@ -49,10 +50,24 @@ pub(super) struct WriteOnlyStateFinding {
     pub(super) test_read_count: usize,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct DriftedEnumUnionPair {
+    pub(super) file_a: String,
+    pub(super) name_a: String,
+    pub(super) line_a: usize,
+    pub(super) file_b: String,
+    pub(super) name_b: String,
+    pub(super) line_b: usize,
+    pub(super) shared_variants: Vec<String>,
+    pub(super) only_in_a: Vec<String>,
+    pub(super) only_in_b: Vec<String>,
+}
+
 #[derive(Debug, Default)]
 pub(super) struct InvariantIndex {
     pub(super) sibling_outliers: Vec<SiblingGuardOutlier>,
     pub(super) write_only_states: Vec<WriteOnlyStateFinding>,
+    pub(super) drifted_enums: Vec<DriftedEnumUnionPair>,
     pub(super) by_method: HashMap<(String, String, usize), Vec<String>>,
 }
 
@@ -107,6 +122,7 @@ pub(super) fn build_invariant_index(
         files_by_lower_path,
     );
     let write_only_states = detect_write_only_state(file_records, &prod_methods, &methods_by_file);
+    let drifted_enums = detect_drifted_enum_unions(file_records);
 
     let mut by_method = HashMap::<(String, String, usize), Vec<String>>::new();
     for group in &sibling_outliers {
@@ -189,8 +205,847 @@ pub(super) fn build_invariant_index(
     InvariantIndex {
         sibling_outliers,
         write_only_states,
+        drifted_enums,
         by_method,
     }
+}
+
+struct NamedStringSet {
+    file_path: String,
+    lower_path: String,
+    name: String,
+    line: usize,
+    variants: BTreeSet<String>,
+    name_tokens: BTreeSet<String>,
+}
+
+fn detect_drifted_enum_unions(file_records: &[FileRecord]) -> Vec<DriftedEnumUnionPair> {
+    let mut sets = Vec::<NamedStringSet>::new();
+
+    for file in file_records {
+        if is_non_production_file(file) {
+            continue;
+        }
+        let lower_path = file.file_path.to_lowercase();
+        let source = if file.language == "rust" {
+            strip_rust_cfg_test_tail(&file.source)
+        } else {
+            file.source.as_str()
+        };
+        let extracted = match file.language.as_str() {
+            "typescript" | "javascript" => extract_ts_named_string_sets(source),
+            "python" => extract_python_named_string_sets(source),
+            "rust" => extract_rust_named_string_sets(source),
+            _ => Vec::new(),
+        };
+        for (name, line, variants) in extracted {
+            if variants.len() < 4 || variants.len() > 40 {
+                continue;
+            }
+            if is_generic_standard_string_set(&variants) {
+                continue;
+            }
+            let name_tokens = extract_domain_name_tokens(&name);
+            sets.push(NamedStringSet {
+                file_path: file.file_path.clone(),
+                lower_path: lower_path.clone(),
+                name,
+                line,
+                variants,
+                name_tokens,
+            });
+        }
+    }
+
+    if sets.len() < 2 {
+        return Vec::new();
+    }
+
+    let mut pairs = Vec::<DriftedEnumUnionPair>::new();
+    let mut seen = HashSet::<(String, String)>::new();
+
+    for i in 0..sets.len() {
+        for j in (i + 1)..sets.len() {
+            let a = &sets[i];
+            let b = &sets[j];
+            if a.lower_path == b.lower_path {
+                continue;
+            }
+            let shared: Vec<String> = a.variants.intersection(&b.variants).cloned().collect();
+            if shared.len() < 3 {
+                continue;
+            }
+            let only_a: Vec<String> = a.variants.difference(&b.variants).cloned().collect();
+            let only_b: Vec<String> = b.variants.difference(&a.variants).cloned().collect();
+            let sym_diff = only_a.len() + only_b.len();
+            if sym_diff == 0 || sym_diff > 3 {
+                continue;
+            }
+            let max_len = a.variants.len().max(b.variants.len());
+            // Require >= 75% overlap against the larger set so small subsets never match large registries.
+            if shared.len() * 4 < max_len * 3 {
+                continue;
+            }
+            let is_strict_subset = only_a.is_empty() || only_b.is_empty();
+            if is_strict_subset && (has_subset_qualifier(&a.name) || has_subset_qualifier(&b.name))
+            {
+                continue;
+            }
+            let shares_domain_token = a.name_tokens.iter().any(|tok| b.name_tokens.contains(tok));
+            // For one-sided missing variants, require either a shared domain name token or >= 5 shared variants.
+            // For two-sided mutual drift (e.g. typo/rename), require a shared domain token or >= 4 shared variants.
+            let strong_match = if is_strict_subset {
+                shares_domain_token || shared.len() >= 5
+            } else {
+                shares_domain_token || shared.len() >= 4
+            };
+            if !strong_match {
+                continue;
+            }
+
+            let key_a = format!("{}:{}:{}", a.lower_path, a.line, a.name);
+            let key_b = format!("{}:{}:{}", b.lower_path, b.line, b.name);
+            let dedup = if key_a <= key_b {
+                (key_a, key_b)
+            } else {
+                (key_b, key_a)
+            };
+            if !seen.insert(dedup) {
+                continue;
+            }
+            pairs.push(DriftedEnumUnionPair {
+                file_a: a.file_path.clone(),
+                name_a: a.name.clone(),
+                line_a: a.line,
+                file_b: b.file_path.clone(),
+                name_b: b.name.clone(),
+                line_b: b.line,
+                shared_variants: shared,
+                only_in_a: only_a,
+                only_in_b: only_b,
+            });
+        }
+    }
+
+    pairs.sort_by(|a, b| {
+        let a_mutual = !a.only_in_a.is_empty() && !a.only_in_b.is_empty();
+        let b_mutual = !b.only_in_a.is_empty() && !b.only_in_b.is_empty();
+        b_mutual
+            .cmp(&a_mutual)
+            .then_with(|| b.shared_variants.len().cmp(&a.shared_variants.len()))
+            .then_with(|| {
+                (a.only_in_a.len() + a.only_in_b.len())
+                    .cmp(&(b.only_in_a.len() + b.only_in_b.len()))
+            })
+            .then_with(|| a.file_a.cmp(&b.file_a))
+            .then_with(|| a.name_a.cmp(&b.name_a))
+    });
+    pairs.truncate(MAX_DRIFTED_ENUM_PAIRS);
+    pairs
+}
+
+fn strip_rust_cfg_test_tail(source: &str) -> &str {
+    if let Some(pos) = source.find("#[cfg(test)]") {
+        &source[..pos]
+    } else {
+        source
+    }
+}
+
+fn extract_ts_named_string_sets(source: &str) -> Vec<(String, usize, BTreeSet<String>)> {
+    let lines: Vec<&str> = source.lines().collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+
+    while i < lines.len() {
+        let trimmed = lines[i].trim();
+        let line_no = i + 1;
+
+        // 1. `export type Foo = "a" | "b" | ...;` (single-line or multi-line union)
+        let type_rest = trimmed
+            .strip_prefix("export type ")
+            .or_else(|| trimmed.strip_prefix("type "));
+        if let Some(rest) = type_rest
+            && let Some((name, after_eq)) = parse_ident_then_eq(rest)
+        {
+            let mut block = String::from(after_eq);
+            let mut end = i;
+            while end + 1 < lines.len()
+                && !block.contains(';')
+                && end - i < 45
+                && !lines[end + 1].trim().starts_with("export ")
+                && !lines[end + 1].trim().starts_with("function ")
+                && !lines[end + 1].trim().starts_with("interface ")
+                && !lines[end + 1].trim().starts_with("class ")
+                && !lines[end + 1].trim().starts_with("type ")
+                && !lines[end + 1].trim().starts_with("const ")
+            {
+                let next_trim = lines[end + 1].trim();
+                if next_trim.is_empty() {
+                    break;
+                }
+                end += 1;
+                block.push('\n');
+                block.push_str(next_trim);
+            }
+            if let Some(variants) = parse_pipe_union_literals(&block) {
+                out.push((name, line_no, variants));
+            }
+            i = end + 1;
+            continue;
+        }
+
+        // 2. `export enum Foo { A = "a", B = "b" }`
+        let enum_rest = trimmed
+            .strip_prefix("export const enum ")
+            .or_else(|| trimmed.strip_prefix("export enum "))
+            .or_else(|| trimmed.strip_prefix("const enum "))
+            .or_else(|| trimmed.strip_prefix("enum "));
+        if let Some(rest) = enum_rest
+            && let Some(name) = leading_ident(rest)
+            && rest.contains('{')
+        {
+            let (block, end) = collect_brace_block(&lines, i, 60);
+            if let Some(variants) = parse_ts_enum_string_values(&block) {
+                out.push((name, line_no, variants));
+            }
+            i = end + 1;
+            continue;
+        }
+
+        // 3. `export const FOO = ["a", "b", ...] as const` / `new Set([...])` / `z.enum([...])`
+        let const_rest = trimmed
+            .strip_prefix("export const ")
+            .or_else(|| trimmed.strip_prefix("const "));
+        if let Some(rest) = const_rest
+            && !lines[i].starts_with(' ')
+            && !lines[i].starts_with('\t')
+            && let Some((name, after_eq)) = parse_ident_then_eq(rest)
+        {
+            let after_trim = after_eq.trim_start();
+            if after_trim.starts_with('[')
+                || after_trim.starts_with("new Set([")
+                || after_trim.starts_with("Object.freeze([")
+                || after_trim.starts_with("z.enum([")
+            {
+                let (block, end) = collect_bracket_block(&lines, i, 60);
+                if let Some(variants) = parse_pure_string_list_inside_brackets(&block) {
+                    out.push((name, line_no, variants));
+                }
+                i = end + 1;
+                continue;
+            }
+        }
+
+        i += 1;
+    }
+
+    out
+}
+
+fn extract_python_named_string_sets(source: &str) -> Vec<(String, usize, BTreeSet<String>)> {
+    let lines: Vec<&str> = source.lines().collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+
+    while i < lines.len() {
+        let raw = lines[i];
+        let trimmed = raw.trim();
+        let line_no = i + 1;
+
+        // 1. `class Foo(Enum):` / `class Foo(str, Enum):` / `class Foo(StrEnum):`
+        if let Some(rest) = trimmed.strip_prefix("class ")
+            && let Some(open_paren) = rest.find('(')
+            && let Some(close_paren) = rest[open_paren + 1..].find(')')
+        {
+            let name = rest[..open_paren].trim();
+            let bases = &rest[open_paren + 1..open_paren + 1 + close_paren];
+            if is_valid_ident(name) && (bases.contains("Enum") || bases.contains("StrEnum")) {
+                let class_indent = raw.len() - raw.trim_start().len();
+                let mut variants = BTreeSet::new();
+                let mut valid_enum = true;
+                let mut end = i;
+                while end + 1 < lines.len() && end - i < 80 {
+                    let next_raw = lines[end + 1];
+                    let next_trim = next_raw.trim();
+                    if next_trim.is_empty() || next_trim.starts_with('#') {
+                        end += 1;
+                        continue;
+                    }
+                    let indent = next_raw.len() - next_raw.trim_start().len();
+                    if indent <= class_indent {
+                        break;
+                    }
+                    end += 1;
+                    if next_trim.starts_with("def ")
+                        || next_trim.starts_with('@')
+                        || next_trim.starts_with("\"\"\"")
+                        || next_trim.starts_with("'''")
+                    {
+                        break;
+                    }
+                    let no_comment = strip_inline_py_comment(next_trim);
+                    if let Some((member, rhs)) = parse_ident_then_eq(no_comment) {
+                        if member.starts_with('_') {
+                            continue;
+                        }
+                        if let Some(slug) = parse_exact_string_slug(rhs.trim()) {
+                            variants.insert(slug);
+                        } else {
+                            valid_enum = false;
+                        }
+                    }
+                }
+                if valid_enum && !variants.is_empty() {
+                    out.push((name.to_string(), line_no, variants));
+                }
+                i = end + 1;
+                continue;
+            }
+        }
+
+        // Only top-level assignments for Literal / set / tuple / list constants.
+        if !raw.starts_with(' ')
+            && !raw.starts_with('\t')
+            && let Some((name, after_eq)) = parse_ident_then_eq(trimmed)
+        {
+            // Skip Python module metadata dunders (`__all__`, `__slots__`, `__match_args__`).
+            if name.starts_with("__") && name.ends_with("__") {
+                i += 1;
+                continue;
+            }
+            let after_trim = after_eq.trim_start();
+            if after_trim.starts_with("Literal[")
+                || after_trim.starts_with("typing.Literal[")
+                || after_trim.starts_with("frozenset(")
+                || after_trim.starts_with("set(")
+                || after_trim.starts_with('{')
+                || after_trim.starts_with('[')
+                || after_trim.starts_with('(')
+            {
+                let (open_ch, close_ch) = if after_trim.starts_with('{') {
+                    ('{', '}')
+                } else if after_trim.starts_with("Literal[")
+                    || after_trim.starts_with("typing.Literal[")
+                    || after_trim.starts_with('[')
+                {
+                    ('[', ']')
+                } else {
+                    ('(', ')')
+                };
+                let (block, end) = collect_delimited_block(&lines, i, open_ch, close_ch, 60);
+                // Reject Python dicts (`{ "a": "b" }`) — only pure string sets/lists/tuples/Literals.
+                if let Some(variants) = parse_pure_py_string_collection(&block, open_ch, close_ch) {
+                    out.push((name, line_no, variants));
+                }
+                i = end + 1;
+                continue;
+            }
+        }
+
+        i += 1;
+    }
+
+    out
+}
+
+fn extract_rust_named_string_sets(source: &str) -> Vec<(String, usize, BTreeSet<String>)> {
+    let lines: Vec<&str> = source.lines().collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+
+    while i < lines.len() {
+        let raw = lines[i];
+        let trimmed = raw.trim();
+        let line_no = i + 1;
+
+        let const_rest = trimmed
+            .strip_prefix("pub(crate) const ")
+            .or_else(|| trimmed.strip_prefix("pub(super) const "))
+            .or_else(|| trimmed.strip_prefix("pub const "))
+            .or_else(|| trimmed.strip_prefix("const "));
+        if let Some(rest) = const_rest
+            && let Some(colon_pos) = rest.find(':')
+            && let Some(eq_pos) = rest.find('=')
+            && colon_pos < eq_pos
+        {
+            let name = rest[..colon_pos].trim();
+            let ty = rest[colon_pos + 1..eq_pos].trim();
+            if is_valid_ident(name) && ty.contains("&str") && ty.contains('[') {
+                let (block, end) = collect_bracket_block(&lines, i, 60);
+                if let Some(variants) = parse_pure_string_list_inside_brackets(&block) {
+                    out.push((name.to_string(), line_no, variants));
+                }
+                i = end + 1;
+                continue;
+            }
+        }
+
+        i += 1;
+    }
+
+    out
+}
+
+fn parse_ident_then_eq(input: &str) -> Option<(String, &str)> {
+    let ident = leading_ident(input)?;
+    let rest = input[ident.len()..].trim_start();
+    // Allow optional type annotation `: ... =`
+    let after_colon = if let Some(col_rest) = rest.strip_prefix(':') {
+        let eq_pos = col_rest.find('=')?;
+        &col_rest[eq_pos..]
+    } else {
+        rest
+    };
+    if after_colon.starts_with('=')
+        && !after_colon.starts_with("==")
+        && !after_colon.starts_with("=>")
+    {
+        Some((ident, &after_colon[1..]))
+    } else {
+        None
+    }
+}
+
+fn leading_ident(input: &str) -> Option<String> {
+    let ident: String = input
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .collect();
+    if is_valid_ident(&ident) {
+        Some(ident)
+    } else {
+        None
+    }
+}
+
+fn is_valid_ident(s: &str) -> bool {
+    let mut chars = s.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && s.len() >= 2
+}
+
+fn strip_inline_js_comment(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    let mut in_quote: Option<u8> = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = in_quote {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                in_quote = None;
+            }
+        } else if b == b'"' || b == b'\'' {
+            in_quote = Some(b);
+        } else if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            return &line[..i];
+        }
+        i += 1;
+    }
+    line
+}
+
+fn strip_inline_py_comment(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    let mut in_quote: Option<u8> = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = in_quote {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                in_quote = None;
+            }
+        } else if b == b'"' || b == b'\'' {
+            in_quote = Some(b);
+        } else if b == b'#' {
+            return &line[..i];
+        }
+        i += 1;
+    }
+    line
+}
+
+fn parse_pipe_union_literals(block: &str) -> Option<BTreeSet<String>> {
+    let cleaned: String = block
+        .lines()
+        .map(strip_inline_js_comment)
+        .collect::<Vec<_>>()
+        .join(" ");
+    let before_semi = cleaned.split(';').next().unwrap_or(&cleaned).trim();
+    if !before_semi.contains('|') {
+        return None;
+    }
+    let mut variants = BTreeSet::new();
+    for part in before_semi.split('|') {
+        let item = part.trim();
+        if item.is_empty() {
+            continue;
+        }
+        let slug = parse_exact_string_slug(item)?;
+        variants.insert(slug);
+    }
+    if variants.len() >= 4 {
+        Some(variants)
+    } else {
+        None
+    }
+}
+
+fn parse_ts_enum_string_values(block: &str) -> Option<BTreeSet<String>> {
+    let open = block.find('{')?;
+    let close = block.rfind('}')?;
+    if close <= open {
+        return None;
+    }
+    let inner = &block[open + 1..close];
+    let mut variants = BTreeSet::new();
+    for raw_line in inner.lines() {
+        let line = strip_inline_js_comment(raw_line).trim();
+        if line.is_empty() {
+            continue;
+        }
+        for entry in line.split(',') {
+            let entry = entry.trim();
+            if entry.is_empty() {
+                continue;
+            }
+            let (_, rhs) = entry.split_once('=')?;
+            let slug = parse_exact_string_slug(rhs.trim())?;
+            variants.insert(slug);
+        }
+    }
+    if variants.len() >= 4 {
+        Some(variants)
+    } else {
+        None
+    }
+}
+
+fn collect_brace_block(lines: &[&str], start: usize, max_lines: usize) -> (String, usize) {
+    collect_delimited_block(lines, start, '{', '}', max_lines)
+}
+
+fn collect_bracket_block(lines: &[&str], start: usize, max_lines: usize) -> (String, usize) {
+    collect_delimited_block(lines, start, '[', ']', max_lines)
+}
+
+fn collect_delimited_block(
+    lines: &[&str],
+    start: usize,
+    open_ch: char,
+    close_ch: char,
+    max_lines: usize,
+) -> (String, usize) {
+    let mut block = String::new();
+    let mut depth = 0i32;
+    let mut saw_open = false;
+    let mut end = start;
+
+    for (offset, &line) in lines[start..].iter().take(max_lines).enumerate() {
+        end = start + offset;
+        if offset > 0 {
+            block.push('\n');
+        }
+        block.push_str(line);
+        let mut in_quote: Option<char> = None;
+        let mut prev_escape = false;
+        for ch in line.chars() {
+            if let Some(q) = in_quote {
+                if prev_escape {
+                    prev_escape = false;
+                    continue;
+                }
+                if ch == '\\' {
+                    prev_escape = true;
+                    continue;
+                }
+                if ch == q {
+                    in_quote = None;
+                }
+                continue;
+            }
+            if ch == '"' || ch == '\'' {
+                in_quote = Some(ch);
+            } else if ch == open_ch {
+                depth += 1;
+                saw_open = true;
+            } else if ch == close_ch && saw_open {
+                depth -= 1;
+            }
+        }
+        if saw_open && depth <= 0 {
+            break;
+        }
+    }
+
+    (block, end)
+}
+
+fn parse_pure_string_list_inside_brackets(block: &str) -> Option<BTreeSet<String>> {
+    let open = block.find('[')?;
+    let close = block.rfind(']')?;
+    if close <= open {
+        return None;
+    }
+    let inner = &block[open + 1..close];
+    let cleaned: String = inner
+        .lines()
+        .map(strip_inline_js_comment)
+        .collect::<Vec<_>>()
+        .join(" ");
+    parse_comma_separated_slugs(&cleaned)
+}
+
+fn parse_pure_py_string_collection(
+    block: &str,
+    open_ch: char,
+    close_ch: char,
+) -> Option<BTreeSet<String>> {
+    let open = block.find(open_ch)?;
+    let close = block.rfind(close_ch)?;
+    if close <= open {
+        return None;
+    }
+    let mut inner = block[open + 1..close].trim();
+    // Unwrap `frozenset(["a", "b"])` or `frozenset({"a", "b"})`.
+    if open_ch == '('
+        && ((inner.starts_with('[') && inner.ends_with(']'))
+            || (inner.starts_with('{') && inner.ends_with('}')))
+    {
+        inner = &inner[1..inner.len() - 1];
+    }
+    let cleaned: String = inner
+        .lines()
+        .map(strip_inline_py_comment)
+        .collect::<Vec<_>>()
+        .join(" ");
+    parse_comma_separated_slugs(&cleaned)
+}
+
+fn parse_comma_separated_slugs(inner: &str) -> Option<BTreeSet<String>> {
+    let mut variants = BTreeSet::new();
+    let mut item_count = 0usize;
+    for raw_item in inner.split(',') {
+        let item = raw_item.trim();
+        if item.is_empty() {
+            continue;
+        }
+        item_count += 1;
+        let slug = parse_exact_string_slug(item)?;
+        variants.insert(slug);
+    }
+    if item_count >= 4 && variants.len() >= 4 {
+        Some(variants)
+    } else {
+        None
+    }
+}
+
+fn parse_exact_string_slug(token: &str) -> Option<String> {
+    let bytes = token.as_bytes();
+    if bytes.len() < 4 {
+        return None;
+    }
+    let quote = bytes[0];
+    if (quote != b'"' && quote != b'\'') || bytes[bytes.len() - 1] != quote {
+        return None;
+    }
+    let inner = &token[1..token.len() - 1];
+    if inner.len() < 2 || inner.len() > 40 {
+        return None;
+    }
+    // Reject escaped strings, URLs, whitespace, or pure numbers.
+    if inner.contains('\\') || inner.contains("://") || inner.contains(quote as char) {
+        return None;
+    }
+    if !inner
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':' | b'/'))
+    {
+        return None;
+    }
+    if !inner.bytes().any(|b| b.is_ascii_alphabetic()) {
+        return None;
+    }
+    Some(inner.to_string())
+}
+
+fn is_generic_standard_string_set(variants: &BTreeSet<String>) -> bool {
+    const HTTP_METHODS: &[&str] = &[
+        "get", "post", "put", "patch", "delete", "head", "options", "trace", "connect",
+    ];
+    const LOG_LEVELS: &[&str] = &[
+        "trace", "debug", "info", "notice", "warn", "warning", "error", "err", "critical", "fatal",
+        "off", "silent",
+    ];
+    const JS_TYPES: &[&str] = &[
+        "string",
+        "number",
+        "boolean",
+        "object",
+        "function",
+        "undefined",
+        "symbol",
+        "bigint",
+        "null",
+        "array",
+    ];
+    const GENERIC_FLAGS: &[&str] = &[
+        "none", "default", "auto", "custom", "other", "unknown", "all", "any", "true", "false",
+        "yes", "no", "on", "off", "enabled", "disabled", "left", "right", "top", "bottom",
+        "center", "start", "end", "asc", "desc",
+    ];
+
+    let lower: Vec<String> = variants.iter().map(|v| v.to_lowercase()).collect();
+    let total = lower.len();
+    // Skip file extension lists (`.ts`, `.py`, ... or `ts`, `tsx`, `js`, `jsx`, `py`, `rs`)
+    if lower.iter().filter(|v| v.starts_with('.')).count() * 2 >= total {
+        return true;
+    }
+    for standard in [HTTP_METHODS, LOG_LEVELS, JS_TYPES, GENERIC_FLAGS] {
+        let hits = lower
+            .iter()
+            .filter(|v| standard.contains(&v.as_str()))
+            .count();
+        if hits * 4 >= total * 3 {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_subset_qualifier(name: &str) -> bool {
+    let tokens = split_identifier_tokens(name);
+    tokens.iter().any(|t| {
+        matches!(
+            t.as_str(),
+            "terminal"
+                | "final"
+                | "active"
+                | "inactive"
+                | "open"
+                | "closed"
+                | "retryable"
+                | "mutable"
+                | "readonly"
+                | "writable"
+                | "allowed"
+                | "blocked"
+                | "denied"
+                | "ignored"
+                | "skip"
+                | "skipped"
+                | "excluded"
+                | "included"
+                | "filter"
+                | "subset"
+                | "safe"
+                | "unsafe"
+                | "public"
+                | "private"
+                | "default"
+                | "required"
+                | "optional"
+                | "valid"
+                | "invalid"
+                | "supported"
+                | "unsupported"
+                | "deprecated"
+                | "legacy"
+        )
+    })
+}
+
+fn extract_domain_name_tokens(name: &str) -> BTreeSet<String> {
+    split_identifier_tokens(name)
+        .into_iter()
+        .filter(|t| {
+            t.len() >= 3
+                && !matches!(
+                    t.as_str(),
+                    "enum"
+                        | "type"
+                        | "types"
+                        | "kind"
+                        | "kinds"
+                        | "mode"
+                        | "modes"
+                        | "status"
+                        | "statuses"
+                        | "state"
+                        | "states"
+                        | "value"
+                        | "values"
+                        | "name"
+                        | "names"
+                        | "list"
+                        | "set"
+                        | "all"
+                        | "schema"
+                        | "const"
+                        | "literal"
+                        | "union"
+                        | "option"
+                        | "options"
+                        | "key"
+                        | "keys"
+                        | "field"
+                        | "fields"
+                        | "valid"
+                        | "allowed"
+                )
+        })
+        .collect()
+}
+
+fn split_identifier_tokens(name: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let chars: Vec<char> = name.chars().collect();
+    for (idx, &ch) in chars.iter().enumerate() {
+        if ch == '_' || ch == '-' {
+            if !current.is_empty() {
+                tokens.push(current.to_lowercase());
+                current.clear();
+            }
+            continue;
+        }
+        if ch.is_ascii_uppercase()
+            && !current.is_empty()
+            && (chars[idx - 1].is_ascii_lowercase()
+                || (idx + 1 < chars.len() && chars[idx + 1].is_ascii_lowercase()))
+        {
+            tokens.push(current.to_lowercase());
+            current.clear();
+        }
+        current.push(ch);
+    }
+    if !current.is_empty() {
+        tokens.push(current.to_lowercase());
+    }
+    // Simple singularization for plural suffixes (`statuses` -> `status`, `channels` -> `channel`).
+    tokens
+        .into_iter()
+        .map(|t| {
+            if t.len() > 4 && t.ends_with('s') && !t.ends_with("ss") {
+                t[..t.len() - 1].to_string()
+            } else {
+                t
+            }
+        })
+        .collect()
 }
 
 pub(super) fn lookup_invariant_notes<'a>(
@@ -1523,5 +2378,60 @@ export class Worker {
                 w.test_read_count
             );
         }
+        println!("Drifted enum/union sets ({}):", idx.drifted_enums.len());
+        for pair in &idx.drifted_enums {
+            println!(
+                "  {}:{}::{} <-> {}:{}::{} (shared={}, only_a={:?}, only_b={:?})",
+                pair.file_a,
+                pair.line_a,
+                pair.name_a,
+                pair.file_b,
+                pair.line_b,
+                pair.name_b,
+                pair.shared_variants.len(),
+                pair.only_in_a,
+                pair.only_in_b
+            );
+        }
+    }
+
+    #[test]
+    fn detects_drifted_cross_language_enum_union_and_skips_identical_mirrors() {
+        let ts_src = r#"
+export type JobStatus =
+  | "pending"
+  | "running"
+  | "succeeded"
+  | "failed";
+
+export type ExactMirror = "alpha" | "beta" | "gamma" | "delta";
+"#;
+        let py_src = r#"
+from enum import StrEnum
+
+class JobStatus(StrEnum):
+    PENDING = "pending"
+    RUNNING = "running"
+    SUCCEEDED = "succeeded"
+    FAILED = "failed"
+    PAUSED = "paused"
+
+EXACT_MIRROR = ("alpha", "beta", "gamma", "delta")
+"#;
+        let files = vec![
+            parse_source_checked("web/types.ts", ts_src.as_bytes()).unwrap(),
+            parse_source_checked("api/models.py", py_src.as_bytes()).unwrap(),
+        ];
+        let by_lower: HashMap<String, usize> = files
+            .iter()
+            .enumerate()
+            .map(|(i, f)| (f.file_path.to_lowercase(), i))
+            .collect();
+        let idx = build_invariant_index(&files, &by_lower, &HashSet::new());
+        assert_eq!(idx.drifted_enums.len(), 1, "got {:?}", idx.drifted_enums);
+        let pair = &idx.drifted_enums[0];
+        assert_eq!(pair.shared_variants.len(), 4);
+        assert!(pair.only_in_a.is_empty());
+        assert_eq!(pair.only_in_b, vec!["paused"]);
     }
 }
