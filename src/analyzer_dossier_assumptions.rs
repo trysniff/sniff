@@ -870,10 +870,9 @@ fn parse_minus_one_sentinel_assignment(
         "python" => {
             let (call_pos, call_kind, needle_len) = if let Some(p) = rhs.find(".rfind(") {
                 (p, ".rfind()", ".rfind(".len())
-            } else if let Some(p) = rhs.find(".find(") {
-                (p, ".find()", ".find(".len())
             } else {
-                return None;
+                let p = rhs.find(".find(")?;
+                (p, ".find()", ".find(".len())
             };
             // Reject DOM/XML/soup/collection/DB `.find(...)` receivers.
             let receiver = rhs[..call_pos].trim().to_lowercase();
