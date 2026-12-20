@@ -6,6 +6,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 const MAX_SIBLING_OUTLIER_GROUPS: usize = 6;
 const MAX_WRITE_ONLY_FIELDS: usize = 8;
 const MAX_DRIFTED_ENUM_PAIRS: usize = 6;
+const MAX_ENV_VAR_DRIFT_PAIRS: usize = 6;
+const MAX_DEAD_CONFIG_KEYS: usize = 6;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct InvariantMethodRef {
@@ -63,11 +65,34 @@ pub(super) struct DriftedEnumUnionPair {
     pub(super) only_in_b: Vec<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct EnvVarDriftPair {
+    pub(super) var_a: String,
+    pub(super) file_a: String,
+    pub(super) line_a: usize,
+    pub(super) var_b: String,
+    pub(super) file_b: String,
+    pub(super) line_b: usize,
+    pub(super) reason: &'static str,
+    pub(super) methods: Vec<InvariantMethodRef>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct DeadConfigKeyFinding {
+    pub(super) file_path: String,
+    pub(super) container_name: String,
+    pub(super) key_name: String,
+    pub(super) line: usize,
+    pub(super) test_read_count: usize,
+}
+
 #[derive(Debug, Default)]
 pub(super) struct InvariantIndex {
     pub(super) sibling_outliers: Vec<SiblingGuardOutlier>,
     pub(super) write_only_states: Vec<WriteOnlyStateFinding>,
     pub(super) drifted_enums: Vec<DriftedEnumUnionPair>,
+    pub(super) env_var_drifts: Vec<EnvVarDriftPair>,
+    pub(super) dead_config_keys: Vec<DeadConfigKeyFinding>,
     pub(super) by_method: HashMap<(String, String, usize), Vec<String>>,
 }
 
@@ -123,6 +148,8 @@ pub(super) fn build_invariant_index(
     );
     let write_only_states = detect_write_only_state(file_records, &prod_methods, &methods_by_file);
     let drifted_enums = detect_drifted_enum_unions(file_records);
+    let env_var_drifts = detect_env_var_drift(file_records, &prod_methods, &methods_by_file);
+    let dead_config_keys = detect_dead_config_keys(file_records);
 
     let mut by_method = HashMap::<(String, String, usize), Vec<String>>::new();
     for group in &sibling_outliers {
@@ -202,12 +229,644 @@ pub(super) fn build_invariant_index(
         }
     }
 
+    for pair in &env_var_drifts {
+        let note = format!(
+            "drifted env-var observation ({}): `{}` ({}:{}) vs `{}` ({}:{}) — verify whether one is a typo or unit-suffix mismatch",
+            pair.reason,
+            pair.var_a,
+            short_path_tail(&pair.file_a),
+            pair.line_a,
+            pair.var_b,
+            short_path_tail(&pair.file_b),
+            pair.line_b,
+        );
+        for method in &pair.methods {
+            let key = (
+                method.file_path.to_lowercase(),
+                method.method_name.clone(),
+                method.start_line,
+            );
+            let list = by_method.entry(key).or_default();
+            if !list.contains(&note) {
+                list.push(note.clone());
+            }
+        }
+    }
+
     InvariantIndex {
         sibling_outliers,
         write_only_states,
         drifted_enums,
+        env_var_drifts,
+        dead_config_keys,
         by_method,
     }
+}
+
+fn detect_env_var_drift(
+    file_records: &[FileRecord],
+    prod_methods: &[ProdMethod<'_>],
+    methods_by_file: &[Vec<usize>],
+) -> Vec<EnvVarDriftPair> {
+    struct EnvUse {
+        file_idx: usize,
+        file_path: String,
+        lower_path: String,
+        line: usize,
+    }
+
+    let mut uses_by_var = BTreeMap::<String, Vec<EnvUse>>::new();
+    for (file_idx, file) in file_records.iter().enumerate() {
+        if is_non_production_file(file) {
+            continue;
+        }
+        let lower_path = file.file_path.to_lowercase();
+        let source = if file.language == "rust" {
+            strip_rust_cfg_test_tail(&file.source)
+        } else {
+            file.source.as_str()
+        };
+        for (var_name, line) in extract_env_var_reads(&file.language, source) {
+            if is_ignored_env_var(&var_name) {
+                continue;
+            }
+            uses_by_var.entry(var_name).or_default().push(EnvUse {
+                file_idx,
+                file_path: file.file_path.clone(),
+                lower_path: lower_path.clone(),
+                line,
+            });
+        }
+    }
+
+    let vars: Vec<(String, Vec<EnvUse>, HashSet<String>)> = uses_by_var
+        .into_iter()
+        .map(|(name, uses)| {
+            let files: HashSet<String> = uses.iter().map(|u| u.lower_path.clone()).collect();
+            (name, uses, files)
+        })
+        .collect();
+
+    if vars.len() < 2 {
+        return Vec::new();
+    }
+
+    let mut pairs = Vec::<EnvVarDriftPair>::new();
+    for i in 0..vars.len() {
+        for j in (i + 1)..vars.len() {
+            let (name_a, uses_a, files_a) = &vars[i];
+            let (name_b, uses_b, files_b) = &vars[j];
+            // If both env vars appear in any shared file, treat them as an intentional pair/alias.
+            if files_a.iter().any(|f| files_b.contains(f)) {
+                continue;
+            }
+            let Some(reason) = classify_env_var_drift(name_a, name_b, files_a.len(), files_b.len())
+            else {
+                continue;
+            };
+            let first_a = &uses_a[0];
+            let first_b = &uses_b[0];
+            let mut methods = Vec::new();
+            for m in enclosing_methods_for_lines(
+                &[first_a.line],
+                prod_methods,
+                &methods_by_file[first_a.file_idx],
+            ) {
+                methods.push(m);
+            }
+            for m in enclosing_methods_for_lines(
+                &[first_b.line],
+                prod_methods,
+                &methods_by_file[first_b.file_idx],
+            ) {
+                if !methods.contains(&m) {
+                    methods.push(m);
+                }
+            }
+            pairs.push(EnvVarDriftPair {
+                var_a: name_a.clone(),
+                file_a: first_a.file_path.clone(),
+                line_a: first_a.line,
+                var_b: name_b.clone(),
+                file_b: first_b.file_path.clone(),
+                line_b: first_b.line,
+                reason,
+                methods,
+            });
+        }
+    }
+
+    pairs.sort_by(|a, b| {
+        a.reason
+            .cmp(b.reason)
+            .then_with(|| a.var_a.cmp(&b.var_a))
+            .then_with(|| a.var_b.cmp(&b.var_b))
+    });
+    pairs.truncate(MAX_ENV_VAR_DRIFT_PAIRS);
+    pairs
+}
+
+fn extract_env_var_reads(language: &str, source: &str) -> Vec<(String, usize)> {
+    let mut out = Vec::new();
+    for (idx, raw_line) in source.lines().enumerate() {
+        let line_no = idx + 1;
+        let line = match language {
+            "python" => strip_inline_py_comment(raw_line),
+            _ => strip_inline_js_comment(raw_line),
+        };
+        match language {
+            "python" => {
+                for pat in ["os.getenv(", "os.environ.get(", "os.environ["] {
+                    collect_quoted_arg_after(line, pat, line_no, &mut out);
+                }
+            }
+            "typescript" | "javascript" => {
+                for pat in ["process.env.", "import.meta.env."] {
+                    collect_ident_after(line, pat, line_no, &mut out);
+                }
+                for pat in ["process.env[", "Deno.env.get("] {
+                    collect_quoted_arg_after(line, pat, line_no, &mut out);
+                }
+            }
+            "rust" => {
+                for pat in ["env::var(", "env::var_os(", "option_env!("] {
+                    collect_quoted_arg_after(line, pat, line_no, &mut out);
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn collect_quoted_arg_after(line: &str, pat: &str, line_no: usize, out: &mut Vec<(String, usize)>) {
+    let mut pos = 0;
+    while let Some(found) = line[pos..].find(pat) {
+        let start = pos + found + pat.len();
+        let rest = line[start..].trim_start();
+        if let Some(quote) = rest.bytes().next().filter(|&b| b == b'"' || b == b'\'')
+            && let Some(end_q) = rest[1..].find(quote as char)
+        {
+            let candidate = &rest[1..1 + end_q];
+            if is_upper_snake_env_var(candidate) {
+                out.push((candidate.to_string(), line_no));
+            }
+        }
+        pos = start;
+    }
+}
+
+fn collect_ident_after(line: &str, pat: &str, line_no: usize, out: &mut Vec<(String, usize)>) {
+    let mut pos = 0;
+    while let Some(found) = line[pos..].find(pat) {
+        let start = pos + found + pat.len();
+        let ident: String = line[start..]
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .collect();
+        let ident_len = ident.len();
+        if is_upper_snake_env_var(&ident) {
+            out.push((ident, line_no));
+        }
+        pos = start + ident_len;
+    }
+}
+
+fn is_upper_snake_env_var(name: &str) -> bool {
+    name.len() >= 6
+        && name.contains('_')
+        && !name.starts_with('_')
+        && !name.ends_with('_')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+        && name.bytes().any(|b| b.is_ascii_uppercase())
+}
+
+fn is_ignored_env_var(name: &str) -> bool {
+    matches!(
+        name,
+        "NODE_ENV"
+            | "PYTHON_ENV"
+            | "RUST_LOG"
+            | "RUST_BACKTRACE"
+            | "HTTP_PROXY"
+            | "HTTPS_PROXY"
+            | "ALL_PROXY"
+            | "NO_PROXY"
+            | "GITHUB_TOKEN"
+            | "GITHUB_ACTIONS"
+            | "GITHUB_SHA"
+            | "GITHUB_REF"
+            | "GITHUB_WORKSPACE"
+            | "GITHUB_REPOSITORY"
+            | "XDG_CONFIG_HOME"
+            | "XDG_CACHE_HOME"
+            | "XDG_DATA_HOME"
+            | "LOCAL_APPDATA"
+            | "USER_PROFILE"
+            | "PROGRAM_FILES"
+    )
+}
+
+fn strip_env_unit_suffix(s: &str) -> (&str, Option<&'static str>) {
+    const UNIT_SUFFIXES: &[&str] = &[
+        "_MS",
+        "_MILLIS",
+        "_MILLISECONDS",
+        "_S",
+        "_SEC",
+        "_SECS",
+        "_SECONDS",
+        "_MIN",
+        "_MINS",
+        "_MINUTES",
+        "_HR",
+        "_HOURS",
+        "_BYTES",
+        "_KB",
+        "_MB",
+        "_GB",
+        "_CENTS",
+        "_USD",
+        "_DOLLARS",
+    ];
+    for &suf in UNIT_SUFFIXES {
+        if let Some(base) = s.strip_suffix(suf) {
+            return (base, Some(suf));
+        }
+    }
+    (s, None)
+}
+
+fn classify_env_var_drift(
+    a: &str,
+    b: &str,
+    files_a: usize,
+    files_b: usize,
+) -> Option<&'static str> {
+    let (base_a, unit_a) = strip_env_unit_suffix(a);
+    let (base_b, unit_b) = strip_env_unit_suffix(b);
+    if base_a == base_b
+        && base_a.contains('_')
+        && unit_a != unit_b
+        && (unit_a.is_some() || unit_b.is_some())
+    {
+        return Some("unit-suffix mismatch");
+    }
+
+    // Near-miss typo check: require same leading namespace token, at least one isolated file,
+    // and disallow intentional sibling/variant pairs (digits, trailing S, HTTP/HTTPS, etc.).
+    if files_a.min(files_b) > 1 {
+        return None;
+    }
+    let first_a = a.split('_').next().unwrap_or("");
+    let first_b = b.split('_').next().unwrap_or("");
+    if first_a != first_b || first_a.len() < 3 {
+        return None;
+    }
+    // Reject simple pluralization (`_HOST` vs `_HOSTS`) or digit variants (`_V1` vs `_V2`).
+    if a.strip_suffix('S') == Some(b) || b.strip_suffix('S') == Some(a) {
+        return None;
+    }
+    let non_digit_a: String = a.chars().filter(|c| !c.is_ascii_digit()).collect();
+    let non_digit_b: String = b.chars().filter(|c| !c.is_ascii_digit()).collect();
+    if non_digit_a == non_digit_b {
+        return None;
+    }
+    // Reject known intentional sibling token substitutions.
+    let toks_a: Vec<&str> = a.split('_').collect();
+    let toks_b: Vec<&str> = b.split('_').collect();
+    if toks_a.len() == toks_b.len() {
+        let diff_pairs: Vec<(&str, &str)> = toks_a
+            .iter()
+            .zip(toks_b.iter())
+            .filter(|(x, y)| x != y)
+            .map(|(x, y)| (*x, *y))
+            .collect();
+        if diff_pairs.len() == 1 {
+            let (da, db) = diff_pairs[0];
+            let pair = if da < db { (da, db) } else { (db, da) };
+            if matches!(
+                pair,
+                ("HTTP", "HTTPS")
+                    | ("IN", "OUT")
+                    | ("MIN", "MAX")
+                    | ("DEV", "PROD")
+                    | ("GET", "SET")
+                    | ("ID", "IP")
+                    | ("KEY", "KEYS")
+                    | ("HOST", "PORT")
+                    | ("HOST", "POST")
+                    | ("API", "APP")
+                    | ("URL", "URI")
+                    | ("DIR", "FILE")
+                    | ("END", "ENV")
+                    | ("SRC", "DST")
+                    | ("OLD", "NEW")
+                    | ("READ", "WRITE")
+                    | ("PUBLIC", "PRIVATE")
+                    | ("TEST", "TEXT")
+                    | ("LOG", "LOGS")
+                    | ("PAT", "PATH")
+                    | ("BIN", "DIR")
+                    | ("RAW", "ROW")
+                    | ("RUN", "RUNS")
+            ) {
+                return None;
+            }
+        }
+    }
+
+    let min_len = a.len().min(b.len());
+    let dist = levenshtein_bounded(a, b, 2)?;
+    if (dist == 1 && min_len >= 9) || (dist == 2 && min_len >= 15) {
+        Some("near-miss env-var name")
+    } else {
+        None
+    }
+}
+
+fn levenshtein_bounded(a: &str, b: &str, max_dist: usize) -> Option<usize> {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if ab.len().abs_diff(bb.len()) > max_dist {
+        return None;
+    }
+    let mut prev: Vec<usize> = (0..=bb.len()).collect();
+    let mut curr = vec![0usize; bb.len() + 1];
+    for (i, &ca) in ab.iter().enumerate() {
+        curr[0] = i + 1;
+        let mut row_min = curr[0];
+        for (j, &cb) in bb.iter().enumerate() {
+            let cost = usize::from(ca != cb);
+            let v = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
+            curr[j + 1] = v;
+            row_min = row_min.min(v);
+        }
+        if row_min > max_dist {
+            return None;
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    let d = prev[bb.len()];
+    (d <= max_dist).then_some(d)
+}
+
+fn detect_dead_config_keys(file_records: &[FileRecord]) -> Vec<DeadConfigKeyFinding> {
+    let mut findings = Vec::<DeadConfigKeyFinding>::new();
+
+    for (file_idx, file) in file_records.iter().enumerate() {
+        if is_non_production_file(file) {
+            continue;
+        }
+        let containers = match file.language.as_str() {
+            "python" => extract_python_config_containers(&file.source),
+            "typescript" | "javascript" => extract_ts_default_config_containers(&file.source),
+            _ => Vec::new(),
+        };
+        for (container_name, keys) in containers {
+            if file_uses_dynamic_config_reflection(&file.source, &container_name) {
+                continue;
+            }
+            for (key_name, decl_line) in keys {
+                if key_name.len() < 4
+                    || key_name.starts_with('_')
+                    || matches!(
+                        key_name.as_str(),
+                        "model_config" | "Config" | "schema" | "version" | "enabled" | "debug"
+                    )
+                {
+                    continue;
+                }
+                let mut prod_read = false;
+                let mut test_reads = 0usize;
+                let quoted_a = format!("\"{key_name}\"");
+                let quoted_b = format!("'{key_name}'");
+
+                for (other_idx, other) in file_records.iter().enumerate() {
+                    let is_prod = !is_non_production_file(other);
+                    for (line_idx, line) in other.source.lines().enumerate() {
+                        if other_idx == file_idx && line_idx + 1 == decl_line {
+                            continue;
+                        }
+                        let matched = contains_attr_access(line, &key_name)
+                            || line.contains(&quoted_a)
+                            || line.contains(&quoted_b)
+                            || (other_idx != file_idx && contains_identifier(line, &key_name));
+                        if matched {
+                            if is_prod {
+                                prod_read = true;
+                                break;
+                            } else {
+                                test_reads += 1;
+                            }
+                        }
+                    }
+                    if prod_read {
+                        break;
+                    }
+                }
+
+                if !prod_read {
+                    findings.push(DeadConfigKeyFinding {
+                        file_path: file.file_path.clone(),
+                        container_name: container_name.clone(),
+                        key_name,
+                        line: decl_line,
+                        test_read_count: test_reads,
+                    });
+                }
+            }
+        }
+    }
+
+    findings.sort_by(|a, b| {
+        a.file_path
+            .cmp(&b.file_path)
+            .then_with(|| a.container_name.cmp(&b.container_name))
+            .then_with(|| a.line.cmp(&b.line))
+    });
+    findings.truncate(MAX_DEAD_CONFIG_KEYS);
+    findings
+}
+
+fn extract_python_config_containers(source: &str) -> Vec<(String, Vec<(String, usize)>)> {
+    let lines: Vec<&str> = source.lines().collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+
+    while i < lines.len() {
+        let raw = lines[i];
+        let trimmed = raw.trim();
+
+        // 1. `class *Settings(BaseSettings):`
+        if let Some(rest) = trimmed.strip_prefix("class ")
+            && let Some(open) = rest.find('(')
+            && let Some(close) = rest[open + 1..].find(')')
+        {
+            let name = rest[..open].trim();
+            let bases = &rest[open + 1..open + 1 + close];
+            if is_valid_ident(name) && bases.contains("BaseSettings") {
+                let class_indent = raw.len() - raw.trim_start().len();
+                let mut keys = Vec::new();
+                let mut end = i;
+                while end + 1 < lines.len() && end - i < 120 {
+                    let next_raw = lines[end + 1];
+                    let next_trim = next_raw.trim();
+                    if next_trim.is_empty() || next_trim.starts_with('#') {
+                        end += 1;
+                        continue;
+                    }
+                    let indent = next_raw.len() - next_raw.trim_start().len();
+                    if indent <= class_indent {
+                        break;
+                    }
+                    end += 1;
+                    if next_trim.starts_with("def ")
+                        || next_trim.starts_with("class ")
+                        || next_trim.starts_with('@')
+                    {
+                        break;
+                    }
+                    if let Some(field) = leading_ident(next_trim) {
+                        let after = next_trim[field.len()..].trim_start();
+                        if after.starts_with(':') {
+                            keys.push((field, end + 1));
+                        }
+                    }
+                }
+                if keys.len() >= 2 {
+                    out.push((name.to_string(), keys));
+                }
+                i = end + 1;
+                continue;
+            }
+        }
+
+        // 2. Top-level `DEFAULT_*CONFIG = { "key": ... }` / `DEFAULT_SETTINGS = { ... }`
+        if !raw.starts_with(' ')
+            && !raw.starts_with('\t')
+            && let Some((name, after_eq)) = parse_ident_then_eq(trimmed)
+        {
+            let upper = name.to_uppercase();
+            if (upper.starts_with("DEFAULT_")
+                && (upper.contains("CONFIG") || upper.contains("SETTINGS")))
+                && after_eq.trim_start().starts_with('{')
+            {
+                let mut keys = Vec::new();
+                let mut depth = 0i32;
+                let mut end = i;
+                for (offset, &line) in lines[i..].iter().take(120).enumerate() {
+                    end = i + offset;
+                    let clean = strip_inline_py_comment(line);
+                    if depth == 1 {
+                        let t = clean.trim();
+                        if let Some((k, _)) = t.split_once(':')
+                            && let Some(slug) = parse_exact_string_slug(k.trim())
+                            && is_valid_ident(&slug)
+                        {
+                            keys.push((slug, end + 1));
+                        }
+                    }
+                    for ch in clean.chars() {
+                        if ch == '{' {
+                            depth += 1;
+                        } else if ch == '}' {
+                            depth -= 1;
+                        }
+                    }
+                    if offset > 0 && depth <= 0 {
+                        break;
+                    }
+                }
+                if keys.len() >= 2 {
+                    out.push((name, keys));
+                }
+                i = end + 1;
+                continue;
+            }
+        }
+
+        i += 1;
+    }
+    out
+}
+
+fn extract_ts_default_config_containers(source: &str) -> Vec<(String, Vec<(String, usize)>)> {
+    let lines: Vec<&str> = source.lines().collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+
+    while i < lines.len() {
+        let raw = lines[i];
+        if raw.starts_with(' ') || raw.starts_with('\t') {
+            i += 1;
+            continue;
+        }
+        let trimmed = raw.trim();
+        let rest = trimmed
+            .strip_prefix("const ")
+            .or_else(|| trimmed.strip_prefix("export const "));
+        if let Some(rest) = rest
+            && let Some((name, after_eq)) = parse_ident_then_eq(rest)
+        {
+            let upper = name.to_uppercase();
+            if upper.starts_with("DEFAULT_")
+                && (upper.contains("CONFIG") || upper.contains("SETTINGS"))
+                && after_eq.trim_start().starts_with('{')
+            {
+                let mut keys = Vec::new();
+                let mut depth = 0i32;
+                let mut end = i;
+                for (offset, &line) in lines[i..].iter().take(120).enumerate() {
+                    end = i + offset;
+                    let clean = strip_inline_js_comment(line);
+                    if depth == 1 {
+                        let t = clean.trim();
+                        if let Some((k, _)) = t.split_once(':')
+                            && let Some(ident) = leading_ident(k.trim())
+                        {
+                            keys.push((ident, end + 1));
+                        }
+                    }
+                    for ch in clean.chars() {
+                        if ch == '{' {
+                            depth += 1;
+                        } else if ch == '}' {
+                            depth -= 1;
+                        }
+                    }
+                    if offset > 0 && depth <= 0 {
+                        break;
+                    }
+                }
+                if keys.len() >= 2 {
+                    out.push((name, keys));
+                }
+                i = end + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+fn file_uses_dynamic_config_reflection(source: &str, container_name: &str) -> bool {
+    source.contains("model_dump(")
+        || source.contains("asdict(")
+        || source.contains("vars(")
+        || source.contains("Object.keys(")
+        || source.contains("Object.entries(")
+        || source.contains("Object.values(")
+        || source.contains("JSON.stringify(")
+        || source.contains(&format!("...{container_name}"))
+        || source.contains(&format!("**{container_name}"))
+        || source.contains(&format!("{container_name}.items()"))
+        || source.contains(&format!("{container_name}.keys()"))
+        || source.contains(&format!("{container_name}.copy()"))
+        || source.contains(&format!("dict({container_name})"))
 }
 
 struct NamedStringSet {
@@ -2157,12 +2816,21 @@ fn strip_comments_and_strings(language: &str, source: &str) -> String {
                     i += 2;
                     continue;
                 }
+                // JS/TS single- and double-quoted strings cannot span unescaped newlines
+                // (prevents regex literals like `/[&<>"'/]/g` from swallowing subsequent lines).
+                if !is_python && quote != b'`' && bytes[i] == b'\n' {
+                    out.push('\n');
+                    i += 1;
+                    break;
+                }
                 if bytes[i] == b'\n' {
                     out.push('\n');
                 }
                 i += 1;
             }
-            i = (i + 1).min(bytes.len());
+            if i < bytes.len() && bytes[i] == quote {
+                i += 1;
+            }
             out.push(' ');
             continue;
         }
@@ -2320,6 +2988,39 @@ export class Worker {
     }
 
     #[test]
+    fn js_regex_with_quotes_does_not_hide_subsequent_ts_field_reads() {
+        let ts_src = r#"
+export class ConsentManager {
+  private signingKey: string;
+
+  constructor(signingKey: string) {
+    this.signingKey = signingKey;
+  }
+
+  private escapeHtml(text: string): string {
+    return text.replace(/[&<>"'/]/g, (c) => c);
+  }
+
+  private sign(payload: string): string {
+    return payload + this.signingKey;
+  }
+}
+"#;
+        let files = vec![parse_source_checked("src/auth/consent.ts", ts_src.as_bytes()).unwrap()];
+        let by_lower: HashMap<String, usize> = files
+            .iter()
+            .enumerate()
+            .map(|(i, f)| (f.file_path.to_lowercase(), i))
+            .collect();
+        let idx = build_invariant_index(&files, &by_lower, &HashSet::new());
+        assert!(
+            idx.write_only_states.is_empty(),
+            "regex containing quotes must not hide `this.signingKey` read: {:?}",
+            idx.write_only_states
+        );
+    }
+
+    #[test]
     #[ignore = "set SNIFF_INVARIANT_AUDIT_REPO to audit real repositories at $0 LLM cost"]
     fn live_repository_audits_sibling_outliers_and_write_only_state() {
         let repo = std::env::var("SNIFF_INVARIANT_AUDIT_REPO")
@@ -2393,6 +3094,76 @@ export class Worker {
                 pair.only_in_b
             );
         }
+        println!("Drifted env vars ({}):", idx.env_var_drifts.len());
+        for pair in &idx.env_var_drifts {
+            println!(
+                "  [{}] {} ({}:{}) <-> {} ({}:{})",
+                pair.reason,
+                pair.var_a,
+                short_path_tail(&pair.file_a),
+                pair.line_a,
+                pair.var_b,
+                short_path_tail(&pair.file_b),
+                pair.line_b,
+            );
+        }
+        println!("Dead config keys ({}):", idx.dead_config_keys.len());
+        for k in &idx.dead_config_keys {
+            println!(
+                "  {}:{} :: {}.{} (test_reads={})",
+                short_path_tail(&k.file_path),
+                k.line,
+                k.container_name,
+                k.key_name,
+                k.test_read_count
+            );
+        }
+    }
+
+    #[test]
+    fn detects_env_var_drift_and_dead_config_key_without_flagging_same_file_aliases() {
+        let a_py = r#"
+import os
+
+DEFAULT_APP_CONFIG = {
+    "max_retries": 3,
+    "legacy_batch_mode": True,
+}
+
+def load_timeout() -> int:
+    retries = DEFAULT_APP_CONFIG["max_retries"]
+    return int(os.getenv("BILLING_API_TIMEOUT", str(retries)))
+"#;
+        let b_py = r#"
+import os
+
+def worker_timeout() -> int:
+    # Unit-suffix mismatch against BILLING_API_TIMEOUT in a.py
+    return int(os.getenv("BILLING_API_TIMEOUT_MS", "5000"))
+
+def same_file_fallback() -> str:
+    return os.getenv("CUSTOM_PROXY_URL") or os.getenv("CUSTOM_PROXY_URLS") or ""
+"#;
+        let files = vec![
+            parse_source_checked("pkg/client.py", a_py.as_bytes()).unwrap(),
+            parse_source_checked("pkg/worker.py", b_py.as_bytes()).unwrap(),
+        ];
+        let by_lower: HashMap<String, usize> = files
+            .iter()
+            .enumerate()
+            .map(|(i, f)| (f.file_path.to_lowercase(), i))
+            .collect();
+        let idx = build_invariant_index(&files, &by_lower, &HashSet::new());
+        assert_eq!(idx.env_var_drifts.len(), 1, "got {:?}", idx.env_var_drifts);
+        assert_eq!(idx.env_var_drifts[0].var_a, "BILLING_API_TIMEOUT");
+        assert_eq!(idx.env_var_drifts[0].var_b, "BILLING_API_TIMEOUT_MS");
+        assert_eq!(
+            idx.dead_config_keys.len(),
+            1,
+            "got {:?}",
+            idx.dead_config_keys
+        );
+        assert_eq!(idx.dead_config_keys[0].key_name, "legacy_batch_mode");
     }
 
     #[test]

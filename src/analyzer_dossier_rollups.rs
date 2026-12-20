@@ -77,8 +77,10 @@ pub(crate) fn finalize_subsystem_rollups(
                 | SubsystemRollupKind::SiblingGuardOutlier
                 | SubsystemRollupKind::WriteOnlyConfigOrState
                 | SubsystemRollupKind::DriftedEnumUnion
+                | SubsystemRollupKind::ConfigEnvDrift
                 | SubsystemRollupKind::DriftedParallelBoundary
                 | SubsystemRollupKind::BypassedCentralWrapper
+                | SubsystemRollupKind::ExternalCallPolicyOutlier
                 | SubsystemRollupKind::MixedConcernEntanglement
                 | SubsystemRollupKind::DtoEchoChamber
                 | SubsystemRollupKind::ShotgunSurgeryCoupling => true,
@@ -951,6 +953,94 @@ fn collect_invariant_rollups(
             simplification_tradeoff: "Reconciling or deriving both definitions from a single canonical enum/schema prevents silent contract mismatches when new variants are added or renamed; keep separate lists only if one layer intentionally restricts the allowed variant subset.".to_string(),
         });
     }
+
+    for pair in &index.invariants.env_var_drifts {
+        let a_in = reviewed_paths.contains(&pair.file_a.to_lowercase());
+        let b_in = reviewed_paths.contains(&pair.file_b.to_lowercase());
+        if !a_in && !b_in {
+            continue;
+        }
+        let members = if pair.methods.is_empty() {
+            vec![
+                SubsystemRollupMember {
+                    file_path: pair.file_a.clone(),
+                    method_name: pair.var_a.clone(),
+                    start_line: pair.line_a,
+                },
+                SubsystemRollupMember {
+                    file_path: pair.file_b.clone(),
+                    method_name: pair.var_b.clone(),
+                    start_line: pair.line_b,
+                },
+            ]
+        } else {
+            pair.methods
+                .iter()
+                .map(|m| SubsystemRollupMember {
+                    file_path: m.file_path.clone(),
+                    method_name: m.method_name.clone(),
+                    start_line: m.start_line,
+                })
+                .collect()
+        };
+        rollups.push(SubsystemRollup {
+            kind: SubsystemRollupKind::ConfigEnvDrift,
+            title: format!(
+                "Drifted env var ({}): `{}` <-> `{}`",
+                pair.reason, pair.var_a, pair.var_b
+            ),
+            members,
+            linked_findings: Vec::new(),
+            what_it_does_today: format!(
+                "`{}` ({}:{}) and `{}` ({}:{}) are read in separate production files without sharing a module ({}).",
+                pair.var_a,
+                short_path(&pair.file_a),
+                pair.line_a,
+                pair.var_b,
+                short_path(&pair.file_b),
+                pair.line_b,
+                pair.reason,
+            ),
+            simplification_tradeoff: "Standardizing on one canonical env-var name and unit eliminates silent misconfiguration where deployments set one name while a subsystem reads another; keep both only if they are intentionally distinct external contracts.".to_string(),
+        });
+    }
+
+    for dead_key in &index.invariants.dead_config_keys {
+        if !reviewed_paths.contains(&dead_key.file_path.to_lowercase()) {
+            continue;
+        }
+        let test_clause = if dead_key.test_read_count > 0 {
+            format!(
+                " (referenced only in {} test line(s))",
+                dead_key.test_read_count
+            )
+        } else {
+            String::new()
+        };
+        rollups.push(SubsystemRollup {
+            kind: SubsystemRollupKind::ConfigEnvDrift,
+            title: format!(
+                "Unread config key `{}` in `{}` ({})",
+                dead_key.key_name,
+                dead_key.container_name,
+                short_path(&dead_key.file_path)
+            ),
+            members: vec![SubsystemRollupMember {
+                file_path: dead_key.file_path.clone(),
+                method_name: format!("{}.{}", dead_key.container_name, dead_key.key_name),
+                start_line: dead_key.line,
+            }],
+            linked_findings: Vec::new(),
+            what_it_does_today: format!(
+                "`{}.{}` in `{}:{}` is declared in default config/settings with 0 production reads across the scanned repository{test_clause}.",
+                dead_key.container_name,
+                dead_key.key_name,
+                short_path(&dead_key.file_path),
+                dead_key.line,
+            ),
+            simplification_tradeoff: "Removing dead config knobs prevents operators from tuning settings that have no runtime effect; keep the key only if an external plugin or dynamic reflection layer consumes it.".to_string(),
+        });
+    }
 }
 
 fn collect_boundary_rollups(
@@ -1083,6 +1173,68 @@ fn collect_boundary_rollups(
                 "Routing direct `{}` call sites through `{}` keeps timeout, size-cap, truncation, and error-handling policies uniform; keep a raw call only where the site genuinely needs a different transport contract (e.g. streaming download, bootstrap, or custom protocol).",
                 cluster.sink.label(),
                 cluster.canonical.method_name,
+            ),
+        });
+    }
+
+    for group in &index.boundaries.policy_outliers {
+        let in_scope = group
+            .outliers
+            .iter()
+            .any(|m| reviewed_paths.contains(&m.file_path.to_lowercase()))
+            || group
+                .enforcing_sites
+                .iter()
+                .any(|m| reviewed_paths.contains(&m.file_path.to_lowercase()));
+        if !in_scope {
+            continue;
+        }
+        let members: Vec<SubsystemRollupMember> = group
+            .outliers
+            .iter()
+            .chain(group.enforcing_sites.iter().take(4))
+            .map(|m| SubsystemRollupMember {
+                file_path: m.file_path.clone(),
+                method_name: m.method_name.clone(),
+                start_line: m.start_line,
+            })
+            .collect();
+        let outlier_labels: Vec<String> = group
+            .outliers
+            .iter()
+            .map(|m| {
+                format!(
+                    "`{}:{}` :: `{}`",
+                    short_path(&m.file_path),
+                    m.start_line,
+                    m.method_name
+                )
+            })
+            .collect();
+        rollups.push(SubsystemRollup {
+            kind: SubsystemRollupKind::ExternalCallPolicyOutlier,
+            title: format!(
+                "External-call policy outlier: `{}` omits `{}` on `{}` ({}/{} sites enforce)",
+                outlier_labels.join(", "),
+                group.policy,
+                group.sink.label(),
+                group.enforcing_sites.len(),
+                group.total_sites,
+            ),
+            members,
+            linked_findings: Vec::new(),
+            what_it_does_today: format!(
+                "{} of {} production `{}` call sites enforce `{}`, while {} omit(s) it.",
+                group.enforcing_sites.len(),
+                group.total_sites,
+                group.sink.label(),
+                group.policy,
+                outlier_labels.join(", "),
+            ),
+            simplification_tradeoff: format!(
+                "Adding `{}` consistently (or routing these calls through one shared helper) prevents silent hangs or unchecked failures on `{}`; keep the omission only if the call intentionally relies on caller-side or streaming handling.",
+                group.policy,
+                group.sink.label(),
             ),
         });
     }

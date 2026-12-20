@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 const MAX_BYPASS_CLUSTERS: usize = 6;
 const MAX_DRIFTED_BOUNDARY_PAIRS: usize = 6;
+const MAX_POLICY_OUTLIER_GROUPS: usize = 6;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(super) enum SinkFamily {
@@ -82,10 +83,20 @@ pub(super) struct DriftedBoundaryPair {
     pub(super) shared_twin_leaf: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ExternalCallPolicyOutlierGroup {
+    pub(super) sink: SinkFamily,
+    pub(super) policy: &'static str,
+    pub(super) total_sites: usize,
+    pub(super) enforcing_sites: Vec<BoundaryMethodRef>,
+    pub(super) outliers: Vec<BoundaryMethodRef>,
+}
+
 #[derive(Debug, Default)]
 pub(super) struct BoundaryIndex {
     pub(super) bypassed_wrappers: Vec<BypassedWrapperCluster>,
     pub(super) drifted_boundaries: Vec<DriftedBoundaryPair>,
+    pub(super) policy_outliers: Vec<ExternalCallPolicyOutlierGroup>,
     pub(super) by_method: HashMap<(String, String, usize), Vec<String>>,
 }
 
@@ -192,6 +203,8 @@ pub(super) fn build_boundary_index(
 
     let bypassed_wrappers =
         detect_bypassed_wrappers(&prod_methods, &callers_of, &callees_of, &prod_caller_files);
+    let policy_outliers =
+        detect_external_call_policy_outliers(&prod_methods, &callers_of, &bypassed_wrappers);
     let drifted_boundaries = detect_drifted_boundaries(
         &prod_methods,
         &callers_of,
@@ -291,9 +304,47 @@ pub(super) fn build_boundary_index(
         }
     }
 
+    for group in &policy_outliers {
+        let peer_examples: Vec<String> = group
+            .enforcing_sites
+            .iter()
+            .take(3)
+            .map(|m| {
+                format!(
+                    "{}:{}::{}",
+                    short_path_tail(&m.file_path),
+                    m.start_line,
+                    m.method_name
+                )
+            })
+            .collect();
+        for outlier in &group.outliers {
+            let note = format!(
+                "external-call policy outlier observation: {} of {} sibling `{}` call sites enforce `{}` (e.g. {}), while this call site omits `{}` — verify whether omitting `{}` is intentional or a missed reliability guard",
+                group.enforcing_sites.len(),
+                group.total_sites,
+                group.sink.label(),
+                group.policy,
+                peer_examples.join(", "),
+                group.policy,
+                group.policy,
+            );
+            let key = (
+                outlier.file_path.to_lowercase(),
+                outlier.method_name.clone(),
+                outlier.start_line,
+            );
+            let list = by_method.entry(key).or_default();
+            if !list.contains(&note) {
+                list.push(note);
+            }
+        }
+    }
+
     BoundaryIndex {
         bypassed_wrappers,
         drifted_boundaries,
+        policy_outliers,
         by_method,
     }
 }
@@ -476,6 +527,231 @@ fn detect_bypassed_wrappers(
     });
     clusters.truncate(MAX_BYPASS_CLUSTERS);
     clusters
+}
+
+fn detect_external_call_policy_outliers(
+    prod_methods: &[ProdMethod<'_>],
+    callers_of: &[Vec<usize>],
+    bypassed_wrappers: &[BypassedWrapperCluster],
+) -> Vec<ExternalCallPolicyOutlierGroup> {
+    let bypassed_sinks: HashSet<SinkFamily> = bypassed_wrappers.iter().map(|c| c.sink).collect();
+    let mut sites_by_sink = BTreeMap::<SinkFamily, Vec<(usize, BTreeSet<&'static str>)>>::new();
+
+    for (idx, pm) in prod_methods.iter().enumerate() {
+        if matches!(classify_file_role(&pm.file.file_path), FileRole::Script) {
+            continue;
+        }
+        let sinks = detect_sink_families(pm.file, pm.method, &pm.code_only);
+        if sinks.is_empty() {
+            continue;
+        }
+        let policies = extract_call_reliability_policies(pm);
+        for sink in sinks {
+            if sink == SinkFamily::RustProcessCommand || bypassed_sinks.contains(&sink) {
+                continue;
+            }
+            sites_by_sink
+                .entry(sink)
+                .or_default()
+                .push((idx, policies.clone()));
+        }
+    }
+
+    let mut groups = Vec::<ExternalCallPolicyOutlierGroup>::new();
+    for (sink, sites) in sites_by_sink {
+        if sites.len() < 4 {
+            continue;
+        }
+        let distinct_files: HashSet<&str> = sites
+            .iter()
+            .map(|(idx, _)| prod_methods[*idx].lower_path.as_str())
+            .collect();
+        if distinct_files.len() < 2 {
+            continue;
+        }
+
+        let policies_to_check: &[&'static str] = match sink {
+            SinkFamily::PythonUrllibHttp
+            | SinkFamily::PythonRequestsHttp
+            | SinkFamily::PythonHttpxHttp
+            | SinkFamily::JsTsFetchHttp => &["timeout", "status_check"],
+            SinkFamily::PythonSubprocessRun | SinkFamily::JsTsChildProcess => {
+                &["timeout", "status_check"]
+            }
+            SinkFamily::RustProcessCommand => &[],
+        };
+
+        let total = sites.len();
+        for &policy in policies_to_check {
+            let mut enforcing = Vec::<usize>::new();
+            let mut missing = Vec::<usize>::new();
+            for (idx, pols) in &sites {
+                if pols.contains(policy) {
+                    enforcing.push(*idx);
+                } else {
+                    missing.push(*idx);
+                }
+            }
+            if enforcing.len() < 3 || missing.is_empty() || missing.len() > 2 {
+                continue;
+            }
+            if enforcing.len() * 4 < total * 3 {
+                continue;
+            }
+
+            let mut filtered_outliers = Vec::<BoundaryMethodRef>::new();
+            for idx in missing {
+                let pm = &prod_methods[idx];
+                if policy == "status_check"
+                    && is_raw_response_passthrough_or_caller_checked(
+                        idx,
+                        pm,
+                        prod_methods,
+                        callers_of,
+                    )
+                {
+                    continue;
+                }
+                if policy == "timeout" && passes_caller_options_or_signal(pm) {
+                    continue;
+                }
+                if is_best_effort_probe_or_telemetry(pm) {
+                    continue;
+                }
+                filtered_outliers.push(pm.method_ref.clone());
+            }
+
+            if filtered_outliers.is_empty() || filtered_outliers.len() > 2 {
+                continue;
+            }
+            groups.push(ExternalCallPolicyOutlierGroup {
+                sink,
+                policy,
+                total_sites: total,
+                enforcing_sites: enforcing
+                    .iter()
+                    .map(|&i| prod_methods[i].method_ref.clone())
+                    .collect(),
+                outliers: filtered_outliers,
+            });
+        }
+    }
+
+    groups.sort_by(|a, b| {
+        b.enforcing_sites
+            .len()
+            .cmp(&a.enforcing_sites.len())
+            .then_with(|| a.outliers.len().cmp(&b.outliers.len()))
+            .then_with(|| a.sink.cmp(&b.sink))
+            .then_with(|| a.policy.cmp(b.policy))
+    });
+    groups.truncate(MAX_POLICY_OUTLIER_GROUPS);
+    groups
+}
+
+fn extract_call_reliability_policies(pm: &ProdMethod<'_>) -> BTreeSet<&'static str> {
+    let mut policies = BTreeSet::new();
+    let lower_code = pm.code_only.to_lowercase();
+    let raw = &pm.method.source;
+
+    if lower_code.contains("timeout")
+        || raw.contains("AbortSignal")
+        || raw.contains("AbortController")
+        || lower_code.contains("signal:")
+        || lower_code.contains("signal,")
+    {
+        policies.insert("timeout");
+    }
+
+    let has_status_check = match pm.method.language.as_str() {
+        "python" => {
+            lower_code.contains("raise_for_status")
+                || lower_code.contains(".status_code")
+                || lower_code.contains(".status")
+                || lower_code.contains("check=true")
+                || lower_code.contains("check = true")
+                || lower_code.contains(".returncode")
+                || lower_code.contains("check_output(")
+                || lower_code.contains("check_call(")
+                || raw.contains("CalledProcessError")
+                || raw.contains("HTTPError")
+        }
+        "typescript" | "javascript" => {
+            lower_code.contains(".ok")
+                || lower_code.contains(".status")
+                || lower_code.contains("statuscode")
+                || lower_code.contains("exitcode")
+                || lower_code.contains("execfilesync")
+                || lower_code.contains("execsync")
+                || (lower_code.contains("spawnsync") && lower_code.contains(".error"))
+        }
+        _ => false,
+    };
+    if has_status_check {
+        policies.insert("status_check");
+    }
+    policies
+}
+
+fn is_raw_response_passthrough_or_caller_checked(
+    idx: usize,
+    pm: &ProdMethod<'_>,
+    prod_methods: &[ProdMethod<'_>],
+    callers_of: &[Vec<usize>],
+) -> bool {
+    let code = &pm.code_only;
+    // Direct `return fetch(...)` / `return await fetch(...)` / `return requests.get(...)` / `return subprocess.run(...)`.
+    if code.contains("return fetch(")
+        || code.contains("return await fetch(")
+        || code.contains("return requests.")
+        || code.contains("return httpx.")
+        || code.contains("return subprocess.run(")
+        || code.contains("return urllib.request.urlopen(")
+    {
+        return true;
+    }
+    // Check if any direct caller inspects status/ok/returncode on the returned value.
+    callers_of[idx].iter().any(|&caller_idx| {
+        let caller_pols = extract_call_reliability_policies(&prod_methods[caller_idx]);
+        caller_pols.contains("status_check")
+    })
+}
+
+fn passes_caller_options_or_signal(pm: &ProdMethod<'_>) -> bool {
+    let header = pm
+        .method
+        .source
+        .split('{')
+        .next()
+        .unwrap_or("")
+        .to_lowercase();
+    let code = pm.code_only.to_lowercase();
+    (header.contains("options") || header.contains("init") || header.contains("kwargs"))
+        && (code.contains("...options")
+            || code.contains("...init")
+            || code.contains("**kwargs")
+            || code.contains(", options)")
+            || code.contains(", init)"))
+}
+
+fn is_best_effort_probe_or_telemetry(pm: &ProdMethod<'_>) -> bool {
+    let combined = format!(
+        "{}/{}",
+        pm.file.file_path.to_lowercase(),
+        pm.method.name.to_lowercase()
+    );
+    [
+        "telemetry",
+        "analytics",
+        "beacon",
+        "metrics",
+        "ping",
+        "health",
+        "heartbeat",
+        "version_check",
+    ]
+    .iter()
+    .any(|kw| combined.contains(kw))
 }
 
 fn detect_drifted_boundaries(
@@ -818,7 +1094,14 @@ fn detect_sink_families(
             }
         }
         "typescript" | "javascript" => {
-            if contains_standalone_call(code_only, "fetch") {
+            // Check only the method body (after the first `{` or `=>`) so a method literally
+            // named `async fetch(request: Request)` is not mistaken for a global `fetch()` call.
+            let body_only = code_only
+                .find('{')
+                .map(|pos| &code_only[pos + 1..])
+                .or_else(|| code_only.find("=>").map(|pos| &code_only[pos + 2..]))
+                .unwrap_or(code_only);
+            if contains_standalone_call(body_only, "fetch") {
                 sinks.push(SinkFamily::JsTsFetchHttp);
             }
             if [
@@ -1653,5 +1936,88 @@ def validate_cdp(value: str) -> str:
                 p.canonical_only_guards, p.drifted_only_guards
             );
         }
+        println!(
+            "External-call policy outliers ({}):",
+            idx.policy_outliers.len()
+        );
+        for g in &idx.policy_outliers {
+            println!(
+                "  [{}] policy={} ({}/{}) outliers={:?}",
+                g.sink.label(),
+                g.policy,
+                g.enforcing_sites.len(),
+                g.total_sites,
+                g.outliers
+                    .iter()
+                    .map(|m| format!(
+                        "{}:{}::{}",
+                        short_path_tail(&m.file_path),
+                        m.start_line,
+                        m.method_name
+                    ))
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[test]
+    fn detects_sibling_external_call_missing_timeout_and_status_check() {
+        let f1 = "export async function fetchUsers(url: string) { const res = await fetch(url, { signal: AbortSignal.timeout(5000) }); if (!res.ok) throw new Error('bad'); return res.json(); }\n";
+        let f2 = "export async function fetchOrders(url: string) { const res = await fetch(url, { signal: AbortSignal.timeout(5000) }); if (!res.ok) throw new Error('bad'); return res.json(); }\n";
+        let f3 = "export async function fetchBilling(url: string) { const res = await fetch(url, { signal: AbortSignal.timeout(5000) }); if (!res.ok) throw new Error('bad'); return res.json(); }\n";
+        let f4 = "export async function fetchAudit(url: string) { const res = await fetch(url); return res.json(); }\n";
+        let files = vec![
+            parse_source_checked("src/api/users.ts", f1.as_bytes()).unwrap(),
+            parse_source_checked("src/api/orders.ts", f2.as_bytes()).unwrap(),
+            parse_source_checked("src/api/billing.ts", f3.as_bytes()).unwrap(),
+            parse_source_checked("src/api/audit.ts", f4.as_bytes()).unwrap(),
+        ];
+        let by_lower: HashMap<String, usize> = files
+            .iter()
+            .enumerate()
+            .map(|(i, f)| (f.file_path.to_lowercase(), i))
+            .collect();
+        let idx = build_boundary_index(&files, &by_lower, &HashSet::new(), &HashMap::new());
+        let policies: BTreeSet<&str> = idx.policy_outliers.iter().map(|g| g.policy).collect();
+        assert!(
+            policies.contains("timeout"),
+            "got {:?}",
+            idx.policy_outliers
+        );
+        assert!(
+            policies.contains("status_check"),
+            "got {:?}",
+            idx.policy_outliers
+        );
+        assert!(
+            idx.policy_outliers
+                .iter()
+                .all(|g| g.outliers.len() == 1 && g.outliers[0].method_name == "fetchAudit")
+        );
+    }
+
+    #[test]
+    fn edge_handler_method_named_fetch_is_not_mistaken_for_global_fetch_call() {
+        let f1 = "export async function fetchUsers(url: string) { const res = await fetch(url, { signal: AbortSignal.timeout(5000) }); if (!res.ok) throw new Error('bad'); return res.json(); }\n";
+        let f2 = "export async function fetchOrders(url: string) { const res = await fetch(url, { signal: AbortSignal.timeout(5000) }); if (!res.ok) throw new Error('bad'); return res.json(); }\n";
+        let f3 = "export async function fetchBilling(url: string) { const res = await fetch(url, { signal: AbortSignal.timeout(5000) }); if (!res.ok) throw new Error('bad'); return res.json(); }\n";
+        let edge = "export class EdgeServer { async fetch(request: Request): Promise<Response> { return this.app.fetch(request); } }\n";
+        let files = vec![
+            parse_source_checked("src/api/users.ts", f1.as_bytes()).unwrap(),
+            parse_source_checked("src/api/orders.ts", f2.as_bytes()).unwrap(),
+            parse_source_checked("src/api/billing.ts", f3.as_bytes()).unwrap(),
+            parse_source_checked("src/edge/index.ts", edge.as_bytes()).unwrap(),
+        ];
+        let by_lower: HashMap<String, usize> = files
+            .iter()
+            .enumerate()
+            .map(|(i, f)| (f.file_path.to_lowercase(), i))
+            .collect();
+        let idx = build_boundary_index(&files, &by_lower, &HashSet::new(), &HashMap::new());
+        assert!(
+            idx.policy_outliers.is_empty(),
+            "method named `fetch` delegating to `this.app.fetch` must not be treated as global fetch(): {:?}",
+            idx.policy_outliers
+        );
     }
 }
