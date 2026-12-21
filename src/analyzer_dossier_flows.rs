@@ -1051,7 +1051,56 @@ pub(crate) async fn run_connected_flow_audit(
         }
     }
 
-    Ok((verified_findings, total_in, total_out))
+    let deduped = dedupe_connected_flow_findings(verified_findings);
+    Ok((deduped, total_in, total_out))
+}
+
+pub(crate) fn dedupe_connected_flow_findings(
+    findings: Vec<ConnectedFlowFinding>,
+) -> Vec<ConnectedFlowFinding> {
+    let mut kept = Vec::<ConnectedFlowFinding>::new();
+    for cand in findings {
+        let cand_methods = normalized_method_set(&cand.involved_methods);
+        let dup_idx = kept.iter().position(|existing| {
+            if existing.track != cand.track {
+                return false;
+            }
+            let existing_methods = normalized_method_set(&existing.involved_methods);
+            if !cand_methods.is_empty() && cand_methods == existing_methods {
+                return true;
+            }
+            let shared_methods = cand_methods.intersection(&existing_methods).count();
+            shared_methods >= 2 && evidence_overlaps(&existing.evidence, &cand.evidence)
+        });
+        if let Some(idx) = dup_idx {
+            if cand.severity == "high" && kept[idx].severity != "high" {
+                kept[idx] = cand;
+            }
+        } else {
+            kept.push(cand);
+        }
+    }
+    kept
+}
+
+fn normalized_method_set(methods: &[String]) -> BTreeSet<String> {
+    methods
+        .iter()
+        .map(|m| m.replace('\\', "/").trim().to_lowercase())
+        .filter(|m| !m.is_empty())
+        .collect()
+}
+
+fn evidence_overlaps(a: &[ConnectedFlowEvidence], b: &[ConnectedFlowEvidence]) -> bool {
+    a.iter().any(|ea| {
+        let pa = ea.file_path.replace('\\', "/").to_lowercase();
+        b.iter().any(|eb| {
+            let pb = eb.file_path.replace('\\', "/").to_lowercase();
+            (pa == pb || pa.ends_with(&pb) || pb.ends_with(&pa))
+                && ea.start_line <= eb.end_line + 2
+                && eb.start_line <= ea.end_line + 2
+        })
+    })
 }
 
 fn count_branches(source: &str) -> usize {
@@ -2177,6 +2226,41 @@ function _formatStackKey(key: string, maxLen = 64): number {
                 .any(|f| f.kind == FlowFactKind::NeverPassedInternalParam),
             "numeric tuning default `maxLen = 64` must NOT trigger NeverPassedInternalParam: {facts:?}"
         );
+    }
+
+    #[test]
+    fn dedupes_identical_findings_reported_across_overlapping_flows() {
+        let f1 = ConnectedFlowFinding {
+            track: ConnectedFlowTrack::BrokenAssumptionOrSilentFailure,
+            severity: "medium".to_string(),
+            flow_root: "auth.py:274::browser_login".to_string(),
+            title: "Ignored timeout".to_string(),
+            mechanism: "timeout ignored".to_string(),
+            involved_methods: vec![
+                "auth.py:274::browser_login".to_string(),
+                "auth.py:210::start_browser_auth".to_string(),
+                "auth.py:450::_post_json".to_string(),
+            ],
+            evidence: vec![ConnectedFlowEvidence {
+                file_path: "src/auth.py".to_string(),
+                start_line: 210,
+                end_line: 227,
+                quote: "def start_browser_auth".to_string(),
+            }],
+            contract_boundary: "browser_login".to_string(),
+            proposed_fix: "wire timeout".to_string(),
+            verifier_note: "confirmed".to_string(),
+        };
+        let mut f2 = f1.clone();
+        f2.severity = "high".to_string();
+        f2.flow_root = "auth.py:534::run_auth_cli".to_string();
+        f2.involved_methods = vec![
+            "auth.py:274::browser_login".to_string(),
+            "auth.py:210::start_browser_auth".to_string(),
+        ];
+        let deduped = dedupe_connected_flow_findings(vec![f1, f2]);
+        assert_eq!(deduped.len(), 1);
+        assert_eq!(deduped[0].severity, "high");
     }
 
     #[test]
