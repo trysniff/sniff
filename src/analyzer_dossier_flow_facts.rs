@@ -5,8 +5,9 @@ use super::{contains_identifier, is_language_protocol_method, is_protocol_stub_m
 use crate::types::MethodRecord;
 use oxc_ast::Visit;
 use oxc_ast::ast::{
-    AssignmentTarget, BindingPatternKind, CallExpression, IdentifierReference,
-    SimpleAssignmentTarget, UpdateExpression, VariableDeclarationKind, VariableDeclarator,
+    AssignmentTarget, BindingPatternKind, CallExpression, Expression, ForInStatement,
+    ForOfStatement, ForStatementLeft, IdentifierReference, SimpleAssignmentTarget,
+    UpdateExpression, VariableDeclarationKind, VariableDeclarator,
 };
 use oxc_span::SourceType;
 use rustpython_ast::{
@@ -500,9 +501,33 @@ impl JsLocalUsageVisitor {
             self.written_names.insert(id.name.to_string());
         }
     }
+
+    fn record_for_left(&mut self, left: &ForStatementLeft<'_>) {
+        if let ForStatementLeft::VariableDeclaration(decl) = left {
+            for d in &decl.declarations {
+                let mut names = Vec::new();
+                collect_oxc_names(&d.id, &mut names);
+                for n in names {
+                    self.written_names.insert(n);
+                }
+            }
+        } else if let Some(target) = left.as_assignment_target() {
+            self.record_target(target);
+        }
+    }
 }
 
 impl<'a> Visit<'a> for JsLocalUsageVisitor {
+    fn visit_for_in_statement(&mut self, stmt: &ForInStatement<'a>) {
+        self.record_for_left(&stmt.left);
+        oxc_ast::visit::walk::walk_for_in_statement(self, stmt);
+    }
+
+    fn visit_for_of_statement(&mut self, stmt: &ForOfStatement<'a>) {
+        self.record_for_left(&stmt.left);
+        oxc_ast::visit::walk::walk_for_of_statement(self, stmt);
+    }
+
     fn visit_variable_declarator(&mut self, decl: &VariableDeclarator<'a>) {
         if decl.kind == VariableDeclarationKind::Let
             && decl.init.is_none()
@@ -1028,7 +1053,9 @@ fn detect_plumbing_and_param_threading(
         let rec = member_records[idx];
         if member.role == FlowMemberRole::InternalOnly {
             total_plumbing_lines += count_plumbing_lines(rec);
-            if is_pure_passthrough_wrapper(rec, &callees_of[idx], &flow.members) {
+            if callers_of[idx].len() == 1
+                && is_pure_passthrough_wrapper(rec, &callees_of[idx], &flow.members)
+            {
                 passthrough_wrappers.push(idx);
             }
         }
@@ -1044,7 +1071,7 @@ fn detect_plumbing_and_param_threading(
                 &param_names_by_member[callee_idx],
             );
             total_forwarded_edges += forwarded;
-            if forwarded >= 6 {
+            if forwarded >= 8 {
                 heavy_threading_hops.push((idx, callee_idx, forwarded));
             }
         }
@@ -1078,9 +1105,10 @@ fn detect_plumbing_and_param_threading(
     }
 
     // Emit heavy parameter-threading / plumbing-ratio bloat fact (300 LOC -> 50 LOC signal).
+    // Calibrated against 191-repo OSS distribution (Python p95 = 26%, TS p90 = 21%).
     let has_heavy_threading = !heavy_threading_hops.is_empty() && flow.internal_loc >= 50;
     let has_high_plumbing_ratio =
-        flow.internal_loc >= 100 && flow.internal_count >= 2 && metrics.plumbing_ratio_pct >= 38;
+        flow.internal_loc >= 100 && flow.internal_count >= 2 && metrics.plumbing_ratio_pct >= 28;
     if has_heavy_threading || has_high_plumbing_ratio {
         let mut involved = Vec::<String>::new();
         let mut hop_notes = Vec::<String>::new();
@@ -1185,14 +1213,22 @@ fn is_pure_passthrough_wrapper(
     callees: &[usize],
     flow_members: &[FlowMember],
 ) -> bool {
-    if method.loc > 14 || callees.len() != 1 {
+    if method.loc > 8 || callees.len() != 1 {
         return false;
     }
     let callee_name = &flow_members[callees[0]].method_name;
+    let mut body_start = 1usize;
+    for (idx, raw) in method.source.lines().enumerate() {
+        let t = raw.trim();
+        if t.ends_with(':') || t.contains('{') || t.contains("=>") {
+            body_start = idx + 1;
+            break;
+        }
+    }
     let body_stmts: Vec<&str> = method
         .source
         .lines()
-        .skip(1)
+        .skip(body_start)
         .map(str::trim)
         .filter(|t| {
             !t.is_empty()
@@ -1206,7 +1242,6 @@ fn is_pure_passthrough_wrapper(
                 && *t != "{"
                 && *t != ")"
                 && *t != ");"
-                && !t.ends_with(':')
         })
         .collect();
     if body_stmts.is_empty() {
@@ -1216,25 +1251,57 @@ fn is_pure_passthrough_wrapper(
     if !contains_identifier(&joined, callee_name) {
         return false;
     }
-    // Reject if body has control flow or local assignments.
-    let has_control_flow = body_stmts.iter().any(|l| {
+    // Reject if body has control flow, assertions, raises, or local assignments.
+    let has_non_passthrough = body_stmts.iter().any(|l| {
         l.starts_with("if ")
             || l.starts_with("if(")
             || l.starts_with("for ")
             || l.starts_with("while ")
             || l.starts_with("try")
+            || l.starts_with("with ")
+            || l.starts_with("assert ")
+            || l.starts_with("raise ")
+            || l.starts_with("throw ")
             || l.starts_with("match ")
             || l.starts_with("switch ")
             || l.starts_with("const ")
             || l.starts_with("let ")
             || l.starts_with("var ")
+            || is_top_level_assignment_stmt(l)
     });
-    if has_control_flow {
+    if has_non_passthrough {
         return false;
     }
-    // Must start with `return ` (or direct single call in body).
     let first = body_stmts[0];
-    first.starts_with("return ") || first.contains(&format!("{callee_name}("))
+    if !(first.starts_with("return ") || first.contains(&format!("{callee_name}("))) {
+        return false;
+    }
+    if body_stmts.len() > 1 && !first.contains('(') {
+        return false;
+    }
+    let open_parens = first.bytes().filter(|&b| b == b'(').count();
+    let close_parens = first.bytes().filter(|&b| b == b')').count();
+    if body_stmts.len() > 1 && open_parens <= close_parens {
+        return false;
+    }
+    true
+}
+
+fn is_top_level_assignment_stmt(trimmed: &str) -> bool {
+    if trimmed.starts_with("return ") {
+        return false;
+    }
+    let prefix = trimmed.split('(').next().unwrap_or(trimmed);
+    if let Some((lhs, _)) = prefix.split_once('=')
+        && !prefix.contains("==")
+        && !prefix.contains("!=")
+        && !prefix.contains("<=")
+        && !prefix.contains(">=")
+    {
+        let l = lhs.trim();
+        return !l.is_empty() && !l.contains(' ');
+    }
+    false
 }
 
 fn count_forwarded_params(
@@ -1286,7 +1353,13 @@ fn extract_leading_guard_or_norm_calls(method: &MethodRecord) -> Vec<String> {
                     i += 1;
                 }
                 let ident = &t[start..i];
-                if bytes.get(i) == Some(&b'(')
+                // Skip dotted method calls on arbitrary receivers (`os.path.isfile(...)`, `batch.is_empty()`)
+                // while still allowing `self.guard(...)` / `this.guard(...)` and standalone helper calls.
+                let dotted_non_self = start > 0
+                    && bytes[start - 1] == b'.'
+                    && !(t[..start].ends_with("self.") || t[..start].ends_with("this."));
+                if !dotted_non_self
+                    && bytes.get(i) == Some(&b'(')
                     && ident.len() >= 6
                     && !matches!(
                         ident,
@@ -1297,6 +1370,18 @@ fn extract_leading_guard_or_norm_calls(method: &MethodRecord) -> Vec<String> {
                             | "hasattr"
                             | "getattr"
                             | "setattr"
+                            | "isfile"
+                            | "isdir"
+                            | "is_file"
+                            | "is_dir"
+                            | "is_empty"
+                            | "is_none"
+                            | "is_some"
+                            | "is_ok"
+                            | "is_err"
+                            | "isArray"
+                            | "isFinite"
+                            | "isInteger"
                             | "ValueError"
                             | "TypeError"
                             | "RuntimeError"
@@ -1418,7 +1503,11 @@ fn extract_python_optional_params(method: &MethodRecord) -> Vec<(usize, String, 
         if is_recv {
             return;
         }
-        if a.default.is_some() && !name.starts_with('_') {
+        if a.default
+            .as_deref()
+            .is_some_and(is_nullable_or_false_py_default)
+            && !name.starts_with('_')
+        {
             out.push((*pos_idx, name.to_string(), false));
         }
         *pos_idx += 1;
@@ -1431,11 +1520,22 @@ fn extract_python_optional_params(method: &MethodRecord) -> Vec<(usize, String, 
     }
     for a in &args.kwonlyargs {
         let name = a.def.arg.as_str();
-        if a.default.is_some() && !name.starts_with('_') {
+        if a.default
+            .as_deref()
+            .is_some_and(is_nullable_or_false_py_default)
+            && !name.starts_with('_')
+        {
             out.push((pos_idx, name.to_string(), true));
         }
     }
     out
+}
+
+fn is_nullable_or_false_py_default(expr: &Expr) -> bool {
+    matches!(
+        expr,
+        Expr::Constant(c) if matches!(c.value, Constant::None | Constant::Bool(false))
+    )
 }
 
 fn extract_js_param_names(method: &MethodRecord) -> Vec<String> {
@@ -1498,9 +1598,23 @@ fn extract_js_optional_params(method: &MethodRecord) -> Vec<(usize, String, bool
                 }
                 let mut out = Vec::new();
                 for (idx, item) in it.items.iter().enumerate() {
-                    let is_optional = item.pattern.optional
-                        || matches!(item.pattern.kind, BindingPatternKind::AssignmentPattern(_));
-                    if !is_optional {
+                    let is_nullable_or_false_default = match &item.pattern.kind {
+                        BindingPatternKind::AssignmentPattern(assign) => {
+                            matches!(
+                                &assign.right,
+                                Expression::NullLiteral(_)
+                                    | Expression::BooleanLiteral(_)
+                                    | Expression::Identifier(_)
+                            ) && match &assign.right {
+                                Expression::NullLiteral(_) => true,
+                                Expression::BooleanLiteral(b) => !b.value,
+                                Expression::Identifier(id) => id.name == "undefined",
+                                _ => false,
+                            }
+                        }
+                        _ => false,
+                    };
+                    if !(item.pattern.optional || is_nullable_or_false_default) {
                         continue;
                     }
                     let name = match &item.pattern.kind {

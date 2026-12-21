@@ -2083,6 +2083,103 @@ function _formatResult(url: string, status: string): string {
     }
 
     #[test]
+    fn calibrated_flow_facts_ignore_for_of_loops_numeric_defaults_and_dotted_stdlib_checks() {
+        use super::super::flow_facts::FlowFactKind;
+
+        let ts_src = r#"
+export function sendStackList(sockets: string[], stacks: Record<string, string>): number {
+  let sent = 0;
+  for (let socket of sockets) {
+    if (socket) {
+      sent += _dispatchToSocket(socket, stacks);
+    }
+  }
+  for (let key in stacks) {
+    if (key) {
+      sent += _formatStackKey(key);
+    }
+  }
+  return sent;
+}
+
+function _dispatchToSocket(socket: string, stacks: Record<string, string>): number {
+  const payload = _formatStackKey(socket);
+  if (payload > 0 && stacks[socket]) {
+    return payload + 1;
+  }
+  if (socket.startsWith("ws://")) {
+    return 2;
+  }
+  if (socket.startsWith("wss://")) {
+    return 3;
+  }
+  if (socket.startsWith("unix://")) {
+    return 4;
+  }
+  if (socket.startsWith("tcp://")) {
+    return 5;
+  }
+  return 0;
+}
+
+function _formatStackKey(key: string, maxLen = 64): number {
+  const trimmed = key.trim();
+  if (trimmed.length > maxLen) {
+    return maxLen;
+  }
+  if (trimmed.length === 0) {
+    return 0;
+  }
+  if (trimmed.startsWith("prod:")) {
+    return trimmed.length + 10;
+  }
+  if (trimmed.startsWith("staging:")) {
+    return trimmed.length + 5;
+  }
+  if (trimmed.startsWith("dev:")) {
+    return trimmed.length + 1;
+  }
+  if (trimmed.startsWith("test:")) {
+    return trimmed.length + 2;
+  }
+  if (trimmed.startsWith("local:")) {
+    return trimmed.length + 3;
+  }
+  return trimmed.length;
+}
+"#;
+        let mut f_ts = parse_source_checked("src/server.ts", ts_src.as_bytes()).unwrap();
+        add_ref(&mut f_ts, "_dispatchToSocket", "src/server.ts", 6);
+        add_ref(&mut f_ts, "_formatStackKey", "src/server.ts", 11);
+        add_ref(&mut f_ts, "_formatStackKey", "src/server.ts", 18);
+        let files_ts = vec![f_ts];
+        let by_lower_ts = HashMap::from([("src/server.ts".to_string(), 0usize)]);
+        let flows = carve_connected_flows(
+            &files_ts,
+            &by_lower_ts,
+            &HashSet::new(),
+            &[],
+            None,
+            &HashSet::new(),
+            10,
+        );
+        assert_eq!(flows.len(), 1, "expected 1 ts flow: {flows:?}");
+        let facts = &flows[0].fact_sheet.facts;
+        assert!(
+            !facts
+                .iter()
+                .any(|f| f.kind == FlowFactKind::NeverAssignedLocal),
+            "for..of / for..in loop vars must NOT trigger NeverAssignedLocal: {facts:?}"
+        );
+        assert!(
+            !facts
+                .iter()
+                .any(|f| f.kind == FlowFactKind::NeverPassedInternalParam),
+            "numeric tuning default `maxLen = 64` must NOT trigger NeverPassedInternalParam: {facts:?}"
+        );
+    }
+
+    #[test]
     #[ignore = "set SNIFF_OFFLINE_CENSUS_REPO (and optional SNIFF_OFFLINE_CENSUS_OUT, SNIFF_OFFLINE_CENSUS_SKIP_SCIP=1) to run $0 offline flow-fact census"]
     fn offline_flow_fact_census() {
         use super::super::flow_facts::OfflineFlowCensusRepo;
