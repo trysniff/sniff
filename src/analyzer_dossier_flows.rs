@@ -1,3 +1,5 @@
+use super::flow_facts::{FlowFactSheet, compute_flow_fact_sheet};
+use super::twins::build_structural_twin_index;
 use super::{has_external_visibility, is_test_path};
 use crate::llm::{LLMClient, ResponseSchema};
 use crate::report_types::{ConnectedFlowEvidence, ConnectedFlowFinding, ConnectedFlowTrack};
@@ -8,7 +10,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
-pub(crate) const DEFAULT_MAX_CONNECTED_FLOWS: usize = 5;
+pub(crate) const DEFAULT_MAX_CONNECTED_FLOWS: usize = 15;
+const SCOPED_MAX_CONNECTED_FLOWS: usize = 30;
+const MAX_CLEAN_FALLBACK_FLOWS: usize = 3;
 const MAX_FLOW_DEPTH: usize = 4;
 const MAX_FLOW_METHODS: usize = 12;
 const MAX_FLOW_LOC: usize = 650;
@@ -65,6 +69,7 @@ pub(crate) struct ConnectedFlow {
     pub(crate) members: Vec<FlowMember>,
     pub(crate) edges: Vec<FlowEdge>,
     pub(crate) omitted_callees: Vec<OmittedCalleeSummary>,
+    pub(crate) fact_sheet: FlowFactSheet,
     pub(crate) total_loc: usize,
     pub(crate) internal_loc: usize,
     pub(crate) internal_count: usize,
@@ -190,6 +195,7 @@ pub(crate) fn carve_connected_flows(
         }
     }
 
+    let twin_index = build_structural_twin_index(file_records, test_runner_methods);
     let mut candidates = Vec::<(Vec<usize>, ConnectedFlow)>::new();
 
     for (root_idx, root) in prod_methods.iter().enumerate() {
@@ -393,12 +399,13 @@ pub(crate) fn carve_connected_flows(
             base_score
         };
 
-        let flow = ConnectedFlow {
+        let mut flow = ConnectedFlow {
             flow_id: format!("flow-{}", root.context_key),
             root_label: root.short_label.clone(),
             members,
             edges,
             omitted_callees,
+            fact_sheet: FlowFactSheet::default(),
             total_loc: acc_loc,
             internal_loc,
             internal_count,
@@ -409,20 +416,48 @@ pub(crate) fn carve_connected_flows(
             signal_hits,
             score,
         };
+        let member_records: Vec<&MethodRecord> =
+            order.iter().map(|&idx| prod_methods[idx].method).collect();
+        let fact_sheet = compute_flow_fact_sheet(&flow, &member_records, &twin_index);
+        flow.score = flow.score.saturating_add(fact_sheet.fact_score());
+        flow.fact_sheet = fact_sheet;
         candidates.push((order, flow));
     }
 
     candidates.sort_by(|a, b| {
-        b.1.score
-            .cmp(&a.1.score)
+        b.1.fact_sheet
+            .facts
+            .is_empty()
+            .cmp(&a.1.fact_sheet.facts.is_empty())
+            .then_with(|| b.1.score.cmp(&a.1.score))
             .then_with(|| b.1.signal_hits.cmp(&a.1.signal_hits))
             .then_with(|| b.1.max_depth.cmp(&a.1.max_depth))
             .then_with(|| a.1.root_label.cmp(&b.1.root_label))
     });
 
+    let effective_max = if reviewed_paths.is_some() {
+        max_flows.max(SCOPED_MAX_CONNECTED_FLOWS)
+    } else {
+        max_flows
+    };
+    let has_fact_bearing_candidate = candidates
+        .iter()
+        .any(|(_, f)| !f.fact_sheet.facts.is_empty());
+
     let mut selected_sets = Vec::<HashSet<usize>>::new();
     let mut selected = Vec::<ConnectedFlow>::new();
+    let mut clean_selected = 0usize;
     for (order, flow) in candidates {
+        let is_clean_flow = flow.fact_sheet.facts.is_empty();
+        // Protect clean high-LOC domain logic from unnecessary LLM auditing on full scans:
+        // once fact-bearing flows exist, cap clean fallback flows to top high-sprawl/signal ones.
+        if reviewed_paths.is_none()
+            && has_fact_bearing_candidate
+            && is_clean_flow
+            && clean_selected >= MAX_CLEAN_FALLBACK_FLOWS
+        {
+            continue;
+        }
         let cur_set: HashSet<usize> = order.into_iter().collect();
         let overlaps = selected_sets.iter().any(|existing| {
             let shared = cur_set.intersection(existing).count();
@@ -432,9 +467,12 @@ pub(crate) fn carve_connected_flows(
         if overlaps {
             continue;
         }
+        if is_clean_flow {
+            clean_selected += 1;
+        }
         selected_sets.push(cur_set);
         selected.push(flow);
-        if selected.len() >= max_flows {
+        if selected.len() >= effective_max {
             break;
         }
     }
@@ -456,6 +494,11 @@ pub(crate) fn render_flow_packet(flow: &ConnectedFlow) -> String {
         flow.max_depth,
         flow.branch_count,
     ));
+    out.push_str(
+        &flow
+            .fact_sheet
+            .render(flow.internal_loc, flow.internal_count),
+    );
     out.push_str("Call graph edges inside this flow:\n");
     for edge in &flow.edges {
         out.push_str(&format!("  - {} -> {}\n", edge.caller, edge.callee));
@@ -522,20 +565,28 @@ Every method below is tagged by SCIP compiler analysis as either:
 - [EXTERNAL CONTRACT BOUNDARY]: Called from outside this flow or exported. Its external signature and observable contract MUST remain intact.
 - [SCIP-PROVEN INTERNAL ONLY]: Zero callers outside this flow. Safe to collapse, inline, merge, or delete if it adds unnecessary machinery.
 
-Look at the ENTIRE flow together and report concrete, non-trivial findings across TWO tracks:
+Look at the ENTIRE flow together. Rust AST/SCIP analysis has ALREADY computed `Deterministic Flow Metrics` and `Deterministic Compiler/AST Facts` at the top of the packet.
+
+STEP 1 — ADJUDICATE EVERY `[FACT N | ...]` FIRST:
+- Each listed fact is compiler/AST-proven against the source below. For EVERY fact, decide whether it is:
+  (a) A real issue to emit in `findings` (with exact evidence quotes, mechanism, contract boundary, and concrete collapse/fix), OR
+  (b) An intentional domain/protocol contract (e.g., required callback signature, intentional distinct error precedence, or irreducible domain logic) — if so, explicitly explain why in `internal_layers_assessment` / `cross_boundary_checks` and do NOT emit it.
+- If `Deterministic Compiler/AST Facts` is empty, treat this flow as likely clean domain complexity unless you prove a concrete cross-boundary contradiction verbatim from the lines below.
+
+Report concrete, non-trivial findings across TWO tracks:
 
 1. track = "sprawl_or_overengineering"
-   - Look for genuine unnecessary machinery or sprawl inside the flow:
-     * Redundant internal layers/wrappers/adapters that only shuttle data or add indirection behind the entrypoint.
-     * Half-migrated or duplicated parallel internal paths, dead cleanup branches, or redundant checks repeated across caller and callee.
-     * Bloated internal machinery (far more helpers, state, or branching than the entrypoint's actual job requires) where you can describe a clearly simpler collapsed shape preserving every [EXTERNAL CONTRACT BOUNDARY] signature.
-   - Do NOT flag well-factored cohesion, standard readability splits, naming, comments, or minor style preferences.
+   - Look for genuine accidental complexity or bloat (e.g. 300 LOC doing a 50-LOC job):
+     * Heavy parameter-threading / single-caller internal shuttling layers or pack->immediately-unpack dict/DTO boilerplate (`PLUMBING_AND_PARAM_THREADING_BLOAT`).
+     * Pure pass-through internal wrappers, duplicated in-flow helpers (`IN_FLOW_STRUCTURAL_TWIN`), unused optional internal params (`NEVER_PASSED_INTERNAL_PARAM`), or redundant guards repeated across caller and callee (`REDUNDANT_CALLER_CALLEE_GUARD`).
+     * Half-migrated or duplicated parallel internal paths where you can state BOTH the current internal footprint (methods + LOC) AND the concrete collapsed shape preserving every `[EXTERNAL CONTRACT BOUNDARY]` signature.
+   - Do NOT flag necessary domain complexity (parsers, algorithms, distinct business rules with low plumbing), well-factored cohesion, naming, comments, or style preferences.
 
 2. track = "broken_assumption_or_silent_failure"
    - Look ONLY for concrete contradictions visible BETWEEN TWO FUNCTIONS (or two code paths) IN THIS PACKET:
-     * A caller assumes a callee validates/throws/normalizes, while the callee silently returns None/empty/stale/unvalidated data (or vice versa).
-     * A callee returns a sentinel, partial result, or swallowed-error fallback that the caller treats as success, or an opt-out flag (`*_is_error=False`) that still unconditionally raises.
-     * Dead half-migrated error/timeout/cleanup paths whose trigger variable is never assigned or unreachable.
+     * Forwarded parameters accepted and unread by an internal callee (`UNREAD_FORWARDED_PARAM`), or hardcoded `None`/`null` dropping caller inputs.
+     * Dead half-migrated error/timeout/cleanup locals that are never assigned (`NEVER_ASSIGNED_LOCAL`).
+     * Filtered-return collections indexed positionally by the caller (`FILTERED_RETURN_INDEX_MISMATCH`), swallowed/dropped error envelopes, or opt-out flags (`*_is_error=False`) that still unconditionally raise.
    - STRICTLY FORBIDDEN: Do NOT invent hypothetical external-input "what if?" scenarios on entrypoint arguments (e.g., "what if an external caller passes null/negative/malformed input?"). Do NOT assume an omitted/unshown callee (whether listed under "Omitted repository callees" or an external library call) swallows errors, fails to throw, or fails to validate unless its full body is shown in this packet or its signature proves it. Only report issues proven verbatim by the lines below.
 
 If your analysis confirms the flow is clean and well-structured, return `"findings": []`. Never nitpick naming, formatting, comments, or standard readability splits.
@@ -598,7 +649,7 @@ For EACH candidate, check all 5 falsification tests:
 1. Factual / control-flow accuracy: Re-read the EXACT lines and indentation cited. Did the candidate misread indentation, execution order, early returns, loop/branch scope, or variable assignment? If ANY factual claim in `mechanism` is false -> REJECT.
 2. Reachability / necessity: Is the alleged dead code, unused variable, or duplicate check actually assigned/used/reachable on another path in the packet, or required for a distinct behavior? If yes -> REJECT.
 3. SCIP boundary safety: Does `proposed_fix` delete, rename, or break the observable contract of any method tagged `[EXTERNAL CONTRACT BOUNDARY]`? If yes -> REJECT.
-4. Non-speculation & non-nit: Is the candidate merely inventing a hypothetical external caller input ("what if a caller passes null?") or nitpicking clean cohesive decomposition/naming? If yes -> REJECT.
+4. Non-speculation & non-nit: Is the candidate merely inventing a hypothetical external caller input ("what if a caller passes null?"), attacking necessary domain complexity without identifying concrete removable plumbing/duplication/dead machinery, or nitpicking clean cohesive decomposition/naming? If yes -> REJECT.
 5. Omitted / external callee blind spot: Does the candidate depend on claiming what an omitted or unshown callee does (for example, claiming a helper "does not rethrow", "swallows errors", or "fails to validate" when that helper's full body is NOT shown in this packet, or contradicting an omitted-callee signature marked `: never` / `NoReturn` / `[ALWAYS THROWS / NEVER RETURNS]`)? If yes -> REJECT.
 
 Respond with `confirmed` ONLY if every factual claim holds verbatim against the exact lines below and the issue is concrete and real. Otherwise respond with `rejected` and cite the exact line that disproves it.
@@ -1188,7 +1239,7 @@ fn always_terminates_via_throw(source: &str, signature: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::parser::parse_source_checked;
+    use crate::parser::{parse_source_checked, parse_source_for_review_checked};
     use crate::types::Reference;
     use std::path::Path;
 
@@ -1564,6 +1615,7 @@ function _doFetch(url: string): string {
             ],
             edges: vec![],
             omitted_callees: vec![],
+            fact_sheet: FlowFactSheet::default(),
             total_loc: 12,
             internal_loc: 4,
             internal_count: 1,
@@ -1794,6 +1846,372 @@ export function tagError(error: unknown, meta: { phase: string }): never {
     }
 
     #[test]
+    fn deterministic_flow_facts_detect_dropped_params_dead_locals_and_plumbing_bloat() {
+        use super::super::flow_facts::FlowFactKind;
+
+        // 1. Python flow modeled on heavy parameter threading + unread forwarded params + hardcoded None.
+        let py_src = r#"
+def format_comment(
+    result,
+    notes,
+    mode,
+    current_tag=None,
+    next_tag=None,
+    override_summary=None,
+    advisory_status=None,
+    advisory_label=None,
+    advisory_summary=None,
+    disagreement_reason=None,
+):
+    meta = _build_meta(
+        result=result,
+        notes=notes,
+        mode=mode,
+        current_tag=current_tag,
+        next_tag=next_tag,
+        override_summary=override_summary,
+        advisory_status=advisory_status,
+        advisory_label=advisory_label,
+        advisory_summary=advisory_summary,
+        disagreement_reason=disagreement_reason,
+    )
+    blocks = _build_blocks(
+        result=result,
+        notes=notes,
+        advisory_status=advisory_status,
+        advisory_label=advisory_label,
+    )
+    return _render_final(meta, blocks)
+
+
+def _build_meta(
+    *,
+    result,
+    notes,
+    mode,
+    current_tag,
+    next_tag,
+    override_summary,
+    advisory_status,
+    advisory_label,
+    advisory_summary,
+    disagreement_reason,
+):
+    title = f"{mode}:{result}"
+    version = f"{current_tag}->{next_tag}"
+    header = f"title={title}"
+    footer = f"version={version}"
+    summary_line = override_summary or "none"
+    status_line = advisory_status or "none"
+    label_line = advisory_label or "none"
+    return {
+        "title": title,
+        "header": header,
+        "footer": footer,
+        "version": version,
+        "override_summary": summary_line,
+        "advisory_status": status_line,
+        "advisory_label": label_line,
+        "notes": notes,
+    }
+
+
+def _build_blocks(
+    *,
+    result,
+    notes,
+    advisory_status,
+    advisory_label,
+    max_items=None,
+):
+    if max_items is not None:
+        notes = notes[:max_items]
+    advisory = _format_advisory(
+        status=advisory_status,
+        label=advisory_label,
+        summary=None,
+        disagreement_reason=None,
+    )
+    return {"result": result, "notes": notes, "advisory": advisory}
+
+
+def _format_advisory(status, label, summary, disagreement_reason):
+    if not status:
+        return ""
+    return f"{status}:{label}:{summary}:{disagreement_reason}"
+
+
+def _render_final(meta, blocks):
+    return f"{meta['title']}\n{blocks['advisory']}"
+"#;
+        let mut f_py =
+            parse_source_for_review_checked("pkg/comments.py", py_src.as_bytes()).unwrap();
+        add_ref(&mut f_py, "_build_meta", "pkg/comments.py", 14);
+        add_ref(&mut f_py, "_build_blocks", "pkg/comments.py", 26);
+        add_ref(&mut f_py, "_render_final", "pkg/comments.py", 32);
+        add_ref(&mut f_py, "_format_advisory", "pkg/comments.py", 77);
+        let files_py = vec![f_py];
+        let by_lower_py = HashMap::from([("pkg/comments.py".to_string(), 0usize)]);
+        let flows_py = carve_connected_flows(
+            &files_py,
+            &by_lower_py,
+            &HashSet::new(),
+            &[],
+            None,
+            &HashSet::new(),
+            10,
+        );
+        assert_eq!(flows_py.len(), 1, "expected 1 python flow: {flows_py:?}");
+        let py_facts = &flows_py[0].fact_sheet.facts;
+        assert!(
+            py_facts.iter().any(|f| {
+                f.kind == FlowFactKind::UnreadForwardedParam
+                    && f.summary.contains("advisory_summary")
+                    && f.summary.contains("disagreement_reason")
+                    && f.summary.contains("summary=None")
+            }),
+            "expected UnreadForwardedParam with hardcoded None note, got {py_facts:?}"
+        );
+        assert!(
+            py_facts.iter().any(|f| {
+                f.kind == FlowFactKind::NeverPassedInternalParam && f.summary.contains("max_items")
+            }),
+            "expected NeverPassedInternalParam for max_items, got {py_facts:?}"
+        );
+        assert!(
+            py_facts
+                .iter()
+                .any(|f| f.kind == FlowFactKind::PlumbingAndParamThreadingBloat),
+            "expected PlumbingAndParamThreadingBloat for 10-param threading, got {py_facts:?}"
+        );
+
+        // 2. TypeScript flow: never-assigned `abortTimeout` flagged, while closure-assigned `assignedInClosure` is NOT flagged.
+        let ts_src = r#"
+export async function runFetch(url: string, timeoutMs: number): Promise<string> {
+  let abortTimeout: number | undefined;
+  let assignedInClosure: number | undefined;
+  const setLater = () => {
+    assignedInClosure = 42;
+  };
+  setLater();
+  const normalized = _prepareUrl(url);
+  const body = _executeRequest(normalized, timeoutMs);
+  if (abortTimeout) {
+    clearTimeout(abortTimeout);
+  }
+  if (assignedInClosure) {
+    return `${body}:${assignedInClosure}`;
+  }
+  return body;
+}
+
+function _prepareUrl(url: string): string {
+  const trimmed = url.trim();
+  if (!trimmed) {
+    return "https://example.com";
+  }
+  if (trimmed.startsWith("http://")) {
+    return trimmed;
+  }
+  if (trimmed.startsWith("https://")) {
+    return trimmed;
+  }
+  return `https://${trimmed}`;
+}
+
+function _executeRequest(url: string, timeoutMs: number): string {
+  if (timeoutMs <= 0) {
+    return _formatResult(url, "default");
+  }
+  if (timeoutMs > 60000) {
+    return _formatResult(url, "capped");
+  }
+  return _formatResult(url, "ok");
+}
+
+function _formatResult(url: string, status: string): string {
+  if (status === "capped") {
+    return `capped:${url}`;
+  }
+  if (status === "default") {
+    return `default:${url}`;
+  }
+  if (status === "retry") {
+    return `retry:${url}`;
+  }
+  if (status === "timeout") {
+    return `timeout:${url}`;
+  }
+  if (status === "cached") {
+    return `cached:${url}`;
+  }
+  return `ok:${url}`;
+}
+"#;
+        let mut f_ts = parse_source_checked("src/fetch.ts", ts_src.as_bytes()).unwrap();
+        add_ref(&mut f_ts, "_prepareUrl", "src/fetch.ts", 9);
+        add_ref(&mut f_ts, "_executeRequest", "src/fetch.ts", 10);
+        add_ref(&mut f_ts, "_formatResult", "src/fetch.ts", 36);
+        add_ref(&mut f_ts, "_formatResult", "src/fetch.ts", 39);
+        add_ref(&mut f_ts, "_formatResult", "src/fetch.ts", 41);
+        let files_ts = vec![f_ts];
+        let by_lower_ts = HashMap::from([("src/fetch.ts".to_string(), 0usize)]);
+        let flows_ts = carve_connected_flows(
+            &files_ts,
+            &by_lower_ts,
+            &HashSet::new(),
+            &[],
+            None,
+            &HashSet::new(),
+            10,
+        );
+        assert_eq!(flows_ts.len(), 1, "expected 1 ts flow: {flows_ts:?}");
+        let ts_facts = &flows_ts[0].fact_sheet.facts;
+        assert!(
+            ts_facts.iter().any(|f| {
+                f.kind == FlowFactKind::NeverAssignedLocal && f.summary.contains("abortTimeout")
+            }),
+            "expected NeverAssignedLocal for abortTimeout, got {ts_facts:?}"
+        );
+        assert!(
+            !ts_facts.iter().any(|f| {
+                f.kind == FlowFactKind::NeverAssignedLocal
+                    && f.summary.contains("assignedInClosure")
+            }),
+            "closure-assigned variable must NOT be flagged as NeverAssignedLocal: {ts_facts:?}"
+        );
+    }
+
+    #[test]
+    #[ignore = "set SNIFF_OFFLINE_CENSUS_REPO (and optional SNIFF_OFFLINE_CENSUS_OUT, SNIFF_OFFLINE_CENSUS_SKIP_SCIP=1) to run $0 offline flow-fact census"]
+    fn offline_flow_fact_census() {
+        use super::super::flow_facts::OfflineFlowCensusRepo;
+
+        let repo = std::env::var("SNIFF_OFFLINE_CENSUS_REPO")
+            .expect("set SNIFF_OFFLINE_CENSUS_REPO to a local repository path");
+        let out_path = std::env::var("SNIFF_OFFLINE_CENSUS_OUT").ok();
+        let skip_scip = std::env::var("SNIFF_OFFLINE_CENSUS_SKIP_SCIP").as_deref() == Ok("1");
+
+        let repo_path = Path::new(&repo);
+        let config = crate::config_loader::resolve_config(repo_path)
+            .unwrap_or_else(|_| crate::config::ResolvedConfig::default());
+        let paths = crate::walker::walk(&repo, &config).unwrap_or_default();
+        let mut parsed = Vec::new();
+        for path in &paths {
+            if let Ok(rec) = crate::parser::parse_file_for_review_checked(path) {
+                parsed.push(rec);
+            }
+        }
+        let mut graph = crate::symbol_graph::SymbolGraph::new(&repo);
+        for path in &paths {
+            if let Ok(syms) = crate::parser::parse_file_symbols_checked(path) {
+                graph.add_file(syms);
+            }
+        }
+        graph.resolve_all();
+        let context_files = parsed.clone();
+        crate::callgraph::build_references_with_context(&mut parsed, &context_files, &graph);
+
+        let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+        let (scip_refs, scip_ok, scip_error) = if skip_scip {
+            (Vec::new(), false, Some("skipped".to_string()))
+        } else {
+            rt.block_on(async {
+                match crate::semantic_indexer_runner::run_required_indexers(repo_path, &parsed)
+                    .await
+                {
+                    Ok(indexes) => {
+                        let mut refs_all = Vec::<CompilerMethodReference>::new();
+                        for (kind, index) in indexes {
+                            let index_files =
+                                crate::semantic_indexer_runner::files_for_indexer(&parsed, kind);
+                            if let Ok(joined) = crate::semantic_method_join::join_methods(
+                                repo_path,
+                                &index_files,
+                                &index,
+                            ) && let Ok(refs) =
+                                crate::semantic_method_join::compiler_method_references(
+                                    repo_path,
+                                    &index_files,
+                                    &index,
+                                    &joined,
+                                )
+                            {
+                                refs_all.extend(refs);
+                            }
+                        }
+                        (refs_all, true, None)
+                    }
+                    Err(err) => (Vec::new(), false, Some(err)),
+                }
+            })
+        };
+
+        let mut files_by_lower_path = HashMap::with_capacity(parsed.len());
+        let mut test_runner_methods = HashSet::new();
+        for (idx, file) in parsed.iter().enumerate() {
+            let lower = file.file_path.to_lowercase();
+            files_by_lower_path.insert(lower.clone(), idx);
+            test_runner_methods.extend(
+                crate::scorer::method::cfg_test_method_lines(file)
+                    .into_iter()
+                    .map(|line| (lower.clone(), line)),
+            );
+        }
+        let flows = carve_connected_flows(
+            &parsed,
+            &files_by_lower_path,
+            &test_runner_methods,
+            &scip_refs,
+            None,
+            &HashSet::new(),
+            50,
+        );
+        let mut fact_counts = BTreeMap::<String, usize>::new();
+        let mut sample_facts = Vec::<String>::new();
+        let mut flows_with_facts = 0usize;
+        let mut max_plumbing_ratio_pct = 0usize;
+        for f in &flows {
+            max_plumbing_ratio_pct =
+                max_plumbing_ratio_pct.max(f.fact_sheet.metrics.plumbing_ratio_pct);
+            if !f.fact_sheet.facts.is_empty() {
+                flows_with_facts += 1;
+            }
+            for fact in &f.fact_sheet.facts {
+                *fact_counts
+                    .entry(fact.kind.label().to_string())
+                    .or_insert(0) += 1;
+                if sample_facts.len() < 12 {
+                    sample_facts.push(format!(
+                        "[{}] ({}) {}",
+                        fact.kind.label(),
+                        f.root_label,
+                        fact.summary
+                    ));
+                }
+            }
+        }
+        let method_count: usize = parsed.iter().map(|f| f.methods.len()).sum();
+        let record = OfflineFlowCensusRepo {
+            repo: repo.clone(),
+            files: parsed.len(),
+            methods: method_count,
+            scip_ok,
+            scip_error,
+            carved_flows: flows.len(),
+            flows_with_facts,
+            max_plumbing_ratio_pct,
+            fact_counts_by_kind: fact_counts,
+            sample_facts,
+        };
+        let json = serde_json::to_string_pretty(&record).expect("serialize census");
+        println!("OFFLINE_FLOW_CENSUS_JSON_START\n{json}\nOFFLINE_FLOW_CENSUS_JSON_END");
+        if let Some(path) = out_path {
+            std::fs::write(&path, &json).expect("write census json");
+        }
+    }
+
+    #[test]
     #[ignore = "set SNIFF_FLOW_EXPERIMENT_REPO (and optionally SNIFF_FLOW_EXPERIMENT_OUT) to run live DeepSeek connected-flow experiment with skeptic verification"]
     fn live_connected_flow_deepseek_experiment() {
         let repo = std::env::var("SNIFF_FLOW_EXPERIMENT_REPO")
@@ -1815,7 +2233,7 @@ export function tagError(error: unknown, meta: { phase: string }): never {
         let paths = crate::walker::walk(&repo, &config).expect("walk repo");
         let mut parsed = Vec::new();
         for path in &paths {
-            if let Ok(rec) = crate::parser::parse_file_checked(path) {
+            if let Ok(rec) = crate::parser::parse_file_for_review_checked(path) {
                 parsed.push(rec);
             }
         }

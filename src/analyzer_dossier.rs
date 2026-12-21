@@ -1204,6 +1204,8 @@ mod cochange;
 mod complexity;
 #[path = "analyzer_dossier_echo_chambers.rs"]
 mod echo_chambers;
+#[path = "analyzer_dossier_flow_facts.rs"]
+pub(crate) mod flow_facts;
 #[path = "analyzer_dossier_flows.rs"]
 pub(crate) mod flows;
 #[path = "analyzer_dossier_invariants.rs"]

@@ -20,10 +20,10 @@ use std::path::Path;
 /// across the full body text (including strings and comments) so an emitted name
 /// cannot be referenced anywhere in the body.
 pub(super) fn unused_method_parameters(method: &MethodRecord) -> Vec<String> {
-    if method.param_count == 0
-        || is_protocol_stub_method(method)
-        || is_language_protocol_method(method)
-    {
+    if is_protocol_stub_method(method) || is_language_protocol_method(method) {
+        return Vec::new();
+    }
+    if method.param_count == 0 && !method.source.contains(',') && method.source.contains("()") {
         return Vec::new();
     }
     match method.language.as_str() {
