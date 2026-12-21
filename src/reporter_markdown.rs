@@ -22,6 +22,7 @@ pub(super) fn write_markdown_report(
         render_file_only_findings(run_report, &mut md_lines);
     } else {
         render_subsystem_rollups(&run_report.subsystem_rollups, &mut md_lines);
+        render_connected_flow_findings(&run_report.connected_flow_findings, &mut md_lines);
         render_contract_drift_cases(&run_report.slop_cases, &mut md_lines);
         render_case_tier(
             &run_report.slop_cases,
@@ -55,6 +56,7 @@ pub(super) fn write_markdown_report(
         &run_report.stats,
         &run_report.llm_verdicts,
         &run_report.slop_cases,
+        run_report.connected_flow_findings.len(),
         cost_str,
     );
     write_report_atomically(
@@ -267,6 +269,73 @@ fn render_subsystem_rollups(
             "- **Simplification tradeoff:** {}",
             rollup.simplification_tradeoff
         ));
+        md_lines.push(String::new());
+    }
+}
+
+fn render_connected_flow_findings(
+    findings: &[crate::report_types::ConnectedFlowFinding],
+    md_lines: &mut Vec<String>,
+) {
+    if findings.is_empty() {
+        return;
+    }
+    md_lines.push("## Connected Flow Findings".to_string());
+    md_lines.push(String::new());
+    md_lines.push(
+        "_Whole-flow findings grounded against SCIP-carved connected call subgraphs and confirmed by an adversarial skeptic verifier pass._".to_string(),
+    );
+    md_lines.push(String::new());
+    for finding in findings {
+        md_lines.push(format!("### {}", finding.title));
+        md_lines.push(String::new());
+        md_lines.push(format!(
+            "- **Track:** `{}` (`{}`)",
+            finding.track.label(),
+            finding.severity
+        ));
+        md_lines.push(format!("- **Flow root:** `{}`", finding.flow_root));
+        if !finding.involved_methods.is_empty() {
+            md_lines.push(format!(
+                "- **Involved methods:** {}",
+                finding
+                    .involved_methods
+                    .iter()
+                    .map(|m| format!("`{m}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+        md_lines.push(format!("- **Mechanism:** {}", finding.mechanism));
+        if !finding.contract_boundary.is_empty() {
+            md_lines.push(format!(
+                "- **Contract boundary:** {}",
+                finding.contract_boundary
+            ));
+        }
+        md_lines.push(format!("- **Proposed fix:** {}", finding.proposed_fix));
+        if !finding.verifier_note.is_empty() {
+            md_lines.push(format!(
+                "- **Skeptic verification:** Confirmed — {}",
+                finding.verifier_note
+            ));
+        }
+        if !finding.evidence.is_empty() {
+            md_lines.push("- **Exact evidence:**".to_string());
+            for ev in &finding.evidence {
+                md_lines.push(format!(
+                    "  - `{}` lines `{}-{}`:",
+                    short_display_path(&ev.file_path),
+                    ev.start_line,
+                    ev.end_line
+                ));
+                md_lines.push("    ```text".to_string());
+                for line in ev.quote.lines() {
+                    md_lines.push(format!("    {line}"));
+                }
+                md_lines.push("    ```".to_string());
+            }
+        }
         md_lines.push(String::new());
     }
 }
@@ -829,6 +898,7 @@ mod tests {
             method_review_records: vec![],
             slop_cases: vec![],
             subsystem_rollups: vec![],
+            connected_flow_findings: vec![],
             stats: RunStats {
                 files_scanned: 2,
                 methods_analyzed: 2,
@@ -856,6 +926,7 @@ mod tests {
             method_review_records: vec![],
             slop_cases: vec![],
             subsystem_rollups: vec![],
+            connected_flow_findings: vec![],
             stats: RunStats::default(),
         };
         let out_path = temp_report_path();
@@ -889,6 +960,7 @@ mod tests {
             method_review_records: vec![],
             slop_cases: vec![],
             subsystem_rollups: vec![],
+            connected_flow_findings: vec![],
             stats: RunStats {
                 files_scanned: 1,
                 methods_analyzed: 1,
@@ -930,6 +1002,7 @@ mod tests {
                 provenance: vec!["adversarial_verifier:unresolved".to_string()],
             }],
             subsystem_rollups: vec![],
+            connected_flow_findings: vec![],
             stats: RunStats {
                 method_reviews_expected: 1,
                 method_reviews_completed: 1,
@@ -978,6 +1051,7 @@ mod tests {
                 provenance: vec!["method:src/demo.py:demo:10-12".to_string()],
             }],
             subsystem_rollups: vec![],
+            connected_flow_findings: vec![],
             stats: RunStats {
                 files_scanned: 1,
                 methods_analyzed: 1,
@@ -1060,6 +1134,7 @@ mod tests {
             method_review_records: vec![],
             slop_cases: vec![],
             subsystem_rollups: vec![],
+            connected_flow_findings: vec![],
             stats: RunStats {
                 method_reviews_expected: 1,
                 ..RunStats::default()
@@ -1109,6 +1184,7 @@ mod tests {
                 provenance: vec!["counterfactual:disproved".to_string()],
             }],
             subsystem_rollups: vec![],
+            connected_flow_findings: vec![],
             stats: RunStats {
                 files_scanned: 1,
                 methods_analyzed: 1,
@@ -1165,6 +1241,7 @@ mod tests {
                 provenance: vec!["counterfactual:advisory_contract_drift".to_string()],
             }],
             subsystem_rollups: vec![],
+            connected_flow_findings: vec![],
             stats: RunStats {
                 files_scanned: 1,
                 methods_analyzed: 1,
@@ -1336,6 +1413,7 @@ mod tests {
                 what_it_does_today: "An unreachable 2-method publishing island.".to_string(),
                 simplification_tradeoff: "Retiring the island together avoids leaving orphaned helpers behind.".to_string(),
             }],
+            connected_flow_findings: vec![],
             stats: RunStats {
                 files_scanned: 1,
                 methods_analyzed: 1,
@@ -1419,6 +1497,7 @@ mod tests {
             method_review_records: vec![rec_a, rec_b],
             slop_cases: collapsed,
             subsystem_rollups: vec![],
+            connected_flow_findings: vec![],
             stats: RunStats {
                 files_scanned: 2,
                 methods_analyzed: 2,

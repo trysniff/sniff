@@ -70,6 +70,8 @@ fn object_looks_like_result(map: &serde_json::Map<String, serde_json::Value>) ->
         || map.contains_key("cases")
         || map.contains_key("decisions")
         || map.contains_key("proofs")
+        || map.contains_key("findings")
+        || map.contains_key("verdicts")
 }
 
 fn repair_unclosed_object(content: &str) -> Option<String> {

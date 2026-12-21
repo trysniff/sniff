@@ -431,6 +431,7 @@ async fn build_run_report(
         review.method_cases,
         review.synthesis_cases,
         review.subsystem_rollups,
+        review.connected_flow_findings,
         stats,
     );
     Ok((report, has_issues, context_file_records))

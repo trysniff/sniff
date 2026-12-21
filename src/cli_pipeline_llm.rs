@@ -1,7 +1,9 @@
 use crate::analyzer::{ReviewProgress, ReviewProgressCallback};
 use crate::config::ResolvedConfig;
 use crate::llm::LLMClient;
-use crate::report_types::{LLMVerdict, MethodReviewRecord, StaticFlag, SubsystemRollup};
+use crate::report_types::{
+    ConnectedFlowFinding, LLMVerdict, MethodReviewRecord, StaticFlag, SubsystemRollup,
+};
 use crate::slop_cases::SlopCase;
 use crate::types::FileRecord;
 use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
@@ -73,6 +75,9 @@ pub(super) async fn run_llm_checks(
         Vec<SlopCase>,
         Vec<SlopCase>,
         Vec<SubsystemRollup>,
+        Vec<ConnectedFlowFinding>,
+        usize,
+        usize,
         usize,
         usize,
         usize,
@@ -88,8 +93,11 @@ pub(super) async fn run_llm_checks(
             Vec::new(),
             Vec::new(),
             Vec::new(),
+            Vec::new(),
             input.role_input_tokens,
             input.role_output_tokens,
+            0,
+            0,
             0,
         ));
     }
@@ -266,6 +274,54 @@ pub(super) async fn run_llm_checks(
     }
     let subsystem_rollups =
         crate::analyzer::finalize_subsystem_rollups(analysis.subsystem_rollups, &proof.cases);
+    let connected_flows_enabled = std::env::var("SNIFF_CONNECTED_FLOWS").as_deref() != Ok("0");
+    let current_spent_usd = {
+        let rates = crate::pricing::PricingRates::from_env();
+        let total_in_so_far = in_tok
+            + input.role_input_tokens
+            + synthesis.input_tokens
+            + adjudication.input_tokens
+            + proof.input_tokens;
+        let total_out_so_far = out_tok
+            + input.role_output_tokens
+            + synthesis.output_tokens
+            + adjudication.output_tokens
+            + proof.output_tokens;
+        rates.cost(
+            total_in_so_far,
+            usage_client.cached_input_tokens(),
+            total_out_so_far,
+        )
+    };
+    let budget_allows_flows = input
+        .budget_usd
+        .is_none_or(|limit| current_spent_usd < limit);
+    let (connected_flow_findings, flow_in_tok, flow_out_tok) =
+        if connected_flows_enabled && budget_allows_flows {
+            let mut signal_methods = HashSet::<(String, usize)>::new();
+            for rollup in &subsystem_rollups {
+                for m in &rollup.members {
+                    signal_methods.insert((m.file_path.to_lowercase(), m.start_line));
+                }
+            }
+            for flag in input.static_flags {
+                if flag.start_line > 0 {
+                    signal_methods.insert((flag.file_path.to_lowercase(), flag.start_line));
+                }
+            }
+            let flow_context = merge_proof_files(input.file_records, input.context_file_records);
+            crate::analyzer::run_connected_flow_audit(
+                input.file_records,
+                &flow_context,
+                input.compiler_method_references,
+                &signal_methods,
+                Arc::clone(&client),
+                crate::analyzer::DEFAULT_MAX_CONNECTED_FLOWS,
+            )
+            .await?
+        } else {
+            (Vec::new(), 0, 0)
+        };
     let synthesis_cases = proof
         .cases
         .into_iter()
@@ -277,17 +333,22 @@ pub(super) async fn run_llm_checks(
         proofed_method_cases,
         synthesis_cases,
         subsystem_rollups,
+        connected_flow_findings,
         in_tok
             + input.role_input_tokens
             + synthesis.input_tokens
             + adjudication.input_tokens
-            + proof.input_tokens,
+            + proof.input_tokens
+            + flow_in_tok,
         out_tok
             + input.role_output_tokens
             + synthesis.output_tokens
             + adjudication.output_tokens
-            + proof.output_tokens,
+            + proof.output_tokens
+            + flow_out_tok,
         usage_client.cached_input_tokens(),
+        flow_in_tok,
+        flow_out_tok,
     ))
 }
 
@@ -298,6 +359,7 @@ pub(super) struct ReviewArtifacts {
     pub(super) method_cases: Vec<SlopCase>,
     pub(super) synthesis_cases: Vec<SlopCase>,
     pub(super) subsystem_rollups: Vec<SubsystemRollup>,
+    pub(super) connected_flow_findings: Vec<ConnectedFlowFinding>,
     pub(super) in_tok: usize,
     pub(super) out_tok: usize,
     pub(super) cached_in_tok: usize,
@@ -500,9 +562,12 @@ pub(super) async fn prepare_review_artifacts(
         method_cases,
         synthesis_cases,
         subsystem_rollups,
+        connected_flow_findings,
         fallback_in_tok,
         fallback_out_tok,
         fallback_cached_in_tok,
+        flow_in_tok,
+        flow_out_tok,
     ) = review_result?;
     let journal_usage = execution
         .journal_path
@@ -513,6 +578,7 @@ pub(super) async fn prepare_review_artifacts(
     let fallback_rates = crate::pricing::PricingRates::from_env();
     let fallback_cost =
         fallback_rates.cost(fallback_in_tok, fallback_cached_in_tok, fallback_out_tok);
+    let flow_cost = fallback_rates.cost(flow_in_tok, 0, flow_out_tok);
     let (
         in_tok,
         out_tok,
@@ -531,10 +597,10 @@ pub(super) async fn prepare_review_artifacts(
         ),
         |summary| {
             (
-                summary.input_tokens,
-                summary.output_tokens,
+                summary.input_tokens + flow_in_tok,
+                summary.output_tokens + flow_out_tok,
                 summary.cached_input_tokens,
-                summary.estimated_cost_usd,
+                summary.estimated_cost_usd + flow_cost,
                 summary.pricing_snapshots,
                 summary.pricing_provenance_complete,
             )
@@ -548,6 +614,7 @@ pub(super) async fn prepare_review_artifacts(
         method_cases,
         synthesis_cases,
         subsystem_rollups,
+        connected_flow_findings,
         in_tok,
         out_tok,
         cached_in_tok,

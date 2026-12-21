@@ -58,6 +58,27 @@ pub struct AnalysisResult {
     pub subsystem_rollups: Vec<SubsystemRollup>,
 }
 
+pub(crate) const DEFAULT_MAX_CONNECTED_FLOWS: usize = dossier::flows::DEFAULT_MAX_CONNECTED_FLOWS;
+
+pub(crate) async fn run_connected_flow_audit(
+    reviewed_files: &[FileRecord],
+    context_files: &[FileRecord],
+    compiler_method_references: &[crate::semantic_method_join::CompilerMethodReference],
+    signal_methods: &std::collections::HashSet<(String, usize)>,
+    client: Arc<LLMClient>,
+    max_flows: usize,
+) -> Result<(Vec<crate::report_types::ConnectedFlowFinding>, usize, usize), String> {
+    dossier::flows::run_connected_flow_audit(
+        reviewed_files,
+        context_files,
+        compiler_method_references,
+        signal_methods,
+        client,
+        max_flows,
+    )
+    .await
+}
+
 pub(crate) fn finalize_subsystem_rollups(
     candidates: Vec<SubsystemRollup>,
     cases: &[crate::slop_cases::SlopCase],

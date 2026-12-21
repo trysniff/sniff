@@ -23,7 +23,9 @@ pub(super) fn vote_key(schema: ResponseSchema, value: &Value) -> String {
         ResponseSchema::MethodIntentBatchReview
         | ResponseSchema::SemanticMethodBatchReview
         | ResponseSchema::CaseAdjudication
-        | ResponseSchema::CaseProof => value.to_string(),
+        | ResponseSchema::CaseProof
+        | ResponseSchema::ConnectedFlowAudit
+        | ResponseSchema::ConnectedFlowVerification => value.to_string(),
     }
 }
 
@@ -88,6 +90,8 @@ fn vote_rank(schema: ResponseSchema, value: &Value) -> usize {
         | ResponseSchema::SemanticMethodBatchReview
         | ResponseSchema::CaseAdjudication
         | ResponseSchema::CaseProof
+        | ResponseSchema::ConnectedFlowAudit
+        | ResponseSchema::ConnectedFlowVerification
         | ResponseSchema::RoleClassification => 0,
     }
 }

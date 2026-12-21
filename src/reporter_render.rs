@@ -20,6 +20,7 @@ pub fn render_report(
         &run_report.stats,
         &run_report.llm_verdicts,
         &run_report.slop_cases,
+        run_report.connected_flow_findings.len(),
         &cost_str,
         out,
     );

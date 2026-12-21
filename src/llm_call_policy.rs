@@ -80,6 +80,8 @@ fn schema_name(schema: ResponseSchema) -> &'static str {
         ResponseSchema::CaseSynthesis => "case_synthesis",
         ResponseSchema::CaseAdjudication => "case_adjudication",
         ResponseSchema::CaseProof => "case_proof",
+        ResponseSchema::ConnectedFlowAudit => "connected_flow_audit",
+        ResponseSchema::ConnectedFlowVerification => "connected_flow_verification",
         ResponseSchema::FileReview => "file",
         ResponseSchema::RoleClassification => "role",
     }

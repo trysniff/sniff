@@ -262,6 +262,45 @@ pub struct SubsystemRollup {
     pub simplification_tradeoff: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConnectedFlowTrack {
+    SprawlOrOverengineering,
+    BrokenAssumptionOrSilentFailure,
+}
+
+impl ConnectedFlowTrack {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::SprawlOrOverengineering => "Sprawl / over-engineering",
+            Self::BrokenAssumptionOrSilentFailure => "Broken assumption / silent failure",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConnectedFlowEvidence {
+    pub file_path: String,
+    pub start_line: usize,
+    pub end_line: usize,
+    pub quote: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConnectedFlowFinding {
+    pub track: ConnectedFlowTrack,
+    pub severity: String,
+    pub flow_root: String,
+    pub title: String,
+    pub mechanism: String,
+    pub involved_methods: Vec<String>,
+    pub evidence: Vec<ConnectedFlowEvidence>,
+    pub contract_boundary: String,
+    pub proposed_fix: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub verifier_note: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunReport {
     pub file_verdicts: Vec<FileVerdict>,
@@ -273,5 +312,7 @@ pub struct RunReport {
     pub slop_cases: Vec<SlopCase>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub subsystem_rollups: Vec<SubsystemRollup>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub connected_flow_findings: Vec<ConnectedFlowFinding>,
     pub stats: RunStats,
 }

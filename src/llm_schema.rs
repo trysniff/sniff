@@ -41,6 +41,14 @@ pub(super) fn schema_description(schema: ResponseSchema) -> String {
             "Required root field: proofs (array). Return exactly one proof for every case. Each proof must contain case_id (string), decision (validated or unresolved), reason (string), and edits (array). Validated proofs require at least one edit with file_path (string), start_line (positive integer), end_line (positive integer), and replacement (string); unresolved proofs must contain no edits."
                 .to_string()
         }
+        ResponseSchema::ConnectedFlowAudit => {
+            "Required root field: findings (array of objects; empty array when clean). Also emit flow_purpose, internal_layers_assessment, and cross_boundary_checks BEFORE findings. Each finding requires track (sprawl_or_overengineering or broken_assumption_or_silent_failure), severity (high or medium), title (string), mechanism (string), involved_methods (non-empty array of strings), evidence (non-empty array of {file_path, start_line, end_line, quote}), contract_boundary (string), and proposed_fix (string)."
+                .to_string()
+        }
+        ResponseSchema::ConnectedFlowVerification => {
+            "Required root field: verdicts (array of objects). Return exactly one verdict per candidate_index with candidate_index (integer), decision (confirmed or rejected), and reason (string citing exact lines)."
+                .to_string()
+        }
         ResponseSchema::FileReview => {
             "Required fields: smelly (bool), tier (string), evidence (string), cohesive (bool), name_accurate (bool), reason (string). Allowed tiers are slop, kinda_slop, clean, unresolved; unresolved means the file-level evidence is insufficient and must use smelly=false."
                 .to_string()
@@ -270,6 +278,16 @@ pub(super) fn validate_schema(
             }
             Some(_) => wrong_type.push("proofs".to_string()),
             None => missing.push("proofs".to_string()),
+        },
+        ResponseSchema::ConnectedFlowAudit => match obj.get("findings") {
+            Some(findings) if findings.is_array() => {}
+            Some(_) => wrong_type.push("findings".to_string()),
+            None => missing.push("findings".to_string()),
+        },
+        ResponseSchema::ConnectedFlowVerification => match obj.get("verdicts") {
+            Some(verdicts) if verdicts.is_array() => {}
+            Some(_) => wrong_type.push("verdicts".to_string()),
+            None => missing.push("verdicts".to_string()),
         },
         ResponseSchema::FileReview => {
             check_bool(obj, "smelly", &mut missing, &mut wrong_type);

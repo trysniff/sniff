@@ -77,6 +77,7 @@ pub(super) fn append_footer(
     s: &RunStats,
     verdicts: &[LLMVerdict],
     cases: &[SlopCase],
+    connected_flow_count: usize,
     cost_str: &str,
 ) {
     let (kinda, slop, unresolved, rejected, contract_drift) = verdict_counts(verdicts, cases);
@@ -116,6 +117,12 @@ pub(super) fn append_footer(
             contract_drift
         ));
     }
+    if connected_flow_count > 0 {
+        md_lines.push(format!(
+            "**Connected flow findings:** {} (skeptic-verified)",
+            connected_flow_count
+        ));
+    }
     if rejected > 0 {
         md_lines.push(format!("**Rejected by checks:** {}", rejected));
     }
@@ -129,6 +136,7 @@ pub(super) fn print_summary(
     s: &RunStats,
     verdicts: &[LLMVerdict],
     cases: &[SlopCase],
+    connected_flow_count: usize,
     cost_str: &str,
     out: Option<&str>,
 ) {
@@ -136,6 +144,9 @@ pub(super) fn print_summary(
     let resolved_methods = s.method_reviews_completed.saturating_sub(unresolved);
     println!("Report written to {}", out.unwrap_or("sniff-report.md"));
     let mut extras = Vec::new();
+    if connected_flow_count > 0 {
+        extras.push(format!("{connected_flow_count} Connected Flow"));
+    }
     if contract_drift > 0 {
         extras.push(format!("{contract_drift} Contract Drift (advisory)"));
     }
@@ -210,7 +221,7 @@ mod tests {
             verdict("c.rs", FindingTier::Slop),
         ];
 
-        append_footer(&mut lines, &stats, &verdicts, &[], "$0.00");
+        append_footer(&mut lines, &stats, &verdicts, &[], 0, "$0.00");
 
         assert!(
             lines
@@ -251,6 +262,7 @@ mod tests {
             &stats,
             &[verdict("a.rs", FindingTier::Unresolved)],
             &[],
+            0,
             "$0.00",
         );
 

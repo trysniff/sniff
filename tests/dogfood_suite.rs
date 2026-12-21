@@ -790,6 +790,22 @@ fn semanticize_method_response(request: &str, body: &str) -> String {
 
 fn proof_mock_response(request: &str) -> Option<String> {
     let prompt = request_prompt(request);
+    if prompt.contains("=== CANDIDATES TO VERIFY ===") {
+        return Some(
+            serde_json::json!({
+                "choices": [{"message": {"content": "{\"verdicts\":[]}"}}]
+            })
+            .to_string(),
+        );
+    }
+    if prompt.contains("=== CONNECTED FLOW:") {
+        return Some(
+            serde_json::json!({
+                "choices": [{"message": {"content": "{\"flow_purpose\":\"mock\",\"internal_layers_assessment\":\"mock\",\"cross_boundary_checks\":\"mock\",\"findings\":[]}"}}]
+            })
+            .to_string(),
+        );
+    }
     if !prompt.contains("counterfactual proof stage")
         && !prompt.contains("RESPONSE RULES")
         && !request.contains("\\nEVIDENCE ")

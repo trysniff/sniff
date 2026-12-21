@@ -61,6 +61,8 @@ pub enum ResponseSchema {
     CaseSynthesis,
     CaseAdjudication,
     CaseProof,
+    ConnectedFlowAudit,
+    ConnectedFlowVerification,
     FileReview,
     RoleClassification,
 }

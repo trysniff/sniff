@@ -143,6 +143,7 @@ pub(super) fn build_run_report_from_parts(
     method_cases: Vec<SlopCase>,
     synthesis_cases: Vec<SlopCase>,
     subsystem_rollups: Vec<SubsystemRollup>,
+    connected_flow_findings: Vec<crate::report_types::ConnectedFlowFinding>,
     stats: RunStats,
 ) -> (RunReport, bool) {
     let file_verdicts = crate::file_verdicts::build_file_verdicts_with_mode(
@@ -153,6 +154,7 @@ pub(super) fn build_run_report_from_parts(
     );
     let mut slop_cases = method_cases;
     slop_cases.extend(synthesis_cases);
+    let has_flow_issues = !connected_flow_findings.is_empty();
     let run_report = RunReport {
         file_verdicts,
         static_flags,
@@ -160,6 +162,7 @@ pub(super) fn build_run_report_from_parts(
         method_review_records,
         slop_cases,
         subsystem_rollups,
+        connected_flow_findings,
         stats,
     };
 
@@ -170,7 +173,7 @@ pub(super) fn build_run_report_from_parts(
         .slop_cases
         .iter()
         .any(|case| case.tier != crate::types::FindingTier::Clean);
-    let has_issues = has_method_issues || has_case_issues;
+    let has_issues = has_method_issues || has_case_issues || has_flow_issues;
 
     (run_report, has_issues)
 }
