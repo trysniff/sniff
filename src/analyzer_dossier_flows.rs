@@ -52,11 +52,19 @@ pub(crate) struct FlowEdge {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OmittedCalleeSummary {
+    pub(crate) label: String,
+    pub(crate) signature: String,
+    pub(crate) always_throws: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ConnectedFlow {
     pub(crate) flow_id: String,
     pub(crate) root_label: String,
     pub(crate) members: Vec<FlowMember>,
     pub(crate) edges: Vec<FlowEdge>,
+    pub(crate) omitted_callees: Vec<OmittedCalleeSummary>,
     pub(crate) total_loc: usize,
     pub(crate) internal_loc: usize,
     pub(crate) internal_count: usize,
@@ -332,6 +340,7 @@ pub(crate) fn carve_connected_flows(
         }
 
         let mut edges = Vec::<FlowEdge>::new();
+        let mut omitted_indices = BTreeSet::<usize>::new();
         for &src_idx in &order {
             for &dst_idx in &callees_of[src_idx] {
                 if member_set.contains(&dst_idx) {
@@ -339,9 +348,30 @@ pub(crate) fn carve_connected_flows(
                         caller: prod_methods[src_idx].short_label.clone(),
                         callee: prod_methods[dst_idx].short_label.clone(),
                     });
+                } else {
+                    omitted_indices.insert(dst_idx);
                 }
             }
         }
+        let mut omitted_callees: Vec<OmittedCalleeSummary> = omitted_indices
+            .into_iter()
+            .map(|dst_idx| {
+                let pm = &prod_methods[dst_idx];
+                let signature = extract_method_signature(&pm.method.source);
+                let always_throws = always_terminates_via_throw(&pm.method.source, &signature);
+                OmittedCalleeSummary {
+                    label: pm.short_label.clone(),
+                    signature,
+                    always_throws,
+                }
+            })
+            .collect();
+        omitted_callees.sort_by(|a, b| {
+            b.always_throws
+                .cmp(&a.always_throws)
+                .then_with(|| a.label.cmp(&b.label))
+        });
+        omitted_callees.truncate(24);
 
         // Sprawl-aware ranking:
         // Reward multi-hop call depth, cross-file hops, thin internal wrapper layers, and
@@ -368,6 +398,7 @@ pub(crate) fn carve_connected_flows(
             root_label: root.short_label.clone(),
             members,
             edges,
+            omitted_callees,
             total_loc: acc_loc,
             internal_loc,
             internal_count,
@@ -429,6 +460,22 @@ pub(crate) fn render_flow_packet(flow: &ConnectedFlow) -> String {
     for edge in &flow.edges {
         out.push_str(&format!("  - {} -> {}\n", edge.caller, edge.callee));
     }
+    if !flow.omitted_callees.is_empty() {
+        out.push_str(
+            "Omitted repository callees called by this flow (bodies not shown; do NOT speculate beyond these signatures):\n",
+        );
+        for callee in &flow.omitted_callees {
+            let throw_note = if callee.always_throws {
+                " [ALWAYS THROWS / NEVER RETURNS]"
+            } else {
+                ""
+            };
+            out.push_str(&format!(
+                "  - {} => `{}`{throw_note}\n",
+                callee.label, callee.signature
+            ));
+        }
+    }
     out.push('\n');
 
     for (idx, m) in flow.members.iter().enumerate() {
@@ -489,7 +536,7 @@ Look at the ENTIRE flow together and report concrete, non-trivial findings acros
      * A caller assumes a callee validates/throws/normalizes, while the callee silently returns None/empty/stale/unvalidated data (or vice versa).
      * A callee returns a sentinel, partial result, or swallowed-error fallback that the caller treats as success, or an opt-out flag (`*_is_error=False`) that still unconditionally raises.
      * Dead half-migrated error/timeout/cleanup paths whose trigger variable is never assigned or unreachable.
-   - STRICTLY FORBIDDEN: Do NOT invent hypothetical external-input "what if?" scenarios on entrypoint arguments (e.g., "what if an external caller passes null/negative/malformed input?"). Only report issues proven verbatim by the lines below.
+   - STRICTLY FORBIDDEN: Do NOT invent hypothetical external-input "what if?" scenarios on entrypoint arguments (e.g., "what if an external caller passes null/negative/malformed input?"). Do NOT assume an omitted/unshown callee (whether listed under "Omitted repository callees" or an external library call) swallows errors, fails to throw, or fails to validate unless its full body is shown in this packet or its signature proves it. Only report issues proven verbatim by the lines below.
 
 If your analysis confirms the flow is clean and well-structured, return `"findings": []`. Never nitpick naming, formatting, comments, or standard readability splits.
 
@@ -547,11 +594,12 @@ pub(crate) fn build_skeptic_verification_prompt(
     format!(
         r#"You are an adversarial SKEPTIC VERIFIER for Sniff. Your ONLY job is to try to DISPROVE each candidate finding below by checking the exact source lines, indentation, control flow, and SCIP boundary tags in the flow packet.
 
-For EACH candidate, check all 4 falsification tests:
+For EACH candidate, check all 5 falsification tests:
 1. Factual / control-flow accuracy: Re-read the EXACT lines and indentation cited. Did the candidate misread indentation, execution order, early returns, loop/branch scope, or variable assignment? If ANY factual claim in `mechanism` is false -> REJECT.
 2. Reachability / necessity: Is the alleged dead code, unused variable, or duplicate check actually assigned/used/reachable on another path in the packet, or required for a distinct behavior? If yes -> REJECT.
 3. SCIP boundary safety: Does `proposed_fix` delete, rename, or break the observable contract of any method tagged `[EXTERNAL CONTRACT BOUNDARY]`? If yes -> REJECT.
 4. Non-speculation & non-nit: Is the candidate merely inventing a hypothetical external caller input ("what if a caller passes null?") or nitpicking clean cohesive decomposition/naming? If yes -> REJECT.
+5. Omitted / external callee blind spot: Does the candidate depend on claiming what an omitted or unshown callee does (for example, claiming a helper "does not rethrow", "swallows errors", or "fails to validate" when that helper's full body is NOT shown in this packet, or contradicting an omitted-callee signature marked `: never` / `NoReturn` / `[ALWAYS THROWS / NEVER RETURNS]`)? If yes -> REJECT.
 
 Respond with `confirmed` ONLY if every factual claim holds verbatim against the exact lines below and the issue is concrete and real. Otherwise respond with `rejected` and cite the exact line that disproves it.
 
@@ -1001,6 +1049,142 @@ fn short_path_tail(path: &str) -> String {
     }
 }
 
+fn extract_method_signature(source: &str) -> String {
+    let mut parts = Vec::<&str>::new();
+    let mut paren_depth: i32 = 0;
+    for line in source.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if parts.is_empty()
+            && (trimmed.starts_with('@')
+                || trimmed.starts_with("//")
+                || trimmed.starts_with("/*")
+                || trimmed.starts_with('*')
+                || trimmed.starts_with('#'))
+        {
+            continue;
+        }
+        parts.push(trimmed);
+        let mut saw_body_open = false;
+        let bytes = trimmed.as_bytes();
+        for (i, &b) in bytes.iter().enumerate() {
+            match b {
+                b'(' => paren_depth += 1,
+                b')' => paren_depth = (paren_depth - 1).max(0),
+                b'{' if paren_depth == 0 => {
+                    saw_body_open = true;
+                    break;
+                }
+                b'=' if paren_depth == 0 && bytes.get(i + 1) == Some(&b'>') => {
+                    saw_body_open = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        if saw_body_open || (paren_depth == 0 && trimmed.ends_with(':')) || parts.len() >= 6 {
+            break;
+        }
+    }
+    let joined = parts.join(" ");
+    // Cut at the first body-opening `{` or `=>` outside parentheses so inline TS object types
+    // like `meta: { phase: string }` remain intact in the signature.
+    let mut depth: i32 = 0;
+    let mut cut_at = joined.len();
+    let bytes = joined.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        match b {
+            b'(' => depth += 1,
+            b')' => depth = (depth - 1).max(0),
+            b'{' if depth == 0 => {
+                cut_at = i;
+                break;
+            }
+            b'=' if depth == 0 && bytes.get(i + 1) == Some(&b'>') => {
+                cut_at = i;
+                break;
+            }
+            _ => {}
+        }
+    }
+    let sig = joined[..cut_at].trim().trim_end_matches(':').trim();
+    let normalized = normalize_ws(sig);
+    if normalized.chars().count() > 140 {
+        let clipped: String = normalized.chars().take(137).collect();
+        format!("{clipped}...")
+    } else {
+        normalized
+    }
+}
+
+fn always_terminates_via_throw(source: &str, signature: &str) -> bool {
+    let sig_compact = signature.replace(' ', "");
+    if sig_compact.ends_with(":never")
+        || sig_compact.contains("):never")
+        || sig_compact.contains("->NoReturn")
+        || sig_compact.contains("->Never")
+        || sig_compact.contains("->!")
+    {
+        return true;
+    }
+
+    let mut has_return = false;
+    let mut last_stmt = "";
+    for line in source.lines().skip(1) {
+        let t = line.trim();
+        if t.is_empty()
+            || t == "}"
+            || t == "{"
+            || t.starts_with("//")
+            || t.starts_with('#')
+            || t.starts_with("/*")
+            || t.starts_with('*')
+        {
+            continue;
+        }
+        if t == "return"
+            || t.starts_with("return ")
+            || t.starts_with("return;")
+            || t.starts_with("return(")
+        {
+            has_return = true;
+        }
+        last_stmt = t;
+    }
+    if has_return {
+        return false;
+    }
+    // Only treat the final statement as unconditional if it sits at the function's top body indent.
+    let top_indent = source
+        .lines()
+        .skip(1)
+        .filter_map(|line| {
+            let t = line.trim();
+            if t.is_empty()
+                || t == "}"
+                || t.starts_with("//")
+                || t.starts_with('#')
+                || t.starts_with("/*")
+                || t.starts_with('*')
+                || t.starts_with("\"\"\"")
+            {
+                None
+            } else {
+                Some(line.len() - line.trim_start().len())
+            }
+        })
+        .min();
+    let last_indent = source
+        .lines()
+        .rev()
+        .find(|line| line.trim() == last_stmt)
+        .map(|line| line.len() - line.trim_start().len());
+    let is_top_level = top_indent.is_some() && last_indent == top_indent;
+    is_top_level && (last_stmt.starts_with("throw ") || last_stmt.starts_with("raise "))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1379,6 +1563,7 @@ function _doFetch(url: string): string {
                 },
             ],
             edges: vec![],
+            omitted_callees: vec![],
             total_loc: 12,
             internal_loc: 4,
             internal_count: 1,
@@ -1476,6 +1661,136 @@ function _doFetch(url: string): string {
         let verified = apply_skeptic_verdicts(grounded, &verdicts);
         assert_eq!(verified.len(), 1);
         assert!(verified[0].verifier_note.contains("Verified:"));
+    }
+
+    #[test]
+    fn carves_omitted_callee_signatures_and_flags_never_throwing_helpers() {
+        let svc_src = r#"
+export async function downloadFigmaImages(fileKey: string): Promise<number> {
+  const items = _collectItems(fileKey);
+  const resolved = _resolveItems(items);
+  let results: string[];
+  try {
+    results = _fetchAll(resolved);
+  } catch (error) {
+    tagError(error, { phase: "download" });
+  }
+  return results.filter(Boolean).length;
+}
+
+function _collectItems(fileKey: string): string[] {
+  if (!fileKey) {
+    return [];
+  }
+  const trimmed = fileKey.trim();
+  if (!trimmed) {
+    return [];
+  }
+  const normalized = trimmed.replace(/-/g, ":");
+  if (normalized.startsWith("tmp:")) {
+    return [normalized];
+  }
+  return [normalized, `${normalized}:a`, `${normalized}:b`];
+}
+
+function _resolveItems(items: string[]): string[] {
+  const out: string[] = [];
+  for (const item of items) {
+    if (item.length === 0) {
+      continue;
+    }
+    const lower = item.toLowerCase();
+    if (lower.endsWith(".svg")) {
+      out.push(`svg:${lower}`);
+    } else {
+      out.push(`png:${lower}`);
+    }
+  }
+  return out;
+}
+
+function _fetchAll(items: string[]): string[] {
+  const out: string[] = [];
+  for (const item of items) {
+    if (item.startsWith("svg:")) {
+      out.push(item);
+    } else if (item.startsWith("png:")) {
+      out.push(`img:${item}`);
+    } else if (item.startsWith("gif:")) {
+      out.push(`anim:${item}`);
+    } else if (item.startsWith("webp:")) {
+      out.push(`web:${item}`);
+    } else if (item.length > 0) {
+      out.push(`ok:${item}`);
+    }
+  }
+  return out;
+}
+"#;
+        let err_src = r#"
+export function tagError(error: unknown, meta: { phase: string }): never {
+  if (error && typeof error === "object") {
+    (error as Record<string, unknown>).phase = meta.phase;
+  }
+  throw error;
+}
+"#;
+        let mut f_svc =
+            parse_source_checked("src/services/download.ts", svc_src.as_bytes()).unwrap();
+        let mut f_err =
+            parse_source_checked("src/utils/error-meta.ts", err_src.as_bytes()).unwrap();
+        add_ref(&mut f_svc, "_collectItems", "src/services/download.ts", 3);
+        add_ref(&mut f_svc, "_resolveItems", "src/services/download.ts", 4);
+        add_ref(&mut f_svc, "_fetchAll", "src/services/download.ts", 7);
+        // Simulate high fan-in (>= 12) so `tagError` is omitted from the flow members,
+        // just like a shared cross-file error utility in a real repo.
+        add_ref(&mut f_err, "tagError", "src/services/download.ts", 9);
+        for i in 0..12 {
+            add_ref(&mut f_err, "tagError", &format!("src/other/file_{i}.ts"), 5);
+        }
+
+        let files = vec![f_svc, f_err];
+        let by_lower: HashMap<String, usize> = files
+            .iter()
+            .enumerate()
+            .map(|(i, f)| (f.file_path.to_lowercase(), i))
+            .collect();
+        let flows = carve_connected_flows(
+            &files,
+            &by_lower,
+            &HashSet::new(),
+            &[],
+            None,
+            &HashSet::new(),
+            5,
+        );
+        assert_eq!(flows.len(), 1, "expected 1 flow: {flows:?}");
+        let flow = &flows[0];
+        assert!(
+            !flow.members.iter().any(|m| m.method_name == "tagError"),
+            "high-fan-in cross-file utility should be omitted from flow members"
+        );
+        let tag_summary = flow
+            .omitted_callees
+            .iter()
+            .find(|c| c.label.contains("tagError"))
+            .expect("omitted_callees should include tagError");
+        assert!(
+            tag_summary.signature.contains(": never"),
+            "expected `: never` in signature, got {:?}",
+            tag_summary.signature
+        );
+        assert!(
+            tag_summary.always_throws,
+            "expected always_throws=true for tagError"
+        );
+
+        let packet = render_flow_packet(flow);
+        assert!(
+            packet.contains("Omitted repository callees called by this flow")
+                && packet.contains("[ALWAYS THROWS / NEVER RETURNS]"),
+            "rendered packet should surface omitted-callee signature and never-return tag:\n{packet}"
+        );
     }
 
     #[test]
