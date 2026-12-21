@@ -34,14 +34,23 @@ fn is_all_name(expr: &Expr) -> bool {
     matches!(expr, Expr::Name(name) if name.id.as_str() == "__all__")
 }
 
+fn is_python_package_init(file_path: &str) -> bool {
+    std::path::Path::new(file_path)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case("__init__.py"))
+}
+
 fn apply_python_explicit_exports(extractor: &mut PyExtractor<'_>) {
     let Some(names) = extractor.explicit_exports.as_ref() else {
         return;
     };
+    let is_pkg_init = is_python_package_init(&extractor.file_path);
 
     for definition in &mut extractor.definitions {
         if definition.owner_type.is_none() {
-            definition.is_exported = names.contains(&definition.name);
+            definition.is_exported = names.contains(&definition.name)
+                || (is_pkg_init && !definition.name.starts_with('_'));
         }
     }
     for method in &mut extractor.methods {
@@ -51,7 +60,8 @@ fn apply_python_explicit_exports(extractor: &mut PyExtractor<'_>) {
                 && definition.start_line == method.start_line
         });
         if is_top_level {
-            method.is_exported = names.contains(&method.name);
+            method.is_exported =
+                names.contains(&method.name) || (is_pkg_init && !method.name.starts_with('_'));
         }
     }
 

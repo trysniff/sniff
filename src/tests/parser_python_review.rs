@@ -172,6 +172,39 @@ fn stub_files_remain_contract_evidence_not_body_review_units() {
 }
 
 #[test]
+fn package_init_non_underscore_top_level_symbols_remain_exported_despite_all() {
+    let source = "__all__ = ['Model']\nclass Model:\n    def run(self):\n        return 1\ndef get_embedding_models():\n    return []\ndef _internal_helper():\n    return None\n";
+    let record = parse_source_for_review_checked("llm/__init__.py", source.as_bytes()).unwrap();
+    let exported: Vec<(&str, bool)> = record
+        .methods
+        .iter()
+        .map(|m| (m.name.as_str(), m.is_exported))
+        .collect();
+    assert_eq!(
+        exported,
+        vec![
+            ("run", true),
+            ("get_embedding_models", true),
+            ("_internal_helper", false),
+        ]
+    );
+    let syms =
+        crate::parser::parse_source_symbols_checked("llm/__init__.py", source.as_bytes()).unwrap();
+    let get_def = syms
+        .definitions
+        .iter()
+        .find(|d| d.name == "get_embedding_models")
+        .expect("get_embedding_models def");
+    assert!(get_def.is_exported);
+    let priv_def = syms
+        .definitions
+        .iter()
+        .find(|d| d.name == "_internal_helper")
+        .expect("_internal_helper def");
+    assert!(!priv_def.is_exported);
+}
+
+#[test]
 fn other_language_review_censuses_preserve_checked_extraction() {
     for (path, source) in [
         ("a.rs", "fn run() {}"),

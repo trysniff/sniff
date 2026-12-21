@@ -942,7 +942,7 @@ fn validate_edits(
                 )));
             }
         }
-        let reconstructed =
+        let mut reconstructed =
             apply_edits(&file.source, &ordered).map_err(EditValidationFailure::Unverified)?;
         if reconstructed == file.source {
             return Err(EditValidationFailure::Unverified(format!(
@@ -950,7 +950,17 @@ fn validate_edits(
                 case.case_id, file_path
             )));
         }
-        syntax_check(file_path, &reconstructed)?;
+        if let Err(first_err) = syntax_check(file_path, &reconstructed) {
+            if is_python_path(file_path)
+                && let Ok(reindented) = apply_edits_python_reindented(&file.source, &ordered)
+                && reindented != file.source
+                && syntax_check(file_path, &reindented).is_ok()
+            {
+                reconstructed = reindented;
+            } else {
+                return Err(first_err);
+            }
+        }
         if !is_private_js_ts_package_file(file_path, repository_root) {
             surface_check(file_path, &file.source, &reconstructed)?;
         }
@@ -1130,9 +1140,85 @@ fn apply_edits(
     let mut output = source.to_string();
     for edit in edits.iter().rev() {
         let (start, end) = line_byte_range(&output, edit.start_line, edit.end_line)?;
-        output.replace_range(start..end, &edit.replacement);
+        let original_slice = &output[start..end];
+        let replacement = normalize_replacement_newline(original_slice, &edit.replacement);
+        output.replace_range(start..end, &replacement);
     }
     Ok(output)
+}
+
+fn normalize_replacement_newline(original_slice: &str, replacement: &str) -> String {
+    if replacement.is_empty() || replacement.ends_with('\n') {
+        return replacement.to_string();
+    }
+    if original_slice.ends_with("\r\n") {
+        format!("{replacement}\r\n")
+    } else if original_slice.ends_with('\n') {
+        format!("{replacement}\n")
+    } else {
+        replacement.to_string()
+    }
+}
+
+fn is_python_path(file_path: &str) -> bool {
+    Path::new(file_path)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("py"))
+}
+
+fn apply_edits_python_reindented(
+    source: &str,
+    edits: &[&crate::slop_cases::CounterfactualEdit],
+) -> Result<String, String> {
+    let mut output = source.to_string();
+    for edit in edits.iter().rev() {
+        let (start, end) = line_byte_range(&output, edit.start_line, edit.end_line)?;
+        let original_slice = &output[start..end];
+        let adjusted = if !edit.replacement.is_empty() {
+            reindent_python_replacement(original_slice, &edit.replacement)
+        } else {
+            String::new()
+        };
+        let replacement = normalize_replacement_newline(original_slice, &adjusted);
+        output.replace_range(start..end, &replacement);
+    }
+    Ok(output)
+}
+
+fn reindent_python_replacement(original_slice: &str, replacement: &str) -> String {
+    let orig_indent = original_slice
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .map(|line| {
+            let ws_len = line.len() - line.trim_start_matches([' ', '\t']).len();
+            &line[..ws_len]
+        })
+        .unwrap_or("");
+    let rep_indent_len = replacement
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .map(|line| line.len() - line.trim_start_matches([' ', '\t']).len())
+        .unwrap_or(0);
+    if orig_indent.is_empty() || rep_indent_len > 0 {
+        return replacement.to_string();
+    }
+    let has_trailing_nl = replacement.ends_with('\n');
+    let mut out = replacement
+        .lines()
+        .map(|line| {
+            if line.trim().is_empty() {
+                String::new()
+            } else {
+                format!("{orig_indent}{line}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    if has_trailing_nl {
+        out.push('\n');
+    }
+    out
 }
 
 static SANDBOX_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -1924,5 +2010,32 @@ mod tests {
             Some(std::path::Path::new("/repo")),
         );
         assert_eq!(resolved[0].file_path, full_path);
+    }
+
+    #[test]
+    fn python_counterfactual_edits_preserve_newlines_and_reindent_dedented_replacements() {
+        let src = "class Client:\n    def build_messages(self, prompt, conversation):\n        return [prompt]\n\n    def next_method(self):\n        return 1\n";
+        let file = FileRecord {
+            file_path: "pkg/client.py".to_string(),
+            language: "python".to_string(),
+            source: src.to_string(),
+            methods: vec![],
+        };
+        let mut files_by_path = std::collections::HashMap::new();
+        files_by_path.insert(file.file_path.as_str(), &file);
+        // Simulate an LLM emitting a dedented replacement WITHOUT a trailing newline.
+        let edits = vec![crate::slop_cases::CounterfactualEdit {
+            file_path: "pkg/client.py".to_string(),
+            start_line: 2,
+            end_line: 2,
+            replacement: "def build_messages(self, prompt):".to_string(),
+        }];
+        let mut test_case = case();
+        test_case.evidence[0].file_path = "pkg/client.py".to_string();
+        let validated = super::validate_edits(&test_case, &edits, &files_by_path, None);
+        assert!(
+            validated.is_ok(),
+            "dedented newline-free Python edit should normalize and syntax-check cleanly: {validated:?}"
+        );
     }
 }

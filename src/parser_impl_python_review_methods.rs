@@ -43,6 +43,13 @@ struct ReviewMethods<'a> {
     methods: Vec<MethodRecord>,
 }
 
+fn is_python_package_init(file_path: &str) -> bool {
+    std::path::Path::new(file_path)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case("__init__.py"))
+}
+
 impl ReviewMethods<'_> {
     fn public(&self, name: &str) -> bool {
         if self
@@ -54,10 +61,17 @@ impl ReviewMethods<'_> {
         }
         match self.scopes.last() {
             Some(Scope::Class { public }) => *public && !name.starts_with('_'),
-            _ => self
-                .exports
-                .as_ref()
-                .map_or_else(|| !name.starts_with('_'), |names| names.contains(name)),
+            _ => {
+                // In Python, `__all__` restricts `from pkg import *`, not `import pkg; pkg.fn()`.
+                // Non-underscore top-level symbols in a package's `__init__.py` remain part of
+                // the package's public surface even when `__all__` only lists a subset.
+                if is_python_package_init(self.file_path) && !name.starts_with('_') {
+                    return true;
+                }
+                self.exports
+                    .as_ref()
+                    .map_or_else(|| !name.starts_with('_'), |names| names.contains(name))
+            }
         }
     }
 
