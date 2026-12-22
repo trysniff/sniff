@@ -4,7 +4,7 @@ use crate::types::FindingTier;
 
 use super::markdown::is_rejected_by_checks;
 
-fn verdict_counts(
+pub(super) fn verdict_counts(
     verdicts: &[LLMVerdict],
     cases: &[SlopCase],
 ) -> (usize, usize, usize, usize, usize) {

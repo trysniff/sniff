@@ -7,4 +7,4 @@ pub mod render;
 #[path = "reporter_summary.rs"]
 pub mod summary;
 
-pub use render::render_report;
+pub use render::{ReportFormat, render_report, render_report_with_format};

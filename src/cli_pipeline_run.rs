@@ -327,11 +327,23 @@ pub async fn status(path: &str) -> Result<i32, Box<dyn std::error::Error>> {
     Ok(0)
 }
 
+pub(super) fn report_path_for_format(
+    target_path: &std::path::Path,
+    format: crate::reporter::ReportFormat,
+) -> std::path::PathBuf {
+    let md_path = report_path_for_target(target_path);
+    match format {
+        crate::reporter::ReportFormat::Md => md_path,
+        crate::reporter::ReportFormat::Json => md_path.with_extension("json"),
+    }
+}
+
 pub async fn resume(
     path: &str,
     skip_dotenv: bool,
     assume_yes: bool,
     budget_usd: Option<f64>,
+    format: crate::reporter::ReportFormat,
 ) -> Result<i32, Box<dyn std::error::Error>> {
     let target_path = std::path::Path::new(path);
     let report_path = report_path_for_target(target_path);
@@ -354,6 +366,7 @@ pub async fn resume(
         assume_yes,
         budget_usd,
         &ReviewScope::default(),
+        format,
     )
     .await
 }
@@ -443,9 +456,11 @@ pub async fn run(
     assume_yes: bool,
     budget_usd: Option<f64>,
     scope: &ReviewScope,
+    format: crate::reporter::ReportFormat,
 ) -> Result<i32, Box<dyn std::error::Error>> {
     let target_path = std::path::Path::new(path);
     let report_path = report_path_for_target(target_path);
+    let output_report_path = report_path_for_format(target_path, format);
     env::load_working_dir_env(skip_dotenv).map_err(IoError::other)?;
     env::load_target_env(target_path, skip_dotenv).map_err(IoError::other)?;
     let config = crate::config_loader::resolve_config(target_path)
@@ -486,6 +501,27 @@ pub async fn run(
             eprintln!(
                 "No supported files matched the requested --diff / --only scope. Skipping LLM review."
             );
+            if format == crate::reporter::ReportFormat::Json {
+                let empty_report = RunReport {
+                    static_flags: Vec::new(),
+                    file_verdicts: Vec::new(),
+                    llm_verdicts: Vec::new(),
+                    method_review_records: Vec::new(),
+                    slop_cases: Vec::new(),
+                    subsystem_rollups: Vec::new(),
+                    connected_flow_findings: Vec::new(),
+                    stats: crate::report_types::RunStats::default(),
+                };
+                let out_text = output_report_path.to_string_lossy().to_string();
+                crate::reporter::render_report_with_format(
+                    &empty_report,
+                    &config,
+                    false,
+                    Some(&out_text),
+                    format,
+                )
+                .map_err(IoError::other)?;
+            }
             return Ok(0);
         }
     } else {
@@ -588,10 +624,14 @@ pub async fn run(
         .map(|artifact| crate::completed_run::write_completed_run(artifact, &report_path))
         .transpose()
         .map_err(IoError::other)?;
-    let report_path_text = report_path.to_string_lossy().to_string();
-    if let Err(error) =
-        crate::reporter::render_report(&run_report, &config, Some(&report_path_text))
-    {
+    let report_path_text = output_report_path.to_string_lossy().to_string();
+    if let Err(error) = crate::reporter::render_report_with_format(
+        &run_report,
+        &config,
+        has_issues,
+        Some(&report_path_text),
+        format,
+    ) {
         if let Some((artifact_path, true)) = completed_write.as_ref() {
             let _ = std::fs::remove_file(artifact_path);
         }

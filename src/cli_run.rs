@@ -1,3 +1,4 @@
+use crate::reporter::ReportFormat;
 use clap::{Parser, Subcommand};
 
 #[path = "cli_pipeline.rs"]
@@ -63,6 +64,15 @@ pub struct CliArgs {
         help = "pause before admitting more paid reviews at this cumulative estimated scan cost"
     )]
     pub budget_usd: Option<f64>,
+
+    #[arg(
+        long,
+        global = true,
+        value_enum,
+        default_value_t = ReportFormat::Md,
+        help = "report output format (md writes sniff-report.md; json writes sniff-report.json and prints JSON to stdout)"
+    )]
+    pub format: ReportFormat,
 }
 
 #[derive(Subcommand, Debug)]
@@ -146,7 +156,14 @@ pub async fn run(args: CliArgs) -> Result<i32, Box<dyn std::error::Error>> {
         },
         Some(CliCommand::Status { path }) => pipeline::status(&path).await,
         Some(CliCommand::Resume { path }) => {
-            pipeline::resume(&path, args.skip_dotenv, args.yes, args.budget_usd).await
+            pipeline::resume(
+                &path,
+                args.skip_dotenv,
+                args.yes,
+                args.budget_usd,
+                args.format,
+            )
+            .await
         }
         None if args.estimate => pipeline::estimate(&args.path, args.skip_dotenv, &scope).await,
         None => {
@@ -156,6 +173,7 @@ pub async fn run(args: CliArgs) -> Result<i32, Box<dyn std::error::Error>> {
                 args.yes,
                 args.budget_usd,
                 &scope,
+                args.format,
             )
             .await
         }
@@ -292,5 +310,18 @@ mod tests {
         assert_eq!(args.diff.as_deref(), Some("main"));
         assert_eq!(args.only, vec!["src/api.ts", "src/core"]);
         assert_eq!(args.path, "repo");
+        assert_eq!(args.format, crate::reporter::ReportFormat::Md);
+    }
+
+    #[test]
+    fn parses_json_and_md_report_formats() {
+        let json_args =
+            CliArgs::try_parse_from(["sniff", "--format", "json", "repo"]).expect("json format");
+        assert_eq!(json_args.format, crate::reporter::ReportFormat::Json);
+        assert_eq!(json_args.path, "repo");
+
+        let resume_json = CliArgs::try_parse_from(["sniff", "resume", "repo", "--format", "json"])
+            .expect("resume json format");
+        assert_eq!(resume_json.format, crate::reporter::ReportFormat::Json);
     }
 }
