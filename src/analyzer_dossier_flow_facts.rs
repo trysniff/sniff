@@ -1281,10 +1281,7 @@ fn is_pure_passthrough_wrapper(
     }
     let open_parens = first.bytes().filter(|&b| b == b'(').count();
     let close_parens = first.bytes().filter(|&b| b == b')').count();
-    if body_stmts.len() > 1 && open_parens <= close_parens {
-        return false;
-    }
-    true
+    body_stmts.len() <= 1 || open_parens > close_parens
 }
 
 fn is_top_level_assignment_stmt(trimmed: &str) -> bool {
