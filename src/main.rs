@@ -9,18 +9,9 @@ fn main() {
         .name("sniff-runner".to_string())
         .stack_size(64 * 1024 * 1024)
         .spawn(move || {
-            // Clap builds the complete command graph while parsing, so parsing belongs on the
-            // same deliberately sized stack as the rest of the CLI pipeline.
             let args = cli::CliArgs::parse();
             cli_banner::print();
-            let rt = match tokio::runtime::Builder::new_multi_thread()
-                .enable_all()
-                .build()
-            {
-                Ok(rt) => rt,
-                Err(err) => return Err(format!("failed to build tokio runtime: {}", err)),
-            };
-            rt.block_on(async move { cli::run(args).await.map_err(|e| e.to_string()) })
+            cli::run(args).map_err(|e| e.to_string())
         }) {
         Ok(handle) => handle,
         Err(err) => {

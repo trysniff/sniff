@@ -17,7 +17,7 @@ jobs:
   verify:
     name: verify
     runs-on: [self-hosted, linux, x64, sniff]
-    timeout-minutes: 60
+    timeout-minutes: 20
     env:
       CARGO_BUILD_JOBS: "4"
       CARGO_PROFILE_DEV_DEBUG: "0"
@@ -30,10 +30,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          for dir in \
-            "$HOME/.cargo/bin" \
-            "$HOME/.local/bin" \
-            "/usr/local/go/bin"; do
+          for dir in "$HOME/.cargo/bin" "$HOME/.local/bin"; do
             if [ -d "$dir" ]; then
               echo "$dir" >> "$GITHUB_PATH"
             fi
@@ -41,7 +38,7 @@ jobs:
           mkdir -p "$HOME/.cache/sniff-ci/target-stable" "$HOME/.cache/sniff-ci/target-msrv-1.88"
           echo "CARGO_TARGET_DIR=$HOME/.cache/sniff-ci/target-stable" >> "$GITHUB_ENV"
 
-      - name: Verify pre-installed toolchains, runtimes, and Linux proof sandbox
+      - name: Verify Rust toolchains
         shell: bash
         run: |
           set -euo pipefail
@@ -49,31 +46,6 @@ jobs:
           rustc --version
           cargo --version
           rustup run 1.88.0 rustc --version
-          node --version
-          python3 --version
-          go version
-          java -version
-          gradle --version
-          uv --version
-          bwrap --version
-
-          userns_restrict="$(sysctl -n kernel.apparmor_restrict_unprivileged_userns 2>/dev/null || echo 0)"
-          if [ "$userns_restrict" != "0" ]; then
-            echo "::error::kernel.apparmor_restrict_unprivileged_userns=$userns_restrict (must be 0 on the runner VM)"
-            exit 1
-          fi
-
-      - name: Verify Linux dependency-preparation network inside bwrap
-        shell: bash
-        run: |
-          set -euo pipefail
-          bwrap --die-with-parent --unshare-all --share-net --clearenv \
-            --ro-bind /usr /usr --ro-bind /bin /bin --ro-bind /lib /lib \
-            --ro-bind-try /lib64 /lib64 --ro-bind-try /etc /etc \
-            --ro-bind /run /run \
-            --proc /proc --dev /dev --tmpfs /tmp -- \
-            /usr/bin/curl --fail --silent --show-error --head \
-            https://plugins.gradle.org/m2/org/jetbrains/kotlin/jvm/org.jetbrains.kotlin.jvm.gradle.plugin/2.2.0/org.jetbrains.kotlin.jvm.gradle.plugin-2.2.0.pom
 
       - name: Format check
         shell: bash
@@ -83,50 +55,9 @@ jobs:
         shell: bash
         run: cargo clippy --all-targets --all-features --locked -- -D warnings
 
-      - name: Install and smoke-index every pinned semantic indexer
-        shell: bash
-        run: |
-          set -euo pipefail
-          for fixture in typescript javascript python go kotlin rust; do
-            cargo run --quiet -- indexers install "tests/semantic_gold_fixtures/${fixture}" --yes
-            cargo run --quiet -- indexers index "tests/semantic_gold_fixtures/${fixture}" --yes
-          done
-
       - name: Run full test suite
         shell: bash
         run: cargo test --all-targets --locked
-
-      - name: Run live semantic indexer and native sandbox proofs
-        shell: bash
-        run: |
-          set -euo pipefail
-          cargo test --lib --locked \
-            semantic_indexer_installer::scip_typescript_patch::tests::patched_provider_emits_exact_public_overload_signatures \
-            -- --exact --ignored --test-threads=1 --nocapture
-          cargo test --lib --locked \
-            semantic_indexer_runner::typescript_model::tests::normal_scan_ \
-            -- --ignored --test-threads=1 --nocapture
-          cargo test --lib --locked \
-            semantic_indexer_runner::typescript_runner::input_boundary_tests::normal_scan_rejects_stale_or_removed_census_inputs_before_worker_or_progress_reuse \
-            -- --exact --ignored --test-threads=1 --nocapture
-          cargo test --lib --locked \
-            semantic_indexer_runner::typescript_runner::tests::live_project_reference_world_is_indexed_as_one_qualified_variant \
-            -- --exact --ignored --test-threads=1 --nocapture
-          cargo test --lib --locked \
-            semantic_indexer_runner::typescript_runner::tests::live_configured_and_loose_worlds_cover_every_exact_source \
-            -- --exact --ignored --test-threads=1 --nocapture
-          cargo test --lib --locked \
-            semantic_indexer_runner::go_runner::tests::live_multi_shard_go_index_preserves_calls_and_structural_implementations \
-            -- --exact --ignored --test-threads=1 --nocapture
-          cargo test --lib --locked \
-            semantic_indexer_runner::go_runner::tests::live_empty_go_variant_is_recorded_without_a_scip_invocation \
-            -- --exact --ignored --test-threads=1 --nocapture
-          cargo test --lib --locked \
-            semantic_indexer_runner::go_runner::tests::live_nested_go_modules_and_tests_preserve_repository_paths \
-            -- --exact --ignored --test-threads=1 --nocapture
-          cargo test --lib --locked \
-            semantic_indexer_runner::go_runner::tests::live_standalone_go_source_uses_named_file_query_in_mixed_package_directory \
-            -- --exact --ignored --test-threads=1 --nocapture
 
       - name: Verify crate packaging
         shell: bash

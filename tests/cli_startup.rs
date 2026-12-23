@@ -15,7 +15,8 @@ fn command(root: &TempDir, args: &[&str]) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_sniff"));
     command.current_dir(root.path()).args(args);
     for (key, _) in std::env::vars_os() {
-        if key.to_string_lossy().starts_with("SNIFF_") {
+        let ks = key.to_string_lossy();
+        if ks.starts_with("SNIFF_") || ks == "DEEPSEEK_API_KEY" || ks == "OPENAI_API_KEY" {
             command.env_remove(key);
         }
     }
@@ -32,9 +33,10 @@ fn help_exits_before_banner_and_configuration() {
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     let stdout = std::str::from_utf8(&output.stdout).unwrap();
     assert!(stdout.contains("Usage: sniff"));
+    assert!(stdout.contains("--offline"));
+    assert!(stdout.contains("--check"));
     assert!(stdout.contains("--budget-usd"));
-    assert!(stdout.contains("resume"));
-    assert!(!stdout.contains("benchmark"));
+    assert!(stdout.contains("doctor"));
     assert!(output.stderr.is_empty());
 }
 
@@ -50,22 +52,6 @@ fn version_uses_the_package_version_without_banner() {
 }
 
 #[test]
-fn nested_help_parses_the_complete_command_graph() {
-    let (_root, output) = invoke(&["indexers", "--help"]);
-    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
-    let stdout = std::str::from_utf8(&output.stdout).unwrap();
-    let binary = std::path::Path::new(env!("CARGO_BIN_EXE_sniff"))
-        .file_name()
-        .unwrap()
-        .to_str()
-        .unwrap();
-    assert!(stdout.contains(&format!("Usage: {binary} indexers")));
-    assert!(stdout.contains("install"));
-    assert!(stdout.contains("index"));
-    assert!(output.stderr.is_empty());
-}
-
-#[test]
 fn invalid_argument_retains_clap_exit_two_without_banner() {
     let (_root, output) = invoke(&["--not-a-sniff-option"]);
     assert_eq!(output.status.code(), Some(2));
@@ -75,36 +61,20 @@ fn invalid_argument_retains_clap_exit_two_without_banner() {
 
 #[test]
 fn dispatch_error_retains_fatal_exit_two_and_banner() {
-    let (_root, output) = invoke(&["--estimate", "doctor"]);
+    let (_root, output) = invoke(&["--diff", "HEAD", "doctor"]);
     assert_eq!(output.status.code(), Some(2));
     let stderr = stderr(&output);
-    assert!(stderr.contains("Fatal error: --estimate cannot be combined with a subcommand"));
+    assert!(stderr.contains("Fatal error: --diff and --only are only valid for a scan"));
     assert_eq!(stderr.matches(r"\|_________|").count(), 1);
 }
 
 #[test]
-fn offline_status_uses_library_dispatch_and_keeps_banner() {
-    let (_root, output) = invoke(&["status", "."]);
+fn doctor_runs_offline_and_reports_discovery_without_requiring_api_key() {
+    let (_root, output) = invoke(&["--skip-dotenv", "doctor", "."]);
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
-    let stderr = stderr(&output);
-    assert!(stderr.contains("No Sniff journal found for ."));
-    assert_eq!(stderr.matches(r"\|_________|").count(), 1);
-    assert!(output.stdout.is_empty());
-}
-
-#[test]
-fn offline_status_does_not_load_invalid_scan_configuration() {
-    let root = TempDir::with_prefix("sniff-cli-status-invalid-config-").unwrap();
-    let config = root.path().join("sniff.config.toml");
-    std::fs::write(&config, b"this is deliberately invalid TOML [[[\n").unwrap();
-    let output = command(&root, &["status", "."])
-        .output()
-        .expect("real CLI must start");
-    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
-    assert!(stderr(&output).contains("No Sniff journal found for ."));
-    assert_eq!(
-        std::fs::read(&config).unwrap(),
-        b"this is deliberately invalid TOML [[[\n"
-    );
-    assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 1);
+    let stdout = std::str::from_utf8(&output.stdout).unwrap();
+    assert!(stdout.contains("[ok] config:"), "{stdout}");
+    assert!(stdout.contains("[ok] discovery:"), "{stdout}");
+    assert!(stdout.contains("[warn] oracle:"), "{stdout}");
+    assert_eq!(stderr(&output).matches(r"\|_________|").count(), 1);
 }

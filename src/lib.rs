@@ -1,10 +1,10 @@
 //! # Sniff (`sniff-cli`)
 //!
-//! Sniff is an exhaustive, compiler-backed slop finder for real codebases.
+//! Sniff is a fast, pure-Rust contract and structural slop analyzer for Python, TypeScript/JavaScript,
+//! and Rust codebases.
 //!
-//! **This crate is distributed primarily as the `sniff` CLI binary.** Its
-//! internal library modules are exposed only for integration tests and are not
-//! a stable public Rust API.
+//! **This crate is distributed primarily as the `sniff` CLI binary.** Its internal library modules
+//! are exposed for integration testing and are not a stable public Rust API.
 //!
 //! ## Installation
 //!
@@ -15,86 +15,20 @@
 //! ## Quick Usage
 //!
 //! ```console
-//! sniff doctor              # Validate config and discovered files offline
-//! sniff --estimate          # Preview method count, runtime, and cost offline
-//! sniff                     # Run a full-repository review (writes sniff-report.md)
-//! sniff --diff main         # Review changed files with full-repository indexing
-//! sniff --only src/api.ts   # Review specific files/dirs with full-repository indexing
-//! sniff status              # Inspect durable scan journal offline
-//! sniff resume              # Resume an interrupted or budget-paused scan
+//! sniff doctor              # Validate config, discovered files, and provider readiness
+//! sniff                     # Run full contract + structural slop scan (writes sniff-report.md)
+//! sniff --offline           # Run $0 deterministic static analysis without an API key
+//! sniff --diff main         # Scope findings to files changed relative to main
+//! sniff --only src/api.ts   # Scope findings to specific files/dirs with full-repo context
+//! sniff --check contracts   # Check broken contracts only (or `--check slop`)
+//! sniff --format json       # Emit structured JSON to stdout and sniff-report.json
 //! ```
-//!
-//! See the crate README on [crates.io](https://crates.io/crates/sniff-cli) for
-//! provider configuration, optional `[proof]` verification setup, and exit codes.
 
 #[doc(hidden)]
-pub mod analyzer;
-#[doc(hidden)]
-pub mod callgraph;
-#[doc(hidden)]
 pub mod cli;
-#[doc(hidden)]
-pub mod completed_run;
 #[doc(hidden)]
 pub mod config;
 #[doc(hidden)]
 pub mod config_loader;
-pub(crate) mod counterfactual;
-#[doc(hidden)]
-pub mod env_value;
-#[doc(hidden)]
-pub mod file_verdicts;
-pub(crate) mod formal;
-#[doc(hidden)]
-pub mod language_adapter;
-#[doc(hidden)]
-pub mod languages;
-#[doc(hidden)]
-pub mod llm;
-#[doc(hidden)]
-pub mod parser;
-#[doc(hidden)]
-pub mod pricing;
-#[doc(hidden)]
-pub mod product_contract;
-#[doc(hidden)]
-pub mod report_types;
-#[doc(hidden)]
-pub mod reporter;
-pub(crate) mod repository_proof;
-#[path = "analyzer_journal.rs"]
-pub(crate) mod review_journal;
-#[doc(hidden)]
-pub mod roles;
-pub(crate) mod sandbox;
-pub(crate) mod scan_lock;
-#[doc(hidden)]
-pub mod scorer;
-pub(crate) mod semantic_cache;
-#[doc(hidden)]
-pub mod semantic_index;
-pub(crate) mod semantic_index_merge;
-#[doc(hidden)]
-pub mod semantic_index_scip;
-pub(crate) mod semantic_indexer_doctor;
-pub(crate) mod semantic_indexer_installation;
-pub(crate) mod semantic_indexer_installer;
-pub(crate) mod semantic_indexer_manifest;
-pub(crate) mod semantic_indexer_runner;
-#[doc(hidden)]
-pub mod semantic_method_join;
-#[doc(hidden)]
-pub mod signal_layers;
-#[doc(hidden)]
-pub mod slop_cases;
-pub(crate) mod slop_reason;
-#[doc(hidden)]
-pub mod source_privacy;
-#[doc(hidden)]
-pub mod symbol_graph;
-#[doc(hidden)]
-pub mod synthesis;
-#[doc(hidden)]
-pub mod types;
-#[doc(hidden)]
-pub mod walker;
+pub(crate) mod engine;
+pub(crate) mod env_value;

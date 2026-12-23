@@ -7,15 +7,14 @@ alone does not identify the candidate; released versions are tagged separately.
 Extract the archive and run `bin/sniff --help` (`bin/sniff.exe --help` on
 Windows). Put the executable in a directory on your PATH to use `sniff`.
 
-Normal scans require the compiler semantic indexers for the repository's
-languages. Run `sniff doctor PATH` to inspect the requirements, then
-`sniff indexers install PATH` to install the pinned providers. Host
-toolchains and sandbox requirements still apply. Read the README at the
-source commit listed in the manifest for configuration and supported targets.
+Sniff runs a standalone pure-Rust analyzer across Python, TypeScript/JavaScript,
+and Rust with no external compiler indexers or sandbox setup required. Run
+`sniff doctor PATH` to verify discovery and provider readiness, or
+`sniff --offline PATH` for $0 deterministic analysis without an API key.
 
-A normal scan sends source code to the configured model provider. Offline
-commands such as `sniff --estimate PATH`, `sniff status PATH`, and
-`sniff doctor PATH` do not review code with a model. `doctor --probe` does.
+A normal scan sends targeted candidate excerpts to the configured model provider
+for binary verification. Offline commands (`sniff --offline PATH` and
+`sniff doctor PATH`) never contact a provider.
 
 `sbom.spdx.json` inventories the resolved Cargo source dependencies, including
 build and development dependencies. It does not claim that each listed

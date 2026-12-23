@@ -1,4 +1,203 @@
-#[path = "cli_run.rs"]
-mod run;
+use crate::engine::pipeline::{CheckMode, ScanOptions, run_cli_scan, run_doctor};
+use crate::engine::report::ReportFormat;
+use clap::{Parser, Subcommand};
+use std::path::{Path, PathBuf};
 
-pub use run::{CliArgs, run};
+fn parse_budget_usd(value: &str) -> Result<f64, String> {
+    let budget = value
+        .trim()
+        .parse::<f64>()
+        .map_err(|_| "budget must be a number in USD".to_string())?;
+    if !budget.is_finite() || budget < 0.0 {
+        return Err("budget must be a finite, non-negative number in USD".to_string());
+    }
+    Ok(budget)
+}
+
+#[derive(Parser, Debug)]
+#[command(name = "sniff")]
+#[command(version)]
+#[command(
+    about = "Find broken contracts and structural slop in Python, TypeScript/JavaScript, and Rust codebases.",
+    long_about = None
+)]
+pub struct CliArgs {
+    #[command(subcommand)]
+    pub command: Option<CliCommand>,
+
+    #[arg(default_value = ".")]
+    pub path: String,
+
+    #[arg(long, global = true, help = "do not load .env files")]
+    pub skip_dotenv: bool,
+
+    #[arg(
+        long,
+        value_name = "REV",
+        help = "scope reported findings to files changed relative to this git revision (still indexes the full repository)"
+    )]
+    pub diff: Option<String>,
+
+    #[arg(
+        long,
+        value_name = "PATH",
+        help = "scope reported findings to files matching this path (repeatable; still indexes the full repository)"
+    )]
+    pub only: Vec<String>,
+
+    #[arg(
+        long,
+        value_enum,
+        default_value_t = CheckMode::All,
+        help = "which checks to run: all (broken contracts + structural slop), contracts, or slop"
+    )]
+    pub check: CheckMode,
+
+    #[arg(
+        long,
+        help = "run deterministic static analysis only at $0 LLM cost (no API key required)"
+    )]
+    pub offline: bool,
+
+    #[arg(
+        long,
+        default_value_t = 60,
+        value_name = "N",
+        help = "maximum number of binary oracle queries per scan"
+    )]
+    pub max_queries: usize,
+
+    #[arg(
+        long,
+        allow_hyphen_values = true,
+        value_parser = parse_budget_usd,
+        help = "stop admitting additional oracle queries once cumulative estimated cost reaches this USD limit"
+    )]
+    pub budget_usd: Option<f64>,
+
+    #[arg(
+        long,
+        global = true,
+        value_enum,
+        default_value_t = ReportFormat::Md,
+        help = "report output format (md writes sniff-report.md; json writes sniff-report.json and prints JSON to stdout)"
+    )]
+    pub format: ReportFormat,
+
+    #[arg(
+        long,
+        value_name = "FILE",
+        help = "write the report to this file path instead of sniff-report.md / sniff-report.json"
+    )]
+    pub output: Option<PathBuf>,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum CliCommand {
+    /// Validate configuration, source discovery, and oracle readiness without sending requests.
+    Doctor {
+        #[arg(default_value = ".")]
+        path: String,
+    },
+}
+
+pub fn run(args: CliArgs) -> Result<i32, Box<dyn std::error::Error>> {
+    if args.command.is_some() && (args.diff.is_some() || !args.only.is_empty()) {
+        return Err("--diff and --only are only valid for a scan".into());
+    }
+    if args.command.is_some() && args.budget_usd.is_some() {
+        return Err("--budget-usd is only valid for a scan".into());
+    }
+
+    match args.command {
+        Some(CliCommand::Doctor { path }) => run_doctor(Path::new(&path), args.skip_dotenv),
+        None => {
+            let opts = ScanOptions {
+                target_path: PathBuf::from(&args.path),
+                diff: args.diff,
+                only: args.only,
+                check: args.check,
+                offline: args.offline,
+                format: args.format,
+                output: args.output,
+                max_queries: args.max_queries,
+                budget_usd: args.budget_usd,
+                skip_dotenv: args.skip_dotenv,
+            };
+            run_cli_scan(&opts)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CheckMode, CliArgs, CliCommand, ReportFormat};
+    use clap::Parser;
+    use std::path::Path;
+
+    #[test]
+    fn parses_doctor_subcommand() {
+        let args = CliArgs::try_parse_from(["sniff", "doctor", "repo"]).expect("doctor args");
+        assert!(matches!(args.command, Some(CliCommand::Doctor { path }) if path == "repo"));
+    }
+
+    #[test]
+    fn parses_non_negative_scan_budget() {
+        let args = CliArgs::try_parse_from(["sniff", "repo", "--budget-usd", "0.75"])
+            .expect("budget args");
+        assert_eq!(args.budget_usd, Some(0.75));
+    }
+
+    #[test]
+    fn rejects_negative_and_non_finite_scan_budgets() {
+        for value in ["-0.01", "NaN", "inf", "-inf"] {
+            let error = CliArgs::try_parse_from(["sniff", "--budget-usd", value])
+                .expect_err("invalid budget must not parse");
+            assert_eq!(error.kind(), clap::error::ErrorKind::ValueValidation);
+        }
+    }
+
+    #[test]
+    fn parses_diff_and_repeatable_only_scope_flags() {
+        let args = CliArgs::try_parse_from([
+            "sniff",
+            "--diff",
+            "main",
+            "--only",
+            "src/api.ts",
+            "--only",
+            "src/core",
+            "repo",
+        ])
+        .expect("scoped scan args");
+
+        assert_eq!(args.diff.as_deref(), Some("main"));
+        assert_eq!(args.only, vec!["src/api.ts", "src/core"]);
+        assert_eq!(args.path, "repo");
+        assert_eq!(args.format, ReportFormat::Md);
+    }
+
+    #[test]
+    fn parses_offline_check_mode_max_queries_and_format() {
+        let args = CliArgs::try_parse_from([
+            "sniff",
+            "--offline",
+            "--check",
+            "contracts",
+            "--max-queries",
+            "25",
+            "--output",
+            "out.json",
+            "--format",
+            "json",
+            "repo",
+        ])
+        .expect("scan flags");
+
+        assert!(args.offline);
+        assert_eq!(args.check, CheckMode::Contracts);
+        assert_eq!(args.max_queries, 25);
+        assert_eq!(args.output.as_deref(), Some(Path::new("out.json")));
+        assert_eq!(args.format, ReportFormat::Json);
+    }
+}

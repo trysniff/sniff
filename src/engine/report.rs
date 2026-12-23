@@ -1,0 +1,315 @@
+//! Structured Markdown and JSON reporting for the Mini-RVSDG contract & structural slop engine.
+
+use clap::ValueEnum;
+use serde::{Deserialize, Serialize};
+use std::fmt::Write as _;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
+pub enum ReportFormat {
+    #[default]
+    Md,
+    Json,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FindingTier {
+    Critical,
+    High,
+    Medium,
+    Low,
+}
+
+impl FindingTier {
+    pub fn label(self) -> &'static str {
+        match self {
+            FindingTier::Critical => "CRITICAL",
+            FindingTier::High => "HIGH",
+            FindingTier::Medium => "MEDIUM",
+            FindingTier::Low => "LOW",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FindingCategory {
+    Contract,
+    Slop,
+}
+
+impl FindingCategory {
+    pub fn label(self) -> &'static str {
+        match self {
+            FindingCategory::Contract => "Broken Contract",
+            FindingCategory::Slop => "Structural Slop",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum VerificationMode {
+    Deterministic,
+    OracleVerified,
+    OfflineCandidate,
+}
+
+impl VerificationMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            VerificationMode::Deterministic => "Deterministic Proof",
+            VerificationMode::OracleVerified => "Verified",
+            VerificationMode::OfflineCandidate => "Offline Candidate",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Finding {
+    pub id: String,
+    pub tier: FindingTier,
+    pub category: FindingCategory,
+    pub kind: String,
+    pub verification: VerificationMode,
+    pub confidence: String,
+    pub file: String,
+    pub line: usize,
+    pub end_line: usize,
+    pub function: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub secondary_file: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub secondary_line: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub secondary_function: Option<String>,
+    pub proof_fact: String,
+    pub detail: String,
+    pub actionable_fix: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ScanStats {
+    pub files_indexed: usize,
+    pub files_in_scope: usize,
+    pub functions_indexed: usize,
+    pub unsat_killed: usize,
+    pub sat_proven: usize,
+    pub oracle_queries_sent: usize,
+    pub oracle_rejected: usize,
+    pub oracle_errors: usize,
+    pub prompt_tokens: usize,
+    pub completion_tokens: usize,
+    pub estimated_cost_usd: f64,
+    pub elapsed_ms: u128,
+    pub offline: bool,
+    pub budget_paused: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScanReport {
+    pub schema_version: u32,
+    pub tool_version: String,
+    pub target: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+    pub stats: ScanStats,
+    pub findings: Vec<Finding>,
+}
+
+impl ScanReport {
+    pub fn count_by_tier(&self, tier: FindingTier) -> usize {
+        self.findings.iter().filter(|f| f.tier == tier).count()
+    }
+
+    pub fn count_by_category(&self, cat: FindingCategory) -> usize {
+        self.findings.iter().filter(|f| f.category == cat).count()
+    }
+}
+
+pub fn render_json(report: &ScanReport) -> Result<String, String> {
+    serde_json::to_string_pretty(report).map_err(|err| format!("failed to serialize JSON: {err}"))
+}
+
+pub fn render_markdown(report: &ScanReport) -> String {
+    let mut out = String::new();
+    let contracts = report.count_by_category(FindingCategory::Contract);
+    let slop = report.count_by_category(FindingCategory::Slop);
+    let crit = report.count_by_tier(FindingTier::Critical);
+    let high = report.count_by_tier(FindingTier::High);
+    let med = report.count_by_tier(FindingTier::Medium);
+    let low = report.count_by_tier(FindingTier::Low);
+
+    let _ = writeln!(out, "# Sniff Report");
+    let _ = writeln!(out);
+    let _ = writeln!(out, "- **Target:** `{}`", report.target);
+    if let Some(scope) = &report.scope {
+        let _ = writeln!(out, "- **Scope:** {scope}");
+    }
+    let _ = writeln!(
+        out,
+        "- **Mode:** {}",
+        if report.stats.offline {
+            "Offline ($0 deterministic)"
+        } else {
+            "Verified (RVSDG static proofs + binary oracle)"
+        }
+    );
+    let _ = writeln!(
+        out,
+        "- **Indexed:** {} files ({} in scope), {} functions in {:.2}s",
+        report.stats.files_indexed,
+        report.stats.files_in_scope,
+        report.stats.functions_indexed,
+        report.stats.elapsed_ms as f64 / 1000.0
+    );
+    let _ = writeln!(
+        out,
+        "- **Static Pruning:** {} sites proved safe (`UNSAT`) at $0 | {} deterministic `SAT` witnesses",
+        report.stats.unsat_killed, report.stats.sat_proven
+    );
+    if !report.stats.offline {
+        let _ = writeln!(
+            out,
+            "- **Oracle:** {} queries ({} rejected, {} errors) | {} in / {} out tokens (~${:.4})",
+            report.stats.oracle_queries_sent,
+            report.stats.oracle_rejected,
+            report.stats.oracle_errors,
+            report.stats.prompt_tokens,
+            report.stats.completion_tokens,
+            report.stats.estimated_cost_usd
+        );
+    }
+    if report.stats.budget_paused {
+        let _ = writeln!(
+            out,
+            "- **Budget:** Stopped admitting additional oracle queries after reaching `--budget-usd`."
+        );
+    }
+    let _ = writeln!(
+        out,
+        "- **Findings:** {} total ({contracts} broken contracts, {slop} structural slop) — {} critical, {} high, {} medium, {} low",
+        report.findings.len(),
+        crit,
+        high,
+        med,
+        low
+    );
+    let _ = writeln!(out);
+
+    if report.findings.is_empty() {
+        let _ = writeln!(
+            out,
+            "No verified contract violations or structural slop findings detected."
+        );
+        return out;
+    }
+
+    // Tiered summary table
+    let _ = writeln!(out, "## Summary Table");
+    let _ = writeln!(out);
+    let _ = writeln!(
+        out,
+        "| Tier | Category | Kind | Location | Verification | Summary |"
+    );
+    let _ = writeln!(out, "|---|---|---|---|---|---|");
+    for f in &report.findings {
+        let loc = match (&f.secondary_file, f.secondary_line) {
+            (Some(sf), Some(sl)) => format!("`{}:{}` <-> `{}:{}`", f.file, f.line, sf, sl),
+            _ => format!("`{}:{}`", f.file, f.line),
+        };
+        let summary = sanitize_table_cell(&f.proof_fact, 140);
+        let _ = writeln!(
+            out,
+            "| **{}** | {} | `{}` | {} | {} | {} |",
+            f.tier.label(),
+            f.category.label(),
+            f.kind,
+            loc,
+            f.verification.label(),
+            summary
+        );
+    }
+    let _ = writeln!(out);
+
+    // Section 1: Broken Contracts
+    let contract_items: Vec<&Finding> = report
+        .findings
+        .iter()
+        .filter(|f| f.category == FindingCategory::Contract)
+        .collect();
+    if !contract_items.is_empty() {
+        let _ = writeln!(out, "## Broken Contracts ({})", contract_items.len());
+        let _ = writeln!(out);
+        for f in contract_items {
+            write_finding_detail(&mut out, f);
+        }
+    }
+
+    // Section 2: Structural Slop
+    let slop_items: Vec<&Finding> = report
+        .findings
+        .iter()
+        .filter(|f| f.category == FindingCategory::Slop)
+        .collect();
+    if !slop_items.is_empty() {
+        let _ = writeln!(out, "## Structural Slop ({})", slop_items.len());
+        let _ = writeln!(out);
+        for f in slop_items {
+            write_finding_detail(&mut out, f);
+        }
+    }
+
+    out
+}
+
+fn write_finding_detail(out: &mut String, f: &Finding) {
+    let _ = writeln!(
+        out,
+        "### [{}] `{}` — `{}:{}` (`{}`)",
+        f.tier.label(),
+        f.kind,
+        f.file,
+        f.line,
+        f.function
+    );
+    let _ = writeln!(out);
+    if let (Some(sf), Some(sl)) = (&f.secondary_file, f.secondary_line) {
+        let sfn = f.secondary_function.as_deref().unwrap_or("");
+        if sfn.is_empty() {
+            let _ = writeln!(out, "- **Related location:** `{sf}:{sl}`");
+        } else {
+            let _ = writeln!(out, "- **Related location:** `{sf}:{sl}` (`{sfn}`)");
+        }
+    }
+    let _ = writeln!(
+        out,
+        "- **Verification:** {} (confidence: `{}`)",
+        f.verification.label(),
+        f.confidence
+    );
+    let _ = writeln!(out, "- **Proof fact:** {}", f.proof_fact);
+    if !f.detail.trim().is_empty() {
+        let _ = writeln!(out, "- **Analysis:** {}", f.detail.trim());
+    }
+    if !f.actionable_fix.trim().is_empty() {
+        let label = if f.category == FindingCategory::Contract {
+            "Trigger / Fix"
+        } else {
+            "Actionable Fix"
+        };
+        let _ = writeln!(out, "- **{label}:** {}", f.actionable_fix.trim());
+    }
+    let _ = writeln!(out);
+}
+
+fn sanitize_table_cell(text: &str, max_chars: usize) -> String {
+    let cleaned = text.replace('|', "\\|").replace(['\n', '\r'], " ");
+    let trimmed = cleaned.trim();
+    if trimmed.chars().count() <= max_chars {
+        trimmed.to_string()
+    } else {
+        let prefix: String = trimmed.chars().take(max_chars.saturating_sub(1)).collect();
+        format!("{prefix}…")
+    }
+}

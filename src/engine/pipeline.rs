@@ -1,0 +1,1099 @@
+//! Production scan pipeline for the Mini-RVSDG contract & structural slop engine.
+
+use super::aar::{
+    AssumptionSource, ResolutionVerdict, ResolvedAssumption, mine_may_belief_outliers,
+    resolve_function_assumptions,
+};
+use super::lower_source_file;
+use super::oracle::{
+    OracleConfig, OracleQuery, SlopOracleQuery, adjudicate_batch, adjudicate_slop_batch,
+    extract_function_excerpt, make_query,
+};
+use super::report::{
+    Finding, FindingCategory, FindingTier, ReportFormat, ScanReport, ScanStats, VerificationMode,
+    render_json, render_markdown,
+};
+use super::slop::{
+    SlopKind, StructuralSlopCandidate, analyze_cross_file_slop, is_generated_source,
+};
+use super::summaries::{FunctionSummary, LocalConeIndex};
+use clap::ValueEnum;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
+pub enum CheckMode {
+    #[default]
+    All,
+    Contracts,
+    Slop,
+}
+
+#[derive(Debug, Clone)]
+pub struct ScanOptions {
+    pub target_path: PathBuf,
+    pub diff: Option<String>,
+    pub only: Vec<String>,
+    pub check: CheckMode,
+    pub offline: bool,
+    pub format: ReportFormat,
+    pub output: Option<PathBuf>,
+    pub max_queries: usize,
+    pub budget_usd: Option<f64>,
+    pub skip_dotenv: bool,
+}
+
+impl Default for ScanOptions {
+    fn default() -> Self {
+        Self {
+            target_path: PathBuf::from("."),
+            diff: None,
+            only: Vec::new(),
+            check: CheckMode::All,
+            offline: false,
+            format: ReportFormat::Md,
+            output: None,
+            max_queries: 60,
+            budget_usd: None,
+            skip_dotenv: false,
+        }
+    }
+}
+
+struct RepoContext {
+    cone: LocalConeIndex,
+    sources: HashMap<String, String>,
+    func_spans: HashMap<(String, String), (usize, usize)>,
+    class_ctors: HashMap<(String, String), (usize, usize)>,
+    callee_defs: HashMap<String, (String, usize, usize)>,
+    functions_indexed: usize,
+}
+
+/// Execute a full or scoped scan and return the structured `ScanReport`.
+pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
+    let started = std::time::Instant::now();
+    if !opts.target_path.exists() {
+        return Err(format!(
+            "target path does not exist: {}",
+            opts.target_path.display()
+        ));
+    }
+
+    let (repo_root, implicit_only) = resolve_repo_root(&opts.target_path);
+    let mut only_list = opts.only.clone();
+    if let Some(single_file) = implicit_only {
+        only_list.push(single_file);
+    }
+
+    // Validate provider credentials upfront when running online so misconfigured runs fail fast.
+    let oracle_cfg = if opts.offline {
+        None
+    } else {
+        Some(OracleConfig::resolve(&repo_root, opts.skip_dotenv)?)
+    };
+
+    let config = crate::config_loader::resolve_config(&repo_root).unwrap_or_default();
+    let explicit_targets = collect_explicit_targets(&repo_root, &only_list);
+    let ctx = index_repository(&repo_root, &config.ignore, &explicit_targets)?;
+
+    let scoped_files = resolve_scope(&repo_root, &ctx.cone, opts.diff.as_deref(), &only_list)?;
+    let files_in_scope = match &scoped_files {
+        Some(set) => set.len(),
+        None => ctx.cone.files_indexed,
+    };
+
+    let is_in_scope = |rel: &str| -> bool {
+        match &scoped_files {
+            Some(set) => set.contains(rel),
+            None => true,
+        }
+    };
+
+    let mut unsat_killed = 0usize;
+    let mut sat_findings: Vec<ResolvedAssumption> = Vec::new();
+    let mut a3_queries: Vec<OracleQuery> = Vec::new();
+    let mut leak_queries: Vec<OracleQuery> = Vec::new();
+    let mut open_queries: Vec<OracleQuery> = Vec::new();
+
+    // --- Half 1: Broken Contracts ---
+    if matches!(opts.check, CheckMode::All | CheckMode::Contracts) {
+        let mut seen_bug = HashSet::<(String, String, String)>::new();
+        let repo_label = repo_root
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("repo")
+            .to_string();
+
+        // Cross-caller A3 belief outliers (computed across whole repo, filtered to scope)
+        for a in mine_may_belief_outliers(&ctx.cone) {
+            if !is_in_scope(&a.file_path) {
+                continue;
+            }
+            if let ResolutionVerdict::AbductivelyOpen {
+                ref boundary_symbol,
+                ..
+            } = a.verdict
+                && seen_bug.insert((
+                    a.file_path.clone(),
+                    a.function.clone(),
+                    boundary_symbol.clone(),
+                ))
+            {
+                let src = ctx
+                    .sources
+                    .get(&a.file_path)
+                    .map(String::as_str)
+                    .unwrap_or("");
+                let (fs, fe) = ctx
+                    .func_spans
+                    .get(&(a.file_path.clone(), a.function.clone()))
+                    .copied()
+                    .unwrap_or((a.line, a.line + 10));
+                let extra = lookup_extra_context(&ctx, &a.file_path, &a.function, boundary_symbol);
+                if let Some(q) = make_query(&repo_label, a, src, fs, fe, extra) {
+                    a3_queries.push(q);
+                }
+            }
+        }
+
+        // Per-function AAR resolution
+        for ir in ctx.cone.files.values() {
+            let file_scoped = is_in_scope(&ir.file_path);
+            for func in &ir.functions {
+                if !file_scoped {
+                    continue;
+                }
+                for r in resolve_function_assumptions(func, ir, Some(&ctx.cone)) {
+                    match &r.verdict {
+                        ResolutionVerdict::ProvenImpossible => unsat_killed += 1,
+                        ResolutionVerdict::ProvenViolated { .. } => {
+                            sat_findings.push(r);
+                        }
+                        ResolutionVerdict::AbductivelyOpen {
+                            boundary_symbol, ..
+                        } => {
+                            if boundary_symbol.starts_with("silent_catch:") {
+                                continue;
+                            }
+                            if seen_bug.insert((
+                                r.file_path.clone(),
+                                r.function.clone(),
+                                boundary_symbol.clone(),
+                            )) {
+                                let src = ctx
+                                    .sources
+                                    .get(&r.file_path)
+                                    .map(String::as_str)
+                                    .unwrap_or("");
+                                let extra = lookup_extra_context(
+                                    &ctx,
+                                    &r.file_path,
+                                    &r.function,
+                                    boundary_symbol,
+                                );
+                                let is_leak = boundary_symbol.starts_with("resource:");
+                                if let Some(q) = make_query(
+                                    &repo_label,
+                                    r,
+                                    src,
+                                    func.start_line,
+                                    func.end_line,
+                                    extra,
+                                ) {
+                                    if is_leak {
+                                        leak_queries.push(q);
+                                    } else {
+                                        open_queries.push(q);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // --- Half 2: Cross-File Structural Slop ---
+    let mut slop_candidates: Vec<StructuralSlopCandidate> = Vec::new();
+    if matches!(opts.check, CheckMode::All | CheckMode::Slop) {
+        for cand in analyze_cross_file_slop(&ctx.cone) {
+            let primary_match = is_in_scope(&cand.primary_file);
+            let secondary_match = cand.secondary_file.as_deref().is_some_and(is_in_scope);
+            if primary_match || secondary_match {
+                slop_candidates.push(cand);
+            }
+        }
+    }
+
+    // --- Build findings (Deterministic SAT + Online Oracle or Offline Candidates) ---
+    let mut findings: Vec<Finding> = Vec::new();
+    let mut next_id = 1usize;
+
+    // Deterministic SAT witnesses are always included directly at Critical tier!
+    let sat_proven = sat_findings.len();
+    for sat in sat_findings {
+        let witness = match &sat.verdict {
+            ResolutionVerdict::ProvenViolated { witness } => witness.clone(),
+            _ => continue,
+        };
+        let kind = match sat.source {
+            AssumptionSource::MustBeliefContradiction => "a2-must-belief-contradiction",
+            AssumptionSource::AdversarialOutcomeProbe => "sat-sentinel-violation",
+            _ => "sat-contract-violation",
+        };
+        findings.push(Finding {
+            id: format!("SNF-{next_id:03}"),
+            tier: FindingTier::Critical,
+            category: FindingCategory::Contract,
+            kind: kind.to_string(),
+            verification: VerificationMode::Deterministic,
+            confidence: "high".to_string(),
+            file: sat.file_path,
+            line: sat.line,
+            end_line: sat.line,
+            function: sat.function,
+            secondary_file: None,
+            secondary_line: None,
+            secondary_function: None,
+            proof_fact: witness,
+            detail: sat.predicate,
+            actionable_fix: "Guard or validate the boundary condition before reaching this sink."
+                .to_string(),
+        });
+        next_id += 1;
+    }
+
+    let mut stats = ScanStats {
+        files_indexed: ctx.cone.files_indexed,
+        files_in_scope,
+        functions_indexed: ctx.functions_indexed,
+        unsat_killed,
+        sat_proven,
+        offline: opts.offline,
+        ..ScanStats::default()
+    };
+
+    if opts.offline {
+        // Offline $0 mode: surface top deterministic candidates clearly tagged as offline candidates.
+        for q in a3_queries.into_iter().take(20) {
+            findings.push(Finding {
+                id: format!("SNF-{next_id:03}"),
+                tier: FindingTier::Medium,
+                category: FindingCategory::Contract,
+                kind: contract_kind(&q),
+                verification: VerificationMode::OfflineCandidate,
+                confidence: "unverified".to_string(),
+                file: q.assumption.file_path,
+                line: q.assumption.line,
+                end_line: q.assumption.line,
+                function: q.assumption.function,
+                secondary_file: None,
+                secondary_line: None,
+                secondary_function: None,
+                proof_fact: q.minimal_premise,
+                detail: format!("Boundary symbol: `{}`", q.boundary_symbol),
+                actionable_fix:
+                    "Verify manually or re-run without `--offline` for oracle confirmation."
+                        .to_string(),
+            });
+            next_id += 1;
+        }
+        for q in leak_queries.into_iter().take(15) {
+            findings.push(Finding {
+                id: format!("SNF-{next_id:03}"),
+                tier: FindingTier::Medium,
+                category: FindingCategory::Contract,
+                kind: "resource-leak".to_string(),
+                verification: VerificationMode::OfflineCandidate,
+                confidence: "unverified".to_string(),
+                file: q.assumption.file_path,
+                line: q.assumption.line,
+                end_line: q.assumption.line,
+                function: q.assumption.function,
+                secondary_file: None,
+                secondary_line: None,
+                secondary_function: None,
+                proof_fact: q.minimal_premise,
+                detail: format!("Boundary symbol: `{}`", q.boundary_symbol),
+                actionable_fix: "Ensure resource cleanup in a `with`/`try..finally` block."
+                    .to_string(),
+            });
+            next_id += 1;
+        }
+        for cand in select_balanced_slop(slop_candidates, 30) {
+            findings.push(Finding {
+                id: format!("SNF-{next_id:03}"),
+                tier: FindingTier::Low,
+                category: FindingCategory::Slop,
+                kind: slop_kind_label(cand.kind).to_string(),
+                verification: VerificationMode::OfflineCandidate,
+                confidence: "unverified".to_string(),
+                file: cand.primary_file,
+                line: cand.primary_line,
+                end_line: cand.primary_end_line,
+                function: cand.primary_function,
+                secondary_file: cand.secondary_file,
+                secondary_line: cand.secondary_line,
+                secondary_function: cand.secondary_function,
+                proof_fact: cand.proof_fact,
+                detail: cand.binary_question,
+                actionable_fix: "Review or re-run without `--offline` for oracle confirmation."
+                    .to_string(),
+            });
+            next_id += 1;
+        }
+    } else if let Some(cfg) = oracle_cfg {
+        // Online mode: allocate max_queries across Half 1 (bugs) and Half 2 (slop).
+        let mut all_bug_q = Vec::new();
+        all_bug_q.extend(a3_queries);
+        all_bug_q.extend(leak_queries);
+        all_bug_q.extend(open_queries);
+
+        let repo_label = repo_root
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("repo")
+            .to_string();
+        let all_slop_q: Vec<SlopOracleQuery> =
+            select_balanced_slop(slop_candidates, opts.max_queries)
+                .into_iter()
+                .map(|c| {
+                    let primary_code = ctx
+                        .sources
+                        .get(&c.primary_file)
+                        .map(|s| {
+                            extract_function_excerpt(s, c.primary_line, c.primary_end_line, None)
+                        })
+                        .unwrap_or_default();
+                    let secondary_code =
+                        match (&c.secondary_file, c.secondary_line, c.secondary_end_line) {
+                            (Some(sf), Some(sl), Some(se)) => ctx
+                                .sources
+                                .get(sf)
+                                .map(|s| extract_function_excerpt(s, sl, se, None))
+                                .unwrap_or_default(),
+                            _ => String::new(),
+                        };
+                    SlopOracleQuery {
+                        repo: repo_label.clone(),
+                        candidate: c,
+                        primary_code,
+                        secondary_code,
+                    }
+                })
+                .collect();
+
+        let (bug_limit, slop_limit) = allocate_query_budgets(
+            opts.check,
+            opts.max_queries,
+            all_bug_q.len(),
+            all_slop_q.len(),
+        );
+        let selected_bugs: Vec<OracleQuery> = all_bug_q.into_iter().take(bug_limit).collect();
+        let selected_slop: Vec<SlopOracleQuery> = all_slop_q.into_iter().take(slop_limit).collect();
+
+        // Check zero/tiny budget upfront before hitting network
+        let budget_exhausted = |cost: f64| opts.budget_usd.is_some_and(|b| cost >= b);
+        if budget_exhausted(0.0) && (!selected_bugs.is_empty() || !selected_slop.is_empty()) {
+            stats.budget_paused = true;
+        } else {
+            // Process in small batches of 8 so --budget-usd can pause cleanly mid-run.
+            for chunk in selected_bugs.chunks(8) {
+                if budget_exhausted(stats.estimated_cost_usd) {
+                    stats.budget_paused = true;
+                    break;
+                }
+                let outcomes = adjudicate_batch(&cfg, chunk.to_vec(), 4);
+                for o in outcomes {
+                    stats.oracle_queries_sent += 1;
+                    stats.prompt_tokens += o.prompt_tokens;
+                    stats.completion_tokens += o.completion_tokens;
+                    stats.estimated_cost_usd =
+                        estimate_usd(stats.prompt_tokens, stats.completion_tokens);
+                    match o.verdict {
+                        Ok(v) if v.fact_verified && v.can_violate => {
+                            let tier = if v.confidence.eq_ignore_ascii_case("high") {
+                                FindingTier::Critical
+                            } else if v.confidence.eq_ignore_ascii_case("medium") {
+                                FindingTier::High
+                            } else {
+                                FindingTier::Medium
+                            };
+                            findings.push(Finding {
+                                id: format!("SNF-{next_id:03}"),
+                                tier,
+                                category: FindingCategory::Contract,
+                                kind: contract_kind(&o.query),
+                                verification: VerificationMode::OracleVerified,
+                                confidence: v.confidence.to_ascii_lowercase(),
+                                file: o.query.assumption.file_path,
+                                line: o.query.assumption.line,
+                                end_line: o.query.assumption.line,
+                                function: o.query.assumption.function,
+                                secondary_file: None,
+                                secondary_line: None,
+                                secondary_function: None,
+                                proof_fact: o.query.minimal_premise,
+                                detail: v.reason,
+                                actionable_fix: v.concrete_trigger,
+                            });
+                            next_id += 1;
+                        }
+                        Ok(_) => stats.oracle_rejected += 1,
+                        Err(_) => stats.oracle_errors += 1,
+                    }
+                }
+            }
+
+            for chunk in selected_slop.chunks(8) {
+                if budget_exhausted(stats.estimated_cost_usd) {
+                    stats.budget_paused = true;
+                    break;
+                }
+                let outcomes = adjudicate_slop_batch(&cfg, chunk.to_vec(), 4);
+                for o in outcomes {
+                    stats.oracle_queries_sent += 1;
+                    stats.prompt_tokens += o.prompt_tokens;
+                    stats.completion_tokens += o.completion_tokens;
+                    stats.estimated_cost_usd =
+                        estimate_usd(stats.prompt_tokens, stats.completion_tokens);
+                    match o.verdict {
+                        Ok(v) if v.fact_verified && v.is_slop => {
+                            let is_cross_pkg =
+                                o.query.candidate.proof_fact.contains("cross-package");
+                            let tier = if v.confidence.eq_ignore_ascii_case("high") && !is_cross_pkg
+                            {
+                                FindingTier::High
+                            } else if v.confidence.eq_ignore_ascii_case("low") {
+                                FindingTier::Low
+                            } else {
+                                FindingTier::Medium
+                            };
+                            let c = o.query.candidate;
+                            findings.push(Finding {
+                                id: format!("SNF-{next_id:03}"),
+                                tier,
+                                category: FindingCategory::Slop,
+                                kind: slop_kind_label(c.kind).to_string(),
+                                verification: VerificationMode::OracleVerified,
+                                confidence: v.confidence.to_ascii_lowercase(),
+                                file: c.primary_file,
+                                line: c.primary_line,
+                                end_line: c.primary_end_line,
+                                function: c.primary_function,
+                                secondary_file: c.secondary_file,
+                                secondary_line: c.secondary_line,
+                                secondary_function: c.secondary_function,
+                                proof_fact: c.proof_fact,
+                                detail: v.reason,
+                                actionable_fix: v.actionable_fix,
+                            });
+                            next_id += 1;
+                        }
+                        Ok(_) => stats.oracle_rejected += 1,
+                        Err(_) => stats.oracle_errors += 1,
+                    }
+                }
+            }
+        }
+    }
+
+    // Deterministic sort: Critical -> High -> Medium -> Low, then Contracts before Slop, then file:line
+    findings.sort_by(|a, b| {
+        a.tier
+            .cmp(&b.tier)
+            .then_with(|| a.category.cmp(&b.category))
+            .then_with(|| a.file.cmp(&b.file))
+            .then_with(|| a.line.cmp(&b.line))
+            .then_with(|| a.function.cmp(&b.function))
+    });
+    for (idx, f) in findings.iter_mut().enumerate() {
+        f.id = format!("SNF-{:03}", idx + 1);
+    }
+
+    stats.elapsed_ms = started.elapsed().as_millis();
+    let scope_desc = build_scope_description(opts.diff.as_deref(), &only_list);
+
+    Ok(ScanReport {
+        schema_version: 1,
+        tool_version: env!("CARGO_PKG_VERSION").to_string(),
+        target: opts.target_path.to_string_lossy().replace('\\', "/"),
+        scope: scope_desc,
+        stats,
+        findings,
+    })
+}
+
+/// Validate target path, configuration, supported source discovery, and provider credentials
+/// without sending any LLM requests.
+pub fn run_doctor(
+    target_path: &Path,
+    skip_dotenv: bool,
+) -> Result<i32, Box<dyn std::error::Error>> {
+    if !target_path.exists() {
+        return Err(format!("target path does not exist: {}", target_path.display()).into());
+    }
+    let (repo_root, _) = resolve_repo_root(target_path);
+    let config = crate::config_loader::resolve_config(&repo_root).map_err(std::io::Error::other)?;
+    println!(
+        "[ok] config: resolved ({} ignore entries)",
+        config.ignore.len()
+    );
+
+    let ctx = index_repository(&repo_root, &config.ignore, &HashSet::new())
+        .map_err(std::io::Error::other)?;
+    println!(
+        "[ok] discovery: {} supported files, {} functions indexed in {}ms",
+        ctx.cone.files_indexed, ctx.functions_indexed, ctx.cone.elapsed_ms
+    );
+
+    match OracleConfig::resolve(&repo_root, skip_dotenv) {
+        Ok(cfg) => {
+            println!(
+                "[ok] oracle: configured (model=`{}`, endpoint=`{}`)",
+                cfg.model, cfg.endpoint
+            );
+            Ok(0)
+        }
+        Err(_) => {
+            println!(
+                "[warn] oracle: no API key configured (set SNIFF_API_KEY, or run with `--offline` for $0 deterministic scans)"
+            );
+            Ok(0)
+        }
+    }
+}
+
+/// CLI entrypoint: runs the scan, writes the report file, prints summary (and JSON if requested),
+/// and returns exit code `0` (clean) or `1` (findings detected).
+pub fn run_cli_scan(opts: &ScanOptions) -> Result<i32, Box<dyn std::error::Error>> {
+    let report = run_scan(opts).map_err(std::io::Error::other)?;
+    let report_path = resolve_report_path(&opts.target_path, opts.output.as_deref(), opts.format);
+
+    match opts.format {
+        ReportFormat::Md => {
+            let md = render_markdown(&report);
+            std::fs::write(&report_path, md)?;
+        }
+        ReportFormat::Json => {
+            let json = render_json(&report).map_err(std::io::Error::other)?;
+            std::fs::write(&report_path, &json)?;
+            println!("{json}");
+        }
+    }
+
+    let contracts = report.count_by_category(FindingCategory::Contract);
+    let slop = report.count_by_category(FindingCategory::Slop);
+    eprintln!(
+        "Indexed {} files ({} in scope), {} functions in {:.2}s | {} sites proved safe (UNSAT)",
+        report.stats.files_indexed,
+        report.stats.files_in_scope,
+        report.stats.functions_indexed,
+        report.stats.elapsed_ms as f64 / 1000.0,
+        report.stats.unsat_killed
+    );
+    if !report.stats.offline {
+        eprintln!(
+            "Oracle: {} queries ({} rejected, {} errors) | ~${:.4}",
+            report.stats.oracle_queries_sent,
+            report.stats.oracle_rejected,
+            report.stats.oracle_errors,
+            report.stats.estimated_cost_usd
+        );
+    }
+    if report.findings.is_empty() {
+        eprintln!(
+            "Clean: 0 findings. Report written to {}",
+            report_path.display()
+        );
+        Ok(0)
+    } else {
+        eprintln!(
+            "Found {} issue(s) ({contracts} broken contracts, {slop} structural slop) — {} critical, {} high, {} medium, {} low. Report written to {}",
+            report.findings.len(),
+            report.count_by_tier(FindingTier::Critical),
+            report.count_by_tier(FindingTier::High),
+            report.count_by_tier(FindingTier::Medium),
+            report.count_by_tier(FindingTier::Low),
+            report_path.display()
+        );
+        Ok(1)
+    }
+}
+
+fn estimate_usd(prompt_tokens: usize, completion_tokens: usize) -> f64 {
+    (prompt_tokens as f64 * 0.28 + completion_tokens as f64 * 0.42) / 1_000_000.0
+}
+
+fn contract_kind(q: &OracleQuery) -> String {
+    if q.boundary_symbol.starts_with("resource:") {
+        "resource-leak".to_string()
+    } else if q.boundary_symbol.starts_with("try:") {
+        "a3-missing-error-handling".to_string()
+    } else {
+        match q.assumption.source {
+            AssumptionSource::MayBeliefOutlier => "a3-null-contract-outlier".to_string(),
+            AssumptionSource::MustBeliefContradiction => "a2-must-belief-contradiction".to_string(),
+            _ => "open-contract-boundary".to_string(),
+        }
+    }
+}
+
+fn slop_kind_label(kind: SlopKind) -> &'static str {
+    match kind {
+        SlopKind::PassThroughWrapper => "s1-passthrough-wrapper",
+        SlopKind::ConstantPlumbedParam => "s2-constant-plumbed-param",
+        SlopKind::SemanticClonePair => "s3-semantic-clone",
+    }
+}
+
+fn allocate_query_budgets(
+    mode: CheckMode,
+    max_queries: usize,
+    bug_avail: usize,
+    slop_avail: usize,
+) -> (usize, usize) {
+    match mode {
+        CheckMode::Contracts => (max_queries.min(bug_avail), 0),
+        CheckMode::Slop => (0, max_queries.min(slop_avail)),
+        CheckMode::All => {
+            let half = max_queries / 2;
+            let b = bug_avail.min(half);
+            let s = slop_avail.min(max_queries - half);
+            let rem = max_queries.saturating_sub(b + s);
+            let b_extra = (bug_avail - b).min(rem);
+            let s_extra = (slop_avail - s).min(rem - b_extra);
+            (b + b_extra, s + s_extra)
+        }
+    }
+}
+
+fn select_balanced_slop(
+    candidates: Vec<StructuralSlopCandidate>,
+    limit: usize,
+) -> Vec<StructuralSlopCandidate> {
+    let mut by_kind: [Vec<StructuralSlopCandidate>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+    for c in candidates {
+        let idx = match c.kind {
+            SlopKind::PassThroughWrapper => 0,
+            SlopKind::ConstantPlumbedParam => 1,
+            SlopKind::SemanticClonePair => 2,
+        };
+        by_kind[idx].push(c);
+    }
+    // Same-package higher-score candidates first within each bucket.
+    for bucket in &mut by_kind {
+        bucket.sort_by(|a, b| {
+            let a_cross = a.proof_fact.contains("cross-package");
+            let b_cross = b.proof_fact.contains("cross-package");
+            a_cross
+                .cmp(&b_cross)
+                .then_with(|| {
+                    b.score
+                        .partial_cmp(&a.score)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .then_with(|| a.primary_file.cmp(&b.primary_file))
+                .then_with(|| a.primary_line.cmp(&b.primary_line))
+        });
+    }
+    let mut out = Vec::new();
+    let mut round = 0usize;
+    while out.len() < limit {
+        let mut added = false;
+        for bucket in &by_kind {
+            if out.len() >= limit {
+                break;
+            }
+            if let Some(c) = bucket.get(round) {
+                out.push(c.clone());
+                added = true;
+            }
+        }
+        if !added {
+            break;
+        }
+        round += 1;
+    }
+    out
+}
+
+fn resolve_repo_root(target: &Path) -> (PathBuf, Option<String>) {
+    let canonical = strip_windows_verbatim(
+        std::fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf()),
+    );
+    if canonical.is_dir() {
+        return (canonical, None);
+    }
+    let parent = canonical
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let mut root = parent.clone();
+    let mut cursor = parent.clone();
+    loop {
+        if [".git", "Cargo.toml", "pyproject.toml", "package.json"]
+            .iter()
+            .any(|m| cursor.join(m).exists())
+        {
+            root = cursor;
+            break;
+        }
+        let Some(next) = cursor.parent() else {
+            break;
+        };
+        if next == cursor {
+            break;
+        }
+        cursor = next.to_path_buf();
+    }
+    let rel = canonical
+        .strip_prefix(&root)
+        .unwrap_or(&canonical)
+        .to_string_lossy()
+        .replace('\\', "/");
+    (root, Some(rel))
+}
+
+fn collect_explicit_targets(repo_root: &Path, only: &[String]) -> HashSet<String> {
+    only.iter()
+        .map(|raw| normalize_rel(repo_root, Path::new(raw)))
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+fn index_repository(
+    repo_root: &Path,
+    extra_ignores: &[String],
+    explicit_targets: &HashSet<String>,
+) -> Result<RepoContext, String> {
+    let t0 = std::time::Instant::now();
+    let mut files_map = BTreeMap::new();
+    let mut summaries = HashMap::new();
+    let mut sources = HashMap::new();
+    let mut func_spans = HashMap::new();
+    let mut class_ctors = HashMap::new();
+    let mut callee_defs = HashMap::new();
+    let mut functions_indexed = 0usize;
+
+    let extra_ignore_set: HashSet<String> = extra_ignores
+        .iter()
+        .map(|s| s.trim_matches('/').to_ascii_lowercase())
+        .collect();
+
+    let walker = ignore::WalkBuilder::new(repo_root)
+        .hidden(true)
+        .git_ignore(true)
+        .build();
+
+    for entry in walker.flatten() {
+        if !entry.file_type().is_some_and(|ft| ft.is_file()) {
+            continue;
+        }
+        let p = entry.path();
+        let Some(ext) = p.extension().and_then(|e| e.to_str()) else {
+            continue;
+        };
+        if !matches!(
+            ext.to_ascii_lowercase().as_str(),
+            "py" | "pyi" | "ts" | "tsx" | "mts" | "js" | "jsx" | "mjs" | "cjs" | "rs"
+        ) {
+            continue;
+        }
+        let Ok(rel_os) = p.strip_prefix(repo_root) else {
+            continue;
+        };
+        let rel = rel_os.to_string_lossy().replace('\\', "/");
+        let is_explicit = explicit_targets.contains(&rel);
+        if !is_explicit && should_skip_path(&rel, &extra_ignore_set) {
+            continue;
+        }
+        let Ok(src) = std::fs::read_to_string(p) else {
+            continue;
+        };
+        if src.lines().any(|l| l.len() > 2000) || is_generated_source(&src) {
+            continue;
+        }
+        if let Some(ir) = lower_source_file(&rel, &src) {
+            for f in &ir.functions {
+                functions_indexed += 1;
+                func_spans.insert(
+                    (rel.clone(), f.qual_name.clone()),
+                    (f.start_line, f.end_line),
+                );
+                if (f.name == "constructor" || f.name == "__init__")
+                    && let Some((cls, _)) = f.qual_name.split_once('.')
+                {
+                    class_ctors.insert((rel.clone(), cls.to_string()), (f.start_line, f.end_line));
+                }
+                if f.qual_name == f.name {
+                    callee_defs
+                        .entry(f.name.clone())
+                        .or_insert_with(|| (rel.clone(), f.start_line, f.end_line));
+                }
+                summaries.insert(
+                    (ir.file_path.clone(), f.qual_name.clone(), f.start_line),
+                    FunctionSummary::from_rvsdg(f),
+                );
+            }
+            sources.insert(rel.clone(), src);
+            files_map.insert(rel, ir);
+        }
+    }
+
+    let cone = LocalConeIndex {
+        repo_root: repo_root.to_path_buf(),
+        files_indexed: files_map.len(),
+        files: files_map,
+        summaries,
+        call_edges: Vec::new(),
+        elapsed_ms: t0.elapsed().as_millis(),
+    };
+
+    Ok(RepoContext {
+        cone,
+        sources,
+        func_spans,
+        class_ctors,
+        callee_defs,
+        functions_indexed,
+    })
+}
+
+fn should_skip_path(rel: &str, extra_ignores: &HashSet<String>) -> bool {
+    let lower = rel.to_ascii_lowercase();
+    let dir_skip = lower.split('/').any(|s| {
+        matches!(
+            s,
+            "node_modules"
+                | "dist"
+                | "build"
+                | "target"
+                | "vendor"
+                | ".venv"
+                | "venv"
+                | "__pycache__"
+                | "docs"
+                | "docs_src"
+                | "fixtures"
+                | "__fixtures__"
+                | "tests"
+                | "test"
+                | "__tests__"
+                | "bench"
+                | "benchmarks"
+                | "examples"
+                | "scripts"
+                | "website"
+                | "types"
+                | "assets"
+                | "static"
+                | "coverage"
+        ) || extra_ignores.contains(s)
+    });
+    dir_skip
+        || lower.contains(".test.")
+        || lower.contains(".spec.")
+        || lower.contains(".min.")
+        || lower.ends_with(".d.ts")
+        || lower.starts_with("test_")
+        || lower.contains("/test_")
+}
+
+fn resolve_scope(
+    repo_root: &Path,
+    cone: &LocalConeIndex,
+    diff_rev: Option<&str>,
+    only: &[String],
+) -> Result<Option<HashSet<String>>, String> {
+    if diff_rev.is_none() && only.is_empty() {
+        return Ok(None);
+    }
+    let diff_set = diff_rev
+        .map(|rev| git_changed_files(repo_root, rev))
+        .transpose()?;
+    let only_prefixes: Vec<String> = only
+        .iter()
+        .map(|raw| normalize_rel(repo_root, Path::new(raw)))
+        .collect();
+
+    let mut selected = HashSet::new();
+    for rel in cone.files.keys() {
+        if let Some(changed) = diff_set.as_ref()
+            && !changed.contains(rel)
+            && !changed.iter().any(|c| c.eq_ignore_ascii_case(rel))
+        {
+            continue;
+        }
+        if !only_prefixes.is_empty()
+            && !only_prefixes.iter().any(|prefix| {
+                prefix.is_empty()
+                    || rel == prefix
+                    || rel.starts_with(&format!("{prefix}/"))
+                    || (cfg!(windows)
+                        && (rel.eq_ignore_ascii_case(prefix)
+                            || rel
+                                .to_ascii_lowercase()
+                                .starts_with(&format!("{}/", prefix.to_ascii_lowercase()))))
+            })
+        {
+            continue;
+        }
+        selected.insert(rel.clone());
+    }
+    Ok(Some(selected))
+}
+
+fn git_changed_files(repo_root: &Path, base_rev: &str) -> Result<HashSet<String>, String> {
+    let verify = std::process::Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args(["rev-parse", "--verify", "--quiet", base_rev])
+        .output()
+        .map_err(|err| format!("failed to run git for --diff {base_rev}: {err}"))?;
+    if !verify.status.success() {
+        return Err(format!(
+            "invalid git revision `{base_rev}` for --diff in {}",
+            repo_root.display()
+        ));
+    }
+
+    let diff = std::process::Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args(["diff", "--name-only", "--diff-filter=ACMRT", base_rev])
+        .output()
+        .map_err(|err| format!("failed to run git diff against `{base_rev}`: {err}"))?;
+    if !diff.status.success() {
+        return Err(format!(
+            "git diff against `{base_rev}` failed: {}",
+            String::from_utf8_lossy(&diff.stderr).trim()
+        ));
+    }
+    let mut changed: HashSet<String> = String::from_utf8_lossy(&diff.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(|l| l.replace('\\', "/").trim_start_matches("./").to_string())
+        .collect();
+
+    if let Ok(untracked) = std::process::Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args(["ls-files", "--others", "--exclude-standard"])
+        .output()
+        && untracked.status.success()
+    {
+        for line in String::from_utf8_lossy(&untracked.stdout)
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+        {
+            changed.insert(line.replace('\\', "/").trim_start_matches("./").to_string());
+        }
+    }
+    Ok(changed)
+}
+
+fn lookup_extra_context(ctx: &RepoContext, rel_file: &str, func_qual: &str, sym: &str) -> String {
+    let mut out = String::new();
+    let clean = sym
+        .trim_start_matches("try:")
+        .trim_start_matches("resource:")
+        .trim_end_matches("()");
+    if let Some((cfile, cstart, cend)) = ctx.callee_defs.get(clean)
+        && let Some(csrc) = ctx.sources.get(cfile)
+    {
+        out.push_str(&format!("Callee `{clean}` in {cfile}:{cstart}-{cend}:\n"));
+        out.push_str(&extract_function_excerpt(csrc, *cstart, *cend, None));
+    }
+    if let Some((cls, _)) = func_qual.split_once('.')
+        && let Some(&(cs, ce)) = ctx
+            .class_ctors
+            .get(&(rel_file.to_string(), cls.to_string()))
+        && let Some(csrc) = ctx.sources.get(rel_file)
+    {
+        out.push_str(&format!(
+            "Enclosing class `{cls}` constructor ({cs}-{ce}):\n"
+        ));
+        out.push_str(&extract_function_excerpt(csrc, cs, ce, None));
+    }
+    out
+}
+
+fn build_scope_description(diff: Option<&str>, only: &[String]) -> Option<String> {
+    let mut parts = Vec::new();
+    if let Some(rev) = diff {
+        parts.push(format!("`--diff {rev}`"));
+    }
+    if !only.is_empty() {
+        parts.push(format!("`--only {}`", only.join(", ")));
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(" + "))
+    }
+}
+
+fn resolve_report_path(
+    target_path: &Path,
+    explicit_output: Option<&Path>,
+    format: ReportFormat,
+) -> PathBuf {
+    if let Some(out) = explicit_output {
+        return out.to_path_buf();
+    }
+    let filename = match format {
+        ReportFormat::Md => "sniff-report.md",
+        ReportFormat::Json => "sniff-report.json",
+    };
+    let current_dir = std::env::current_dir()
+        .ok()
+        .map(|p| strip_windows_verbatim(std::fs::canonicalize(&p).unwrap_or(p)));
+    let resolved = strip_windows_verbatim(
+        std::fs::canonicalize(target_path).unwrap_or_else(|_| target_path.to_path_buf()),
+    );
+    if let Some(cwd) = current_dir
+        && resolved.starts_with(&cwd)
+    {
+        return cwd.join(filename);
+    }
+    let (repo_root, _) = resolve_repo_root(target_path);
+    repo_root.join(filename)
+}
+
+fn normalize_rel(repo_root: &Path, path: &Path) -> String {
+    let canonical_root = strip_windows_verbatim(
+        std::fs::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf()),
+    );
+    let resolved = if path.is_absolute() {
+        strip_windows_verbatim(std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()))
+    } else {
+        let joined = canonical_root.join(path);
+        strip_windows_verbatim(std::fs::canonicalize(&joined).unwrap_or(joined))
+    };
+    resolved
+        .strip_prefix(&canonical_root)
+        .unwrap_or(path)
+        .to_string_lossy()
+        .replace('\\', "/")
+        .trim_start_matches("./")
+        .trim_end_matches('/')
+        .to_string()
+}
+
+fn strip_windows_verbatim(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let raw = path.to_string_lossy();
+        if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{rest}"));
+        }
+        if let Some(rest) = raw.strip_prefix(r"\\?\") {
+            return PathBuf::from(rest);
+        }
+    }
+    path
+}

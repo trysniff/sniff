@@ -5,7 +5,7 @@ edition = "2024"
 rust-version = "1.88"
 autobins = false
 default-run = "sniff"
-description = "An exhaustive LLM-backed slop finder for codebases"
+description = "Pure-Rust broken contract and structural slop analyzer for codebases"
 readme = "README.md"
 license = "AGPL-3.0-only"
 repository = "https://github.com/trysniff/sniff"
@@ -23,7 +23,6 @@ include = [
   "/SECURITY.md",
   "/THIRD_PARTY_NOTICES.md",
   "/TRADEMARKS.md",
-  "/gold_fixtures/**",
   "/scripts/**",
   "/src/*.rs",
   "/src/**/*.rs",
@@ -40,56 +39,22 @@ name = "sniff"
 path = "src/main.rs"
 
 [dependencies]
-base64 = "0.22"
-chrono = "0.4"
 clap = { version = "4", features = ["derive"] }
-colored = "2"
 dotenvy = "0.15"
-flate2 = "1"
 ignore = "0.4"
-indicatif = "0.17"
-pep440_rs = "0.7"
-pep508_rs = "0.9"
-reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls-native-roots"] }
-regex = "1"
-ring = "0.17"
-same-file = "1"
-tempfile = "3"
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-sha2 = "0.10"
-tar = "0.4"
-tokio = { version = "1", features = ["full"] }
-toml = "0.8"
-toml_edit = "0.22"
-tree-sitter = "0.22"
-tree-sitter-go = "0.21"
-unicode-ident = "1"
-zip = { version = "9.0.5", default-features = false, features = ["deflate"] }
-tree-sitter-kotlin = { package = "tree-sitter-kotlin-ng", version = "1.1.0" }
 oxc_allocator = "0.13"
-oxc_parser = "0.13"
 oxc_ast = "0.13"
+oxc_parser = "0.13"
 oxc_span = "0.13"
 oxc_syntax = "0.13"
-rustpython-parser = "0.4"
-rustpython-ast = { version = "0.4", features = ["visitor"] }
-syn = { version = "2.0.118", features = ["full", "visit"] }
 proc-macro2 = { version = "1.0.106", features = ["span-locations"] }
-protobuf = "=3.7.2"
-scip = "=0.9.0"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls-native-roots"] }
+rustpython-ast = { version = "0.4", features = ["visitor"] }
+rustpython-parser = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+syn = { version = "2.0.118", features = ["full", "visit"] }
+toml = "0.8"
 
-[target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61.2", features = [
-  "Win32_Foundation",
-  "Win32_Security",
-  "Win32_Security_Authorization",
-  "Win32_Security_Isolation",
-  "Win32_Storage_FileSystem",
-  "Win32_System_JobObjects",
-  "Win32_System_Pipes",
-  "Win32_System_Threading",
-] }
-
-[target.'cfg(unix)'.dependencies]
-libc = "0.2"
+[dev-dependencies]
+tempfile = "3"

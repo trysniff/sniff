@@ -25,9 +25,9 @@ def smoke(executable, manifest_path):
         )
         checks = [
             (["--version"], f"sniff {manifest['version']}"),
-            (["--help"], "Find unnecessary or misleading implementation machinery"),
-            (["--skip-dotenv", "--estimate", str(root)], "no LLM requests were made"),
-            (["status", str(root)], "No Sniff journal found"),
+            (["--help"], "Find broken contracts and structural slop"),
+            (["--skip-dotenv", "doctor", str(root)], "[ok] discovery:"),
+            (["--skip-dotenv", "--offline", str(root)], "Clean: 0 findings"),
         ]
         for arguments, expected in checks:
             result = subprocess.run(
