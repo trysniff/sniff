@@ -1,0 +1,1783 @@
+//! Pure-Rust Python AST (`rustpython-parser`) -> Mini-RVSDG lowerer.
+
+use super::{
+    BinOp, ConstVal, EffectKind, FileIr, ImportBinding, NodeId, PathCond, RvsdgFunction, RvsdgOp,
+    SafetyCheck, SinkKind, UnOp, line_starts, offset_to_line,
+};
+use rustpython_ast::{BoolOp, CmpOp, Constant, Expr, Mod, Operator, Ranged, Stmt, UnaryOp};
+use std::collections::HashMap;
+
+pub(crate) fn lower_python_file(file_path: &str, source: &str) -> Option<FileIr> {
+    let parsed =
+        rustpython_parser::parse(source, rustpython_parser::Mode::Module, file_path).ok()?;
+    let Mod::Module(module) = parsed else {
+        return None;
+    };
+    let starts = line_starts(source);
+    let mut imports = Vec::new();
+    let mut exports = Vec::new();
+    let mut functions = Vec::new();
+    let mut const_map_keys = HashMap::new();
+    let mut class_nonnull_fields: HashMap<String, Vec<String>> = HashMap::new();
+
+    for stmt in &module.body {
+        match stmt {
+            Stmt::Import(imp) => {
+                for alias in &imp.names {
+                    let local = alias
+                        .asname
+                        .as_ref()
+                        .map(|a| a.to_string())
+                        .unwrap_or_else(|| alias.name.to_string());
+                    imports.push(ImportBinding {
+                        local_name: local,
+                        module_spec: alias.name.to_string(),
+                        imported_name: "*".to_string(),
+                    });
+                }
+            }
+            Stmt::ImportFrom(imp) => {
+                let dots = ".".repeat(imp.level.map(|l| l.to_usize()).unwrap_or(0));
+                let module_spec = match &imp.module {
+                    Some(m) => format!("{dots}{m}"),
+                    None => dots,
+                };
+                for alias in &imp.names {
+                    let local = alias
+                        .asname
+                        .as_ref()
+                        .map(|a| a.to_string())
+                        .unwrap_or_else(|| alias.name.to_string());
+                    imports.push(ImportBinding {
+                        local_name: local,
+                        module_spec: module_spec.clone(),
+                        imported_name: alias.name.to_string(),
+                    });
+                }
+            }
+            Stmt::Assign(assign) => {
+                if assign.targets.len() == 1
+                    && let Expr::Name(n) = &assign.targets[0]
+                    && let Some(keys) = extract_const_dict_keys(&assign.value)
+                {
+                    const_map_keys.insert(n.id.to_string(), keys);
+                }
+            }
+            Stmt::AnnAssign(assign) => {
+                if let Expr::Name(n) = assign.target.as_ref()
+                    && let Some(val) = assign.value.as_deref()
+                    && let Some(keys) = extract_const_dict_keys(val)
+                {
+                    const_map_keys.insert(n.id.to_string(), keys);
+                }
+            }
+            Stmt::FunctionDef(f) => {
+                let name = f.name.to_string();
+                let is_exported = !name.starts_with('_');
+                if is_exported {
+                    exports.push(name.clone());
+                }
+                lower_py_function(
+                    file_path,
+                    &starts,
+                    None,
+                    &name,
+                    &f.args,
+                    &f.body,
+                    f.range,
+                    is_exported,
+                    &mut functions,
+                );
+            }
+            Stmt::AsyncFunctionDef(f) => {
+                let name = f.name.to_string();
+                let is_exported = !name.starts_with('_');
+                if is_exported {
+                    exports.push(name.clone());
+                }
+                lower_py_function(
+                    file_path,
+                    &starts,
+                    None,
+                    &name,
+                    &f.args,
+                    &f.body,
+                    f.range,
+                    is_exported,
+                    &mut functions,
+                );
+            }
+            Stmt::ClassDef(cls) => {
+                let cls_name = cls.name.to_string();
+                if !cls_name.starts_with('_') {
+                    exports.push(cls_name.clone());
+                }
+                for item in &cls.body {
+                    match item {
+                        Stmt::FunctionDef(f) => {
+                            let mname = f.name.to_string();
+                            let is_exported = !cls_name.starts_with('_') && !mname.starts_with('_');
+                            lower_py_function(
+                                file_path,
+                                &starts,
+                                Some(&cls_name),
+                                &mname,
+                                &f.args,
+                                &f.body,
+                                f.range,
+                                is_exported,
+                                &mut functions,
+                            );
+                            if mname == "__init__"
+                                && let Some(last) = functions.last()
+                                && !last.guaranteed_nonnull_fields.is_empty()
+                            {
+                                class_nonnull_fields.insert(
+                                    cls_name.clone(),
+                                    last.guaranteed_nonnull_fields.clone(),
+                                );
+                            }
+                        }
+                        Stmt::AsyncFunctionDef(f) => {
+                            let mname = f.name.to_string();
+                            let is_exported = !cls_name.starts_with('_') && !mname.starts_with('_');
+                            lower_py_function(
+                                file_path,
+                                &starts,
+                                Some(&cls_name),
+                                &mname,
+                                &f.args,
+                                &f.body,
+                                f.range,
+                                is_exported,
+                                &mut functions,
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    Some(FileIr {
+        file_path: file_path.to_string(),
+        language: "python".to_string(),
+        imports,
+        exports,
+        functions,
+        const_map_keys,
+        class_nonnull_fields,
+    })
+}
+
+fn extract_const_dict_keys(expr: &Expr) -> Option<Vec<String>> {
+    match expr {
+        Expr::Dict(d) => {
+            let mut keys = Vec::new();
+            for k in &d.keys {
+                if let Some(Expr::Constant(c)) = k
+                    && let Constant::Str(s) = &c.value
+                {
+                    keys.push(s.clone());
+                }
+            }
+            (!keys.is_empty()).then_some(keys)
+        }
+        _ => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn lower_py_function(
+    file_path: &str,
+    starts: &[usize],
+    owner_class: Option<&str>,
+    name: &str,
+    args: &rustpython_ast::Arguments,
+    body: &[Stmt],
+    range: rustpython_ast::text_size::TextRange,
+    is_exported: bool,
+    out: &mut Vec<RvsdgFunction>,
+) {
+    let start_line = offset_to_line(starts, u32::from(range.start()) as usize);
+    let end_line = offset_to_line(starts, u32::from(range.end()) as usize);
+    let qual_name = match owner_class {
+        Some(c) => format!("{c}.{name}"),
+        None => name.to_string(),
+    };
+    let mut func = RvsdgFunction::new_empty(
+        file_path.to_string(),
+        "python".to_string(),
+        name.to_string(),
+        qual_name,
+        start_line,
+        end_line,
+        is_exported,
+    );
+
+    let mut env = HashMap::<String, NodeId>::new();
+    let mut param_index = 0usize;
+    let all_args = args
+        .posonlyargs
+        .iter()
+        .chain(args.args.iter())
+        .chain(args.kwonlyargs.iter());
+    for arg in all_args {
+        let pname = arg.def.arg.to_string();
+        if owner_class.is_some() && param_index == 0 && (pname == "self" || pname == "cls") {
+            let id = func.push_node(
+                RvsdgOp::Param {
+                    index: 0,
+                    name: pname.clone(),
+                    has_default: false,
+                    default_val: None,
+                    type_nullable: false,
+                },
+                start_line,
+                &[],
+            );
+            env.insert(pname, id);
+            continue;
+        }
+        let default_val = arg.default.as_deref().map(eval_simple_py_const);
+        let type_nullable = arg
+            .def
+            .annotation
+            .as_deref()
+            .is_some_and(py_annotation_is_nullable)
+            || matches!(default_val, Some(ConstVal::Null));
+        let id = func.push_node(
+            RvsdgOp::Param {
+                index: param_index,
+                name: pname.clone(),
+                has_default: arg.default.is_some(),
+                default_val,
+                type_nullable,
+            },
+            start_line,
+            &[],
+        );
+        func.params.push(id);
+        env.insert(pname, id);
+        param_index += 1;
+    }
+
+    let mut ctx = PyLowerCtx {
+        starts,
+        func: &mut func,
+        effect: NodeId(0),
+        path_conds: Vec::new(),
+        nested_out: Vec::new(),
+        file_path,
+        owner_prefix: match owner_class {
+            Some(c) => format!("{c}.{name}"),
+            None => name.to_string(),
+        },
+        is_init: name == "__init__" && owner_class.is_some(),
+        in_with_context: false,
+    };
+    ctx.lower_stmts(body, &mut env);
+    let final_eff = ctx.effect;
+    let nested = ctx.nested_out;
+    func.final_effect = final_eff;
+    out.push(func);
+    out.extend(nested);
+}
+
+fn eval_simple_py_const(expr: &Expr) -> ConstVal {
+    match expr {
+        Expr::Constant(c) => match &c.value {
+            Constant::None => ConstVal::Null,
+            Constant::Bool(b) => ConstVal::Bool(*b),
+            Constant::Int(i) => i
+                .to_string()
+                .parse::<i64>()
+                .map(ConstVal::Int)
+                .unwrap_or(ConstVal::Unknown),
+            Constant::Str(s) => ConstVal::Str(s.clone()),
+            _ => ConstVal::Unknown,
+        },
+        Expr::List(l) if l.elts.is_empty() => ConstVal::EmptyList,
+        Expr::Tuple(t) if t.elts.is_empty() => ConstVal::EmptyList,
+        Expr::Dict(d) if d.keys.is_empty() => ConstVal::EmptyObj,
+        Expr::UnaryOp(u) if matches!(u.op, UnaryOp::USub) => {
+            if let ConstVal::Int(n) = eval_simple_py_const(&u.operand) {
+                ConstVal::Int(-n)
+            } else {
+                ConstVal::Unknown
+            }
+        }
+        _ => ConstVal::Unknown,
+    }
+}
+
+fn py_annotation_is_nullable(expr: &Expr) -> bool {
+    match expr {
+        Expr::Constant(c) => matches!(c.value, Constant::None),
+        Expr::Name(n) => n.id.as_str() == "None" || n.id.as_str() == "Optional",
+        Expr::Subscript(s) => {
+            matches!(s.value.as_ref(), Expr::Name(n) if n.id.as_str() == "Optional")
+                || py_annotation_is_nullable(&s.slice)
+        }
+        Expr::BinOp(b) if matches!(b.op, Operator::BitOr) => {
+            py_annotation_is_nullable(&b.left) || py_annotation_is_nullable(&b.right)
+        }
+        Expr::Tuple(t) => t.elts.iter().any(py_annotation_is_nullable),
+        _ => false,
+    }
+}
+
+struct PyLowerCtx<'a> {
+    starts: &'a [usize],
+    func: &'a mut RvsdgFunction,
+    effect: NodeId,
+    path_conds: Vec<PathCond>,
+    nested_out: Vec<RvsdgFunction>,
+    file_path: &'a str,
+    owner_prefix: String,
+    is_init: bool,
+    in_with_context: bool,
+}
+
+impl PyLowerCtx<'_> {
+    fn line_of(&self, range: rustpython_ast::text_size::TextRange) -> usize {
+        offset_to_line(self.starts, u32::from(range.start()) as usize)
+    }
+
+    fn lower_stmts(&mut self, stmts: &[Stmt], env: &mut HashMap<String, NodeId>) {
+        for stmt in stmts {
+            self.lower_stmt(stmt, env);
+        }
+    }
+
+    fn lower_stmt(&mut self, stmt: &Stmt, env: &mut HashMap<String, NodeId>) {
+        match stmt {
+            Stmt::Assign(a) => {
+                let val = self.lower_expr(&a.value, env);
+                let line = self.line_of(a.range);
+                for target in &a.targets {
+                    self.bind_target(target, val, line, env);
+                }
+            }
+            Stmt::AnnAssign(a) => {
+                if let Some(v) = a.value.as_deref() {
+                    let val = self.lower_expr(v, env);
+                    let line = self.line_of(a.range);
+                    self.bind_target(&a.target, val, line, env);
+                }
+            }
+            Stmt::AugAssign(a) => {
+                let lhs = self.lower_expr(&a.target, env);
+                let rhs = self.lower_expr(&a.value, env);
+                let line = self.line_of(a.range);
+                let op = map_py_binop(a.op);
+                let res =
+                    self.func
+                        .push_node(RvsdgOp::Binary { op, lhs, rhs }, line, &self.path_conds);
+                self.bind_target(&a.target, res, line, env);
+            }
+            Stmt::Return(r) => {
+                let line = self.line_of(r.range);
+                let val = match r.value.as_deref() {
+                    Some(e) => self.lower_expr(e, env),
+                    None => {
+                        self.func
+                            .push_node(RvsdgOp::Const(ConstVal::Null), line, &self.path_conds)
+                    }
+                };
+                self.func
+                    .return_nodes
+                    .push((val, self.path_conds.clone(), line));
+            }
+            Stmt::Raise(r) => {
+                let line = self.line_of(r.range);
+                let val = match r.exc.as_deref() {
+                    Some(e) => self.lower_expr(e, env),
+                    None => self.func.push_node(
+                        RvsdgOp::Unknown("reraise".into()),
+                        line,
+                        &self.path_conds,
+                    ),
+                };
+                self.effect = self.func.push_node(
+                    RvsdgOp::Effect {
+                        kind: EffectKind::Throw,
+                        args: vec![val],
+                        effect_in: self.effect,
+                    },
+                    line,
+                    &self.path_conds,
+                );
+                self.func
+                    .throw_nodes
+                    .push((val, self.path_conds.clone(), line));
+            }
+            Stmt::Expr(e) => {
+                let _ = self.lower_expr(&e.value, env);
+            }
+            Stmt::If(if_stmt) => {
+                let line = self.line_of(if_stmt.range);
+                let cond = self.lower_expr(&if_stmt.test, env);
+                let saved_eff = self.effect;
+
+                let saved_pcs = self.path_conds.len();
+                let mut then_env = env.clone();
+                self.path_conds.push(PathCond {
+                    cond,
+                    negated: false,
+                });
+                self.lower_stmts(&if_stmt.body, &mut then_env);
+                let then_eff = self.effect;
+                let then_terminates = stmts_always_terminate(&if_stmt.body);
+                let then_extra_pcs = self.path_conds[saved_pcs..].to_vec();
+                self.path_conds.truncate(saved_pcs);
+
+                let mut else_env = env.clone();
+                self.effect = saved_eff;
+                self.path_conds.push(PathCond {
+                    cond,
+                    negated: true,
+                });
+                self.lower_stmts(&if_stmt.orelse, &mut else_env);
+                let else_eff = self.effect;
+                let else_terminates = stmts_always_terminate(&if_stmt.orelse);
+                let else_extra_pcs = self.path_conds[saved_pcs..].to_vec();
+                self.path_conds.truncate(saved_pcs);
+
+                if then_terminates && !else_terminates {
+                    // Guarded early exit: remaining statements execute strictly under `!cond`!
+                    *env = else_env;
+                    self.effect = else_eff;
+                    self.path_conds.push(PathCond {
+                        cond,
+                        negated: true,
+                    });
+                } else if else_terminates && !then_terminates {
+                    *env = then_env;
+                    self.effect = then_eff;
+                    self.path_conds.push(PathCond {
+                        cond,
+                        negated: false,
+                    });
+                } else {
+                    // Merge modified bindings via RVSDG Gamma nodes.
+                    let keys: Vec<String> = then_env
+                        .keys()
+                        .chain(else_env.keys())
+                        .cloned()
+                        .collect::<std::collections::BTreeSet<_>>()
+                        .into_iter()
+                        .collect();
+                    let mut merged_env = env.clone();
+                    for k in keys {
+                        match (then_env.get(&k).copied(), else_env.get(&k).copied()) {
+                            (Some(t), Some(e)) if t == e => {
+                                merged_env.insert(k, t);
+                            }
+                            (Some(t), Some(e)) => {
+                                let g = self.func.push_node(
+                                    RvsdgOp::Gamma {
+                                        cond,
+                                        then_val: t,
+                                        else_val: e,
+                                        then_effect: then_eff,
+                                        else_effect: else_eff,
+                                    },
+                                    line,
+                                    &self.path_conds,
+                                );
+                                if then_extra_pcs.len() > 1 || else_extra_pcs.len() > 1 {
+                                    self.func.gamma_branch_pcs.insert(
+                                        g,
+                                        (then_extra_pcs.clone(), else_extra_pcs.clone()),
+                                    );
+                                }
+                                merged_env.insert(k, g);
+                            }
+                            (Some(t), None) => {
+                                let null_id = self.func.push_node(
+                                    RvsdgOp::Const(ConstVal::Null),
+                                    line,
+                                    &self.path_conds,
+                                );
+                                let g = self.func.push_node(
+                                    RvsdgOp::Gamma {
+                                        cond,
+                                        then_val: t,
+                                        else_val: null_id,
+                                        then_effect: then_eff,
+                                        else_effect: else_eff,
+                                    },
+                                    line,
+                                    &self.path_conds,
+                                );
+                                merged_env.insert(k, g);
+                            }
+                            (None, Some(e)) => {
+                                let null_id = self.func.push_node(
+                                    RvsdgOp::Const(ConstVal::Null),
+                                    line,
+                                    &self.path_conds,
+                                );
+                                let g = self.func.push_node(
+                                    RvsdgOp::Gamma {
+                                        cond,
+                                        then_val: null_id,
+                                        else_val: e,
+                                        then_effect: then_eff,
+                                        else_effect: else_eff,
+                                    },
+                                    line,
+                                    &self.path_conds,
+                                );
+                                merged_env.insert(k, g);
+                            }
+                            (None, None) => {}
+                        }
+                    }
+                    *env = merged_env;
+                    if then_eff != saved_eff || else_eff != saved_eff {
+                        let unit = self.func.push_node(
+                            RvsdgOp::Const(ConstVal::Null),
+                            line,
+                            &self.path_conds,
+                        );
+                        self.effect = self.func.push_node(
+                            RvsdgOp::Gamma {
+                                cond,
+                                then_val: unit,
+                                else_val: unit,
+                                then_effect: then_eff,
+                                else_effect: else_eff,
+                            },
+                            line,
+                            &self.path_conds,
+                        );
+                    }
+                }
+            }
+            Stmt::For(f) => {
+                self.lower_py_for(&f.iter, &f.target, &f.body, f.range, env);
+            }
+            Stmt::AsyncFor(f) => {
+                self.lower_py_for(&f.iter, &f.target, &f.body, f.range, env);
+            }
+            Stmt::While(w) => {
+                let line = self.line_of(w.range);
+                let cond = self.lower_expr(&w.test, env);
+                let eff_in = self.effect;
+                let before_env = env.clone();
+                let saved_pcs = self.path_conds.len();
+                self.lower_stmts(&w.body, env);
+                self.path_conds.truncate(saved_pcs);
+                let eff_out = self.effect;
+                self.merge_loop_exit_env(&before_env, env, cond, eff_in, eff_out, line);
+                self.effect = self.func.push_node(
+                    RvsdgOp::Theta {
+                        cond,
+                        init_val: cond,
+                        body_val: cond,
+                        effect_in: eff_in,
+                        effect_out: eff_out,
+                    },
+                    line,
+                    &self.path_conds,
+                );
+            }
+            Stmt::Try(t) => {
+                let line = self.line_of(t.range);
+                let saved_pcs = self.path_conds.len();
+                let pre_env = env.clone();
+                let pre_eff = self.effect;
+
+                // Isolate `try` body under a synthetic scope guard so derefs inside `try`
+                // never falsely dominate null-checks in `except`/`finally`!
+                let try_guard = self.func.push_node(
+                    RvsdgOp::Unknown("try_body".into()),
+                    line,
+                    &self.path_conds,
+                );
+                self.path_conds.push(PathCond {
+                    cond: try_guard,
+                    negated: false,
+                });
+                let mut try_env = pre_env.clone();
+                self.lower_stmts(&t.body, &mut try_env);
+                let try_eff = self.effect;
+                let try_term = stmts_always_terminate(&t.body);
+                self.path_conds.truncate(saved_pcs);
+
+                let mut surviving_envs: Vec<(HashMap<String, NodeId>, NodeId)> = Vec::new();
+                if !try_term {
+                    if !t.orelse.is_empty() {
+                        let orelse_guard = self.func.push_node(
+                            RvsdgOp::Unknown("try_orelse".into()),
+                            line,
+                            &self.path_conds,
+                        );
+                        self.path_conds.push(PathCond {
+                            cond: orelse_guard,
+                            negated: false,
+                        });
+                        self.lower_stmts(&t.orelse, &mut try_env);
+                        let oe = self.effect;
+                        self.path_conds.truncate(saved_pcs);
+                        if !stmts_always_terminate(&t.orelse) {
+                            surviving_envs.push((try_env, oe));
+                        }
+                    } else {
+                        surviving_envs.push((try_env, try_eff));
+                    }
+                }
+
+                for h in &t.handlers {
+                    let rustpython_ast::ExceptHandler::ExceptHandler(eh) = h;
+                    let hline = self.line_of(eh.range);
+                    let catch_guard = self.func.push_node(
+                        RvsdgOp::Unknown("except_body".into()),
+                        hline,
+                        &self.path_conds,
+                    );
+                    self.path_conds.push(PathCond {
+                        cond: catch_guard,
+                        negated: false,
+                    });
+                    let mut h_env = pre_env.clone();
+                    self.effect = pre_eff;
+                    if let Some(name) = &eh.name {
+                        let ex = self.func.push_node(
+                            RvsdgOp::Unknown(name.to_string()),
+                            hline,
+                            &self.path_conds,
+                        );
+                        h_env.insert(name.to_string(), ex);
+                    }
+                    self.lower_stmts(&eh.body, &mut h_env);
+                    let h_eff = self.effect;
+                    self.path_conds.truncate(saved_pcs);
+                    // Detect broad silent exception swallow (`except:` / `except Exception:`)
+                    // over an effectful `try` block with no logging/re-raise.
+                    if try_eff != pre_eff
+                        && py_except_is_broad(eh.type_.as_deref())
+                        && py_handler_is_silent(&eh.body)
+                    {
+                        let catch_kind = if eh.type_.is_none() {
+                            "bare except:".to_string()
+                        } else {
+                            "except Exception".to_string()
+                        };
+                        self.func.safety_checks.push(SafetyCheck {
+                            sink: SinkKind::SilentExceptionSwallow {
+                                try_line: line,
+                                catch_kind,
+                            },
+                            target: try_guard,
+                            target_name: Some("exception".to_string()),
+                            line: hline,
+                            path_conds: self.path_conds.clone(),
+                        });
+                    }
+                    if !stmts_always_terminate(&eh.body) {
+                        surviving_envs.push((h_env, h_eff));
+                    }
+                }
+
+                self.merge_py_branch_envs(surviving_envs, try_guard, line, env);
+                if !t.finalbody.is_empty() {
+                    let fin_guard = self.func.push_node(
+                        RvsdgOp::Unknown("finally_body".into()),
+                        self.line_of(t.finalbody[0].range()),
+                        &self.path_conds,
+                    );
+                    self.path_conds.push(PathCond {
+                        cond: fin_guard,
+                        negated: false,
+                    });
+                    self.lower_stmts(&t.finalbody, env);
+                    self.path_conds.truncate(saved_pcs);
+                }
+            }
+            Stmt::With(w) => {
+                self.lower_py_with(&w.items, &w.body, w.range, env);
+            }
+            Stmt::AsyncWith(w) => {
+                self.lower_py_with(&w.items, &w.body, w.range, env);
+            }
+            Stmt::FunctionDef(f) => {
+                let line = self.line_of(f.range);
+                let captured = collect_py_captured_env_nodes(&f.body, env);
+                let closure_node = self.func.push_node(
+                    RvsdgOp::ObjPack { fields: captured },
+                    line,
+                    &self.path_conds,
+                );
+                env.insert(f.name.to_string(), closure_node);
+                let mut sub = Vec::new();
+                lower_py_function(
+                    self.file_path,
+                    self.starts,
+                    Some(&self.owner_prefix),
+                    f.name.as_str(),
+                    &f.args,
+                    &f.body,
+                    f.range,
+                    false,
+                    &mut sub,
+                );
+                self.nested_out.extend(sub);
+            }
+            Stmt::AsyncFunctionDef(f) => {
+                let line = self.line_of(f.range);
+                let captured = collect_py_captured_env_nodes(&f.body, env);
+                let closure_node = self.func.push_node(
+                    RvsdgOp::ObjPack { fields: captured },
+                    line,
+                    &self.path_conds,
+                );
+                env.insert(f.name.to_string(), closure_node);
+                let mut sub = Vec::new();
+                lower_py_function(
+                    self.file_path,
+                    self.starts,
+                    Some(&self.owner_prefix),
+                    f.name.as_str(),
+                    &f.args,
+                    &f.body,
+                    f.range,
+                    false,
+                    &mut sub,
+                );
+                self.nested_out.extend(sub);
+            }
+            Stmt::Assert(a) => {
+                let line = self.line_of(a.range);
+                let test = self.lower_expr(&a.test, env);
+                let mut args = vec![test];
+                if let Some(msg) = a.msg.as_deref() {
+                    args.push(self.lower_expr(msg, env));
+                }
+                self.effect = self.func.push_node(
+                    RvsdgOp::Effect {
+                        kind: EffectKind::Throw,
+                        args,
+                        effect_in: self.effect,
+                    },
+                    line,
+                    &self.path_conds,
+                );
+                // After `assert test`, subsequent code executes strictly under `test == true`!
+                self.path_conds.push(PathCond {
+                    cond: test,
+                    negated: false,
+                });
+            }
+            Stmt::Delete(d) => {
+                let line = self.line_of(d.range);
+                let args: Vec<NodeId> = d.targets.iter().map(|t| self.lower_expr(t, env)).collect();
+                self.effect = self.func.push_node(
+                    RvsdgOp::Effect {
+                        kind: EffectKind::MutateObj,
+                        args,
+                        effect_in: self.effect,
+                    },
+                    line,
+                    &self.path_conds,
+                );
+            }
+            Stmt::Nonlocal(nl) => {
+                let line = self.line_of(nl.range);
+                for name in &nl.names {
+                    let n = self.func.push_node(
+                        RvsdgOp::Unknown(name.to_string()),
+                        line,
+                        &self.path_conds,
+                    );
+                    env.insert(name.to_string(), n);
+                }
+            }
+            Stmt::Global(gl) => {
+                let line = self.line_of(gl.range);
+                for name in &gl.names {
+                    let n = self.func.push_node(
+                        RvsdgOp::Unknown(name.to_string()),
+                        line,
+                        &self.path_conds,
+                    );
+                    env.insert(name.to_string(), n);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn bind_target(
+        &mut self,
+        target: &Expr,
+        val: NodeId,
+        line: usize,
+        env: &mut HashMap<String, NodeId>,
+    ) {
+        match target {
+            Expr::Name(n) => {
+                env.insert(n.id.to_string(), val);
+            }
+            Expr::Tuple(t) => {
+                for (i, elt) in t.elts.iter().enumerate() {
+                    let idx_node = self.func.push_node(
+                        RvsdgOp::Const(ConstVal::Int(i as i64)),
+                        line,
+                        &self.path_conds,
+                    );
+                    let elem = self.func.push_node(
+                        RvsdgOp::IndexGet {
+                            base: val,
+                            index: idx_node,
+                        },
+                        line,
+                        &self.path_conds,
+                    );
+                    self.bind_target(elt, elem, line, env);
+                }
+            }
+            Expr::List(l) => {
+                for (i, elt) in l.elts.iter().enumerate() {
+                    let idx_node = self.func.push_node(
+                        RvsdgOp::Const(ConstVal::Int(i as i64)),
+                        line,
+                        &self.path_conds,
+                    );
+                    let elem = self.func.push_node(
+                        RvsdgOp::IndexGet {
+                            base: val,
+                            index: idx_node,
+                        },
+                        line,
+                        &self.path_conds,
+                    );
+                    self.bind_target(elt, elem, line, env);
+                }
+            }
+            Expr::Attribute(attr) => {
+                if self.is_init
+                    && matches!(attr.value.as_ref(), Expr::Name(n) if n.id.as_str() == "self")
+                    && self.path_conds.is_empty()
+                    && !matches!(self.func.node(val).op, RvsdgOp::Const(ConstVal::Null))
+                {
+                    let fname = attr.attr.to_string();
+                    if !self.func.guaranteed_nonnull_fields.contains(&fname) {
+                        self.func.guaranteed_nonnull_fields.push(fname);
+                    }
+                }
+                let base = self.lower_expr(&attr.value, env);
+                self.effect = self.func.push_node(
+                    RvsdgOp::Effect {
+                        kind: EffectKind::MutateObj,
+                        args: vec![base, val],
+                        effect_in: self.effect,
+                    },
+                    line,
+                    &self.path_conds,
+                );
+            }
+            Expr::Subscript(sub) => {
+                let base = self.lower_expr(&sub.value, env);
+                let idx = self.lower_expr(&sub.slice, env);
+                self.effect = self.func.push_node(
+                    RvsdgOp::Effect {
+                        kind: EffectKind::MutateObj,
+                        args: vec![base, idx, val],
+                        effect_in: self.effect,
+                    },
+                    line,
+                    &self.path_conds,
+                );
+            }
+            _ => {}
+        }
+    }
+
+    fn lower_expr(&mut self, expr: &Expr, env: &mut HashMap<String, NodeId>) -> NodeId {
+        let line = self.line_of(expr.range());
+        match expr {
+            Expr::Constant(_) => {
+                let c = eval_simple_py_const(expr);
+                self.func
+                    .push_node(RvsdgOp::Const(c), line, &self.path_conds)
+            }
+            Expr::Name(n) => {
+                if let Some(&id) = env.get(n.id.as_str()) {
+                    id
+                } else {
+                    self.func
+                        .push_node(RvsdgOp::Unknown(n.id.to_string()), line, &self.path_conds)
+                }
+            }
+            Expr::UnaryOp(u) => {
+                let arg = self.lower_expr(&u.operand, env);
+                let op = match u.op {
+                    UnaryOp::Not => UnOp::Not,
+                    UnaryOp::USub => {
+                        if let RvsdgOp::Const(ConstVal::Int(n)) = self.func.node(arg).op {
+                            return self.func.push_node(
+                                RvsdgOp::Const(ConstVal::Int(n.saturating_neg())),
+                                line,
+                                &self.path_conds,
+                            );
+                        }
+                        UnOp::Neg
+                    }
+                    _ => UnOp::Truthy,
+                };
+                self.func
+                    .push_node(RvsdgOp::Unary { op, arg }, line, &self.path_conds)
+            }
+            Expr::BinOp(b) => {
+                let lhs = self.lower_expr(&b.left, env);
+                let rhs = self.lower_expr(&b.right, env);
+                let op = map_py_binop(b.op);
+                if matches!(op, BinOp::Div | BinOp::Mod) {
+                    self.func.safety_checks.push(SafetyCheck {
+                        sink: SinkKind::DivNonZero,
+                        target: rhs,
+                        target_name: py_expr_ident(&b.right),
+                        line,
+                        path_conds: self.path_conds.clone(),
+                    });
+                }
+                self.func
+                    .push_node(RvsdgOp::Binary { op, lhs, rhs }, line, &self.path_conds)
+            }
+            Expr::BoolOp(b) => {
+                let op = match b.op {
+                    BoolOp::And => BinOp::And,
+                    BoolOp::Or => BinOp::Or,
+                };
+                let mut acc = self.lower_expr(&b.values[0], env);
+                let mut pushed = 0usize;
+                for v in &b.values[1..] {
+                    // Short-circuit path conditioning: `A or B` evaluates `B` only when `!A`;
+                    // `A and B` evaluates `B` only when `A`.
+                    self.path_conds.push(PathCond {
+                        cond: acc,
+                        negated: op == BinOp::Or,
+                    });
+                    pushed += 1;
+                    let rhs = self.lower_expr(v, env);
+                    acc = self.func.push_node(
+                        RvsdgOp::Binary { op, lhs: acc, rhs },
+                        line,
+                        &self.path_conds,
+                    );
+                }
+                for _ in 0..pushed {
+                    self.path_conds.pop();
+                }
+                acc
+            }
+            Expr::Compare(c) => {
+                let lhs = self.lower_expr(&c.left, env);
+                if c.ops.is_empty() || c.comparators.is_empty() {
+                    return lhs;
+                }
+                let rhs = self.lower_expr(&c.comparators[0], env);
+                match c.ops[0] {
+                    CmpOp::Is if matches!(c.comparators[0], Expr::Constant(ref k) if matches!(k.value, Constant::None)) => {
+                        self.func.push_node(
+                            RvsdgOp::Unary {
+                                op: UnOp::IsNull,
+                                arg: lhs,
+                            },
+                            line,
+                            &self.path_conds,
+                        )
+                    }
+                    CmpOp::IsNot if matches!(c.comparators[0], Expr::Constant(ref k) if matches!(k.value, Constant::None)) => {
+                        self.func.push_node(
+                            RvsdgOp::Unary {
+                                op: UnOp::IsNotNull,
+                                arg: lhs,
+                            },
+                            line,
+                            &self.path_conds,
+                        )
+                    }
+                    other => {
+                        let op = match other {
+                            CmpOp::Eq | CmpOp::Is => BinOp::Eq,
+                            CmpOp::NotEq | CmpOp::IsNot => BinOp::Ne,
+                            CmpOp::Lt => BinOp::Lt,
+                            CmpOp::LtE => BinOp::Le,
+                            CmpOp::Gt => BinOp::Gt,
+                            CmpOp::GtE => BinOp::Ge,
+                            CmpOp::In => BinOp::In,
+                            CmpOp::NotIn => BinOp::NotIn,
+                        };
+                        self.func.push_node(
+                            RvsdgOp::Binary { op, lhs, rhs },
+                            line,
+                            &self.path_conds,
+                        )
+                    }
+                }
+            }
+            Expr::IfExp(i) => {
+                let cond = self.lower_expr(&i.test, env);
+                self.path_conds.push(PathCond {
+                    cond,
+                    negated: false,
+                });
+                let then_val = self.lower_expr(&i.body, env);
+                self.path_conds.pop();
+                self.path_conds.push(PathCond {
+                    cond,
+                    negated: true,
+                });
+                let else_val = self.lower_expr(&i.orelse, env);
+                self.path_conds.pop();
+                self.func.push_node(
+                    RvsdgOp::Gamma {
+                        cond,
+                        then_val,
+                        else_val,
+                        then_effect: self.effect,
+                        else_effect: self.effect,
+                    },
+                    line,
+                    &self.path_conds,
+                )
+            }
+            Expr::Dict(d) => {
+                let mut fields = Vec::new();
+                for (k, v) in d.keys.iter().zip(d.values.iter()) {
+                    let vn = self.lower_expr(v, env);
+                    let kname = match k {
+                        Some(Expr::Constant(c)) => match &c.value {
+                            Constant::Str(s) => s.clone(),
+                            _ => "_dyn".to_string(),
+                        },
+                        _ => "_spread".to_string(),
+                    };
+                    fields.push((kname, vn));
+                }
+                self.func
+                    .push_node(RvsdgOp::ObjPack { fields }, line, &self.path_conds)
+            }
+            Expr::Attribute(a) => {
+                let base = self.lower_expr(&a.value, env);
+                let target_name = py_expr_ident(&a.value);
+                if target_name.as_deref() != Some("self") && target_name.as_deref() != Some("cls") {
+                    self.func.safety_checks.push(SafetyCheck {
+                        sink: SinkKind::DerefNonNull,
+                        target: base,
+                        target_name,
+                        line,
+                        path_conds: self.path_conds.clone(),
+                    });
+                }
+                self.func.push_node(
+                    RvsdgOp::ObjGet {
+                        base,
+                        field: a.attr.to_string(),
+                        safe_default: false,
+                    },
+                    line,
+                    &self.path_conds,
+                )
+            }
+            Expr::Subscript(s) => {
+                let base = self.lower_expr(&s.value, env);
+                match s.slice.as_ref() {
+                    Expr::Slice(sl) => {
+                        let start = sl.lower.as_deref().map(|e| self.lower_expr(e, env));
+                        let end = sl.upper.as_deref().map(|e| self.lower_expr(e, env));
+                        if let Some(end_id) = end {
+                            self.func.safety_checks.push(SafetyCheck {
+                                sink: SinkKind::IndexNonNeg,
+                                target: end_id,
+                                target_name: sl.upper.as_deref().and_then(py_expr_ident),
+                                line,
+                                path_conds: self.path_conds.clone(),
+                            });
+                        }
+                        self.func.push_node(
+                            RvsdgOp::Slice { base, start, end },
+                            line,
+                            &self.path_conds,
+                        )
+                    }
+                    other => {
+                        let index = self.lower_expr(other, env);
+                        if let Some(map_name) = py_expr_ident(&s.value) {
+                            if matches!(eval_simple_py_const(other), ConstVal::Int(0)) {
+                                self.func.safety_checks.push(SafetyCheck {
+                                    sink: SinkKind::SeqNonEmpty,
+                                    target: base,
+                                    target_name: Some(map_name),
+                                    line,
+                                    path_conds: self.path_conds.clone(),
+                                });
+                            } else {
+                                self.func.safety_checks.push(SafetyCheck {
+                                    sink: SinkKind::DictKeyPresent { map_name },
+                                    target: index,
+                                    target_name: py_expr_ident(other),
+                                    line,
+                                    path_conds: self.path_conds.clone(),
+                                });
+                            }
+                        }
+                        self.func.push_node(
+                            RvsdgOp::IndexGet { base, index },
+                            line,
+                            &self.path_conds,
+                        )
+                    }
+                }
+            }
+            Expr::Call(c) => {
+                let (callee, receiver) = match c.func.as_ref() {
+                    Expr::Name(n) => {
+                        let callee_var = env.get(n.id.as_str()).copied();
+                        (n.id.to_string(), callee_var)
+                    }
+                    Expr::Attribute(a) => {
+                        let recv = self.lower_expr(&a.value, env);
+                        let rname = py_expr_ident(&a.value);
+                        if rname.as_deref() != Some("self") && rname.as_deref() != Some("cls") {
+                            self.func.safety_checks.push(SafetyCheck {
+                                sink: SinkKind::DerefNonNull,
+                                target: recv,
+                                target_name: rname,
+                                line,
+                                path_conds: self.path_conds.clone(),
+                            });
+                        }
+                        (a.attr.to_string(), Some(recv))
+                    }
+                    other => ("<call>".to_string(), Some(self.lower_expr(other, env))),
+                };
+                if callee == "len" && receiver.is_none() && c.args.len() == 1 {
+                    let arg = self.lower_expr(&c.args[0], env);
+                    return self.func.push_node(
+                        RvsdgOp::Unary { op: UnOp::Len, arg },
+                        line,
+                        &self.path_conds,
+                    );
+                }
+                let args: Vec<NodeId> = c.args.iter().map(|a| self.lower_expr(a, env)).collect();
+                let kwargs: Vec<(String, NodeId)> = c
+                    .keywords
+                    .iter()
+                    .map(|kw| {
+                        let kname = kw
+                            .arg
+                            .as_ref()
+                            .map(|a| a.to_string())
+                            .unwrap_or_else(|| "**".to_string());
+                        (kname, self.lower_expr(&kw.value, env))
+                    })
+                    .collect();
+                // Dict `.get("k")` lowers directly to safe `ObjGet` for deforestation!
+                if callee == "get"
+                    && let Some(recv) = receiver
+                    && let Some(Expr::Constant(k)) = c.args.first()
+                    && let Constant::Str(field) = &k.value
+                {
+                    return self.func.push_node(
+                        RvsdgOp::ObjGet {
+                            base: recv,
+                            field: field.clone(),
+                            safe_default: true,
+                        },
+                        line,
+                        &self.path_conds,
+                    );
+                }
+                let call_id = self.func.push_node(
+                    RvsdgOp::Call {
+                        callee: callee.clone(),
+                        receiver,
+                        args: args.clone(),
+                        kwargs,
+                        effect_in: self.effect,
+                    },
+                    line,
+                    &self.path_conds,
+                );
+                // Track in-place collection mutation (`xs.append(v)` / `xs.extend(v)` / `xs.insert(...)`)
+                // so a previously empty `xs = []` is no longer proven permanently empty!
+                if matches!(callee.as_str(), "append" | "extend" | "insert")
+                    && let Expr::Attribute(a) = c.func.as_ref()
+                    && let Expr::Name(n) = a.value.as_ref()
+                    && env.contains_key(n.id.as_str())
+                {
+                    let elem = args.first().copied().unwrap_or(call_id);
+                    let non_empty_seq = self.func.push_node(
+                        RvsdgOp::ObjPack {
+                            fields: vec![("0".to_string(), elem)],
+                        },
+                        line,
+                        &self.path_conds,
+                    );
+                    env.insert(n.id.to_string(), non_empty_seq);
+                }
+                // Track unmanaged resource/lock acquisition outside `with`/`async with`:
+                // e.g. `lock.acquire()` or `conn = sqlite3.connect(...)` or `f = open(...)`.
+                if !self.in_with_context
+                    && ((callee == "acquire" && receiver.is_some())
+                        || matches!(callee.as_str(), "open" | "connect" | "create_connection"))
+                {
+                    let res_target = if callee == "acquire" {
+                        receiver.unwrap_or(call_id)
+                    } else {
+                        call_id
+                    };
+                    let res_name = match c.func.as_ref() {
+                        Expr::Attribute(a) if callee == "acquire" => py_expr_ident(&a.value),
+                        _ => Some(callee.clone()),
+                    };
+                    self.func.safety_checks.push(SafetyCheck {
+                        sink: SinkKind::ResourceLeak {
+                            acquire_callee: callee.clone(),
+                            acquire_line: line,
+                        },
+                        target: res_target,
+                        target_name: res_name,
+                        line,
+                        path_conds: self.path_conds.clone(),
+                    });
+                }
+                if !is_pure_py_builtin(&callee) {
+                    self.effect = call_id;
+                }
+                call_id
+            }
+            Expr::Await(a) => self.lower_expr(&a.value, env),
+            Expr::List(l) => {
+                if l.elts.is_empty() {
+                    return self.func.push_node(
+                        RvsdgOp::Const(ConstVal::EmptyList),
+                        line,
+                        &self.path_conds,
+                    );
+                }
+                let fields: Vec<(String, NodeId)> = l
+                    .elts
+                    .iter()
+                    .enumerate()
+                    .map(|(i, e)| (i.to_string(), self.lower_expr(e, env)))
+                    .collect();
+                self.func
+                    .push_node(RvsdgOp::ObjPack { fields }, line, &self.path_conds)
+            }
+            Expr::Tuple(t) => {
+                if t.elts.is_empty() {
+                    return self.func.push_node(
+                        RvsdgOp::Const(ConstVal::EmptyList),
+                        line,
+                        &self.path_conds,
+                    );
+                }
+                let fields: Vec<(String, NodeId)> = t
+                    .elts
+                    .iter()
+                    .enumerate()
+                    .map(|(i, e)| (i.to_string(), self.lower_expr(e, env)))
+                    .collect();
+                self.func
+                    .push_node(RvsdgOp::ObjPack { fields }, line, &self.path_conds)
+            }
+            Expr::JoinedStr(js) => {
+                let mut parts = Vec::new();
+                for (i, v) in js.values.iter().enumerate() {
+                    parts.push((i.to_string(), self.lower_expr(v, env)));
+                }
+                self.func
+                    .push_node(RvsdgOp::ObjPack { fields: parts }, line, &self.path_conds)
+            }
+            Expr::FormattedValue(fv) => self.lower_expr(&fv.value, env),
+            Expr::ListComp(lc) => self.lower_py_comp(&lc.generators, &[&lc.elt], line, env),
+            Expr::SetComp(sc) => self.lower_py_comp(&sc.generators, &[&sc.elt], line, env),
+            Expr::GeneratorExp(ge) => self.lower_py_comp(&ge.generators, &[&ge.elt], line, env),
+            Expr::DictComp(dc) => {
+                self.lower_py_comp(&dc.generators, &[&dc.key, &dc.value], line, env)
+            }
+            Expr::Set(s) => {
+                let fields: Vec<(String, NodeId)> = s
+                    .elts
+                    .iter()
+                    .enumerate()
+                    .map(|(i, e)| (i.to_string(), self.lower_expr(e, env)))
+                    .collect();
+                self.func
+                    .push_node(RvsdgOp::ObjPack { fields }, line, &self.path_conds)
+            }
+            Expr::Lambda(lam) => {
+                let mut local = env.clone();
+                for a in lam
+                    .args
+                    .posonlyargs
+                    .iter()
+                    .chain(lam.args.args.iter())
+                    .chain(lam.args.kwonlyargs.iter())
+                {
+                    let n = self.func.push_node(
+                        RvsdgOp::Unknown(a.def.arg.to_string()),
+                        line,
+                        &self.path_conds,
+                    );
+                    local.insert(a.def.arg.to_string(), n);
+                }
+                self.lower_expr(&lam.body, &mut local)
+            }
+            Expr::Yield(y) => {
+                let val = y
+                    .value
+                    .as_deref()
+                    .map(|e| self.lower_expr(e, env))
+                    .unwrap_or_else(|| {
+                        self.func
+                            .push_node(RvsdgOp::Const(ConstVal::Null), line, &self.path_conds)
+                    });
+                self.effect = self.func.push_node(
+                    RvsdgOp::Effect {
+                        kind: EffectKind::IoOrGlobal,
+                        args: vec![val],
+                        effect_in: self.effect,
+                    },
+                    line,
+                    &self.path_conds,
+                );
+                val
+            }
+            Expr::YieldFrom(yf) => {
+                let val = self.lower_expr(&yf.value, env);
+                self.effect = self.func.push_node(
+                    RvsdgOp::Effect {
+                        kind: EffectKind::IoOrGlobal,
+                        args: vec![val],
+                        effect_in: self.effect,
+                    },
+                    line,
+                    &self.path_conds,
+                );
+                val
+            }
+            Expr::NamedExpr(ne) => self.lower_expr(&ne.value, env),
+            Expr::Starred(st) => self.lower_expr(&st.value, env),
+            _ => self
+                .func
+                .push_node(RvsdgOp::Unknown("expr".into()), line, &self.path_conds),
+        }
+    }
+
+    fn lower_py_with(
+        &mut self,
+        items: &[rustpython_ast::WithItem],
+        body: &[Stmt],
+        range: rustpython_ast::text_size::TextRange,
+        env: &mut HashMap<String, NodeId>,
+    ) {
+        let line = self.line_of(range);
+        let mut is_suppress = false;
+        for item in items {
+            if py_expr_is_suppress_call(&item.context_expr) {
+                is_suppress = true;
+            }
+            let prev_in_with = self.in_with_context;
+            self.in_with_context = true;
+            let ctx_val = self.lower_expr(&item.context_expr, env);
+            self.in_with_context = prev_in_with;
+            if let Some(opt) = &item.optional_vars {
+                // `with cm() as x:` binds `x` to `cm().__enter__()`, not to the raw context manager
+                // wrapper return (prevents confusing nullable factory helpers with `__enter__` value).
+                let entered = self.func.push_node(
+                    RvsdgOp::Unknown(format!("ctx_entered_{}", ctx_val.0)),
+                    line,
+                    &self.path_conds,
+                );
+                self.bind_target(opt, entered, line, env);
+            }
+        }
+        if is_suppress {
+            // `with contextlib.suppress(...):` acts as a `try/except: pass` scope so derefs inside
+            // never falsely dominate null-checks after the `with` block!
+            let saved_pcs = self.path_conds.len();
+            let pre_env = env.clone();
+            let pre_eff = self.effect;
+            let try_guard =
+                self.func
+                    .push_node(RvsdgOp::Unknown("try_body".into()), line, &self.path_conds);
+            self.path_conds.push(PathCond {
+                cond: try_guard,
+                negated: false,
+            });
+            let mut body_env = pre_env.clone();
+            self.lower_stmts(body, &mut body_env);
+            let body_eff = self.effect;
+            self.path_conds.truncate(saved_pcs);
+            self.merge_py_branch_envs(
+                vec![(body_env, body_eff), (pre_env, pre_eff)],
+                try_guard,
+                line,
+                env,
+            );
+        } else {
+            self.lower_stmts(body, env);
+        }
+    }
+
+    fn lower_py_for(
+        &mut self,
+        iter: &Expr,
+        target: &Expr,
+        body: &[Stmt],
+        range: rustpython_ast::text_size::TextRange,
+        env: &mut HashMap<String, NodeId>,
+    ) {
+        let line = self.line_of(range);
+        let iter_node = self.lower_expr(iter, env);
+        let eff_in = self.effect;
+        let before_env = env.clone();
+        let saved_pcs = self.path_conds.len();
+        let item =
+            self.func
+                .push_node(RvsdgOp::Unknown("loop_item".into()), line, &self.path_conds);
+        self.bind_target(target, item, line, env);
+        self.lower_stmts(body, env);
+        self.path_conds.truncate(saved_pcs);
+        let eff_out = self.effect;
+        self.merge_loop_exit_env(&before_env, env, iter_node, eff_in, eff_out, line);
+        self.effect = self.func.push_node(
+            RvsdgOp::Theta {
+                cond: iter_node,
+                init_val: item,
+                body_val: item,
+                effect_in: eff_in,
+                effect_out: eff_out,
+            },
+            line,
+            &self.path_conds,
+        );
+    }
+
+    fn merge_loop_exit_env(
+        &mut self,
+        before: &HashMap<String, NodeId>,
+        after: &mut HashMap<String, NodeId>,
+        cond: NodeId,
+        eff_in: NodeId,
+        eff_out: NodeId,
+        line: usize,
+    ) {
+        let keys: Vec<String> = before
+            .keys()
+            .chain(after.keys())
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        for k in keys {
+            if let (Some(&b), Some(&a)) = (before.get(&k), after.get(&k))
+                && b != a
+            {
+                let g = self.func.push_node(
+                    RvsdgOp::Gamma {
+                        cond,
+                        then_val: a,
+                        else_val: b,
+                        then_effect: eff_out,
+                        else_effect: eff_in,
+                    },
+                    line,
+                    &self.path_conds,
+                );
+                after.insert(k, g);
+            }
+        }
+    }
+
+    fn lower_py_comp(
+        &mut self,
+        generators: &[rustpython_ast::Comprehension],
+        elts: &[&Expr],
+        line: usize,
+        env: &HashMap<String, NodeId>,
+    ) -> NodeId {
+        let mut local = env.clone();
+        let mut fields = Vec::new();
+        for (gi, g) in generators.iter().enumerate() {
+            let iter_id = self.lower_expr(&g.iter, &mut local);
+            fields.push((format!("iter_{gi}"), iter_id));
+            let item =
+                self.func
+                    .push_node(RvsdgOp::Unknown("comp_item".into()), line, &self.path_conds);
+            self.bind_target(&g.target, item, line, &mut local);
+            for (ii, cond) in g.ifs.iter().enumerate() {
+                let cid = self.lower_expr(cond, &mut local);
+                fields.push((format!("if_{gi}_{ii}"), cid));
+            }
+        }
+        for (ei, e) in elts.iter().enumerate() {
+            let eid = self.lower_expr(e, &mut local);
+            fields.push((format!("elt_{ei}"), eid));
+        }
+        self.func
+            .push_node(RvsdgOp::ObjPack { fields }, line, &self.path_conds)
+    }
+
+    fn merge_py_branch_envs(
+        &mut self,
+        branches: Vec<(HashMap<String, NodeId>, NodeId)>,
+        cond: NodeId,
+        line: usize,
+        env: &mut HashMap<String, NodeId>,
+    ) {
+        let mut iter = branches.into_iter();
+        let Some((mut acc_env, mut acc_eff)) = iter.next() else {
+            return;
+        };
+        for (b_env, b_eff) in iter {
+            let keys: Vec<String> = acc_env
+                .keys()
+                .chain(b_env.keys())
+                .cloned()
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            for k in keys {
+                match (acc_env.get(&k).copied(), b_env.get(&k).copied()) {
+                    (Some(a), Some(b)) if a != b => {
+                        let g = self.func.push_node(
+                            RvsdgOp::Gamma {
+                                cond,
+                                then_val: a,
+                                else_val: b,
+                                then_effect: acc_eff,
+                                else_effect: b_eff,
+                            },
+                            line,
+                            &self.path_conds,
+                        );
+                        acc_env.insert(k, g);
+                    }
+                    (None, Some(b)) => {
+                        acc_env.insert(k, b);
+                    }
+                    _ => {}
+                }
+            }
+            if acc_eff != b_eff {
+                let unit =
+                    self.func
+                        .push_node(RvsdgOp::Const(ConstVal::Null), line, &self.path_conds);
+                acc_eff = self.func.push_node(
+                    RvsdgOp::Gamma {
+                        cond,
+                        then_val: unit,
+                        else_val: unit,
+                        then_effect: acc_eff,
+                        else_effect: b_eff,
+                    },
+                    line,
+                    &self.path_conds,
+                );
+            }
+        }
+        *env = acc_env;
+        self.effect = acc_eff;
+    }
+}
+
+fn collect_py_captured_env_nodes(
+    stmts: &[Stmt],
+    env: &HashMap<String, NodeId>,
+) -> Vec<(String, NodeId)> {
+    struct NameCollector<'a> {
+        env: &'a HashMap<String, NodeId>,
+        found: std::collections::BTreeMap<String, NodeId>,
+    }
+    impl rustpython_ast::Visitor for NameCollector<'_> {
+        fn visit_expr_name(&mut self, node: rustpython_ast::ExprName) {
+            if let Some(&id) = self.env.get(node.id.as_str()) {
+                self.found.insert(node.id.to_string(), id);
+            }
+        }
+    }
+    let mut collector = NameCollector {
+        env,
+        found: std::collections::BTreeMap::new(),
+    };
+    for s in stmts {
+        rustpython_ast::Visitor::visit_stmt(&mut collector, s.clone());
+    }
+    collector.found.into_iter().collect()
+}
+
+fn py_expr_ident(expr: &Expr) -> Option<String> {
+    match expr {
+        Expr::Name(n) => Some(n.id.to_string()),
+        Expr::Attribute(a) => py_expr_ident(&a.value).map(|b| format!("{b}.{}", a.attr)),
+        _ => None,
+    }
+}
+
+fn map_py_binop(op: Operator) -> BinOp {
+    match op {
+        Operator::Add => BinOp::Add,
+        Operator::Sub => BinOp::Sub,
+        Operator::Mult => BinOp::Mul,
+        Operator::Div | Operator::FloorDiv => BinOp::Div,
+        Operator::Mod => BinOp::Mod,
+        _ => BinOp::Add,
+    }
+}
+
+fn py_expr_is_suppress_call(expr: &Expr) -> bool {
+    if let Expr::Call(c) = expr {
+        return match c.func.as_ref() {
+            Expr::Name(n) => n.id.as_str() == "suppress",
+            Expr::Attribute(a) => a.attr.as_str() == "suppress",
+            _ => false,
+        };
+    }
+    false
+}
+
+fn stmts_always_terminate(stmts: &[Stmt]) -> bool {
+    stmts.last().is_some_and(|s| {
+        matches!(
+            s,
+            Stmt::Return(_) | Stmt::Raise(_) | Stmt::Continue(_) | Stmt::Break(_)
+        )
+    })
+}
+
+fn py_except_is_broad(ty: Option<&Expr>) -> bool {
+    match ty {
+        None => true,
+        Some(Expr::Name(n)) => matches!(n.id.as_str(), "Exception" | "BaseException"),
+        Some(Expr::Tuple(t)) => t.elts.iter().any(|e| py_except_is_broad(Some(e))),
+        _ => false,
+    }
+}
+
+fn py_handler_is_silent(stmts: &[Stmt]) -> bool {
+    if stmts.is_empty() {
+        return true;
+    }
+    let has_raise_or_log = stmts.iter().any(py_stmt_raises_or_logs);
+    if has_raise_or_log {
+        return false;
+    }
+    stmts.iter().all(|s| match s {
+        Stmt::Pass(_) | Stmt::Continue(_) | Stmt::Break(_) => true,
+        Stmt::Return(r) => match r.value.as_deref() {
+            None => true,
+            Some(e) => {
+                matches!(
+                    eval_simple_py_const(e),
+                    ConstVal::Null
+                        | ConstVal::Bool(false)
+                        | ConstVal::EmptyList
+                        | ConstVal::EmptyObj
+                ) || matches!(eval_simple_py_const(e), ConstVal::Str(s) if s.is_empty())
+            }
+        },
+        Stmt::Assign(a) => matches!(
+            eval_simple_py_const(&a.value),
+            ConstVal::Null | ConstVal::Bool(false) | ConstVal::EmptyList | ConstVal::EmptyObj
+        ),
+        _ => false,
+    })
+}
+
+fn py_stmt_raises_or_logs(stmt: &Stmt) -> bool {
+    match stmt {
+        Stmt::Raise(_) => true,
+        Stmt::Expr(e) => py_expr_is_log_or_notify(&e.value),
+        Stmt::If(i) => {
+            i.body.iter().any(py_stmt_raises_or_logs) || i.orelse.iter().any(py_stmt_raises_or_logs)
+        }
+        _ => false,
+    }
+}
+
+fn py_expr_is_log_or_notify(expr: &Expr) -> bool {
+    match expr {
+        Expr::Call(c) => {
+            let name = match c.func.as_ref() {
+                Expr::Name(n) => n.id.as_str(),
+                Expr::Attribute(a) => a.attr.as_str(),
+                _ => "",
+            };
+            matches!(
+                name,
+                "debug"
+                    | "info"
+                    | "warn"
+                    | "warning"
+                    | "error"
+                    | "exception"
+                    | "critical"
+                    | "log"
+                    | "print"
+                    | "capture_exception"
+                    | "report"
+                    | "record"
+                    | "emit"
+                    | "fail"
+                    | "append"
+            )
+        }
+        Expr::Await(a) => py_expr_is_log_or_notify(&a.value),
+        _ => false,
+    }
+}
+
+fn is_pure_py_builtin(name: &str) -> bool {
+    matches!(
+        name,
+        "len"
+            | "str"
+            | "int"
+            | "float"
+            | "bool"
+            | "list"
+            | "tuple"
+            | "dict"
+            | "set"
+            | "frozenset"
+            | "min"
+            | "max"
+            | "abs"
+            | "sorted"
+            | "enumerate"
+            | "zip"
+            | "range"
+            | "isinstance"
+            | "issubclass"
+            | "hasattr"
+            | "getattr"
+            | "strip"
+            | "lstrip"
+            | "rstrip"
+            | "lower"
+            | "upper"
+            | "split"
+            | "join"
+            | "replace"
+            | "startswith"
+            | "endswith"
+            | "find"
+            | "rfind"
+            | "encode"
+            | "decode"
+            | "copy"
+            | "keys"
+            | "values"
+            | "items"
+    )
+}

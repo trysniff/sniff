@@ -1,0 +1,1832 @@
+//! Pure-Rust TypeScript/JavaScript AST (`oxc_parser`) -> Mini-RVSDG lowerer.
+
+use super::{
+    BinOp, ConstVal, EffectKind, FileIr, ImportBinding, NodeId, PathCond, RvsdgFunction, RvsdgOp,
+    SafetyCheck, SinkKind, UnOp, line_starts, offset_to_line,
+};
+use oxc_ast::ast::{
+    Argument, AssignmentTarget, BindingPatternKind, ClassElement, Declaration, Expression,
+    FormalParameters, FunctionBody, ImportDeclarationSpecifier, MemberExpression,
+    ObjectPropertyKind, PropertyKey, Statement,
+};
+use oxc_span::{GetSpan, SourceType};
+use oxc_syntax::operator::{BinaryOperator, LogicalOperator, UnaryOperator};
+use std::collections::HashMap;
+use std::path::Path;
+
+pub(crate) fn lower_ts_file(file_path: &str, source: &str) -> Option<FileIr> {
+    let source_type = SourceType::from_path(Path::new(file_path))
+        .unwrap_or_else(|_| SourceType::default().with_typescript(true));
+    let allocator = oxc_allocator::Allocator::default();
+    let parsed = oxc_parser::Parser::new(&allocator, source, source_type).parse();
+    let starts = line_starts(source);
+    let language = if source_type.is_typescript() {
+        "typescript"
+    } else {
+        "javascript"
+    };
+
+    let mut imports = Vec::new();
+    let mut exports = Vec::new();
+    let mut functions = Vec::new();
+    let mut const_map_keys = HashMap::new();
+    let mut class_nonnull_fields: HashMap<String, Vec<String>> = HashMap::new();
+
+    for stmt in &parsed.program.body {
+        lower_top_stmt(
+            stmt,
+            file_path,
+            language,
+            &starts,
+            false,
+            &mut imports,
+            &mut exports,
+            &mut functions,
+            &mut const_map_keys,
+            &mut class_nonnull_fields,
+        );
+    }
+
+    Some(FileIr {
+        file_path: file_path.to_string(),
+        language: language.to_string(),
+        imports,
+        exports,
+        functions,
+        const_map_keys,
+        class_nonnull_fields,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn lower_top_stmt(
+    stmt: &Statement<'_>,
+    file_path: &str,
+    language: &str,
+    starts: &[usize],
+    exported: bool,
+    imports: &mut Vec<ImportBinding>,
+    exports: &mut Vec<String>,
+    functions: &mut Vec<RvsdgFunction>,
+    const_map_keys: &mut HashMap<String, Vec<String>>,
+    class_nonnull_fields: &mut HashMap<String, Vec<String>>,
+) {
+    match stmt {
+        Statement::ImportDeclaration(imp) => {
+            let module_spec = imp.source.value.to_string();
+            if let Some(specs) = &imp.specifiers {
+                for spec in specs {
+                    match spec {
+                        ImportDeclarationSpecifier::ImportSpecifier(s) => {
+                            imports.push(ImportBinding {
+                                local_name: s.local.name.to_string(),
+                                module_spec: module_spec.clone(),
+                                imported_name: s.imported.name().to_string(),
+                            });
+                        }
+                        ImportDeclarationSpecifier::ImportDefaultSpecifier(s) => {
+                            imports.push(ImportBinding {
+                                local_name: s.local.name.to_string(),
+                                module_spec: module_spec.clone(),
+                                imported_name: "default".to_string(),
+                            });
+                        }
+                        ImportDeclarationSpecifier::ImportNamespaceSpecifier(s) => {
+                            imports.push(ImportBinding {
+                                local_name: s.local.name.to_string(),
+                                module_spec: module_spec.clone(),
+                                imported_name: "*".to_string(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        Statement::ExportNamedDeclaration(exp) => {
+            if let Some(decl) = &exp.declaration {
+                lower_decl(
+                    decl,
+                    file_path,
+                    language,
+                    starts,
+                    true,
+                    exports,
+                    functions,
+                    const_map_keys,
+                    class_nonnull_fields,
+                );
+            }
+            for s in &exp.specifiers {
+                exports.push(s.exported.name().to_string());
+            }
+        }
+        Statement::ExportDefaultDeclaration(exp) => match &exp.declaration {
+            oxc_ast::ast::ExportDefaultDeclarationKind::FunctionDeclaration(f) => {
+                let name =
+                    f.id.as_ref()
+                        .map(|i| i.name.to_string())
+                        .unwrap_or_else(|| "default".to_string());
+                exports.push(name.clone());
+                if let Some(body) = &f.body {
+                    lower_ts_function(
+                        file_path, language, starts, None, &name, &f.params, body, false, f.span,
+                        true, functions,
+                    );
+                }
+            }
+            oxc_ast::ast::ExportDefaultDeclarationKind::ArrowFunctionExpression(arrow) => {
+                exports.push("default".to_string());
+                lower_ts_function(
+                    file_path,
+                    language,
+                    starts,
+                    None,
+                    "default",
+                    &arrow.params,
+                    &arrow.body,
+                    arrow.expression,
+                    arrow.span,
+                    true,
+                    functions,
+                );
+            }
+            _ => {}
+        },
+        _ => {
+            if let Some(decl) = stmt.as_declaration() {
+                lower_decl(
+                    decl,
+                    file_path,
+                    language,
+                    starts,
+                    exported,
+                    exports,
+                    functions,
+                    const_map_keys,
+                    class_nonnull_fields,
+                );
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn lower_decl(
+    decl: &Declaration<'_>,
+    file_path: &str,
+    language: &str,
+    starts: &[usize],
+    exported: bool,
+    exports: &mut Vec<String>,
+    functions: &mut Vec<RvsdgFunction>,
+    const_map_keys: &mut HashMap<String, Vec<String>>,
+    class_nonnull_fields: &mut HashMap<String, Vec<String>>,
+) {
+    match decl {
+        Declaration::FunctionDeclaration(f) => {
+            let Some(body) = &f.body else { return };
+            let name =
+                f.id.as_ref()
+                    .map(|i| i.name.to_string())
+                    .unwrap_or_else(|| "<anon>".to_string());
+            if exported {
+                exports.push(name.clone());
+            }
+            lower_ts_function(
+                file_path, language, starts, None, &name, &f.params, body, false, f.span, exported,
+                functions,
+            );
+        }
+        Declaration::VariableDeclaration(vd) => {
+            for d in &vd.declarations {
+                let BindingPatternKind::BindingIdentifier(id) = &d.id.kind else {
+                    continue;
+                };
+                let name = id.name.to_string();
+                let Some(init) = &d.init else { continue };
+                match init.without_parenthesized() {
+                    Expression::ArrowFunctionExpression(arrow) => {
+                        if exported {
+                            exports.push(name.clone());
+                        }
+                        lower_ts_function(
+                            file_path,
+                            language,
+                            starts,
+                            None,
+                            &name,
+                            &arrow.params,
+                            &arrow.body,
+                            arrow.expression,
+                            arrow.span,
+                            exported,
+                            functions,
+                        );
+                    }
+                    Expression::FunctionExpression(f) => {
+                        if let Some(body) = &f.body {
+                            if exported {
+                                exports.push(name.clone());
+                            }
+                            lower_ts_function(
+                                file_path, language, starts, None, &name, &f.params, body, false,
+                                f.span, exported, functions,
+                            );
+                        }
+                    }
+                    Expression::ObjectExpression(obj) => {
+                        let keys: Vec<String> = obj
+                            .properties
+                            .iter()
+                            .filter_map(|p| match p {
+                                ObjectPropertyKind::ObjectProperty(op) => prop_key_name(&op.key),
+                                _ => None,
+                            })
+                            .collect();
+                        if !keys.is_empty() {
+                            const_map_keys.insert(name, keys);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Declaration::ClassDeclaration(cls) => {
+            let cls_name = cls
+                .id
+                .as_ref()
+                .map(|i| i.name.to_string())
+                .unwrap_or_else(|| "<class>".to_string());
+            if exported {
+                exports.push(cls_name.clone());
+            }
+            for el in &cls.body.body {
+                if let ClassElement::MethodDefinition(m) = el
+                    && let Some(body) = &m.value.body
+                    && let Some(mname) = prop_key_name(&m.key)
+                {
+                    let is_pub = exported
+                        && !matches!(
+                            m.accessibility,
+                            Some(oxc_ast::ast::TSAccessibility::Private)
+                        )
+                        && !mname.starts_with('_');
+                    lower_ts_function(
+                        file_path,
+                        language,
+                        starts,
+                        Some(&cls_name),
+                        &mname,
+                        &m.value.params,
+                        body,
+                        false,
+                        m.span,
+                        is_pub,
+                        functions,
+                    );
+                    if mname == "constructor"
+                        && let Some(last) = functions.last()
+                        && !last.guaranteed_nonnull_fields.is_empty()
+                    {
+                        class_nonnull_fields
+                            .insert(cls_name.clone(), last.guaranteed_nonnull_fields.clone());
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn lower_ts_function(
+    file_path: &str,
+    language: &str,
+    starts: &[usize],
+    owner_class: Option<&str>,
+    name: &str,
+    params: &FormalParameters<'_>,
+    body: &FunctionBody<'_>,
+    is_expression_body: bool,
+    span: oxc_span::Span,
+    is_exported: bool,
+    out: &mut Vec<RvsdgFunction>,
+) {
+    let start_line = offset_to_line(starts, span.start as usize);
+    let end_line = offset_to_line(starts, span.end as usize);
+    let qual_name = match owner_class {
+        Some(c) => format!("{c}.{name}"),
+        None => name.to_string(),
+    };
+    let mut func = RvsdgFunction::new_empty(
+        file_path.to_string(),
+        language.to_string(),
+        name.to_string(),
+        qual_name,
+        start_line,
+        end_line,
+        is_exported,
+    );
+    let mut env = HashMap::<String, NodeId>::new();
+    for (idx, p) in params.items.iter().enumerate() {
+        let (pname, has_default, default_val) = match &p.pattern.kind {
+            BindingPatternKind::BindingIdentifier(id) => (id.name.to_string(), false, None),
+            BindingPatternKind::AssignmentPattern(ap) => {
+                let n = match &ap.left.kind {
+                    BindingPatternKind::BindingIdentifier(id) => id.name.to_string(),
+                    _ => format!("_arg{idx}"),
+                };
+                (n, true, Some(eval_simple_ts_const(&ap.right)))
+            }
+            _ => (format!("_arg{idx}"), false, None),
+        };
+        let type_nullable = p.pattern.optional
+            || p.pattern
+                .type_annotation
+                .as_ref()
+                .is_some_and(|ta| ts_type_is_nullable(&ta.type_annotation))
+            || matches!(default_val, Some(ConstVal::Null));
+        let id = func.push_node(
+            RvsdgOp::Param {
+                index: idx,
+                name: pname.clone(),
+                has_default,
+                default_val,
+                type_nullable,
+            },
+            start_line,
+            &[],
+        );
+        func.params.push(id);
+        env.insert(pname, id);
+    }
+
+    let mut ctx = TsLowerCtx {
+        starts,
+        func: &mut func,
+        effect: NodeId(0),
+        path_conds: Vec::new(),
+        is_ctor: name == "constructor" && owner_class.is_some(),
+    };
+    // Bind destructured parameter patterns (`({ children, fallback })`) into `env` so
+    // they resolve as real parameters instead of falling through as unbound/null.
+    for (idx, p) in params.items.iter().enumerate() {
+        if !matches!(
+            p.pattern.kind,
+            BindingPatternKind::BindingIdentifier(_) | BindingPatternKind::AssignmentPattern(_)
+        ) && let Some(&pid) = ctx.func.params.get(idx)
+        {
+            ctx.bind_pattern(&p.pattern.kind, pid, start_line, &mut env);
+        }
+    }
+    if is_expression_body && let Some(Statement::ExpressionStatement(es)) = body.statements.first()
+    {
+        let line = ctx.line_of(es.span);
+        let val = ctx.lower_expr(&es.expression, &mut env);
+        ctx.func.return_nodes.push((val, Vec::new(), line));
+    } else {
+        ctx.lower_stmts(&body.statements, &mut env);
+    }
+    let final_eff = ctx.effect;
+    func.final_effect = final_eff;
+    out.push(func);
+}
+
+fn ts_type_is_nullable(ty: &oxc_ast::ast::TSType<'_>) -> bool {
+    match ty {
+        oxc_ast::ast::TSType::TSNullKeyword(_) | oxc_ast::ast::TSType::TSUndefinedKeyword(_) => {
+            true
+        }
+        oxc_ast::ast::TSType::TSUnionType(u) => u.types.iter().any(ts_type_is_nullable),
+        _ => false,
+    }
+}
+
+fn eval_simple_ts_const(expr: &Expression<'_>) -> ConstVal {
+    match expr.without_parenthesized() {
+        Expression::NullLiteral(_) => ConstVal::Null,
+        Expression::Identifier(id) if id.name.as_str() == "undefined" => ConstVal::Null,
+        Expression::BooleanLiteral(b) => ConstVal::Bool(b.value),
+        Expression::NumericLiteral(n) => {
+            if n.value.fract() == 0.0 {
+                ConstVal::Int(n.value as i64)
+            } else {
+                ConstVal::Unknown
+            }
+        }
+        Expression::StringLiteral(s) => ConstVal::Str(s.value.to_string()),
+        Expression::ArrayExpression(a) if a.elements.is_empty() => ConstVal::EmptyList,
+        Expression::ObjectExpression(o) if o.properties.is_empty() => ConstVal::EmptyObj,
+        Expression::UnaryExpression(u) if matches!(u.operator, UnaryOperator::UnaryNegation) => {
+            if let ConstVal::Int(v) = eval_simple_ts_const(&u.argument) {
+                ConstVal::Int(-v)
+            } else {
+                ConstVal::Unknown
+            }
+        }
+        _ => ConstVal::Unknown,
+    }
+}
+
+fn prop_key_name(key: &PropertyKey<'_>) -> Option<String> {
+    match key {
+        PropertyKey::StaticIdentifier(id) => Some(id.name.to_string()),
+        PropertyKey::StringLiteral(s) => Some(s.value.to_string()),
+        PropertyKey::NumericLiteral(n) => Some(n.value.to_string()),
+        _ => None,
+    }
+}
+
+struct TsLowerCtx<'a> {
+    starts: &'a [usize],
+    func: &'a mut RvsdgFunction,
+    effect: NodeId,
+    path_conds: Vec<PathCond>,
+    is_ctor: bool,
+}
+
+impl TsLowerCtx<'_> {
+    fn line_of(&self, span: oxc_span::Span) -> usize {
+        offset_to_line(self.starts, span.start as usize)
+    }
+
+    fn lower_stmts(&mut self, stmts: &[Statement<'_>], env: &mut HashMap<String, NodeId>) {
+        for s in stmts {
+            self.lower_stmt(s, env);
+        }
+    }
+
+    fn lower_stmt(&mut self, stmt: &Statement<'_>, env: &mut HashMap<String, NodeId>) {
+        match stmt {
+            Statement::BlockStatement(b) => self.lower_stmts(&b.body, env),
+            Statement::VariableDeclaration(vd) => {
+                let line = self.line_of(vd.span);
+                for d in &vd.declarations {
+                    let val = match &d.init {
+                        Some(e) => self.lower_expr(e, env),
+                        None => self.func.push_node(
+                            RvsdgOp::Const(ConstVal::Null),
+                            line,
+                            &self.path_conds,
+                        ),
+                    };
+                    self.bind_pattern(&d.id.kind, val, line, env);
+                }
+            }
+            Statement::ExpressionStatement(e) => {
+                let _ = self.lower_expr(&e.expression, env);
+            }
+            Statement::ReturnStatement(r) => {
+                let line = self.line_of(r.span);
+                let val = match &r.argument {
+                    Some(e) => self.lower_expr(e, env),
+                    None => {
+                        self.func
+                            .push_node(RvsdgOp::Const(ConstVal::Null), line, &self.path_conds)
+                    }
+                };
+                self.func
+                    .return_nodes
+                    .push((val, self.path_conds.clone(), line));
+            }
+            Statement::ThrowStatement(t) => {
+                let line = self.line_of(t.span);
+                let val = self.lower_expr(&t.argument, env);
+                self.effect = self.func.push_node(
+                    RvsdgOp::Effect {
+                        kind: EffectKind::Throw,
+                        args: vec![val],
+                        effect_in: self.effect,
+                    },
+                    line,
+                    &self.path_conds,
+                );
+                self.func
+                    .throw_nodes
+                    .push((val, self.path_conds.clone(), line));
+            }
+            Statement::IfStatement(i) => {
+                let line = self.line_of(i.span);
+                let cond = self.lower_expr(&i.test, env);
+                let saved_eff = self.effect;
+
+                let saved_pcs = self.path_conds.len();
+                let mut then_env = env.clone();
+                self.path_conds.push(PathCond {
+                    cond,
+                    negated: false,
+                });
+                self.lower_stmt(&i.consequent, &mut then_env);
+                let then_eff = self.effect;
+                let then_term = ts_stmt_terminates(&i.consequent);
+                let then_extra_pcs = self.path_conds[saved_pcs..].to_vec();
+                self.path_conds.truncate(saved_pcs);
+
+                let mut else_env = env.clone();
+                self.effect = saved_eff;
+                self.path_conds.push(PathCond {
+                    cond,
+                    negated: true,
+                });
+                let else_term = if let Some(alt) = &i.alternate {
+                    self.lower_stmt(alt, &mut else_env);
+                    ts_stmt_terminates(alt)
+                } else {
+                    false
+                };
+                let else_eff = self.effect;
+                let else_extra_pcs = self.path_conds[saved_pcs..].to_vec();
+                self.path_conds.truncate(saved_pcs);
+
+                if then_term && !else_term {
+                    *env = else_env;
+                    self.effect = else_eff;
+                    self.path_conds.push(PathCond {
+                        cond,
+                        negated: true,
+                    });
+                } else if else_term && !then_term {
+                    *env = then_env;
+                    self.effect = then_eff;
+                    self.path_conds.push(PathCond {
+                        cond,
+                        negated: false,
+                    });
+                } else {
+                    let keys: Vec<String> = then_env
+                        .keys()
+                        .chain(else_env.keys())
+                        .cloned()
+                        .collect::<std::collections::BTreeSet<_>>()
+                        .into_iter()
+                        .collect();
+                    let mut merged = env.clone();
+                    for k in keys {
+                        match (then_env.get(&k).copied(), else_env.get(&k).copied()) {
+                            (Some(t), Some(e)) if t == e => {
+                                merged.insert(k, t);
+                            }
+                            (Some(t), Some(e)) => {
+                                let g = self.func.push_node(
+                                    RvsdgOp::Gamma {
+                                        cond,
+                                        then_val: t,
+                                        else_val: e,
+                                        then_effect: then_eff,
+                                        else_effect: else_eff,
+                                    },
+                                    line,
+                                    &self.path_conds,
+                                );
+                                if then_extra_pcs.len() > 1 || else_extra_pcs.len() > 1 {
+                                    self.func.gamma_branch_pcs.insert(
+                                        g,
+                                        (then_extra_pcs.clone(), else_extra_pcs.clone()),
+                                    );
+                                }
+                                merged.insert(k, g);
+                            }
+                            (Some(t), None) => {
+                                let n = self.func.push_node(
+                                    RvsdgOp::Const(ConstVal::Null),
+                                    line,
+                                    &self.path_conds,
+                                );
+                                let g = self.func.push_node(
+                                    RvsdgOp::Gamma {
+                                        cond,
+                                        then_val: t,
+                                        else_val: n,
+                                        then_effect: then_eff,
+                                        else_effect: else_eff,
+                                    },
+                                    line,
+                                    &self.path_conds,
+                                );
+                                merged.insert(k, g);
+                            }
+                            (None, Some(e)) => {
+                                let n = self.func.push_node(
+                                    RvsdgOp::Const(ConstVal::Null),
+                                    line,
+                                    &self.path_conds,
+                                );
+                                let g = self.func.push_node(
+                                    RvsdgOp::Gamma {
+                                        cond,
+                                        then_val: n,
+                                        else_val: e,
+                                        then_effect: then_eff,
+                                        else_effect: else_eff,
+                                    },
+                                    line,
+                                    &self.path_conds,
+                                );
+                                merged.insert(k, g);
+                            }
+                            (None, None) => {}
+                        }
+                    }
+                    *env = merged;
+                    if then_eff != saved_eff || else_eff != saved_eff {
+                        let unit = self.func.push_node(
+                            RvsdgOp::Const(ConstVal::Null),
+                            line,
+                            &self.path_conds,
+                        );
+                        self.effect = self.func.push_node(
+                            RvsdgOp::Gamma {
+                                cond,
+                                then_val: unit,
+                                else_val: unit,
+                                then_effect: then_eff,
+                                else_effect: else_eff,
+                            },
+                            line,
+                            &self.path_conds,
+                        );
+                    }
+                }
+            }
+            Statement::ForOfStatement(f) => {
+                let line = self.line_of(f.span);
+                let rhs = self.lower_expr(&f.right, env);
+                let eff_in = self.effect;
+                let before_env = env.clone();
+                let saved_pcs = self.path_conds.len();
+                let item = self.func.push_node(
+                    RvsdgOp::Unknown("loop_item".into()),
+                    line,
+                    &self.path_conds,
+                );
+                self.bind_for_left(&f.left, item, line, env);
+                self.lower_stmt(&f.body, env);
+                self.path_conds.truncate(saved_pcs);
+                let eff_out = self.effect;
+                self.merge_loop_exit_env(&before_env, env, rhs, eff_in, eff_out, line);
+                self.effect = self.func.push_node(
+                    RvsdgOp::Theta {
+                        cond: rhs,
+                        init_val: rhs,
+                        body_val: rhs,
+                        effect_in: eff_in,
+                        effect_out: eff_out,
+                    },
+                    line,
+                    &self.path_conds,
+                );
+            }
+            Statement::ForInStatement(f) => {
+                let line = self.line_of(f.span);
+                let rhs = self.lower_expr(&f.right, env);
+                let eff_in = self.effect;
+                let before_env = env.clone();
+                let saved_pcs = self.path_conds.len();
+                let item = self.func.push_node(
+                    RvsdgOp::Unknown("loop_key".into()),
+                    line,
+                    &self.path_conds,
+                );
+                self.bind_for_left(&f.left, item, line, env);
+                self.lower_stmt(&f.body, env);
+                self.path_conds.truncate(saved_pcs);
+                let eff_out = self.effect;
+                self.merge_loop_exit_env(&before_env, env, rhs, eff_in, eff_out, line);
+                self.effect = self.func.push_node(
+                    RvsdgOp::Theta {
+                        cond: rhs,
+                        init_val: rhs,
+                        body_val: rhs,
+                        effect_in: eff_in,
+                        effect_out: eff_out,
+                    },
+                    line,
+                    &self.path_conds,
+                );
+            }
+            Statement::ForStatement(f) => {
+                let line = self.line_of(f.span);
+                let cond = match &f.test {
+                    Some(t) => self.lower_expr(t, env),
+                    None => self.func.push_node(
+                        RvsdgOp::Const(ConstVal::Bool(true)),
+                        line,
+                        &self.path_conds,
+                    ),
+                };
+                let eff_in = self.effect;
+                let before_env = env.clone();
+                let saved_pcs = self.path_conds.len();
+                self.lower_stmt(&f.body, env);
+                self.path_conds.truncate(saved_pcs);
+                let eff_out = self.effect;
+                self.merge_loop_exit_env(&before_env, env, cond, eff_in, eff_out, line);
+                self.effect = self.func.push_node(
+                    RvsdgOp::Theta {
+                        cond,
+                        init_val: cond,
+                        body_val: cond,
+                        effect_in: eff_in,
+                        effect_out: eff_out,
+                    },
+                    line,
+                    &self.path_conds,
+                );
+            }
+            Statement::WhileStatement(w) => {
+                let line = self.line_of(w.span);
+                let cond = self.lower_expr(&w.test, env);
+                let eff_in = self.effect;
+                let before_env = env.clone();
+                let saved_pcs = self.path_conds.len();
+                self.lower_stmt(&w.body, env);
+                self.path_conds.truncate(saved_pcs);
+                let eff_out = self.effect;
+                self.merge_loop_exit_env(&before_env, env, cond, eff_in, eff_out, line);
+                self.effect = self.func.push_node(
+                    RvsdgOp::Theta {
+                        cond,
+                        init_val: cond,
+                        body_val: cond,
+                        effect_in: eff_in,
+                        effect_out: eff_out,
+                    },
+                    line,
+                    &self.path_conds,
+                );
+            }
+            Statement::SwitchStatement(sw) => {
+                let disc = self.lower_expr(&sw.discriminant, env);
+                self.lower_switch_merge(sw, disc, env);
+            }
+            Statement::TryStatement(t) => {
+                let line = self.line_of(t.span);
+                let saved_pcs = self.path_conds.len();
+                let pre_env = env.clone();
+                let pre_eff = self.effect;
+
+                let try_guard = self.func.push_node(
+                    RvsdgOp::Unknown("try_body".into()),
+                    line,
+                    &self.path_conds,
+                );
+                self.path_conds.push(PathCond {
+                    cond: try_guard,
+                    negated: false,
+                });
+                let mut try_env = pre_env.clone();
+                self.lower_stmts(&t.block.body, &mut try_env);
+                let try_eff = self.effect;
+                let try_exits = t.block.body.last().is_some_and(ts_stmt_exits_function);
+                self.path_conds.truncate(saved_pcs);
+
+                let mut surviving = Vec::new();
+                if !try_exits {
+                    surviving.push((try_env, try_eff));
+                }
+                if let Some(h) = &t.handler {
+                    let hline = self.line_of(h.span);
+                    let catch_guard = self.func.push_node(
+                        RvsdgOp::Unknown("catch_body".into()),
+                        hline,
+                        &self.path_conds,
+                    );
+                    self.path_conds.push(PathCond {
+                        cond: catch_guard,
+                        negated: false,
+                    });
+                    let mut h_env = pre_env.clone();
+                    self.effect = pre_eff;
+                    self.lower_stmts(&h.body.body, &mut h_env);
+                    let h_eff = self.effect;
+                    self.path_conds.truncate(saved_pcs);
+                    if try_eff != pre_eff && ts_catch_is_broad_and_silent(&h.body.body) {
+                        self.func.safety_checks.push(SafetyCheck {
+                            sink: SinkKind::SilentExceptionSwallow {
+                                try_line: line,
+                                catch_kind: "catch".to_string(),
+                            },
+                            target: try_guard,
+                            target_name: Some("error".to_string()),
+                            line: hline,
+                            path_conds: self.path_conds.clone(),
+                        });
+                    }
+                    if !h.body.body.last().is_some_and(ts_stmt_exits_function) {
+                        surviving.push((h_env, h_eff));
+                    }
+                }
+                self.merge_branch_envs(surviving, try_guard, line, env);
+                if let Some(fin) = &t.finalizer {
+                    let fline = self.line_of(fin.span);
+                    let fin_guard = self.func.push_node(
+                        RvsdgOp::Unknown("finally_body".into()),
+                        fline,
+                        &self.path_conds,
+                    );
+                    self.path_conds.push(PathCond {
+                        cond: fin_guard,
+                        negated: false,
+                    });
+                    self.lower_stmts(&fin.body, env);
+                    self.path_conds.truncate(saved_pcs);
+                }
+            }
+            Statement::FunctionDeclaration(f) => {
+                // Nested function declarations in JS/TS can mutate outer `let` bindings
+                // (e.g. Vue's `processDefineProps` mutating `propsRuntimeDecl`).
+                if let Some(body) = &f.body {
+                    let line = self.line_of(f.span);
+                    let mut mutated = std::collections::BTreeSet::new();
+                    collect_ts_assigned_idents(&body.statements, &mut mutated);
+                    for name in mutated {
+                        if let Some(&prev) = env.get(&name) {
+                            let dyn_val = self.func.push_node(
+                                RvsdgOp::Unknown(format!("closure_mut:{name}")),
+                                line,
+                                &self.path_conds,
+                            );
+                            let cond = self.func.push_node(
+                                RvsdgOp::Unknown("closure_called".into()),
+                                line,
+                                &self.path_conds,
+                            );
+                            let g = self.func.push_node(
+                                RvsdgOp::Gamma {
+                                    cond,
+                                    then_val: dyn_val,
+                                    else_val: prev,
+                                    then_effect: self.effect,
+                                    else_effect: self.effect,
+                                },
+                                line,
+                                &self.path_conds,
+                            );
+                            env.insert(name, g);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn bind_for_left(
+        &mut self,
+        left: &oxc_ast::ast::ForStatementLeft<'_>,
+        val: NodeId,
+        line: usize,
+        env: &mut HashMap<String, NodeId>,
+    ) {
+        match left {
+            oxc_ast::ast::ForStatementLeft::VariableDeclaration(vd) => {
+                for d in &vd.declarations {
+                    self.bind_pattern(&d.id.kind, val, line, env);
+                }
+            }
+            oxc_ast::ast::ForStatementLeft::AssignmentTargetIdentifier(id) => {
+                env.insert(id.name.to_string(), val);
+            }
+            _ => {}
+        }
+    }
+
+    fn bind_pattern(
+        &mut self,
+        kind: &BindingPatternKind<'_>,
+        val: NodeId,
+        line: usize,
+        env: &mut HashMap<String, NodeId>,
+    ) {
+        match kind {
+            BindingPatternKind::BindingIdentifier(id) => {
+                env.insert(id.name.to_string(), val);
+            }
+            BindingPatternKind::ObjectPattern(obj) => {
+                for p in &obj.properties {
+                    if let Some(k) = prop_key_name(&p.key) {
+                        // Destructured object properties in TS (`const { id } = options`) are
+                        // required unless explicitly optional/defaulted — do not mark nullable!
+                        let got = self.func.push_node(
+                            RvsdgOp::ObjGet {
+                                base: val,
+                                field: k,
+                                safe_default: false,
+                            },
+                            line,
+                            &self.path_conds,
+                        );
+                        self.bind_pattern(&p.value.kind, got, line, env);
+                    }
+                }
+            }
+            BindingPatternKind::ArrayPattern(arr) => {
+                for (i, el) in arr.elements.iter().enumerate() {
+                    if let Some(pat) = el {
+                        let idx = self.func.push_node(
+                            RvsdgOp::Const(ConstVal::Int(i as i64)),
+                            line,
+                            &self.path_conds,
+                        );
+                        let got = self.func.push_node(
+                            RvsdgOp::IndexGet {
+                                base: val,
+                                index: idx,
+                            },
+                            line,
+                            &self.path_conds,
+                        );
+                        self.bind_pattern(&pat.kind, got, line, env);
+                    }
+                }
+            }
+            BindingPatternKind::AssignmentPattern(ap) => {
+                self.bind_pattern(&ap.left.kind, val, line, env);
+            }
+        }
+    }
+
+    fn lower_expr(&mut self, expr: &Expression<'_>, env: &mut HashMap<String, NodeId>) -> NodeId {
+        let line = self.line_of(expr.span());
+        match expr.without_parenthesized() {
+            Expression::NullLiteral(_)
+            | Expression::BooleanLiteral(_)
+            | Expression::NumericLiteral(_)
+            | Expression::StringLiteral(_) => {
+                let c = eval_simple_ts_const(expr);
+                self.func
+                    .push_node(RvsdgOp::Const(c), line, &self.path_conds)
+            }
+            Expression::Identifier(id) => {
+                if id.name.as_str() == "undefined" {
+                    return self.func.push_node(
+                        RvsdgOp::Const(ConstVal::Null),
+                        line,
+                        &self.path_conds,
+                    );
+                }
+                if let Some(&n) = env.get(id.name.as_str()) {
+                    n
+                } else {
+                    self.func.push_node(
+                        RvsdgOp::Unknown(id.name.to_string()),
+                        line,
+                        &self.path_conds,
+                    )
+                }
+            }
+            Expression::ThisExpression(_) => {
+                self.func
+                    .push_node(RvsdgOp::Unknown("this".into()), line, &self.path_conds)
+            }
+            Expression::UnaryExpression(u) => {
+                let arg = self.lower_expr(&u.argument, env);
+                let op = match u.operator {
+                    UnaryOperator::LogicalNot => UnOp::Not,
+                    UnaryOperator::UnaryNegation => {
+                        if let RvsdgOp::Const(ConstVal::Int(n)) = self.func.node(arg).op {
+                            return self.func.push_node(
+                                RvsdgOp::Const(ConstVal::Int(n.saturating_neg())),
+                                line,
+                                &self.path_conds,
+                            );
+                        }
+                        UnOp::Neg
+                    }
+                    _ => UnOp::Truthy,
+                };
+                self.func
+                    .push_node(RvsdgOp::Unary { op, arg }, line, &self.path_conds)
+            }
+            Expression::BinaryExpression(b) => {
+                let lhs = self.lower_expr(&b.left, env);
+                let rhs = self.lower_expr(&b.right, env);
+                let op = match b.operator {
+                    BinaryOperator::Addition => BinOp::Add,
+                    BinaryOperator::Subtraction => BinOp::Sub,
+                    BinaryOperator::Multiplication => BinOp::Mul,
+                    BinaryOperator::Division => BinOp::Div,
+                    BinaryOperator::Remainder => BinOp::Mod,
+                    BinaryOperator::Equality | BinaryOperator::StrictEquality => {
+                        if matches!(eval_simple_ts_const(&b.right), ConstVal::Null) {
+                            return self.func.push_node(
+                                RvsdgOp::Unary {
+                                    op: UnOp::IsNull,
+                                    arg: lhs,
+                                },
+                                line,
+                                &self.path_conds,
+                            );
+                        }
+                        BinOp::Eq
+                    }
+                    BinaryOperator::Inequality | BinaryOperator::StrictInequality => {
+                        if matches!(eval_simple_ts_const(&b.right), ConstVal::Null) {
+                            return self.func.push_node(
+                                RvsdgOp::Unary {
+                                    op: UnOp::IsNotNull,
+                                    arg: lhs,
+                                },
+                                line,
+                                &self.path_conds,
+                            );
+                        }
+                        BinOp::Ne
+                    }
+                    BinaryOperator::LessThan => BinOp::Lt,
+                    BinaryOperator::LessEqualThan => BinOp::Le,
+                    BinaryOperator::GreaterThan => BinOp::Gt,
+                    BinaryOperator::GreaterEqualThan => BinOp::Ge,
+                    BinaryOperator::In => BinOp::In,
+                    _ => BinOp::Add,
+                };
+                // Note: JS/TS division by zero evaluates to ±Infinity/NaN (used intentionally in
+                // IEEE-754 polyfills like Vue's `1 / x !== 1 / y`), so do not emit a crash sink.
+                self.func
+                    .push_node(RvsdgOp::Binary { op, lhs, rhs }, line, &self.path_conds)
+            }
+            Expression::LogicalExpression(l) => {
+                let lhs = self.lower_expr(&l.left, env);
+                let op = match l.operator {
+                    LogicalOperator::And => BinOp::And,
+                    LogicalOperator::Or => BinOp::Or,
+                    LogicalOperator::Coalesce => BinOp::NullCoalesce,
+                };
+                // Short-circuit path conditioning on `&&`, `||`, `??`.
+                self.path_conds.push(PathCond {
+                    cond: lhs,
+                    negated: op != BinOp::And,
+                });
+                let rhs = self.lower_expr(&l.right, env);
+                self.path_conds.pop();
+                self.func
+                    .push_node(RvsdgOp::Binary { op, lhs, rhs }, line, &self.path_conds)
+            }
+            Expression::ConditionalExpression(c) => {
+                let cond = self.lower_expr(&c.test, env);
+                self.path_conds.push(PathCond {
+                    cond,
+                    negated: false,
+                });
+                let then_val = self.lower_expr(&c.consequent, env);
+                self.path_conds.pop();
+                self.path_conds.push(PathCond {
+                    cond,
+                    negated: true,
+                });
+                let else_val = self.lower_expr(&c.alternate, env);
+                self.path_conds.pop();
+                self.func.push_node(
+                    RvsdgOp::Gamma {
+                        cond,
+                        then_val,
+                        else_val,
+                        then_effect: self.effect,
+                        else_effect: self.effect,
+                    },
+                    line,
+                    &self.path_conds,
+                )
+            }
+            Expression::AssignmentExpression(a) => {
+                let rhs_raw = self.lower_expr(&a.right, env);
+                let rhs = match a.operator {
+                    oxc_syntax::operator::AssignmentOperator::Assign => rhs_raw,
+                    op => {
+                        let bin_op = match op {
+                            oxc_syntax::operator::AssignmentOperator::Addition => BinOp::Add,
+                            oxc_syntax::operator::AssignmentOperator::Subtraction => BinOp::Sub,
+                            oxc_syntax::operator::AssignmentOperator::Multiplication => BinOp::Mul,
+                            oxc_syntax::operator::AssignmentOperator::Division => BinOp::Div,
+                            oxc_syntax::operator::AssignmentOperator::Remainder => BinOp::Mod,
+                            oxc_syntax::operator::AssignmentOperator::LogicalOr => BinOp::Or,
+                            oxc_syntax::operator::AssignmentOperator::LogicalAnd => BinOp::And,
+                            oxc_syntax::operator::AssignmentOperator::LogicalNullish => {
+                                BinOp::NullCoalesce
+                            }
+                            _ => BinOp::Add,
+                        };
+                        if let AssignmentTarget::AssignmentTargetIdentifier(id) = &a.left
+                            && let Some(&prev) = env.get(id.name.as_str())
+                        {
+                            self.func.push_node(
+                                RvsdgOp::Binary {
+                                    op: bin_op,
+                                    lhs: prev,
+                                    rhs: rhs_raw,
+                                },
+                                line,
+                                &self.path_conds,
+                            )
+                        } else {
+                            rhs_raw
+                        }
+                    }
+                };
+                match &a.left {
+                    AssignmentTarget::AssignmentTargetIdentifier(id) => {
+                        env.insert(id.name.to_string(), rhs);
+                    }
+                    AssignmentTarget::StaticMemberExpression(sm) => {
+                        if self.is_ctor
+                            && matches!(sm.object, Expression::ThisExpression(_))
+                            && self.path_conds.is_empty()
+                            && !matches!(self.func.node(rhs).op, RvsdgOp::Const(ConstVal::Null))
+                        {
+                            let fname = sm.property.name.to_string();
+                            if !self.func.guaranteed_nonnull_fields.contains(&fname) {
+                                self.func.guaranteed_nonnull_fields.push(fname);
+                            }
+                        }
+                        self.effect = self.func.push_node(
+                            RvsdgOp::Effect {
+                                kind: EffectKind::MutateObj,
+                                args: vec![rhs],
+                                effect_in: self.effect,
+                            },
+                            line,
+                            &self.path_conds,
+                        );
+                    }
+                    AssignmentTarget::ComputedMemberExpression(cm) => {
+                        let obj = self.lower_expr(&cm.object, env);
+                        let prop = self.lower_expr(&cm.expression, env);
+                        self.effect = self.func.push_node(
+                            RvsdgOp::Effect {
+                                kind: EffectKind::MutateObj,
+                                args: vec![obj, prop, rhs],
+                                effect_in: self.effect,
+                            },
+                            line,
+                            &self.path_conds,
+                        );
+                    }
+                    AssignmentTarget::PrivateFieldExpression(pf) => {
+                        let obj = self.lower_expr(&pf.object, env);
+                        self.effect = self.func.push_node(
+                            RvsdgOp::Effect {
+                                kind: EffectKind::MutateObj,
+                                args: vec![obj, rhs],
+                                effect_in: self.effect,
+                            },
+                            line,
+                            &self.path_conds,
+                        );
+                    }
+                    _ => {}
+                }
+                rhs
+            }
+            Expression::ObjectExpression(obj) => {
+                if obj.properties.is_empty() {
+                    return self.func.push_node(
+                        RvsdgOp::Const(ConstVal::EmptyObj),
+                        line,
+                        &self.path_conds,
+                    );
+                }
+                let mut fields = Vec::new();
+                for prop in &obj.properties {
+                    match prop {
+                        ObjectPropertyKind::ObjectProperty(p) => {
+                            let k = prop_key_name(&p.key).unwrap_or_else(|| "_dyn".to_string());
+                            let v = self.lower_expr(&p.value, env);
+                            fields.push((k, v));
+                        }
+                        ObjectPropertyKind::SpreadProperty(sp) => {
+                            let v = self.lower_expr(&sp.argument, env);
+                            fields.push(("_spread".to_string(), v));
+                        }
+                    }
+                }
+                self.func
+                    .push_node(RvsdgOp::ObjPack { fields }, line, &self.path_conds)
+            }
+            Expression::ArrayExpression(arr) => {
+                if arr.elements.is_empty() {
+                    return self.func.push_node(
+                        RvsdgOp::Const(ConstVal::EmptyList),
+                        line,
+                        &self.path_conds,
+                    );
+                }
+                let mut fields = Vec::new();
+                for (i, el) in arr.elements.iter().enumerate() {
+                    match el {
+                        oxc_ast::ast::ArrayExpressionElement::SpreadElement(sp) => {
+                            fields
+                                .push((format!("spread_{i}"), self.lower_expr(&sp.argument, env)));
+                        }
+                        other => {
+                            if let Some(e) = other.as_expression() {
+                                fields.push((i.to_string(), self.lower_expr(e, env)));
+                            }
+                        }
+                    }
+                }
+                self.func
+                    .push_node(RvsdgOp::ObjPack { fields }, line, &self.path_conds)
+            }
+            Expression::StaticMemberExpression(_)
+            | Expression::ComputedMemberExpression(_)
+            | Expression::PrivateFieldExpression(_) => {
+                if let Some(m) = expr.without_parenthesized().as_member_expression() {
+                    self.lower_member(m, false, line, env)
+                } else {
+                    self.func
+                        .push_node(RvsdgOp::Unknown("member".into()), line, &self.path_conds)
+                }
+            }
+            Expression::ChainExpression(ch) => match &ch.expression {
+                oxc_ast::ast::ChainElement::CallExpression(c) => {
+                    self.lower_call(c, true, line, env)
+                }
+                other => {
+                    if let Some(m) = other.as_member_expression() {
+                        self.lower_member(m, true, line, env)
+                    } else {
+                        self.func.push_node(
+                            RvsdgOp::Unknown("chain".into()),
+                            line,
+                            &self.path_conds,
+                        )
+                    }
+                }
+            },
+            Expression::CallExpression(c) => self.lower_call(c, false, line, env),
+            Expression::AwaitExpression(a) => self.lower_expr(&a.argument, env),
+            Expression::TSAsExpression(a) => self.lower_expr(&a.expression, env),
+            Expression::TSNonNullExpression(a) => self.lower_expr(&a.expression, env),
+            Expression::TSSatisfiesExpression(a) => self.lower_expr(&a.expression, env),
+            Expression::ArrowFunctionExpression(arrow) => {
+                // Synchronous callbacks (e.g. `nodeLess.render(..., (err, out) => { result = out })`)
+                // can assign outer `let` bindings.
+                self.widen_closure_mutations(&arrow.body.statements, line, env);
+                let mut local = env.clone();
+                for (i, p) in arrow.params.items.iter().enumerate() {
+                    let n = self.func.push_node(
+                        RvsdgOp::Unknown(format!("cb_arg_{i}")),
+                        line,
+                        &self.path_conds,
+                    );
+                    self.bind_pattern(&p.pattern.kind, n, line, &mut local);
+                }
+                if arrow.expression
+                    && let Some(Statement::ExpressionStatement(es)) = arrow.body.statements.first()
+                {
+                    self.lower_expr(&es.expression, &mut local)
+                } else {
+                    let mut fields = Vec::new();
+                    for (k, &v) in env.iter() {
+                        fields.push((k.clone(), v));
+                    }
+                    self.func
+                        .push_node(RvsdgOp::ObjPack { fields }, line, &self.path_conds)
+                }
+            }
+            Expression::FunctionExpression(fn_expr) => {
+                if let Some(body) = &fn_expr.body {
+                    self.widen_closure_mutations(&body.statements, line, env);
+                }
+                let mut fields = Vec::new();
+                for (k, &v) in env.iter() {
+                    fields.push((k.clone(), v));
+                }
+                self.func
+                    .push_node(RvsdgOp::ObjPack { fields }, line, &self.path_conds)
+            }
+            Expression::TemplateLiteral(tl) => {
+                let fields: Vec<(String, NodeId)> = tl
+                    .expressions
+                    .iter()
+                    .enumerate()
+                    .map(|(i, e)| (i.to_string(), self.lower_expr(e, env)))
+                    .collect();
+                self.func
+                    .push_node(RvsdgOp::ObjPack { fields }, line, &self.path_conds)
+            }
+            _ => self
+                .func
+                .push_node(RvsdgOp::Unknown("expr".into()), line, &self.path_conds),
+        }
+    }
+
+    fn merge_loop_exit_env(
+        &mut self,
+        before: &HashMap<String, NodeId>,
+        after: &mut HashMap<String, NodeId>,
+        cond: NodeId,
+        eff_in: NodeId,
+        eff_out: NodeId,
+        line: usize,
+    ) {
+        let keys: Vec<String> = before
+            .keys()
+            .chain(after.keys())
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        for k in keys {
+            if let (Some(&b), Some(&a)) = (before.get(&k), after.get(&k))
+                && b != a
+            {
+                let g = self.func.push_node(
+                    RvsdgOp::Gamma {
+                        cond,
+                        then_val: a,
+                        else_val: b,
+                        then_effect: eff_out,
+                        else_effect: eff_in,
+                    },
+                    line,
+                    &self.path_conds,
+                );
+                after.insert(k, g);
+            }
+        }
+    }
+
+    fn lower_member(
+        &mut self,
+        m: &MemberExpression<'_>,
+        optional_chain: bool,
+        line: usize,
+        env: &mut HashMap<String, NodeId>,
+    ) -> NodeId {
+        match m {
+            MemberExpression::StaticMemberExpression(s) => {
+                let base = self.lower_expr(&s.object, env);
+                let explicit_nonnull = matches!(
+                    s.object.without_parenthesized(),
+                    Expression::TSNonNullExpression(_)
+                );
+                let safe = optional_chain || s.optional || explicit_nonnull;
+                if !safe && !matches!(s.object, Expression::ThisExpression(_)) {
+                    self.func.safety_checks.push(SafetyCheck {
+                        sink: SinkKind::DerefNonNull,
+                        target: base,
+                        target_name: ts_expr_ident(&s.object),
+                        line,
+                        path_conds: self.path_conds.clone(),
+                    });
+                }
+                if s.property.name.as_str() == "length" {
+                    return self.func.push_node(
+                        RvsdgOp::Unary {
+                            op: UnOp::Len,
+                            arg: base,
+                        },
+                        line,
+                        &self.path_conds,
+                    );
+                }
+                self.func.push_node(
+                    RvsdgOp::ObjGet {
+                        base,
+                        field: s.property.name.to_string(),
+                        safe_default: safe,
+                    },
+                    line,
+                    &self.path_conds,
+                )
+            }
+            MemberExpression::ComputedMemberExpression(c) => {
+                let base = self.lower_expr(&c.object, env);
+                let idx = self.lower_expr(&c.expression, env);
+                if matches!(eval_simple_ts_const(&c.expression), ConstVal::Int(0)) {
+                    self.func.safety_checks.push(SafetyCheck {
+                        sink: SinkKind::SeqNonEmpty,
+                        target: base,
+                        target_name: ts_expr_ident(&c.object),
+                        line,
+                        path_conds: self.path_conds.clone(),
+                    });
+                }
+                self.func.push_node(
+                    RvsdgOp::IndexGet { base, index: idx },
+                    line,
+                    &self.path_conds,
+                )
+            }
+            MemberExpression::PrivateFieldExpression(p) => {
+                let base = self.lower_expr(&p.object, env);
+                self.func.push_node(
+                    RvsdgOp::ObjGet {
+                        base,
+                        field: p.field.name.to_string(),
+                        safe_default: optional_chain || p.optional,
+                    },
+                    line,
+                    &self.path_conds,
+                )
+            }
+        }
+    }
+
+    fn lower_call(
+        &mut self,
+        c: &oxc_ast::ast::CallExpression<'_>,
+        optional_chain: bool,
+        line: usize,
+        env: &mut HashMap<String, NodeId>,
+    ) -> NodeId {
+        let (callee, receiver) = match c.callee.without_parenthesized() {
+            Expression::Identifier(id) => (id.name.to_string(), env.get(id.name.as_str()).copied()),
+            Expression::StaticMemberExpression(s) => {
+                let recv = self.lower_expr(&s.object, env);
+                let prop = s.property.name.as_str();
+                let is_promise_combinator = matches!(prop, "then" | "catch" | "finally");
+                let explicit_nonnull = matches!(
+                    s.object.without_parenthesized(),
+                    Expression::TSNonNullExpression(_)
+                );
+                let safe =
+                    optional_chain || s.optional || is_promise_combinator || explicit_nonnull;
+                if !safe && !matches!(s.object, Expression::ThisExpression(_)) {
+                    self.func.safety_checks.push(SafetyCheck {
+                        sink: SinkKind::DerefNonNull,
+                        target: recv,
+                        target_name: ts_expr_ident(&s.object),
+                        line,
+                        path_conds: self.path_conds.clone(),
+                    });
+                }
+                (prop.to_string(), Some(recv))
+            }
+            _ => ("<call>".to_string(), None),
+        };
+        let args: Vec<NodeId> = c
+            .arguments
+            .iter()
+            .filter_map(|a| match a {
+                Argument::SpreadElement(sp) => Some(self.lower_expr(&sp.argument, env)),
+                other => other.as_expression().map(|e| self.lower_expr(e, env)),
+            })
+            .collect();
+        if (callee == "slice" || callee == "substring")
+            && let Some(recv) = receiver
+        {
+            let start = args.first().copied();
+            let end = args.get(1).copied();
+            if let Some(end_id) = end {
+                self.func.safety_checks.push(SafetyCheck {
+                    sink: SinkKind::IndexNonNeg,
+                    target: end_id,
+                    target_name: c
+                        .arguments
+                        .get(1)
+                        .and_then(|a| a.as_expression())
+                        .and_then(ts_expr_ident),
+                    line,
+                    path_conds: self.path_conds.clone(),
+                });
+            }
+            return self.func.push_node(
+                RvsdgOp::Slice {
+                    base: recv,
+                    start,
+                    end,
+                },
+                line,
+                &self.path_conds,
+            );
+        }
+        let call_id = self.func.push_node(
+            RvsdgOp::Call {
+                callee: callee.clone(),
+                receiver,
+                args: args.clone(),
+                kwargs: Vec::new(),
+                effect_in: self.effect,
+            },
+            line,
+            &self.path_conds,
+        );
+        // Track in-place array mutation (`xs.push(v)` / `xs.unshift(v)`) so `const xs = []`
+        // is no longer proven permanently empty after mutation.
+        if matches!(callee.as_str(), "push" | "unshift")
+            && let Expression::StaticMemberExpression(s) = c.callee.without_parenthesized()
+            && let Expression::Identifier(id) = s.object.without_parenthesized()
+            && env.contains_key(id.name.as_str())
+        {
+            let elem = args.first().copied().unwrap_or(call_id);
+            let non_empty_seq = self.func.push_node(
+                RvsdgOp::ObjPack {
+                    fields: vec![("0".to_string(), elem)],
+                },
+                line,
+                &self.path_conds,
+            );
+            env.insert(id.name.to_string(), non_empty_seq);
+        }
+        if matches!(callee.as_str(), "acquire" | "createConnection" | "openSync")
+            || (callee == "acquire" && receiver.is_some())
+        {
+            let res_target = if callee == "acquire" {
+                receiver.unwrap_or(call_id)
+            } else {
+                call_id
+            };
+            self.func.safety_checks.push(SafetyCheck {
+                sink: SinkKind::ResourceLeak {
+                    acquire_callee: callee.clone(),
+                    acquire_line: line,
+                },
+                target: res_target,
+                target_name: Some(callee.clone()),
+                line,
+                path_conds: self.path_conds.clone(),
+            });
+        }
+        if !is_pure_ts_builtin(&callee) {
+            self.effect = call_id;
+        }
+        call_id
+    }
+
+    fn widen_closure_mutations(
+        &mut self,
+        stmts: &[Statement<'_>],
+        line: usize,
+        env: &mut HashMap<String, NodeId>,
+    ) {
+        let mut mutated = std::collections::BTreeSet::new();
+        collect_ts_assigned_idents(stmts, &mut mutated);
+        for name in mutated {
+            if let Some(&prev) = env.get(&name) {
+                let dyn_val = self.func.push_node(
+                    RvsdgOp::Unknown(format!("closure_mut:{name}")),
+                    line,
+                    &self.path_conds,
+                );
+                let cond = self.func.push_node(
+                    RvsdgOp::Unknown("closure_called".into()),
+                    line,
+                    &self.path_conds,
+                );
+                let g = self.func.push_node(
+                    RvsdgOp::Gamma {
+                        cond,
+                        then_val: dyn_val,
+                        else_val: prev,
+                        then_effect: self.effect,
+                        else_effect: self.effect,
+                    },
+                    line,
+                    &self.path_conds,
+                );
+                env.insert(name, g);
+            }
+        }
+    }
+
+    fn merge_branch_envs(
+        &mut self,
+        branches: Vec<(HashMap<String, NodeId>, NodeId)>,
+        base_cond: NodeId,
+        line: usize,
+        env: &mut HashMap<String, NodeId>,
+    ) {
+        let mut iter = branches.into_iter();
+        let Some((mut acc_env, mut acc_eff)) = iter.next() else {
+            return;
+        };
+        for (branch_idx, (b_env, b_eff)) in iter.enumerate() {
+            // Give each merged switch/try branch its own distinct branch predicate so CSC's
+            // dominating-guard rule never collapses distinct switch cases into case 0!
+            let idx_const = self.func.push_node(
+                RvsdgOp::Const(ConstVal::Int(branch_idx as i64)),
+                line,
+                &self.path_conds,
+            );
+            let cond = self.func.push_node(
+                RvsdgOp::Binary {
+                    op: BinOp::Eq,
+                    lhs: base_cond,
+                    rhs: idx_const,
+                },
+                line,
+                &self.path_conds,
+            );
+            let keys: Vec<String> = acc_env
+                .keys()
+                .chain(b_env.keys())
+                .cloned()
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            for k in keys {
+                match (acc_env.get(&k).copied(), b_env.get(&k).copied()) {
+                    (Some(a), Some(b)) if a != b => {
+                        let g = self.func.push_node(
+                            RvsdgOp::Gamma {
+                                cond,
+                                then_val: a,
+                                else_val: b,
+                                then_effect: acc_eff,
+                                else_effect: b_eff,
+                            },
+                            line,
+                            &self.path_conds,
+                        );
+                        acc_env.insert(k, g);
+                    }
+                    (None, Some(b)) => {
+                        acc_env.insert(k, b);
+                    }
+                    _ => {}
+                }
+            }
+            if acc_eff != b_eff {
+                let unit =
+                    self.func
+                        .push_node(RvsdgOp::Const(ConstVal::Null), line, &self.path_conds);
+                acc_eff = self.func.push_node(
+                    RvsdgOp::Gamma {
+                        cond,
+                        then_val: unit,
+                        else_val: unit,
+                        then_effect: acc_eff,
+                        else_effect: b_eff,
+                    },
+                    line,
+                    &self.path_conds,
+                );
+            }
+        }
+        *env = acc_env;
+        self.effect = acc_eff;
+    }
+
+    fn lower_switch_merge(
+        &mut self,
+        sw: &oxc_ast::ast::SwitchStatement<'_>,
+        disc: NodeId,
+        env: &mut HashMap<String, NodeId>,
+    ) {
+        let line = self.line_of(sw.span);
+        let pre_env = env.clone();
+        let pre_eff = self.effect;
+        let saved_pcs = self.path_conds.len();
+        let mut has_default = false;
+        let mut surviving: Vec<(HashMap<String, NodeId>, NodeId)> = Vec::new();
+        let mut fallthrough_env: Option<HashMap<String, NodeId>> = None;
+
+        for case in &sw.cases {
+            let cline = self.line_of(case.span);
+            if case.test.is_none() {
+                has_default = true;
+            }
+            let guard = self.func.push_node(
+                RvsdgOp::Unknown("switch_case".into()),
+                cline,
+                &self.path_conds,
+            );
+            self.path_conds.push(PathCond {
+                cond: guard,
+                negated: false,
+            });
+            let mut case_env = fallthrough_env.take().unwrap_or_else(|| pre_env.clone());
+            self.effect = pre_eff;
+            self.lower_stmts(&case.consequent, &mut case_env);
+            let case_eff = self.effect;
+            self.path_conds.truncate(saved_pcs);
+
+            let exits_fn = case.consequent.last().is_some_and(ts_stmt_exits_function);
+            let breaks = case
+                .consequent
+                .last()
+                .is_some_and(|s| matches!(s, Statement::BreakStatement(_)));
+            if exits_fn {
+                // Return/throw case does not flow past switch.
+            } else if case.consequent.is_empty() {
+                fallthrough_env = Some(case_env);
+            } else if breaks {
+                surviving.push((case_env, case_eff));
+            } else {
+                surviving.push((case_env.clone(), case_eff));
+                fallthrough_env = Some(case_env);
+            }
+        }
+        if !has_default {
+            surviving.push((pre_env, pre_eff));
+        }
+        self.merge_branch_envs(surviving, disc, line, env);
+    }
+}
+
+fn ts_expr_ident(expr: &Expression<'_>) -> Option<String> {
+    match expr.without_parenthesized() {
+        Expression::Identifier(id) => Some(id.name.to_string()),
+        Expression::StaticMemberExpression(s) => {
+            ts_expr_ident(&s.object).map(|b| format!("{b}.{}", s.property.name))
+        }
+        _ => None,
+    }
+}
+
+fn collect_ts_assigned_idents(
+    stmts: &[Statement<'_>],
+    out: &mut std::collections::BTreeSet<String>,
+) {
+    use oxc_ast::Visit;
+    struct AssignFinder<'a> {
+        out: &'a mut std::collections::BTreeSet<String>,
+    }
+    impl<'a> Visit<'a> for AssignFinder<'_> {
+        fn visit_assignment_target(&mut self, target: &AssignmentTarget<'a>) {
+            if let AssignmentTarget::AssignmentTargetIdentifier(id) = target {
+                self.out.insert(id.name.to_string());
+            }
+            oxc_ast::visit::walk::walk_assignment_target(self, target);
+        }
+    }
+    let mut finder = AssignFinder { out };
+    for s in stmts {
+        finder.visit_statement(s);
+    }
+}
+
+fn ts_stmt_exits_function(stmt: &Statement<'_>) -> bool {
+    match stmt {
+        Statement::ReturnStatement(_) | Statement::ThrowStatement(_) => true,
+        Statement::BlockStatement(b) => b.body.last().is_some_and(ts_stmt_exits_function),
+        _ => false,
+    }
+}
+
+fn ts_stmt_terminates(stmt: &Statement<'_>) -> bool {
+    match stmt {
+        Statement::ReturnStatement(_)
+        | Statement::ThrowStatement(_)
+        | Statement::ContinueStatement(_)
+        | Statement::BreakStatement(_) => true,
+        Statement::BlockStatement(b) => b.body.last().is_some_and(ts_stmt_terminates),
+        _ => false,
+    }
+}
+
+fn ts_catch_is_broad_and_silent(stmts: &[Statement<'_>]) -> bool {
+    if stmts.is_empty() {
+        return true;
+    }
+    stmts.iter().all(|s| match s {
+        Statement::EmptyStatement(_)
+        | Statement::ContinueStatement(_)
+        | Statement::BreakStatement(_) => true,
+        Statement::ReturnStatement(r) => match &r.argument {
+            None => true,
+            Some(e) => {
+                matches!(
+                    eval_simple_ts_const(e),
+                    ConstVal::Null
+                        | ConstVal::Bool(false)
+                        | ConstVal::EmptyList
+                        | ConstVal::EmptyObj
+                ) || matches!(eval_simple_ts_const(e), ConstVal::Str(s) if s.is_empty())
+            }
+        },
+        Statement::BlockStatement(b) => ts_catch_is_broad_and_silent(&b.body),
+        _ => false,
+    })
+}
+
+fn is_pure_ts_builtin(name: &str) -> bool {
+    matches!(
+        name,
+        "trim"
+            | "trimStart"
+            | "trimEnd"
+            | "toLowerCase"
+            | "toUpperCase"
+            | "split"
+            | "join"
+            | "replace"
+            | "startsWith"
+            | "endsWith"
+            | "includes"
+            | "indexOf"
+            | "lastIndexOf"
+            | "slice"
+            | "substring"
+            | "concat"
+            | "map"
+            | "filter"
+            | "reduce"
+            | "find"
+            | "some"
+            | "every"
+            | "keys"
+            | "values"
+            | "entries"
+            | "isArray"
+            | "stringify"
+            | "parse"
+            | "min"
+            | "max"
+            | "abs"
+            | "floor"
+            | "ceil"
+    )
+}

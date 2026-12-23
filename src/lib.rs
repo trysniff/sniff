@@ -44,6 +44,7 @@ pub(crate) mod counterfactual;
 pub mod env_value;
 #[doc(hidden)]
 pub mod file_verdicts;
+pub(crate) mod formal;
 #[doc(hidden)]
 pub mod language_adapter;
 #[doc(hidden)]

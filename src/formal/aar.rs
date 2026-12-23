@@ -1,0 +1,1681 @@
+//! Phase 3: Abductive Assumption Resolution (AAR).
+//!
+//! Combines:
+//! - Cousot et al. (VMCAI 2013) Necessary Preconditions (A1)
+//! - Engler et al. (SOSP 2001) Must-Belief Contradictions (A2) & May-Belief Outliers (A3)
+//! - Under-approximate Adversarial "What-If" Outcome Propagation (A4)
+//! - Zilberstein et al. (OOPSLA 2023) Outcome Logic Trichotomy (`ProvenImpossible` / `ProvenViolated` / `AbductivelyOpen`)
+//! - Dillig et al. (PLDI 2012) Minimal Abductive Premises (`OPEN(psi)`) for inverted cheap-LLM adjudication
+
+use super::summaries::{LocalConeIndex, OutcomeFact};
+use super::{BinOp, ConstVal, FileIr, NodeId, PathCond, RvsdgFunction, RvsdgOp, SinkKind, UnOp};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeSet, HashMap};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[allow(clippy::enum_variant_names)]
+pub(crate) enum NullState {
+    MustBeNull,
+    MustBeNonNull,
+    MayBeNull,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct IntInterval {
+    pub(crate) lo: Option<i64>,
+    pub(crate) hi: Option<i64>,
+}
+
+impl IntInterval {
+    fn top() -> Self {
+        Self { lo: None, hi: None }
+    }
+
+    fn exact(v: i64) -> Self {
+        Self {
+            lo: Some(v),
+            hi: Some(v),
+        }
+    }
+
+    fn contains(&self, v: i64) -> bool {
+        self.lo.is_none_or(|l| v >= l) && self.hi.is_none_or(|h| v <= h)
+    }
+
+    fn is_non_negative(&self) -> bool {
+        self.lo.is_some_and(|l| l >= 0)
+    }
+
+    fn is_empty(&self) -> bool {
+        matches!((self.lo, self.hi), (Some(l), Some(h)) if l > h)
+    }
+
+    fn join(self, other: Self) -> Self {
+        let lo = match (self.lo, other.lo) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            _ => None,
+        };
+        let hi = match (self.hi, other.hi) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            _ => None,
+        };
+        Self { lo, hi }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ValueFact {
+    nullability: NullState,
+    interval: IntInterval,
+    nonzero: bool,
+    non_empty: bool,
+    str_tags: Option<BTreeSet<String>>,
+    /// Maps dict/map name -> proven present via `k in map`.
+    proven_in_maps: BTreeSet<String>,
+    /// True iff this value's uncertainty originates from an unmodeled external boundary
+    /// (exported parameter or external library call), vs. a concrete internal path!
+    from_unmodeled_boundary: bool,
+    boundary_origin: Option<String>,
+    /// Concrete internal witness source (e.g. `.find()` returning `-1` or callee returning `None`).
+    concrete_witness_origin: Option<String>,
+}
+
+impl ValueFact {
+    fn unknown(origin: Option<String>, unmodeled: bool) -> Self {
+        Self {
+            nullability: NullState::MayBeNull,
+            interval: IntInterval::top(),
+            nonzero: false,
+            non_empty: false,
+            str_tags: None,
+            proven_in_maps: BTreeSet::new(),
+            from_unmodeled_boundary: unmodeled,
+            boundary_origin: origin,
+            concrete_witness_origin: None,
+        }
+    }
+
+    fn from_const(c: &ConstVal) -> Self {
+        match c {
+            ConstVal::Null => Self {
+                nullability: NullState::MustBeNull,
+                interval: IntInterval::top(),
+                nonzero: false,
+                non_empty: false,
+                str_tags: None,
+                proven_in_maps: BTreeSet::new(),
+                from_unmodeled_boundary: false,
+                boundary_origin: None,
+                concrete_witness_origin: Some("literal None/null".to_string()),
+            },
+            ConstVal::Bool(b) => Self {
+                nullability: NullState::MustBeNonNull,
+                interval: IntInterval::exact(i64::from(*b)),
+                nonzero: *b,
+                non_empty: true,
+                str_tags: None,
+                proven_in_maps: BTreeSet::new(),
+                from_unmodeled_boundary: false,
+                boundary_origin: None,
+                concrete_witness_origin: None,
+            },
+            ConstVal::Int(n) => Self {
+                nullability: NullState::MustBeNonNull,
+                interval: IntInterval::exact(*n),
+                nonzero: *n != 0,
+                non_empty: true,
+                str_tags: None,
+                proven_in_maps: BTreeSet::new(),
+                from_unmodeled_boundary: false,
+                boundary_origin: None,
+                // Literal `-1` in `s[:-1]` / `s.slice(0, -1)` is intentional negative slicing,
+                // never a `-1` search-sentinel witness; keep literal `0` only for division checks.
+                concrete_witness_origin: (*n == 0).then(|| "literal 0".to_string()),
+            },
+            ConstVal::Str(s) => {
+                let mut tags = BTreeSet::new();
+                tags.insert(s.clone());
+                Self {
+                    nullability: NullState::MustBeNonNull,
+                    interval: IntInterval::top(),
+                    nonzero: !s.is_empty(),
+                    non_empty: !s.is_empty(),
+                    str_tags: Some(tags),
+                    proven_in_maps: BTreeSet::new(),
+                    from_unmodeled_boundary: false,
+                    boundary_origin: None,
+                    concrete_witness_origin: s.is_empty().then(|| "literal \"\"".to_string()),
+                }
+            }
+            ConstVal::EmptyList | ConstVal::EmptyObj => Self {
+                nullability: NullState::MustBeNonNull,
+                interval: IntInterval::exact(0),
+                nonzero: false,
+                non_empty: false,
+                str_tags: None,
+                proven_in_maps: BTreeSet::new(),
+                from_unmodeled_boundary: false,
+                boundary_origin: None,
+                concrete_witness_origin: Some("empty collection literal".to_string()),
+            },
+            ConstVal::Unknown => Self::unknown(None, true),
+        }
+    }
+
+    fn join(&self, other: &Self) -> Self {
+        let nullability = match (self.nullability, other.nullability) {
+            (NullState::MustBeNull, NullState::MustBeNull) => NullState::MustBeNull,
+            (NullState::MustBeNonNull, NullState::MustBeNonNull) => NullState::MustBeNonNull,
+            _ => NullState::MayBeNull,
+        };
+        let str_tags = match (&self.str_tags, &other.str_tags) {
+            (Some(a), Some(b)) => Some(a.union(b).cloned().collect()),
+            _ => None,
+        };
+        let proven_in_maps = self
+            .proven_in_maps
+            .intersection(&other.proven_in_maps)
+            .cloned()
+            .collect();
+        Self {
+            nullability,
+            interval: self.interval.join(other.interval),
+            nonzero: self.nonzero && other.nonzero,
+            non_empty: self.non_empty && other.non_empty,
+            str_tags,
+            proven_in_maps,
+            from_unmodeled_boundary: self.from_unmodeled_boundary || other.from_unmodeled_boundary,
+            boundary_origin: self
+                .boundary_origin
+                .clone()
+                .or_else(|| other.boundary_origin.clone()),
+            concrete_witness_origin: self
+                .concrete_witness_origin
+                .clone()
+                .or_else(|| other.concrete_witness_origin.clone()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum AssumptionSource {
+    /// A1: Cousot Necessary Precondition hoisted from a sink operation.
+    NecessaryPrecondition,
+    /// A2: Engler Must-Belief contradiction (deref then null-check, or contradictory path guard).
+    MustBeliefContradiction,
+    /// A3: Engler May-Belief statistical outlier across sibling callers of the same callee.
+    MayBeliefOutlier,
+    /// A4: Adversarial "What-If" propagation of a proven reachable callee outcome (`None`/`-1`).
+    AdversarialOutcomeProbe,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ResolutionVerdict {
+    /// UNSAT: Dominating guard, constructor invariant, or literal caller proves violation impossible.
+    ProvenImpossible,
+    /// SAT (Manifest Bug): Concrete witness exists with zero unmodeled boundary assumptions.
+    ProvenViolated { witness: String },
+    /// OPEN(psi) (Latent Bug): Violation is SAT iff minimal binary premise `psi` holds on an
+    /// unmodeled external boundary — ready for constrained DeepSeek Yes/No adjudication!
+    AbductivelyOpen {
+        minimal_premise: String,
+        boundary_symbol: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ResolvedAssumption {
+    pub(crate) file_path: String,
+    pub(crate) function: String,
+    pub(crate) line: usize,
+    pub(crate) source: AssumptionSource,
+    pub(crate) predicate: String,
+    pub(crate) verdict: ResolutionVerdict,
+    pub(crate) thin_slice_lines: Vec<usize>,
+}
+
+/// Resolve all mechanical assumptions (A1–A4) across a function using its enclosing `FileIr`
+/// and optional interprocedural `LocalConeIndex` summaries.
+pub(crate) fn resolve_function_assumptions(
+    func: &RvsdgFunction,
+    file_ir: &FileIr,
+    cone: Option<&LocalConeIndex>,
+) -> Vec<ResolvedAssumption> {
+    let mut results = Vec::new();
+    let callee_outcomes = build_scoped_callee_outcomes(file_ir, cone);
+    let base_facts = compute_base_facts(func, &callee_outcomes);
+
+    // Collect known non-null class fields across the cone (for constructor-guaranteed fields like `ModelField.alias`).
+    let mut known_nonnull_fields: BTreeSet<String> = file_ir
+        .class_nonnull_fields
+        .values()
+        .flatten()
+        .cloned()
+        .collect();
+    if let Some(c) = cone {
+        for ir in c.files.values() {
+            for fields in ir.class_nonnull_fields.values() {
+                known_nonnull_fields.extend(fields.iter().cloned());
+            }
+        }
+    }
+
+    // A1 & A4: Evaluate every SafetyCheck sink against refined path conditions!
+    for check in &func.safety_checks {
+        let (refined, path_unsat) =
+            refine_env_for_path(func, &base_facts, &check.path_conds, &callee_outcomes);
+        if path_unsat {
+            // Dead/contradictory path — cannot reach sink!
+            continue;
+        }
+        let fact = &refined[check.target.0];
+        let thin_slice = extract_thin_slice_lines(func, check.target, &check.path_conds);
+        let label = check
+            .target_name
+            .clone()
+            .unwrap_or_else(|| format!("v{}", check.target.0));
+
+        match &check.sink {
+            SinkKind::IndexNonNeg => {
+                // Classic `-1` sentinel bug (`s.find(...)` / `s.indexOf(...)` flowing into `s[:idx]` / `s.slice(0, idx)`).
+                if fact.interval.is_non_negative() {
+                    results.push(ResolvedAssumption {
+                        file_path: func.file_path.clone(),
+                        function: func.qual_name.clone(),
+                        line: check.line,
+                        source: AssumptionSource::NecessaryPrecondition,
+                        predicate: format!("{label} >= 0 before slice"),
+                        verdict: ResolutionVerdict::ProvenImpossible,
+                        thin_slice_lines: thin_slice,
+                    });
+                } else if fact.interval.contains(-1)
+                    && let Some(origin) = &fact.concrete_witness_origin
+                    && origin.contains("-1")
+                {
+                    results.push(ResolvedAssumption {
+                        file_path: func.file_path.clone(),
+                        function: func.qual_name.clone(),
+                        line: check.line,
+                        source: AssumptionSource::AdversarialOutcomeProbe,
+                        predicate: format!("{label} >= 0 before slice (not -1 sentinel)"),
+                        verdict: ResolutionVerdict::ProvenViolated {
+                            witness: format!(
+                                "{label} = -1 (from {origin}) reaches slice at line {} without `>= 0` guard",
+                                check.line
+                            ),
+                        },
+                        thin_slice_lines: thin_slice,
+                    });
+                }
+            }
+            SinkKind::DerefNonNull => {
+                // Check if target is a field guaranteed non-null by a constructor (`ModelField.alias`).
+                let ctor_guaranteed = match &func.node(check.target).op {
+                    RvsdgOp::ObjGet { field, .. } => known_nonnull_fields.contains(field),
+                    _ => false,
+                };
+                if fact.nullability == NullState::MustBeNonNull || ctor_guaranteed {
+                    results.push(ResolvedAssumption {
+                        file_path: func.file_path.clone(),
+                        function: func.qual_name.clone(),
+                        line: check.line,
+                        source: AssumptionSource::NecessaryPrecondition,
+                        predicate: format!("{label} is not None/null"),
+                        verdict: ResolutionVerdict::ProvenImpossible,
+                        thin_slice_lines: thin_slice,
+                    });
+                } else if fact.nullability == NullState::MustBeNull
+                    || (fact.nullability == NullState::MayBeNull
+                        && fact.concrete_witness_origin.is_some()
+                        && !fact.from_unmodeled_boundary)
+                {
+                    let origin = fact
+                        .concrete_witness_origin
+                        .clone()
+                        .unwrap_or_else(|| "nullable path".to_string());
+                    results.push(ResolvedAssumption {
+                        file_path: func.file_path.clone(),
+                        function: func.qual_name.clone(),
+                        line: check.line,
+                        source: AssumptionSource::AdversarialOutcomeProbe,
+                        predicate: format!("{label} is not None/null before dereference"),
+                        verdict: ResolutionVerdict::ProvenViolated {
+                            witness: format!(
+                                "{label} = None/null (from {origin}) reaches dereference at line {} without null guard",
+                                check.line
+                            ),
+                        },
+                        thin_slice_lines: thin_slice,
+                    });
+                } else if fact.nullability == NullState::MayBeNull
+                    && fact.from_unmodeled_boundary
+                    && let Some(origin) = &fact.boundary_origin
+                    && is_explicitly_nullable_node(func, check.target)
+                {
+                    results.push(ResolvedAssumption {
+                        file_path: func.file_path.clone(),
+                        function: func.qual_name.clone(),
+                        line: check.line,
+                        source: AssumptionSource::NecessaryPrecondition,
+                        predicate: format!("{label} is not None/null before dereference"),
+                        verdict: ResolutionVerdict::AbductivelyOpen {
+                            minimal_premise: format!(
+                                "Can `{origin}` be None/null/undefined when `{}` reaches line {}?",
+                                func.qual_name, check.line
+                            ),
+                            boundary_symbol: origin.clone(),
+                        },
+                        thin_slice_lines: thin_slice,
+                    });
+                }
+            }
+            SinkKind::DivNonZero => {
+                if fact.nonzero || !fact.interval.contains(0) {
+                    results.push(ResolvedAssumption {
+                        file_path: func.file_path.clone(),
+                        function: func.qual_name.clone(),
+                        line: check.line,
+                        source: AssumptionSource::NecessaryPrecondition,
+                        predicate: format!("{label} != 0"),
+                        verdict: ResolutionVerdict::ProvenImpossible,
+                        thin_slice_lines: thin_slice,
+                    });
+                } else if fact.interval == IntInterval::exact(0) {
+                    results.push(ResolvedAssumption {
+                        file_path: func.file_path.clone(),
+                        function: func.qual_name.clone(),
+                        line: check.line,
+                        source: AssumptionSource::NecessaryPrecondition,
+                        predicate: format!("{label} != 0"),
+                        verdict: ResolutionVerdict::ProvenViolated {
+                            witness: format!(
+                                "divisor `{label}` is proven 0 at line {}",
+                                check.line
+                            ),
+                        },
+                        thin_slice_lines: thin_slice,
+                    });
+                }
+            }
+            SinkKind::DictKeyPresent { map_name } => {
+                if let Some(allowed_keys) = file_ir.const_map_keys.get(map_name) {
+                    let allowed_set: BTreeSet<String> = allowed_keys.iter().cloned().collect();
+                    if fact.proven_in_maps.contains(map_name)
+                        || fact
+                            .str_tags
+                            .as_ref()
+                            .is_some_and(|tags| tags.is_subset(&allowed_set))
+                    {
+                        results.push(ResolvedAssumption {
+                            file_path: func.file_path.clone(),
+                            function: func.qual_name.clone(),
+                            line: check.line,
+                            source: AssumptionSource::NecessaryPrecondition,
+                            predicate: format!("{label} in {map_name}"),
+                            verdict: ResolutionVerdict::ProvenImpossible,
+                            thin_slice_lines: thin_slice,
+                        });
+                    } else if let Some(tags) = &fact.str_tags
+                        && let Some(bad_key) = tags.difference(&allowed_set).next()
+                    {
+                        results.push(ResolvedAssumption {
+                            file_path: func.file_path.clone(),
+                            function: func.qual_name.clone(),
+                            line: check.line,
+                            source: AssumptionSource::NecessaryPrecondition,
+                            predicate: format!("{label} in {map_name}"),
+                            verdict: ResolutionVerdict::ProvenViolated {
+                                witness: format!(
+                                    "key `{bad_key}` is not in constant map `{map_name}` at line {}",
+                                    check.line
+                                ),
+                            },
+                            thin_slice_lines: thin_slice,
+                        });
+                    } else if fact.from_unmodeled_boundary
+                        && let Some(origin) = &fact.boundary_origin
+                    {
+                        let sample: Vec<&str> =
+                            allowed_keys.iter().take(5).map(|s| s.as_str()).collect();
+                        results.push(ResolvedAssumption {
+                            file_path: func.file_path.clone(),
+                            function: func.qual_name.clone(),
+                            line: check.line,
+                            source: AssumptionSource::NecessaryPrecondition,
+                            predicate: format!("{label} in {map_name}"),
+                            verdict: ResolutionVerdict::AbductivelyOpen {
+                                minimal_premise: format!(
+                                    "Can `{origin}` take a value outside `{map_name}` keys {{{}}} before line {}?",
+                                    sample.join(", "),
+                                    check.line
+                                ),
+                                boundary_symbol: origin.clone(),
+                            },
+                            thin_slice_lines: thin_slice,
+                        });
+                    }
+                }
+            }
+            SinkKind::SeqNonEmpty => {
+                if fact.non_empty {
+                    results.push(ResolvedAssumption {
+                        file_path: func.file_path.clone(),
+                        function: func.qual_name.clone(),
+                        line: check.line,
+                        source: AssumptionSource::NecessaryPrecondition,
+                        predicate: format!("len({label}) > 0"),
+                        verdict: ResolutionVerdict::ProvenImpossible,
+                        thin_slice_lines: thin_slice,
+                    });
+                } else if fact.interval == IntInterval::exact(0)
+                    && fact.concrete_witness_origin.is_some()
+                {
+                    results.push(ResolvedAssumption {
+                        file_path: func.file_path.clone(),
+                        function: func.qual_name.clone(),
+                        line: check.line,
+                        source: AssumptionSource::AdversarialOutcomeProbe,
+                        predicate: format!("len({label}) > 0"),
+                        verdict: ResolutionVerdict::ProvenViolated {
+                            witness: format!(
+                                "empty sequence `{label}` indexed at [0] on line {}",
+                                check.line
+                            ),
+                        },
+                        thin_slice_lines: thin_slice,
+                    });
+                }
+            }
+            SinkKind::SilentExceptionSwallow {
+                try_line,
+                catch_kind,
+            } => {
+                let mut slice_lines: Vec<usize> = (*try_line..=check.line).collect();
+                slice_lines.push(check.line + 1);
+                slice_lines.push(check.line + 2);
+                results.push(ResolvedAssumption {
+                    file_path: func.file_path.clone(),
+                    function: func.qual_name.clone(),
+                    line: check.line,
+                    source: AssumptionSource::NecessaryPrecondition,
+                    predicate: format!(
+                        "{catch_kind} at line {} does not silently mask real failures from try block at line {try_line}",
+                        check.line
+                    ),
+                    verdict: ResolutionVerdict::AbductivelyOpen {
+                        minimal_premise: format!(
+                            "Does `{catch_kind}` at line {} silently swallow a real runtime failure or corrupt downstream state from the effectful `try` block starting at line {try_line} (vs. being a deliberate best-effort cleanup/fallback)?",
+                            check.line
+                        ),
+                        boundary_symbol: format!("silent_catch:{try_line}"),
+                    },
+                    thin_slice_lines: slice_lines,
+                });
+            }
+            SinkKind::ResourceLeak {
+                acquire_callee,
+                acquire_line,
+            } => {
+                if resource_is_safely_managed(func, check.target, *acquire_line, &label) {
+                    results.push(ResolvedAssumption {
+                        file_path: func.file_path.clone(),
+                        function: func.qual_name.clone(),
+                        line: check.line,
+                        source: AssumptionSource::NecessaryPrecondition,
+                        predicate: format!("resource `{label}` from `{acquire_callee}()` is closed/released on all exit paths"),
+                        verdict: ResolutionVerdict::ProvenImpossible,
+                        thin_slice_lines: thin_slice,
+                    });
+                } else {
+                    let mut slice_lines = thin_slice;
+                    slice_lines.push(*acquire_line);
+                    for &(_, _, rl) in &func.return_nodes {
+                        if rl > *acquire_line {
+                            slice_lines.push(rl);
+                        }
+                    }
+                    results.push(ResolvedAssumption {
+                        file_path: func.file_path.clone(),
+                        function: func.qual_name.clone(),
+                        line: check.line,
+                        source: AssumptionSource::NecessaryPrecondition,
+                        predicate: format!("resource `{label}` from `{acquire_callee}()` is closed/released on all exit paths"),
+                        verdict: ResolutionVerdict::AbductivelyOpen {
+                            minimal_premise: format!(
+                                "Can `{acquire_callee}()` acquired at line {acquire_line} leak (never closed/released or bypassed by an early return/exception without `with`/`try..finally`) in `{}`?",
+                                func.qual_name
+                            ),
+                            boundary_symbol: format!("resource:{acquire_callee}"),
+                        },
+                        thin_slice_lines: slice_lines,
+                    });
+                }
+            }
+        }
+    }
+
+    // A2: Engler Must-Belief Contradiction — UNGUARDED deref of `x` dominates a later `if x is None` / `if x is not None`!
+    for node in &func.nodes {
+        let checked_target = match &node.op {
+            RvsdgOp::Unary {
+                op: UnOp::IsNull | UnOp::IsNotNull,
+                arg,
+            } => Some(*arg),
+            _ => None,
+        };
+        if let Some(target) = checked_target
+            && let Some(earlier_deref) = func.safety_checks.iter().find(|sc| {
+                sc.sink == SinkKind::DerefNonNull
+                    && sc.target == target
+                    && sc.line < node.line
+                    && sc.path_conds.len() <= node.path_conds.len()
+                    && node.path_conds.starts_with(&sc.path_conds)
+                    && !path_conds_guard_nonnull(func, &sc.path_conds, target, &callee_outcomes)
+            })
+        {
+            let name = earlier_deref
+                .target_name
+                .clone()
+                .unwrap_or_else(|| format!("v{}", target.0));
+            results.push(ResolvedAssumption {
+                file_path: func.file_path.clone(),
+                function: func.qual_name.clone(),
+                line: node.line,
+                source: AssumptionSource::MustBeliefContradiction,
+                predicate: format!(
+                    "dereference of `{name}` at line {} contradicts null-check at line {}",
+                    earlier_deref.line, node.line
+                ),
+                verdict: ResolutionVerdict::ProvenViolated {
+                    witness: format!(
+                        "`{name}` is dereferenced unconditionally at line {} (must-belief: non-null) before being null-checked at line {}",
+                        earlier_deref.line, node.line
+                    ),
+                },
+                thin_slice_lines: vec![earlier_deref.line, node.line],
+            });
+        }
+    }
+
+    results
+}
+
+/// A3: Engler May-Belief Outlier Mining across all callers in a `LocalConeIndex`.
+/// Mines TWO cross-caller beliefs that type-checkers (`tsc`/`mypy`) cannot express:
+/// 1. **Nullable-return guard outliers:** >= 75% (min 2) of callers guard `callee()` against `None/null`,
+///    while an outlier caller dereferences it directly.
+/// 2. **Unhandled-exception (`try/catch`) outliers:** >= 80% (min 3) of callers wrap `callee()` inside a
+///    `try` block, while an outlier caller invokes it outside any `try`.
+pub(crate) fn mine_may_belief_outliers(cone: &LocalConeIndex) -> Vec<ResolvedAssumption> {
+    let mut repo_defined_callees: BTreeSet<String> = BTreeSet::new();
+    for ir in cone.files.values() {
+        for f in &ir.functions {
+            repo_defined_callees.insert(f.name.clone());
+        }
+    }
+
+    let mut guarded_callers: HashMap<String, Vec<(String, String, usize)>> = HashMap::new();
+    let mut unguarded_callers: HashMap<String, Vec<(String, String, usize)>> = HashMap::new();
+    let mut try_wrapped_callers: HashMap<String, Vec<(String, String, usize)>> = HashMap::new();
+    let mut untried_callers: HashMap<String, Vec<(String, String, usize)>> = HashMap::new();
+
+    for (rel, ir) in &cone.files {
+        for func in &ir.functions {
+            for node in &func.nodes {
+                let RvsdgOp::Call { callee, .. } = &node.op else {
+                    continue;
+                };
+                if callee.len() < 4 || is_infallible_builtin_callee(callee) {
+                    continue;
+                }
+                let is_repo_defined = repo_defined_callees.contains(callee);
+                let is_fallible_nullable_api = matches!(
+                    callee.as_str(),
+                    "next" | "match" | "search" | "fullmatch" | "fetchone" | "fetch_one" | "first"
+                );
+                let call_id = node.id;
+
+                // 1. Nullable-return belief mining (only for repo-defined callees or fallible APIs).
+                if is_repo_defined || is_fallible_nullable_api {
+                    let is_checked = func.nodes.iter().any(|n| match &n.op {
+                        RvsdgOp::Unary {
+                            op: UnOp::IsNull | UnOp::IsNotNull | UnOp::Not | UnOp::Truthy,
+                            arg,
+                        } => *arg == call_id,
+                        RvsdgOp::Gamma { cond, .. } => *cond == call_id,
+                        _ => false,
+                    });
+                    let is_derefed_unguarded = func.safety_checks.iter().any(|sc| {
+                        sc.sink == SinkKind::DerefNonNull
+                            && sc.target == call_id
+                            && !sc.path_conds.iter().any(|pc| {
+                                matches!(
+                                    func.node(pc.cond).op,
+                                    RvsdgOp::Unary {
+                                        op: UnOp::IsNull | UnOp::IsNotNull,
+                                        arg
+                                    } if arg == call_id
+                                ) || pc.cond == call_id
+                            })
+                    });
+                    if is_checked {
+                        guarded_callers.entry(callee.clone()).or_default().push((
+                            rel.clone(),
+                            func.qual_name.clone(),
+                            node.line,
+                        ));
+                    } else if is_derefed_unguarded {
+                        unguarded_callers.entry(callee.clone()).or_default().push((
+                            rel.clone(),
+                            func.qual_name.clone(),
+                            node.line,
+                        ));
+                    }
+                }
+
+                // 2. Unhandled-throw (`try/catch`) belief mining for repo-defined callees or throwing I/O/parse APIs.
+                let is_throwing_io_api = matches!(
+                    callee.as_str(),
+                    "loads"
+                        | "safe_load"
+                        | "read_text"
+                        | "readFileSync"
+                        | "unlink"
+                        | "stat"
+                        | "statSync"
+                        | "parse"
+                );
+                if (is_repo_defined && callee.len() >= 6) || is_throwing_io_api {
+                    let in_try = node.path_conds.iter().any(|pc| {
+                        matches!(&func.node(pc.cond).op, RvsdgOp::Unknown(s) if s == "try_body")
+                    });
+                    // Skip thin 1-call forwarding wrappers where propagating exceptions is the contract!
+                    let is_thin_delegator = func.loc() <= 6
+                        && func
+                            .nodes
+                            .iter()
+                            .filter(|n| matches!(n.op, RvsdgOp::Call { .. }))
+                            .count()
+                            == 1;
+                    if in_try {
+                        try_wrapped_callers
+                            .entry(callee.clone())
+                            .or_default()
+                            .push((rel.clone(), func.qual_name.clone(), node.line));
+                    } else if !is_thin_delegator {
+                        untried_callers.entry(callee.clone()).or_default().push((
+                            rel.clone(),
+                            func.qual_name.clone(),
+                            node.line,
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    let mut outliers = Vec::new();
+    for (callee, bad_sites) in unguarded_callers {
+        let good_sites = guarded_callers.get(&callee).map(Vec::len).unwrap_or(0);
+        let total = good_sites + bad_sites.len();
+        if good_sites >= 2 && total >= 3 && good_sites * 4 >= total * 3 {
+            for (file_path, function, line) in bad_sites {
+                outliers.push(ResolvedAssumption {
+                    file_path,
+                    function,
+                    line,
+                    source: AssumptionSource::MayBeliefOutlier,
+                    predicate: format!(
+                        "return value of `{callee}()` checked for None/null ({good_sites}/{total} callers check)"
+                    ),
+                    verdict: ResolutionVerdict::AbductivelyOpen {
+                        minimal_premise: format!(
+                            "{good_sites} of {total} callers guard `{callee}()` against None/null, but line {line} dereferences it directly; can `{callee}()` return None/null here?"
+                        ),
+                        boundary_symbol: callee.clone(),
+                    },
+                    thin_slice_lines: vec![line],
+                });
+            }
+        }
+    }
+
+    for (callee, bad_sites) in untried_callers {
+        let good_sites = try_wrapped_callers.get(&callee).map(Vec::len).unwrap_or(0);
+        let total = good_sites + bad_sites.len();
+        if good_sites >= 3 && total >= 4 && good_sites * 5 >= total * 4 && bad_sites.len() <= 3 {
+            for (file_path, function, line) in bad_sites {
+                outliers.push(ResolvedAssumption {
+                    file_path,
+                    function,
+                    line,
+                    source: AssumptionSource::MayBeliefOutlier,
+                    predicate: format!(
+                        "`{callee}()` wrapped in try/catch ({good_sites}/{total} callers wrap it)"
+                    ),
+                    verdict: ResolutionVerdict::AbductivelyOpen {
+                        minimal_premise: format!(
+                            "{good_sites} of {total} callers wrap `{callee}()` in a try/catch block, but line {line} calls it unguarded; can `{callee}()` throw an unhandled exception here?"
+                        ),
+                        boundary_symbol: format!("try:{callee}"),
+                    },
+                    thin_slice_lines: vec![line],
+                });
+            }
+        }
+    }
+    outliers
+}
+
+fn is_infallible_builtin_callee(name: &str) -> bool {
+    matches!(
+        name,
+        "getattr"
+            | "hasattr"
+            | "setattr"
+            | "find"
+            | "querySelector"
+            | "strip"
+            | "lstrip"
+            | "rstrip"
+            | "trim"
+            | "trimStart"
+            | "trimEnd"
+            | "split"
+            | "join"
+            | "replace"
+            | "replaceAll"
+            | "slice"
+            | "substring"
+            | "keys"
+            | "values"
+            | "entries"
+            | "items"
+            | "toString"
+            | "filter"
+            | "map"
+            | "reduce"
+            | "stringify"
+            | "readdirSync"
+            | "resolve"
+            | "format"
+            | "encode"
+            | "decode"
+            | "lower"
+            | "upper"
+            | "toLowerCase"
+            | "toUpperCase"
+            | "append"
+            | "push"
+            | "extend"
+            | "update"
+            | "copy"
+            | "startswith"
+            | "endswith"
+            | "startsWith"
+            | "endsWith"
+            | "includes"
+            | "indexOf"
+            | "lastIndexOf"
+            | "isArray"
+            | "isinstance"
+            | "dict"
+            | "list"
+            | "tuple"
+            | "set"
+    )
+}
+
+fn resource_is_safely_managed(
+    func: &RvsdgFunction,
+    res_node: NodeId,
+    acquire_line: usize,
+    label: &str,
+) -> bool {
+    // 1. Factory function returning the resource (directly or packed in a returned tuple/dict/object)
+    //    or storing it onto `self`/`this` (`EffectKind::MutateObj`) transfers ownership to caller.
+    let mut returned_or_stored = false;
+    for &(ret_id, _, _) in &func.return_nodes {
+        if ret_id == res_node {
+            returned_or_stored = true;
+            break;
+        }
+        if let RvsdgOp::ObjPack { fields } = &func.node(ret_id).op
+            && fields.iter().any(|(_, v)| *v == res_node)
+        {
+            returned_or_stored = true;
+            break;
+        }
+    }
+    if returned_or_stored {
+        return true;
+    }
+    for node in &func.nodes {
+        if let RvsdgOp::Effect {
+            kind: super::EffectKind::MutateObj,
+            args,
+            ..
+        } = &node.op
+            && args.contains(&res_node)
+        {
+            return true;
+        }
+        // Passed as an argument to a helper / context-manager exit stack (`stack.enter_context(...)`)
+        if let RvsdgOp::Call { callee, args, .. } = &node.op
+            && (callee.contains("enter_context")
+                || callee.contains("callback")
+                || callee.contains("close")
+                || callee.contains("release")
+                || callee.contains("register"))
+            && args.contains(&res_node)
+        {
+            return true;
+        }
+    }
+
+    // 2. Check if `.close()` / `.release()` / `.disconnect()` / `.end()` / `.destroy()` is called
+    //    inside a `finally_body` block!
+    let is_cleanup_call = |n: &super::RvsdgNode| -> bool {
+        if let RvsdgOp::Call {
+            callee,
+            receiver,
+            args,
+            ..
+        } = &n.op
+        {
+            let cleanup_name = matches!(
+                callee.as_str(),
+                "close" | "aclose" | "release" | "disconnect" | "end" | "destroy" | "closeSync"
+            );
+            if !cleanup_name {
+                return false;
+            }
+            if *receiver == Some(res_node) || args.contains(&res_node) {
+                return true;
+            }
+            // Also match receiver by variable name if lock/resource was re-looked up (`lock.release()`).
+            if let Some(r) = receiver
+                && let RvsdgOp::Unknown(rname) = &func.node(*r).op
+                && rname == label
+            {
+                return true;
+            }
+        }
+        false
+    };
+
+    let has_finally_cleanup = func.nodes.iter().any(|n| {
+        n.line >= acquire_line
+            && is_cleanup_call(n)
+            && n.path_conds.iter().any(
+                |pc| matches!(&func.node(pc.cond).op, RvsdgOp::Unknown(s) if s == "finally_body"),
+            )
+    });
+    if has_finally_cleanup {
+        return true;
+    }
+
+    // 3. Also treat `open()` / `connect()` as safe if it's inside a generator (`Yield`) where the
+    //    contextmanager decorator owns the `finally` cleanup, or inside an `__enter__` method.
+    if matches!(func.name.as_str(), "__enter__" | "__aenter__" | "__init__") {
+        return true;
+    }
+    let cleanup_lines: Vec<usize> = func
+        .nodes
+        .iter()
+        .filter(|n| n.line >= acquire_line && is_cleanup_call(n))
+        .map(|n| n.line)
+        .collect();
+    if let Some(&first_cleanup) = cleanup_lines.first() {
+        // Safe if there is NO early return/throw between acquisition and cleanup AND no non-pure calls
+        // between them (tiny straight-line acquire -> cleanup).
+        let has_early_exit = func
+            .return_nodes
+            .iter()
+            .chain(func.throw_nodes.iter())
+            .any(|&(_, _, l)| l > acquire_line && l < first_cleanup);
+        if !has_early_exit && first_cleanup.saturating_sub(acquire_line) <= 3 {
+            return true;
+        }
+    }
+    false
+}
+
+fn build_scoped_callee_outcomes(
+    file_ir: &FileIr,
+    cone: Option<&LocalConeIndex>,
+) -> HashMap<String, Vec<OutcomeFact>> {
+    // Scoped callee outcome resolution: prefer same-file functions and explicitly imported symbols
+    // to prevent cross-class method name collisions (e.g. unrelated `.get()` methods).
+    let imported_names: BTreeSet<&str> = file_ir
+        .imports
+        .iter()
+        .map(|i| i.local_name.as_str())
+        .collect();
+    let mut callee_outcomes: HashMap<String, Vec<OutcomeFact>> = HashMap::new();
+    for f in &file_ir.functions {
+        if f.qual_name == f.name {
+            let sum = super::summaries::FunctionSummary::from_rvsdg(f);
+            callee_outcomes
+                .entry(sum.name)
+                .or_default()
+                .extend(sum.outcomes);
+        }
+    }
+    if let Some(c) = cone {
+        let mut by_name: HashMap<&str, Vec<&super::summaries::FunctionSummary>> = HashMap::new();
+        for sum in c.summaries.values() {
+            if sum.qual_name == sum.name && imported_names.contains(sum.name.as_str()) {
+                by_name.entry(sum.name.as_str()).or_default().push(sum);
+            }
+        }
+        for (name, sums) in by_name {
+            if sums.len() == 1 && !callee_outcomes.contains_key(name) {
+                callee_outcomes.insert(name.to_string(), sums[0].outcomes.clone());
+            }
+        }
+    }
+    callee_outcomes
+}
+
+fn compute_base_facts(
+    func: &RvsdgFunction,
+    callee_outcomes: &HashMap<String, Vec<OutcomeFact>>,
+) -> Vec<ValueFact> {
+    let mut facts: Vec<ValueFact> = Vec::with_capacity(func.nodes.len());
+
+    for node in &func.nodes {
+        let fact = match &node.op {
+            RvsdgOp::EffectToken => ValueFact::from_const(&ConstVal::Bool(true)),
+            RvsdgOp::Param {
+                name,
+                default_val,
+                type_nullable,
+                ..
+            } => {
+                let mut f = ValueFact::unknown(Some(name.clone()), true);
+                if *type_nullable || matches!(default_val, Some(ConstVal::Null)) {
+                    f.nullability = NullState::MayBeNull;
+                } else {
+                    // Non-nullable unannotated params default to non-null unless explicitly nullable
+                    // or proven null from callers (prevents speculative null-deref FPs!).
+                    f.nullability = NullState::MustBeNonNull;
+                }
+                if let Some(ConstVal::Str(s)) = default_val {
+                    let mut tags = BTreeSet::new();
+                    tags.insert(s.clone());
+                    f.str_tags = Some(tags);
+                }
+                f
+            }
+            RvsdgOp::Const(c) => ValueFact::from_const(c),
+            RvsdgOp::Unknown(name) => {
+                let mut f = ValueFact::unknown(Some(name.clone()), true);
+                f.nullability = NullState::MustBeNonNull;
+                f
+            }
+            RvsdgOp::Unary { op, arg } => match op {
+                UnOp::Len => ValueFact {
+                    nullability: NullState::MustBeNonNull,
+                    interval: IntInterval {
+                        lo: Some(0),
+                        hi: None,
+                    },
+                    nonzero: false,
+                    non_empty: true,
+                    str_tags: None,
+                    proven_in_maps: BTreeSet::new(),
+                    from_unmodeled_boundary: false,
+                    boundary_origin: None,
+                    concrete_witness_origin: None,
+                },
+                UnOp::Neg => {
+                    let a = &facts[arg.0];
+                    let interval = IntInterval {
+                        lo: a.interval.hi.map(|h| -h),
+                        hi: a.interval.lo.map(|l| -l),
+                    };
+                    ValueFact {
+                        nullability: NullState::MustBeNonNull,
+                        interval,
+                        nonzero: a.nonzero,
+                        non_empty: true,
+                        str_tags: None,
+                        proven_in_maps: BTreeSet::new(),
+                        from_unmodeled_boundary: a.from_unmodeled_boundary,
+                        boundary_origin: a.boundary_origin.clone(),
+                        concrete_witness_origin: a.concrete_witness_origin.clone(),
+                    }
+                }
+                UnOp::Not | UnOp::IsNull | UnOp::IsNotNull | UnOp::Truthy => {
+                    ValueFact::from_const(&ConstVal::Bool(true))
+                }
+            },
+            RvsdgOp::Binary { op, lhs, rhs } => {
+                let l = &facts[lhs.0];
+                let r = &facts[rhs.0];
+                match op {
+                    BinOp::Or | BinOp::NullCoalesce => {
+                        let mut joined = l.join(r);
+                        if r.nullability == NullState::MustBeNonNull {
+                            joined.nullability = NullState::MustBeNonNull;
+                        }
+                        joined
+                    }
+                    BinOp::Add => ValueFact {
+                        nullability: NullState::MustBeNonNull,
+                        interval: IntInterval {
+                            lo: l
+                                .interval
+                                .lo
+                                .zip(r.interval.lo)
+                                .map(|(a, b)| a.saturating_add(b)),
+                            hi: l
+                                .interval
+                                .hi
+                                .zip(r.interval.hi)
+                                .map(|(a, b)| a.saturating_add(b)),
+                        },
+                        nonzero: false,
+                        non_empty: l.non_empty || r.non_empty,
+                        str_tags: None,
+                        proven_in_maps: BTreeSet::new(),
+                        from_unmodeled_boundary: l.from_unmodeled_boundary
+                            || r.from_unmodeled_boundary,
+                        boundary_origin: l
+                            .boundary_origin
+                            .clone()
+                            .or_else(|| r.boundary_origin.clone()),
+                        concrete_witness_origin: None,
+                    },
+                    _ => ValueFact::from_const(&ConstVal::Bool(true)),
+                }
+            }
+            RvsdgOp::ObjPack { fields } => ValueFact {
+                nullability: NullState::MustBeNonNull,
+                interval: IntInterval::exact(fields.len() as i64),
+                nonzero: !fields.is_empty(),
+                non_empty: !fields.is_empty(),
+                str_tags: None,
+                proven_in_maps: BTreeSet::new(),
+                from_unmodeled_boundary: false,
+                boundary_origin: None,
+                concrete_witness_origin: None,
+            },
+            RvsdgOp::ObjGet {
+                field,
+                safe_default,
+                ..
+            } => {
+                let mut f = ValueFact::unknown(Some(field.clone()), true);
+                f.nullability = if *safe_default {
+                    NullState::MayBeNull
+                } else {
+                    NullState::MustBeNonNull
+                };
+                f
+            }
+            RvsdgOp::IndexGet { .. } | RvsdgOp::Slice { .. } => {
+                let mut f = ValueFact::unknown(None, true);
+                f.nullability = NullState::MustBeNonNull;
+                f
+            }
+            RvsdgOp::Call {
+                callee, receiver, ..
+            } => {
+                if matches!(
+                    callee.as_str(),
+                    "find" | "rfind" | "indexOf" | "lastIndexOf"
+                ) {
+                    ValueFact {
+                        nullability: NullState::MustBeNonNull,
+                        interval: IntInterval {
+                            lo: Some(-1),
+                            hi: None,
+                        },
+                        nonzero: false,
+                        non_empty: true,
+                        str_tags: None,
+                        proven_in_maps: BTreeSet::new(),
+                        from_unmodeled_boundary: false,
+                        boundary_origin: None,
+                        concrete_witness_origin: Some(format!(
+                            "`{callee}()` returns -1 when not found"
+                        )),
+                    }
+                } else if receiver.is_none()
+                    && let Some(outcomes) = callee_outcomes.get(callee.as_str())
+                {
+                    let can_null = outcomes
+                        .iter()
+                        .any(|o| matches!(o, OutcomeFact::CanReturnNull));
+                    let can_neg1 = outcomes
+                        .iter()
+                        .any(|o| matches!(o, OutcomeFact::CanReturnNegOne));
+                    let mut f = ValueFact::unknown(Some(format!("{callee}()")), false);
+                    if can_null {
+                        f.nullability = NullState::MayBeNull;
+                        f.concrete_witness_origin = Some(format!(
+                            "callee `{callee}()` has a reachable `return None/null` path"
+                        ));
+                    } else {
+                        f.nullability = NullState::MustBeNonNull;
+                    }
+                    if can_neg1 {
+                        f.interval = IntInterval {
+                            lo: Some(-1),
+                            hi: None,
+                        };
+                        f.concrete_witness_origin = Some(format!(
+                            "callee `{callee}()` has a reachable `return -1` path"
+                        ));
+                    }
+                    f
+                } else {
+                    let mut f = ValueFact::unknown(Some(format!("{callee}()")), true);
+                    f.nullability = NullState::MustBeNonNull;
+                    f
+                }
+            }
+            RvsdgOp::Effect { .. } | RvsdgOp::Theta { .. } => {
+                let mut f = ValueFact::unknown(None, true);
+                f.nullability = NullState::MustBeNonNull;
+                f
+            }
+            RvsdgOp::Gamma {
+                cond,
+                then_val,
+                else_val,
+                ..
+            } => {
+                // Path-sensitive abstract join across `Gamma(cond, then_val, else_val)`:
+                // refine `then_val` under `node.path_conds + then_branch_pcs` and `else_val`
+                // under `node.path_conds + else_branch_pcs` before joining!
+                let mut then_pcs = node.path_conds.clone();
+                let mut else_pcs = node.path_conds.clone();
+                if let Some((tp, ep)) = func.gamma_branch_pcs.get(&node.id) {
+                    then_pcs.extend(tp.iter().copied());
+                    else_pcs.extend(ep.iter().copied());
+                } else {
+                    then_pcs.push(PathCond {
+                        cond: *cond,
+                        negated: false,
+                    });
+                    else_pcs.push(PathCond {
+                        cond: *cond,
+                        negated: true,
+                    });
+                }
+                let (then_env, then_unsat) =
+                    refine_env_for_path(func, &facts, &then_pcs, callee_outcomes);
+                let (else_env, else_unsat) =
+                    refine_env_for_path(func, &facts, &else_pcs, callee_outcomes);
+
+                if then_unsat && !else_unsat {
+                    else_env[else_val.0].clone()
+                } else if else_unsat && !then_unsat {
+                    then_env[then_val.0].clone()
+                } else {
+                    then_env[then_val.0].join(&else_env[else_val.0])
+                }
+            }
+        };
+        facts.push(fact);
+    }
+    facts
+}
+
+fn refine_env_for_path(
+    func: &RvsdgFunction,
+    base: &[ValueFact],
+    path_conds: &[PathCond],
+    callee_outcomes: &HashMap<String, Vec<OutcomeFact>>,
+) -> (Vec<ValueFact>, bool) {
+    let mut env = base.to_vec();
+    let mut unsat = false;
+    for pc in path_conds {
+        apply_cond(
+            func,
+            pc.cond,
+            pc.negated,
+            &mut env,
+            &mut unsat,
+            callee_outcomes,
+        );
+    }
+    (env, unsat)
+}
+
+fn apply_cond(
+    func: &RvsdgFunction,
+    cond: NodeId,
+    negated: bool,
+    env: &mut [ValueFact],
+    unsat: &mut bool,
+    callee_outcomes: &HashMap<String, Vec<OutcomeFact>>,
+) {
+    if cond.0 >= env.len() {
+        return;
+    }
+    match &func.node(cond).op {
+        RvsdgOp::Unary { op: UnOp::Not, arg } => {
+            apply_cond(func, *arg, !negated, env, unsat, callee_outcomes);
+        }
+        RvsdgOp::Unary {
+            op: UnOp::IsNull,
+            arg,
+        } => {
+            if arg.0 >= env.len() {
+                return;
+            }
+            if negated {
+                if env[arg.0].nullability == NullState::MustBeNull {
+                    *unsat = true;
+                }
+                env[arg.0].nullability = NullState::MustBeNonNull;
+            } else {
+                if env[arg.0].nullability == NullState::MustBeNonNull {
+                    *unsat = true;
+                }
+                env[arg.0].nullability = NullState::MustBeNull;
+            }
+        }
+        RvsdgOp::Unary {
+            op: UnOp::IsNotNull,
+            arg,
+        } => {
+            if arg.0 >= env.len() {
+                return;
+            }
+            if !negated {
+                if env[arg.0].nullability == NullState::MustBeNull {
+                    *unsat = true;
+                }
+                env[arg.0].nullability = NullState::MustBeNonNull;
+            } else {
+                if env[arg.0].nullability == NullState::MustBeNonNull {
+                    *unsat = true;
+                }
+                env[arg.0].nullability = NullState::MustBeNull;
+            }
+        }
+        RvsdgOp::Binary { op, lhs, rhs } => {
+            match op {
+                BinOp::And if !negated => {
+                    apply_cond(func, *lhs, false, env, unsat, callee_outcomes);
+                    apply_cond(func, *rhs, false, env, unsat, callee_outcomes);
+                }
+                BinOp::Or if negated => {
+                    apply_cond(func, *lhs, true, env, unsat, callee_outcomes);
+                    apply_cond(func, *rhs, true, env, unsat, callee_outcomes);
+                }
+                BinOp::Ge | BinOp::Gt | BinOp::Lt | BinOp::Le | BinOp::Eq | BinOp::Ne => {
+                    let eff_op = if negated { negate_cmp(*op) } else { *op };
+                    // Optional-chaining equality narrowing: `x?.field === non_null_val` (or negated
+                    // `x?.field !== non_null_val || x.other`) proves `x` is non-null!
+                    if eff_op == BinOp::Eq {
+                        let rhs_non_null =
+                            rhs.0 < env.len() && env[rhs.0].nullability == NullState::MustBeNonNull;
+                        let lhs_non_null =
+                            lhs.0 < env.len() && env[lhs.0].nullability == NullState::MustBeNonNull;
+                        if rhs_non_null
+                            && let RvsdgOp::ObjGet {
+                                base,
+                                safe_default: true,
+                                ..
+                            } = &func.node(*lhs).op
+                            && base.0 < env.len()
+                        {
+                            env[base.0].nullability = NullState::MustBeNonNull;
+                        }
+                        if lhs_non_null
+                            && let RvsdgOp::ObjGet {
+                                base,
+                                safe_default: true,
+                                ..
+                            } = &func.node(*rhs).op
+                            && base.0 < env.len()
+                        {
+                            env[base.0].nullability = NullState::MustBeNonNull;
+                        }
+                    }
+                    if lhs.0 < env.len()
+                        && let RvsdgOp::Const(ConstVal::Int(k)) = &func.node(*rhs).op
+                    {
+                        refine_int_cmp(&mut env[lhs.0], eff_op, *k, unsat);
+                        // Also handle `len(xs) > 0`, `len(xs) >= 1`, `len(xs) == 1`, `len(xs) != 0`!
+                        if let RvsdgOp::Unary {
+                            op: UnOp::Len,
+                            arg: seq,
+                        } = &func.node(*lhs).op
+                            && seq.0 < env.len()
+                            && ((eff_op == BinOp::Gt && *k >= 0)
+                                || (eff_op == BinOp::Ge && *k >= 1)
+                                || (eff_op == BinOp::Eq && *k >= 1)
+                                || (eff_op == BinOp::Ne && *k == 0))
+                        {
+                            env[seq.0].non_empty = true;
+                        }
+                    } else if lhs.0 < env.len() && rhs.0 < env.len() {
+                        // Relational interval transfer: e.g. `start > prefix.rfind("}")` where
+                        // `rhs.lo == Some(-1)` proves `start >= 0`!
+                        let r_iv = env[rhs.0].interval;
+                        let l_iv = env[lhs.0].interval;
+                        match eff_op {
+                            BinOp::Gt => {
+                                if let Some(r_lo) = r_iv.lo {
+                                    refine_int_cmp(&mut env[lhs.0], BinOp::Gt, r_lo, unsat);
+                                }
+                                if let Some(l_hi) = l_iv.hi {
+                                    refine_int_cmp(&mut env[rhs.0], BinOp::Lt, l_hi, unsat);
+                                }
+                            }
+                            BinOp::Ge => {
+                                if let Some(r_lo) = r_iv.lo {
+                                    refine_int_cmp(&mut env[lhs.0], BinOp::Ge, r_lo, unsat);
+                                }
+                                if let Some(l_hi) = l_iv.hi {
+                                    refine_int_cmp(&mut env[rhs.0], BinOp::Le, l_hi, unsat);
+                                }
+                            }
+                            BinOp::Lt => {
+                                if let Some(r_hi) = r_iv.hi {
+                                    refine_int_cmp(&mut env[lhs.0], BinOp::Lt, r_hi, unsat);
+                                }
+                                if let Some(l_lo) = l_iv.lo {
+                                    refine_int_cmp(&mut env[rhs.0], BinOp::Gt, l_lo, unsat);
+                                }
+                            }
+                            BinOp::Le => {
+                                if let Some(r_hi) = r_iv.hi {
+                                    refine_int_cmp(&mut env[lhs.0], BinOp::Le, r_hi, unsat);
+                                }
+                                if let Some(l_lo) = l_iv.lo {
+                                    refine_int_cmp(&mut env[rhs.0], BinOp::Ge, l_lo, unsat);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                BinOp::In if !negated => {
+                    if lhs.0 < env.len()
+                        && let RvsdgOp::Unknown(map_name) = &func.node(*rhs).op
+                    {
+                        env[lhs.0].proven_in_maps.insert(map_name.clone());
+                    }
+                }
+                BinOp::NotIn if negated => {
+                    if lhs.0 < env.len()
+                        && let RvsdgOp::Unknown(map_name) = &func.node(*rhs).op
+                    {
+                        env[lhs.0].proven_in_maps.insert(map_name.clone());
+                    }
+                }
+                _ => {}
+            }
+        }
+        RvsdgOp::Call { callee, args, .. } if !negated => {
+            // Built-in or summary-proven type-guard call (`isinstance(x, T)`, `is_dict(x)`,
+            // `_is_frontmatter_mapping(x)`, `Array.isArray(x)`) narrows guarded arg to non-null!
+            if matches!(
+                callee.as_str(),
+                "isinstance"
+                    | "isPlainObject"
+                    | "isArray"
+                    | "isObject"
+                    | "isString"
+                    | "hasattr"
+                    | "callable"
+                    | "is_dict"
+                    | "is_mapping"
+                    | "is_list"
+                    | "is_sequence"
+            ) && let Some(&arg0) = args.first()
+                && arg0.0 < env.len()
+            {
+                env[arg0.0].nullability = NullState::MustBeNonNull;
+                env[arg0.0].non_empty = true;
+            }
+            if let Some(outcomes) = callee_outcomes.get(callee.as_str()) {
+                for o in outcomes {
+                    if let OutcomeFact::GuardsParamNonNull(idx) = o
+                        && let Some(&guarded) = args.get(*idx)
+                        && guarded.0 < env.len()
+                    {
+                        env[guarded.0].nullability = NullState::MustBeNonNull;
+                        env[guarded.0].non_empty = true;
+                    }
+                }
+            }
+            env[cond.0].nullability = NullState::MustBeNonNull;
+            env[cond.0].non_empty = true;
+            env[cond.0].nonzero = true;
+        }
+        RvsdgOp::Param { .. }
+        | RvsdgOp::ObjGet { .. }
+        | RvsdgOp::Gamma { .. }
+        | RvsdgOp::Const(_)
+        | RvsdgOp::Unknown(_)
+        | RvsdgOp::ObjPack { .. }
+        | RvsdgOp::IndexGet { .. }
+        | RvsdgOp::Slice { .. }
+            if !negated =>
+        {
+            // Truthiness guard: `if x:` (or `!x || x.foo`) guarantees `x` is non-null, non-empty,
+            // and non-zero (and is UNSAT if `x` is proven `MustBeNull`!).
+            if env[cond.0].nullability == NullState::MustBeNull {
+                *unsat = true;
+            }
+            env[cond.0].nullability = NullState::MustBeNonNull;
+            env[cond.0].non_empty = true;
+            env[cond.0].nonzero = true;
+        }
+        _ => {}
+    }
+}
+
+fn path_conds_guard_nonnull(
+    func: &RvsdgFunction,
+    pcs: &[PathCond],
+    target: NodeId,
+    callee_outcomes: &HashMap<String, Vec<OutcomeFact>>,
+) -> bool {
+    pcs.iter()
+        .any(|pc| cond_guards_target_nonnull(func, pc.cond, pc.negated, target, callee_outcomes))
+}
+
+fn cond_guards_target_nonnull(
+    func: &RvsdgFunction,
+    cond: NodeId,
+    negated: bool,
+    target: NodeId,
+    callee_outcomes: &HashMap<String, Vec<OutcomeFact>>,
+) -> bool {
+    match &func.node(cond).op {
+        RvsdgOp::Unary { op: UnOp::Not, arg } => {
+            cond_guards_target_nonnull(func, *arg, !negated, target, callee_outcomes)
+        }
+        RvsdgOp::Unary {
+            op: UnOp::IsNull,
+            arg,
+        } => negated && *arg == target,
+        RvsdgOp::Unary {
+            op: UnOp::IsNotNull,
+            arg,
+        } => !negated && *arg == target,
+        RvsdgOp::Binary {
+            op: BinOp::And,
+            lhs,
+            rhs,
+        } if !negated => {
+            cond_guards_target_nonnull(func, *lhs, false, target, callee_outcomes)
+                || cond_guards_target_nonnull(func, *rhs, false, target, callee_outcomes)
+        }
+        RvsdgOp::Binary {
+            op: BinOp::Or,
+            lhs,
+            rhs,
+        } if negated => {
+            cond_guards_target_nonnull(func, *lhs, true, target, callee_outcomes)
+                || cond_guards_target_nonnull(func, *rhs, true, target, callee_outcomes)
+        }
+        RvsdgOp::Call { callee, args, .. } if !negated => {
+            let builtin_guard = matches!(
+                callee.as_str(),
+                "isinstance"
+                    | "isPlainObject"
+                    | "isArray"
+                    | "isObject"
+                    | "isString"
+                    | "hasattr"
+                    | "callable"
+                    | "is_dict"
+                    | "is_mapping"
+                    | "is_list"
+                    | "is_sequence"
+            ) && args.first() == Some(&target);
+            let summary_guard = callee_outcomes.get(callee.as_str()).is_some_and(|outs| {
+                outs.iter().any(|o| {
+                    matches!(o, OutcomeFact::GuardsParamNonNull(idx) if args.get(*idx) == Some(&target))
+                })
+            });
+            builtin_guard || summary_guard || cond == target
+        }
+        _ => !negated && cond == target,
+    }
+}
+
+fn negate_cmp(op: BinOp) -> BinOp {
+    match op {
+        BinOp::Eq => BinOp::Ne,
+        BinOp::Ne => BinOp::Eq,
+        BinOp::Lt => BinOp::Ge,
+        BinOp::Le => BinOp::Gt,
+        BinOp::Gt => BinOp::Le,
+        BinOp::Ge => BinOp::Lt,
+        other => other,
+    }
+}
+
+fn refine_int_cmp(fact: &mut ValueFact, op: BinOp, k: i64, unsat: &mut bool) {
+    match op {
+        BinOp::Ge => {
+            fact.interval.lo = Some(fact.interval.lo.map_or(k, |l| l.max(k)));
+            if k > 0 {
+                fact.nonzero = true;
+            }
+        }
+        BinOp::Gt => {
+            let bound = k.saturating_add(1);
+            fact.interval.lo = Some(fact.interval.lo.map_or(bound, |l| l.max(bound)));
+            if k >= 0 {
+                fact.nonzero = true;
+            }
+        }
+        BinOp::Le => {
+            fact.interval.hi = Some(fact.interval.hi.map_or(k, |h| h.min(k)));
+        }
+        BinOp::Lt => {
+            let bound = k.saturating_sub(1);
+            fact.interval.hi = Some(fact.interval.hi.map_or(bound, |h| h.min(bound)));
+        }
+        BinOp::Eq => {
+            fact.interval.lo = Some(fact.interval.lo.map_or(k, |l| l.max(k)));
+            fact.interval.hi = Some(fact.interval.hi.map_or(k, |h| h.min(k)));
+            if k != 0 {
+                fact.nonzero = true;
+            }
+        }
+        BinOp::Ne => {
+            if k == 0 {
+                fact.nonzero = true;
+            }
+            if k == -1 && fact.interval.lo == Some(-1) {
+                fact.interval.lo = Some(0);
+            }
+        }
+        _ => {}
+    }
+    if fact.interval.is_empty() {
+        *unsat = true;
+    }
+}
+
+fn is_explicitly_nullable_node(func: &RvsdgFunction, id: NodeId) -> bool {
+    matches!(
+        func.node(id).op,
+        RvsdgOp::Param {
+            type_nullable: true,
+            ..
+        } | RvsdgOp::ObjGet {
+            safe_default: true,
+            ..
+        }
+    )
+}
+
+/// Thin Slicing (Sridharan, Fink, Bodík, PLDI 2007): collect ONLY direct value-producer lines
+/// feeding `target`, active guard lines in `path_conds`, PLUS any earlier early-return/throw
+/// guard lines in the function that test `target` (prevents slice-truncation FPs like Vue's
+/// `if (!scriptSetup) return ...`!).
+fn extract_thin_slice_lines(
+    func: &RvsdgFunction,
+    target: NodeId,
+    path_conds: &[PathCond],
+) -> Vec<usize> {
+    let mut lines = BTreeSet::new();
+    let mut stack = vec![target];
+    for pc in path_conds {
+        stack.push(pc.cond);
+    }
+    // Include earlier early-exit (`return`/`throw`) guards that reference `target`!
+    for &(_, ref exit_pcs, exit_line) in func.return_nodes.iter().chain(func.throw_nodes.iter()) {
+        for pc in exit_pcs {
+            let mentions_target = pc.cond == target
+                || match &func.node(pc.cond).op {
+                    RvsdgOp::Unary { arg, .. } => *arg == target,
+                    RvsdgOp::Binary { lhs, rhs, .. } => *lhs == target || *rhs == target,
+                    _ => false,
+                };
+            if mentions_target {
+                lines.insert(func.node(pc.cond).line);
+                lines.insert(exit_line);
+            }
+        }
+    }
+    let mut visited = BTreeSet::new();
+    while let Some(id) = stack.pop() {
+        if !visited.insert(id) || visited.len() > 32 {
+            continue;
+        }
+        let n = func.node(id);
+        lines.insert(n.line);
+        match &n.op {
+            RvsdgOp::Unary { arg, .. } => stack.push(*arg),
+            RvsdgOp::Binary { lhs, rhs, .. } => {
+                stack.push(*lhs);
+                stack.push(*rhs);
+            }
+            RvsdgOp::ObjGet { base, .. } => stack.push(*base),
+            RvsdgOp::IndexGet { base, index } => {
+                stack.push(*base);
+                stack.push(*index);
+            }
+            RvsdgOp::Gamma {
+                cond,
+                then_val,
+                else_val,
+                ..
+            } => {
+                stack.push(*cond);
+                stack.push(*then_val);
+                stack.push(*else_val);
+            }
+            _ => {}
+        }
+    }
+    lines.into_iter().collect()
+}

@@ -1,0 +1,2313 @@
+//! Unit tests & 10-flagship real-world empirical benchmark for Phases 1–3 (`src/formal/`).
+
+use super::aar::{
+    AssumptionSource, ResolutionVerdict, mine_may_belief_outliers, resolve_function_assumptions,
+};
+use super::csc::compress_subsystem;
+use super::lower_source_file;
+use super::summaries::{FunctionSummary, LocalConeIndex};
+use std::path::Path;
+
+#[test]
+fn phase1_mini_rvsdg_lowers_python_and_ts_and_proves_param_non_interference() {
+    let py = r#"
+def get_source(self, template):
+    return _iter_loaders(self, template)
+
+def _iter_loaders(self, template: str):
+    loader = self.jinja_loader
+    if loader is not None:
+        return loader
+    return None
+"#;
+    let ir = lower_source_file("flask/templating.py", py).unwrap();
+    let iter = ir
+        .functions
+        .iter()
+        .find(|f| f.name == "_iter_loaders")
+        .unwrap();
+    let sum = FunctionSummary::from_rvsdg(iter);
+    assert_eq!(sum.param_names, vec!["self", "template"]);
+    assert_eq!(
+        sum.param_interferes,
+        vec![true, false],
+        "RVSDG backward non-interference must prove `template` never reaches BoundaryOut"
+    );
+
+    let ts = r#"
+export function extractRuntimeProps(node: any, props: any, isProd: boolean) {
+    if (!node) return props;
+    return props.items;
+}
+"#;
+    let ts_ir = lower_source_file("vue/compileScript.ts", ts).unwrap();
+    let f = &ts_ir.functions[0];
+    let ts_sum = FunctionSummary::from_rvsdg(f);
+    assert_eq!(ts_sum.param_names, vec!["node", "props", "isProd"]);
+    assert_eq!(
+        ts_sum.param_interferes,
+        vec![true, true, false],
+        "RVSDG backward non-interference must prove `isProd` has zero interference"
+    );
+}
+
+#[test]
+fn phase2_csc_separates_accidental_slop_from_essential_domain_complexity() {
+    // 1. Slop cluster: 2 internal pass-through / dict-echo wrappers + dead param + redundant guard + identical branches
+    let slop_py = r#"
+def process_order(order_id: str, amount: int, unused_flag: bool):
+    bag = _pack_request(order_id, amount, unused_flag)
+    return _dispatch_packed(bag)
+
+def _pack_request(order_id, amount, unused_flag):
+    return {"order_id": order_id, "amount": amount, "mode": "v2", "unused": unused_flag}
+
+def _dispatch_packed(bag):
+    oid = bag.get("order_id")
+    amt = bag.get("amount")
+    mode = bag.get("mode")
+    if mode == "v2":
+        res = amt + 0
+    else:
+        res = amt + 0
+    return send_payment(oid, res)
+"#;
+    let slop_ir = lower_source_file("slop_order.py", slop_py).unwrap();
+    let root = slop_ir
+        .functions
+        .iter()
+        .find(|f| f.name == "process_order")
+        .unwrap();
+    let helpers: Vec<_> = slop_ir
+        .functions
+        .iter()
+        .filter(|f| f.name != "process_order")
+        .collect();
+    let slop_cert = compress_subsystem(root, &helpers);
+    assert!(
+        slop_cert.slop_quotient >= 0.45,
+        "expected >= 45% constructive compression on echo-chamber slop, got {:.1}%: {slop_cert:?}",
+        slop_cert.slop_quotient * 100.0
+    );
+    assert!(slop_cert.deforested_fields >= 2, "{slop_cert:?}");
+    assert!(
+        slop_cert.dead_params.contains(&"unused_flag".to_string()),
+        "{slop_cert:?}"
+    );
+    assert_eq!(slop_cert.inlined_wrappers.len(), 2, "{slop_cert:?}");
+
+    // 2. Essential domain complexity (adapted from strix build_raw_request): every transform feeds observable output
+    let essential_py = r#"
+def build_raw_request(method: str, host: str, port: int, path: str, body: str):
+    if not host:
+        raise ValueError("invalid host")
+    req_line = method.upper()
+    cl = len(body)
+    return emit_wire(req_line, host, port, path, cl, body)
+"#;
+    let ess_ir = lower_source_file("essential_http.py", essential_py).unwrap();
+    let ess_cert = compress_subsystem(&ess_ir.functions[0], &[]);
+    assert!(
+        ess_cert.slop_quotient <= 0.10,
+        "essential domain logic must have near-zero slop quotient, got {:.1}%: {ess_cert:?}",
+        ess_cert.slop_quotient * 100.0
+    );
+    assert!(ess_cert.dead_params.is_empty());
+}
+
+#[test]
+fn phase3_aar_resolves_sat_witness_unsat_guard_and_minimal_abduction() {
+    let py = r#"
+_FIELD_MAP = {"timestamp": "ts", "host": "h"}
+
+class ModelField:
+    def __init__(self, name: str):
+        self.alias = name
+
+def buggy_slice(text: str):
+    idx = text.find(":")
+    return text[:idx]
+
+def safe_slice(text: str):
+    idx = text.find(":")
+    if idx >= 0:
+        return text[:idx]
+    return text
+
+def safe_field_alias(field: ModelField):
+    return field.alias.title()
+
+def must_belief_contradiction(user):
+    name = user.name
+    if user is None:
+        return ""
+    return name
+
+def open_dict_lookup(sort_by: str):
+    return _FIELD_MAP[sort_by]
+
+def safe_dict_lookup():
+    key = "timestamp"
+    return _FIELD_MAP[key]
+"#;
+    let ir = lower_source_file("aar_cases.py", py).unwrap();
+    let get_fn = |name: &str| ir.functions.iter().find(|f| f.name == name).unwrap();
+
+    // 1. SAT (ProvenViolated): unguarded `.find()` -> `-1` reaches `text[:idx]`
+    let buggy = resolve_function_assumptions(get_fn("buggy_slice"), &ir, None);
+    assert!(
+        buggy
+            .iter()
+            .any(|r| matches!(r.verdict, ResolutionVerdict::ProvenViolated { .. })),
+        "expected SAT ProvenViolated for unguarded find()->slice: {buggy:?}"
+    );
+
+    // 2. UNSAT (ProvenImpossible): guarded `if idx >= 0:` proves `-1` unreachable!
+    let safe = resolve_function_assumptions(get_fn("safe_slice"), &ir, None);
+    assert!(
+        safe.iter()
+            .all(|r| !matches!(r.verdict, ResolutionVerdict::ProvenViolated { .. })),
+        "guarded `if idx >= 0` must kill -1 violation as UNSAT: {safe:?}"
+    );
+
+    // 3. UNSAT via constructor invariant (`ModelField.__init__` guarantees `self.alias` non-null!)
+    let alias_res = resolve_function_assumptions(get_fn("safe_field_alias"), &ir, None);
+    assert!(
+        alias_res
+            .iter()
+            .all(|r| matches!(r.verdict, ResolutionVerdict::ProvenImpossible)),
+        "constructor-guaranteed `field.alias` must be proven UNSAT: {alias_res:?}"
+    );
+
+    // 4. Engler A2 Must-Belief contradiction (`user.name` before `if user is None`)
+    let contra = resolve_function_assumptions(get_fn("must_belief_contradiction"), &ir, None);
+    assert!(
+        contra.iter().any(|r| {
+            r.source == AssumptionSource::MustBeliefContradiction
+                && matches!(r.verdict, ResolutionVerdict::ProvenViolated { .. })
+        }),
+        "expected A2 MustBeliefContradiction for deref-before-null-check: {contra:?}"
+    );
+
+    // 5. Dillig Minimal Abduction (`OPEN(psi)`): unvalidated parameter `sort_by` indexing `_FIELD_MAP`
+    let open = resolve_function_assumptions(get_fn("open_dict_lookup"), &ir, None);
+    assert!(
+        open.iter().any(|r| matches!(
+            &r.verdict,
+            ResolutionVerdict::AbductivelyOpen { minimal_premise, .. }
+                if minimal_premise.contains("_FIELD_MAP") && minimal_premise.contains("sort_by")
+        )),
+        "expected Dillig minimal abductive premise on _FIELD_MAP[sort_by]: {open:?}"
+    );
+
+    // 6. UNSAT literal key: `_FIELD_MAP["timestamp"]` is mathematically safe!
+    let safe_key = resolve_function_assumptions(get_fn("safe_dict_lookup"), &ir, None);
+    assert!(
+        safe_key
+            .iter()
+            .all(|r| matches!(r.verdict, ResolutionVerdict::ProvenImpossible)),
+        "literal key in _FIELD_MAP must be UNSAT: {safe_key:?}"
+    );
+}
+
+#[test]
+fn phase3_real_world_pl_semantics_regressions() {
+    // Python regressions: continue narrowing, try/finally non-dominance, guarded deref not contradicting
+    // later null check, type-guard predicate summary, and `not xs or xs[0]` short-circuiting.
+    let py_src = r#"
+def _maybe_item(x):
+    if x:
+        return x
+    return None
+
+def _is_mapping(obj):
+    return isinstance(obj, dict)
+
+def loop_continue_narrowing(items):
+    out = []
+    for it in items:
+        v = _maybe_item(it)
+        if v is None:
+            continue
+        out.append(v.name)
+    return out
+
+def try_finally_not_contradiction(factory):
+    conn = None
+    try:
+        conn = factory()
+        conn.execute("SELECT 1")
+    finally:
+        if conn is not None:
+            conn.close()
+
+def guarded_deref_then_null_check(value):
+    if isinstance(value, str):
+        return value.strip()
+    if value is None:
+        return ""
+    return str(value)
+
+def predicate_guard_summary(raw):
+    try:
+        parsed = raw()
+    except Exception:
+        parsed = None
+    if not _is_mapping(parsed):
+        return {}
+    return parsed.items()
+
+def short_circuit_not_empty(flag):
+    events = []
+    if flag:
+        events.append("ok")
+    if not events or events[0] != "ok":
+        return False
+    return True
+"#;
+    let py_ir = lower_source_file("regress.py", py_src).expect("python lowers");
+    for f in &py_ir.functions {
+        let res = resolve_function_assumptions(f, &py_ir, None);
+        let sats: Vec<_> = res
+            .iter()
+            .filter(|r| matches!(r.verdict, ResolutionVerdict::ProvenViolated { .. }))
+            .collect();
+        assert!(
+            sats.is_empty(),
+            "Python regression `{}` produced false SAT: {sats:?}",
+            f.qual_name
+        );
+    }
+
+    // TypeScript regressions: unary `-1` guard, path-sensitive Gamma merge across nested `indexOf`,
+    // exhaustive `switch` with throwing `default`, `!best || best.q` short-circuit, and `.push` + `length === 1`.
+    let ts_src = r#"
+export function unaryNegOneGuard(val: string) {
+    const index = val.lastIndexOf('.');
+    if (index > -1) {
+        return val.slice(0, index);
+    }
+    return val;
+}
+
+export function nestedGammaIndexOf(template: string, marker: string) {
+    let i = template.indexOf('</head>');
+    const j = template.indexOf(marker);
+    if (j < 0) {
+        throw new Error('missing marker');
+    }
+    if (i < 0) {
+        i = template.indexOf('<body>');
+        if (i < 0) {
+            i = j;
+        }
+    }
+    return template.slice(0, i);
+}
+
+export function switchDefiniteAssign(version: string, p1: any, p2: any) {
+    let processor: any;
+    switch (version) {
+        case '1.0':
+            processor = p1;
+            break;
+        case '2.0':
+            processor = p2;
+            break;
+        default:
+            throw new Error('unsupported');
+    }
+    return processor.run();
+}
+
+export function shortCircuitNegBest(items: number[]) {
+    let best: { q: number } | undefined;
+    for (const q of items) {
+        if (q > 0 && (!best || q > best.q)) {
+            best = { q };
+        }
+    }
+    return best?.q;
+}
+
+export function arrayPushLengthOne(items: number[]) {
+    const matches: number[] = [];
+    for (let i = 0; i < items.length; i++) {
+        if (items[i] > 0) matches.push(i);
+    }
+    if (matches.length === 1) {
+        return items[matches[0]];
+    }
+    return null;
+}
+"#;
+    let ts_ir = lower_source_file("regress.ts", ts_src).expect("ts lowers");
+    for f in &ts_ir.functions {
+        let res = resolve_function_assumptions(f, &ts_ir, None);
+        let sats: Vec<_> = res
+            .iter()
+            .filter(|r| matches!(r.verdict, ResolutionVerdict::ProvenViolated { .. }))
+            .collect();
+        assert!(
+            sats.is_empty(),
+            "TS regression `{}` produced false SAT: {sats:?}",
+            f.qual_name
+        );
+    }
+}
+
+#[test]
+fn phase3_polish_and_rust_lowering_regressions() {
+    use super::oracle::extract_bug_excerpt;
+    use super::slop::{SlopKind, analyze_cross_file_slop};
+    use std::collections::{BTreeMap, HashMap};
+
+    // 1. Python `contextlib.suppress(...)` + `with _get_conn() as conn:` non-null binding
+    let py_with = r#"
+import contextlib
+
+def cleanup_marker(path):
+    marker = None
+    with contextlib.suppress(OSError):
+        marker = open_marker(path)
+        marker.touch()
+    if marker is not None:
+        marker.unlink()
+
+def query_with_ctx(factory):
+    with factory() as conn:
+        return conn.execute("SELECT 1")
+"#;
+    let py_ir = lower_source_file("with_cases.py", py_with).expect("python with lowers");
+    for f in &py_ir.functions {
+        let res = resolve_function_assumptions(f, &py_ir, None);
+        let bad: Vec<_> = res
+            .iter()
+            .filter(|r| !matches!(r.verdict, ResolutionVerdict::ProvenImpossible))
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "Python with/suppress regression `{}` produced unexpected non-UNSAT: {bad:?}",
+            f.qual_name
+        );
+    }
+
+    // 2. TypeScript optional-chaining equality narrowing across `||`
+    let ts_opt = r#"
+export function checkPagination(pagination?: { total_count: number; max_page: number }) {
+    if (pagination?.total_count !== 1 || pagination.max_page !== 1) {
+        throw new Error("expected single page");
+    }
+    return pagination.max_page;
+}
+"#;
+    let ts_ir = lower_source_file("opt_chain.ts", ts_opt).expect("ts optional chain lowers");
+    let check_fn = &ts_ir.functions[0];
+    let ts_res = resolve_function_assumptions(check_fn, &ts_ir, None);
+    let ts_non_unsat: Vec<_> = ts_res
+        .iter()
+        .filter(|r| !matches!(r.verdict, ResolutionVerdict::ProvenImpossible))
+        .collect();
+    assert!(
+        ts_non_unsat.is_empty(),
+        "TS optional-chaining narrowing failed to prove `pagination` non-null: {ts_non_unsat:?}"
+    );
+
+    // 3. A3-Try skips thin single-call forwarding wrappers (<= 6 LOC) while keeping substantive callers
+    let ts_a3 = r#"
+export function c1(s: string) { try { return JSON.parse(s); } catch { return null; } }
+export function c2(s: string) { try { return JSON.parse(s); } catch { return null; } }
+export function c3(s: string) { try { return JSON.parse(s); } catch { return null; } }
+export function c4(s: string) { try { return JSON.parse(s); } catch { return null; } }
+export function c5(s: string) { try { return JSON.parse(s); } catch { return null; } }
+
+export function thinForwarder(s: string) {
+    return JSON.parse(s);
+}
+
+export function substantiveCaller(raw: string, fallback: string) {
+    const trimmed = raw.trim();
+    const header = trimmed.slice(0, 10);
+    if (!header) {
+        return fallback;
+    }
+    const parsed = JSON.parse(trimmed);
+    const key = parsed.id;
+    return key || fallback;
+}
+"#;
+    let a3_ir = lower_source_file("a3_try.ts", ts_a3).expect("ts a3 lowers");
+    let mut a3_files = BTreeMap::new();
+    let mut a3_sums = HashMap::new();
+    for f in &a3_ir.functions {
+        a3_sums.insert(
+            (a3_ir.file_path.clone(), f.qual_name.clone(), f.start_line),
+            FunctionSummary::from_rvsdg(f),
+        );
+    }
+    a3_files.insert(a3_ir.file_path.clone(), a3_ir);
+    let a3_cone = LocalConeIndex {
+        repo_root: std::path::PathBuf::from("."),
+        files_indexed: 1,
+        files: a3_files,
+        summaries: a3_sums,
+        call_edges: Vec::new(),
+        elapsed_ms: 0,
+    };
+    let outliers = mine_may_belief_outliers(&a3_cone);
+    assert!(
+        !outliers.iter().any(|o| o.function == "thinForwarder"),
+        "thinForwarder (<= 6 LOC, 1 call) must be skipped by A3-Try: {outliers:?}"
+    );
+    assert!(
+        outliers.iter().any(|o| o.function == "substantiveCaller"),
+        "substantiveCaller must still be flagged by A3-Try: {outliers:?}"
+    );
+
+    // 4. Full-body bug excerpting preserves multi-line calls like `next(..., None)`
+    let multi_py = "\
+def find_msg(messages):
+    first = next(
+        (m for m in messages if m.role == 'tool'),
+        None,
+    )
+    return first.id if first else ''
+";
+    let excerpt = extract_bug_excerpt(multi_py, 1, 6, 2, &[2]);
+    assert!(
+        excerpt.contains("None,") && excerpt.contains(">>>    2 |"),
+        "extract_bug_excerpt must preserve full multi-line call body without clipping: {excerpt}"
+    );
+
+    // 5. Rust lowering (`lower_rust.rs`): skips `#[cfg(test)] mod`, lowers `fn`/`impl`, detects S3 clones
+    let rs_a = r#"
+pub fn find_matching_paren(source: &str, open_idx: usize) -> Option<usize> {
+    let trimmed = source.trim_end();
+    if trimmed.is_empty() || open_idx >= trimmed.len() {
+        return None;
+    }
+    let mut depth = 0usize;
+    let bytes = trimmed.as_bytes();
+    for idx in open_idx..bytes.len() {
+        let ch = bytes[idx];
+        if ch == b'(' {
+            depth += 1;
+        } else if ch == b')' {
+            depth -= 1;
+            if depth == 0 {
+                return Some(idx);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    fn test_only_helper() -> usize {
+        42
+    }
+}
+"#;
+    let rs_b = r#"
+pub fn matching_parenthesis(text: &str, start_pos: usize) -> Option<usize> {
+    let cleaned = text.trim_end();
+    if cleaned.is_empty() || start_pos >= cleaned.len() {
+        return None;
+    }
+    let mut level = 0usize;
+    let raw = cleaned.as_bytes();
+    for pos in start_pos..raw.len() {
+        let b = raw[pos];
+        if b == b'(' {
+            level += 1;
+        } else if b == b')' {
+            level -= 1;
+            if level == 0 {
+                return Some(pos);
+            }
+        }
+    }
+    None
+}
+"#;
+    let ir_a = lower_source_file("src/a.rs", rs_a).expect("rust a lowers");
+    let ir_b = lower_source_file("src/b.rs", rs_b).expect("rust b lowers");
+    assert!(
+        !ir_a.functions.iter().any(|f| f.name == "test_only_helper"),
+        "#[cfg(test)] mod must be skipped by lower_rust"
+    );
+    assert!(
+        ir_a.functions
+            .iter()
+            .any(|f| f.name == "find_matching_paren")
+    );
+    let mut rs_files = BTreeMap::new();
+    let mut rs_sums = HashMap::new();
+    for ir in [ir_a, ir_b] {
+        for f in &ir.functions {
+            rs_sums.insert(
+                (ir.file_path.clone(), f.qual_name.clone(), f.start_line),
+                FunctionSummary::from_rvsdg(f),
+            );
+        }
+        rs_files.insert(ir.file_path.clone(), ir);
+    }
+    let rs_cone = LocalConeIndex {
+        repo_root: std::path::PathBuf::from("."),
+        files_indexed: rs_files.len(),
+        files: rs_files,
+        summaries: rs_sums,
+        call_edges: Vec::new(),
+        elapsed_ms: 0,
+    };
+    let rs_slop = analyze_cross_file_slop(&rs_cone);
+    assert!(
+        rs_slop
+            .iter()
+            .any(|c| c.kind == SlopKind::SemanticClonePair),
+        "Rust identifier-invariant clone pair must be detected by S3: {rs_slop:?}"
+    );
+}
+
+#[test]
+#[ignore = "Benchmarks Phases 1-3 at $0 LLM cost across all 10 cloned flagship repos in D:\\Sniff-cache\\tmp\\stage2-flagships"]
+fn formal_flagship_benchmark() {
+    let base = Path::new(r"D:\Sniff-cache\tmp\stage2-flagships");
+    let targets = [
+        ("pallets_flask", "src/flask/templating.py"),
+        ("fastapi_fastapi", "fastapi/_compat/v2.py"),
+        (
+            "langchain-ai_langgraph",
+            "libs/langgraph/langgraph/pregel/_retry.py",
+        ),
+        ("openai_openai-python", "src/openai/lib/_client_auth.py"),
+        ("usestrix_strix", "strix/tools/proxy/caido_api.py"),
+        ("vuejs_vue", "packages/compiler-sfc/src/compileScript.ts"),
+        ("honojs_hono", "src/helper/handler/define-handler.ts"),
+        ("colinhacks_zod", "packages/zod/src/v4/core/memoizer.ts"),
+        (
+            "trpc_trpc",
+            "packages/client/src/links/httpBatchStreamLink.ts",
+        ),
+        ("Fission-AI_OpenSpec", "src/commands/workflow/shared.ts"),
+    ];
+
+    println!("\n=== FORMAL ENGINE BENCHMARK (PHASES 1-3) ACROSS 10 FLAGSHIP REPOS ===");
+    for (dir_name, rel_file) in targets {
+        let repo = base.join(dir_name);
+        if !repo.is_dir() {
+            println!("SKIP {dir_name} (not cloned)");
+            continue;
+        }
+        let cone = LocalConeIndex::build_for_targets(&repo, &[rel_file.to_string()], 2, 40);
+        let mut proven_sat = Vec::new();
+        let mut open_abduct = Vec::new();
+        let mut killed_unsat = 0usize;
+        let mut high_csc = Vec::new();
+        let mut max_rho = 0.0f64;
+
+        if let Some(target_ir) = cone.files.get(rel_file) {
+            let mut name_counts = std::collections::HashMap::<&str, usize>::new();
+            for f in &target_ir.functions {
+                *name_counts.entry(f.name.as_str()).or_insert(0) += 1;
+            }
+            let internal_helpers: Vec<_> = target_ir
+                .functions
+                .iter()
+                .filter(|f| !f.is_exported && name_counts.get(f.name.as_str()) == Some(&1))
+                .collect();
+            for func in &target_ir.functions {
+                // Phase 2 CSC
+                let callees: Vec<_> = internal_helpers
+                    .iter()
+                    .copied()
+                    .filter(|h| h.name != func.name && func.nodes.iter().any(|n| matches!(&n.op, super::RvsdgOp::Call { callee, .. } if callee == &h.name)))
+                    .collect();
+                let cert = compress_subsystem(func, &callees);
+                if cert.slop_quotient > max_rho {
+                    max_rho = cert.slop_quotient;
+                }
+                if (cert.slop_quotient >= 0.35 && cert.original_cost >= 25)
+                    || !cert.dead_params.is_empty()
+                {
+                    high_csc.push((func.qual_name.clone(), cert));
+                }
+
+                // Phase 3 AAR
+                for r in resolve_function_assumptions(func, target_ir, Some(&cone)) {
+                    match &r.verdict {
+                        ResolutionVerdict::ProvenImpossible => killed_unsat += 1,
+                        ResolutionVerdict::ProvenViolated { .. } => proven_sat.push(r),
+                        ResolutionVerdict::AbductivelyOpen { .. } => open_abduct.push(r),
+                    }
+                }
+            }
+        }
+        let may_outliers = mine_may_belief_outliers(&cone);
+        println!(
+            "[{dir_name}] cone={} files ({} funcs, {} edges) in {}ms | CSC max_rho={:.1}% ({} hits) | AAR: SAT={} UNSAT_killed={} OPEN={} MayOutliers={}",
+            cone.files_indexed,
+            cone.summaries.len(),
+            cone.call_edges.len(),
+            cone.elapsed_ms,
+            max_rho * 100.0,
+            high_csc.len(),
+            proven_sat.len(),
+            killed_unsat,
+            open_abduct.len(),
+            may_outliers.len(),
+        );
+        for (name, cert) in high_csc.iter().take(3) {
+            println!(
+                "   CSC {name}: rho={:.1}% (cost {}->{}) dead_params={:?} inlined={:?} deforest={} dead_br={}",
+                cert.slop_quotient * 100.0,
+                cert.original_cost,
+                cert.minimal_cost,
+                cert.dead_params,
+                cert.inlined_wrappers,
+                cert.deforested_fields,
+                cert.collapsed_branches
+            );
+        }
+        for sat in proven_sat.iter().take(4) {
+            if let ResolutionVerdict::ProvenViolated { witness } = &sat.verdict {
+                println!(
+                    "   AAR-SAT {}:{} [{}]: {witness}",
+                    sat.function, sat.line, sat.predicate
+                );
+            }
+        }
+        for op in open_abduct.iter().take(3) {
+            if let ResolutionVerdict::AbductivelyOpen {
+                minimal_premise, ..
+            } = &op.verdict
+            {
+                println!(
+                    "   AAR-OPEN {}:{} -> {minimal_premise}",
+                    op.function, op.line
+                );
+            }
+        }
+        for mo in may_outliers.iter().take(2) {
+            if let ResolutionVerdict::AbductivelyOpen {
+                minimal_premise, ..
+            } = &mo.verdict
+            {
+                println!(
+                    "   AAR-MAY {}:{} -> {minimal_premise}",
+                    mo.function, mo.line
+                );
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "Full-repo $0 AAR + CSC bug & slop hunt across ALL production files in all 10 flagship repos"]
+fn formal_full_repo_flagship_hunt() {
+    let base = Path::new(r"D:\Sniff-cache\tmp\stage2-flagships");
+    let repos = [
+        ("pallets_flask", "py"),
+        ("fastapi_fastapi", "py"),
+        ("langchain-ai_langgraph", "py"),
+        ("openai_openai-python", "py"),
+        ("usestrix_strix", "py"),
+        ("vuejs_vue", "ts"),
+        ("honojs_hono", "ts"),
+        ("colinhacks_zod", "ts"),
+        ("trpc_trpc", "ts"),
+        ("Fission-AI_OpenSpec", "ts"),
+    ];
+
+    let mut total_files = 0usize;
+    let mut total_funcs = 0usize;
+    let mut total_unsat = 0usize;
+    let mut total_sat = 0usize;
+    let mut total_open = 0usize;
+    let grand_start = std::time::Instant::now();
+
+    println!("\n=== FULL-REPO $0 FORMAL HUNT (ALL PRODUCTION FILES ACROSS 10 FLAGSHIPS) ===");
+    for (dir_name, lang) in repos {
+        let repo = base.join(dir_name);
+        if !repo.is_dir() {
+            continue;
+        }
+        let t0 = std::time::Instant::now();
+        let mut repo_files = Vec::new();
+        let walker = ignore::WalkBuilder::new(&repo)
+            .hidden(true)
+            .git_ignore(true)
+            .build();
+        for entry in walker.flatten() {
+            if !entry.file_type().is_some_and(|ft| ft.is_file()) {
+                continue;
+            }
+            let p = entry.path();
+            let Some(ext) = p.extension().and_then(|e| e.to_str()) else {
+                continue;
+            };
+            let ext_l = ext.to_ascii_lowercase();
+            let keep_ext = if lang == "py" {
+                ext_l == "py"
+            } else {
+                matches!(ext_l.as_str(), "ts" | "tsx" | "mts" | "js" | "jsx" | "mjs")
+            };
+            if !keep_ext {
+                continue;
+            }
+            let Ok(rel_os) = p.strip_prefix(&repo) else {
+                continue;
+            };
+            let rel = rel_os.to_string_lossy().replace('\\', "/");
+            let lower = rel.to_ascii_lowercase();
+            let skip = lower.split('/').any(|s| {
+                matches!(
+                    s,
+                    "node_modules"
+                        | "dist"
+                        | "build"
+                        | "docs"
+                        | "docs_src"
+                        | "fixtures"
+                        | "__fixtures__"
+                        | "tests"
+                        | "test"
+                        | "__tests__"
+                        | "bench"
+                        | "benchmarks"
+                        | "examples"
+                        | "scripts"
+                        | "website"
+                        | "types"
+                        | "assets"
+                        | "static"
+                )
+            }) || lower.contains(".test.")
+                || lower.contains(".spec.")
+                || lower.contains(".min.")
+                || lower.ends_with(".d.ts")
+                || lower.starts_with("test_")
+                || lower.contains("/test_");
+            if skip {
+                continue;
+            }
+            let Ok(src) = std::fs::read_to_string(p) else {
+                continue;
+            };
+            if src.lines().any(|l| l.len() > 2000) || super::slop::is_generated_source(&src) {
+                continue;
+            }
+            if let Some(ir) = lower_source_file(&rel, &src) {
+                repo_files.push(ir);
+            }
+        }
+
+        let mut files_map = std::collections::BTreeMap::new();
+        let mut summaries = std::collections::HashMap::new();
+        for ir in repo_files {
+            for f in &ir.functions {
+                summaries.insert(
+                    (ir.file_path.clone(), f.qual_name.clone(), f.start_line),
+                    FunctionSummary::from_rvsdg(f),
+                );
+            }
+            files_map.insert(ir.file_path.clone(), ir);
+        }
+        let cone = LocalConeIndex {
+            repo_root: repo.clone(),
+            files_indexed: files_map.len(),
+            files: files_map,
+            summaries,
+            call_edges: Vec::new(),
+            elapsed_ms: t0.elapsed().as_millis(),
+        };
+
+        let mut repo_funcs = 0usize;
+        let mut repo_unsat = 0usize;
+        let mut repo_sat = Vec::new();
+        let mut repo_open = 0usize;
+        let mut top_csc = Vec::new();
+
+        for ir in cone.files.values() {
+            let mut name_counts = std::collections::HashMap::<&str, usize>::new();
+            for f in &ir.functions {
+                *name_counts.entry(f.name.as_str()).or_insert(0) += 1;
+            }
+            let internal_helpers: Vec<_> = ir
+                .functions
+                .iter()
+                .filter(|f| !f.is_exported && name_counts.get(f.name.as_str()) == Some(&1))
+                .collect();
+            for func in &ir.functions {
+                repo_funcs += 1;
+                let callees: Vec<_> = internal_helpers
+                    .iter()
+                    .copied()
+                    .filter(|h| {
+                        h.name != func.name
+                            && func.nodes.iter().any(|n| {
+                                matches!(&n.op, super::RvsdgOp::Call { callee, .. } if callee == &h.name)
+                            })
+                    })
+                    .collect();
+                let cert = compress_subsystem(func, &callees);
+                if cert.original_cost >= 40
+                    && cert.slop_quotient >= 0.45
+                    && (!cert.inlined_wrappers.is_empty()
+                        || cert.deforested_fields > 0
+                        || cert.collapsed_branches > 0)
+                {
+                    top_csc.push(cert);
+                }
+                for r in resolve_function_assumptions(func, ir, Some(&cone)) {
+                    match &r.verdict {
+                        ResolutionVerdict::ProvenImpossible => repo_unsat += 1,
+                        ResolutionVerdict::ProvenViolated { .. } => repo_sat.push(r),
+                        ResolutionVerdict::AbductivelyOpen { .. } => repo_open += 1,
+                    }
+                }
+            }
+        }
+        top_csc.sort_by(|a, b| {
+            b.dead_computation_cost
+                .cmp(&a.dead_computation_cost)
+                .then_with(|| a.root_function.cmp(&b.root_function))
+        });
+
+        total_files += cone.files_indexed;
+        total_funcs += repo_funcs;
+        total_unsat += repo_unsat;
+        total_sat += repo_sat.len();
+        total_open += repo_open;
+
+        println!(
+            "\n[{dir_name}] {} files, {} funcs in {}ms | UNSAT_killed={} SAT={} OPEN={} | CSC_strong={}",
+            cone.files_indexed,
+            repo_funcs,
+            t0.elapsed().as_millis(),
+            repo_unsat,
+            repo_sat.len(),
+            repo_open,
+            top_csc.len(),
+        );
+        for sat in repo_sat.iter().take(6) {
+            if let ResolutionVerdict::ProvenViolated { witness } = &sat.verdict {
+                println!(
+                    "   [SAT {:?}] {}:{} ({}) -> {witness}",
+                    sat.source, sat.file_path, sat.line, sat.function
+                );
+            }
+        }
+        for c in top_csc.iter().take(3) {
+            println!(
+                "   [CSC] {} rho={:.1}% ({}->{}) inlined={:?} deforest={} dead_br={} dead_params={:?}",
+                c.root_function,
+                c.slop_quotient * 100.0,
+                c.original_cost,
+                c.minimal_cost,
+                c.inlined_wrappers,
+                c.deforested_fields,
+                c.collapsed_branches,
+                c.dead_params
+            );
+        }
+    }
+    println!(
+        "\n=== GRAND TOTAL: {} files, {} functions across 10 full flagship repos in {:.2}s | UNSAT_killed={} SAT={} OPEN={} ===",
+        total_files,
+        total_funcs,
+        grand_start.elapsed().as_secs_f64(),
+        total_unsat,
+        total_sat,
+        total_open,
+    );
+}
+
+#[test]
+#[ignore = "Live ~$0.02 truth test: runs Engler A3 + inverted DeepSeek binary oracle on 50 deduplicated OPEN(psi) / A3 questions across all 10 flagship repos"]
+fn formal_live_oracle_truth_test() {
+    use super::oracle;
+    use std::collections::{BTreeMap, HashMap, HashSet};
+
+    let cfg = oracle::OracleConfig::from_env()
+        .expect("OracleConfig requires SNIFF_API_KEY / DEEPSEEK_API_KEY");
+    println!(
+        "\n=== LIVE INVERTED BINARY ORACLE TRUTH TEST (model={}, endpoint={}) ===",
+        cfg.model, cfg.endpoint
+    );
+
+    let base = Path::new(r"D:\Sniff-cache\tmp\stage2-flagships");
+    let repos = [
+        "pallets_flask",
+        "fastapi_fastapi",
+        "langchain-ai_langgraph",
+        "openai_openai-python",
+        "usestrix_strix",
+        "vuejs_vue",
+        "honojs_hono",
+        "colinhacks_zod",
+        "trpc_trpc",
+        "Fission-AI_OpenSpec",
+    ];
+
+    let mut all_a3_queries = Vec::new();
+    let mut leak_by_repo: Vec<(String, Vec<oracle::OracleQuery>)> = Vec::new();
+    let mut swallow_by_repo: Vec<(String, Vec<oracle::OracleQuery>)> = Vec::new();
+    let mut open_by_repo: Vec<(String, Vec<oracle::OracleQuery>)> = Vec::new();
+    let mut total_a3_raw = 0usize;
+    let mut total_leak = 0usize;
+    let mut total_swallow = 0usize;
+    let mut total_open_dedup = 0usize;
+
+    let t_scan = std::time::Instant::now();
+    for dir_name in repos {
+        let repo = base.join(dir_name);
+        if !repo.is_dir() {
+            continue;
+        }
+        let mut files_map = BTreeMap::new();
+        let mut summaries = HashMap::new();
+        let mut sources: HashMap<String, String> = HashMap::new();
+        let mut func_spans: HashMap<(String, String), (usize, usize)> = HashMap::new();
+        let mut class_ctors: HashMap<(String, String), (usize, usize)> = HashMap::new();
+        let mut callee_defs: HashMap<String, (String, usize, usize)> = HashMap::new();
+
+        for entry in ignore::WalkBuilder::new(&repo).build().flatten() {
+            let p = entry.path();
+            if !p.is_file() {
+                continue;
+            }
+            let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("");
+            if !matches!(ext, "py" | "ts" | "tsx" | "js" | "jsx") {
+                continue;
+            }
+            let Ok(rel_p) = p.strip_prefix(&repo) else {
+                continue;
+            };
+            let rel = rel_p.to_string_lossy().replace('\\', "/");
+            let lower = rel.to_ascii_lowercase();
+            let skip = lower.split('/').any(|s| {
+                matches!(
+                    s,
+                    "node_modules"
+                        | "dist"
+                        | "build"
+                        | "docs"
+                        | "docs_src"
+                        | "fixtures"
+                        | "__fixtures__"
+                        | "tests"
+                        | "test"
+                        | "__tests__"
+                        | "bench"
+                        | "benchmarks"
+                        | "examples"
+                        | "scripts"
+                        | "website"
+                        | "types"
+                        | "assets"
+                        | "static"
+                )
+            }) || lower.contains(".test.")
+                || lower.contains(".spec.")
+                || lower.contains(".min.")
+                || lower.ends_with(".d.ts")
+                || lower.starts_with("test_")
+                || lower.contains("/test_");
+            if skip {
+                continue;
+            }
+            let Ok(src) = std::fs::read_to_string(p) else {
+                continue;
+            };
+            if src.lines().any(|l| l.len() > 2000) || super::slop::is_generated_source(&src) {
+                continue;
+            }
+            if let Some(ir) = lower_source_file(&rel, &src) {
+                for f in &ir.functions {
+                    func_spans.insert(
+                        (rel.clone(), f.qual_name.clone()),
+                        (f.start_line, f.end_line),
+                    );
+                    if (f.name == "constructor" || f.name == "__init__")
+                        && let Some((cls, _)) = f.qual_name.split_once('.')
+                    {
+                        class_ctors
+                            .insert((rel.clone(), cls.to_string()), (f.start_line, f.end_line));
+                    }
+                    if f.qual_name == f.name {
+                        callee_defs
+                            .entry(f.name.clone())
+                            .or_insert_with(|| (rel.clone(), f.start_line, f.end_line));
+                    }
+                    summaries.insert(
+                        (ir.file_path.clone(), f.qual_name.clone(), f.start_line),
+                        FunctionSummary::from_rvsdg(f),
+                    );
+                }
+                sources.insert(rel.clone(), src);
+                files_map.insert(rel, ir);
+            }
+        }
+
+        let cone = LocalConeIndex {
+            repo_root: repo.clone(),
+            files_indexed: files_map.len(),
+            files: files_map,
+            summaries,
+            call_edges: Vec::new(),
+            elapsed_ms: 0,
+        };
+
+        // Helper to grab callee body snippet AND enclosing class constructor snippet when available!
+        let lookup_extra_context = |rel_file: &str, func_qual: &str, sym: &str| -> String {
+            let mut out = String::new();
+            let clean = sym
+                .trim_start_matches("try:")
+                .trim_start_matches("resource:")
+                .trim_end_matches("()");
+            if let Some((cfile, cstart, cend)) = callee_defs.get(clean)
+                && let Some(csrc) = sources.get(cfile)
+            {
+                let lines: Vec<&str> = csrc.lines().collect();
+                let lo = (*cstart).max(1);
+                let hi = (*cend).min(lo + 20).min(lines.len());
+                out.push_str(&format!("Callee `{clean}` in {cfile}:{lo}-{hi}:\n"));
+                for l in lo..=hi {
+                    out.push_str(&format!("    {l:>4} | {}\n", lines[l - 1]));
+                }
+            }
+            if let Some((cls, _)) = func_qual.split_once('.')
+                && let Some(&(cs, ce)) = class_ctors.get(&(rel_file.to_string(), cls.to_string()))
+                && let Some(csrc) = sources.get(rel_file)
+            {
+                let lines: Vec<&str> = csrc.lines().collect();
+                let lo = cs.max(1);
+                let hi = ce.min(lo + 16).min(lines.len());
+                out.push_str(&format!(
+                    "Enclosing class `{cls}` constructor ({lo}-{hi}):\n"
+                ));
+                for l in lo..=hi {
+                    out.push_str(&format!("    {l:>4} | {}\n", lines[l - 1]));
+                }
+            }
+            out
+        };
+
+        // 1. Engler A3 May-Belief Outliers (Null + Try) across the entire repo!
+        let a3_list = mine_may_belief_outliers(&cone);
+        let mut seen_a3 = HashSet::<(String, String, String)>::new();
+        let mut repo_a3_count = 0usize;
+        for a in a3_list {
+            let bsym = match &a.verdict {
+                ResolutionVerdict::AbductivelyOpen {
+                    boundary_symbol, ..
+                } => boundary_symbol.clone(),
+                _ => continue,
+            };
+            if !seen_a3.insert((a.file_path.clone(), a.function.clone(), bsym.clone())) {
+                continue;
+            }
+            repo_a3_count += 1;
+            total_a3_raw += 1;
+            let src = sources.get(&a.file_path).map(String::as_str).unwrap_or("");
+            let (fstart, fend) = func_spans
+                .get(&(a.file_path.clone(), a.function.clone()))
+                .copied()
+                .unwrap_or((a.line, a.line + 10));
+            let extra = lookup_extra_context(&a.file_path, &a.function, &bsym);
+            if let Some(q) = oracle::make_query(dir_name, a, src, fstart, fend, extra) {
+                all_a3_queries.push(q);
+            }
+        }
+
+        // 2. Deduplicated ResourceLeak, SilentExceptionSwallow, and OPEN(psi) NecessaryPrecondition
+        let mut seen_open = HashSet::<(String, String, String)>::new();
+        let mut repo_leak_queries = Vec::new();
+        let mut repo_swallow_queries = Vec::new();
+        let mut repo_open_queries = Vec::new();
+        for ir in cone.files.values() {
+            for func in &ir.functions {
+                for r in resolve_function_assumptions(func, ir, Some(&cone)) {
+                    let bsym = match &r.verdict {
+                        ResolutionVerdict::AbductivelyOpen {
+                            boundary_symbol, ..
+                        } => boundary_symbol.clone(),
+                        _ => continue,
+                    };
+                    if !seen_open.insert((r.file_path.clone(), r.function.clone(), bsym.clone())) {
+                        continue;
+                    }
+                    let src = sources.get(&r.file_path).map(String::as_str).unwrap_or("");
+                    let extra = lookup_extra_context(&r.file_path, &r.function, &bsym);
+                    let Some(q) =
+                        oracle::make_query(dir_name, r, src, func.start_line, func.end_line, extra)
+                    else {
+                        continue;
+                    };
+                    if bsym.starts_with("resource:") {
+                        total_leak += 1;
+                        repo_leak_queries.push(q);
+                    } else if bsym.starts_with("silent_catch:") {
+                        total_swallow += 1;
+                        repo_swallow_queries.push(q);
+                    } else {
+                        total_open_dedup += 1;
+                        repo_open_queries.push(q);
+                    }
+                }
+            }
+        }
+        println!(
+            "  [{dir_name}] A3={repo_a3_count} | ResourceLeak={} | SilentSwallow={} | OPEN_null={}",
+            repo_leak_queries.len(),
+            repo_swallow_queries.len(),
+            repo_open_queries.len()
+        );
+        leak_by_repo.push((dir_name.to_string(), repo_leak_queries));
+        swallow_by_repo.push((dir_name.to_string(), repo_swallow_queries));
+        open_by_repo.push((dir_name.to_string(), repo_open_queries));
+    }
+    println!(
+        "Formal scan done in {:.2}s | Total A3={total_a3_raw}, ResourceLeak={total_leak}, SilentSwallow={total_swallow}, OPEN_null={total_open_dedup}",
+        t_scan.elapsed().as_secs_f64()
+    );
+
+    // Build stratified 60-query batch covering all 4 classes!
+    let mut batch: Vec<oracle::OracleQuery> = Vec::new();
+    let a3_take = all_a3_queries.len().min(20);
+    batch.extend(all_a3_queries.into_iter().take(a3_take));
+
+    let take_stratified = |buckets: &[(String, Vec<oracle::OracleQuery>)],
+                           limit: usize,
+                           out: &mut Vec<oracle::OracleQuery>| {
+        let start = out.len();
+        let mut round = 0usize;
+        while out.len() - start < limit {
+            let mut added = false;
+            for (_, list) in buckets {
+                if out.len() - start >= limit {
+                    break;
+                }
+                if let Some(q) = list.get(round) {
+                    out.push(q.clone());
+                    added = true;
+                }
+            }
+            if !added {
+                break;
+            }
+            round += 1;
+        }
+        out.len() - start
+    };
+    let leak_take = take_stratified(&leak_by_repo, 15, &mut batch);
+    let swallow_take = take_stratified(&swallow_by_repo, 15, &mut batch);
+    let open_take = take_stratified(
+        &open_by_repo,
+        60usize.saturating_sub(batch.len()),
+        &mut batch,
+    );
+
+    println!(
+        "\nSending {} queries to DeepSeek ({} A3 + {} ResourceLeak + {} SilentSwallow + {} OPEN_null)...",
+        batch.len(),
+        a3_take,
+        leak_take,
+        swallow_take,
+        open_take
+    );
+    let t_llm = std::time::Instant::now();
+    let outcomes = oracle::adjudicate_batch(&cfg, batch, 4);
+    let elapsed_llm = t_llm.elapsed().as_secs_f64();
+
+    let mut total_in = 0usize;
+    let mut total_out = 0usize;
+    let mut errors = 0usize;
+    let mut yes_high = Vec::new();
+    let mut yes_med_low = Vec::new();
+    let mut no_count = 0usize;
+
+    for o in outcomes {
+        total_in += o.prompt_tokens;
+        total_out += o.completion_tokens;
+        match &o.verdict {
+            Ok(v) if v.fact_verified && v.can_violate => {
+                if v.confidence.eq_ignore_ascii_case("high") {
+                    yes_high.push(o);
+                } else {
+                    yes_med_low.push(o);
+                }
+            }
+            Ok(_) => no_count += 1,
+            Err(e) => {
+                errors += 1;
+                println!(
+                    "  [ERR] {} {}:{} -> {e}",
+                    o.query.repo, o.query.assumption.file_path, o.query.assumption.line
+                );
+            }
+        }
+    }
+
+    // DeepSeek-V3.2 uncached pricing estimate: $0.28/1M input, $0.42/1M output
+    let est_usd = (total_in as f64 * 0.28 + total_out as f64 * 0.42) / 1_000_000.0;
+    println!(
+        "\n=== ORACLE RESULTS in {:.2}s | tokens: in={} out={} | est_cost=${:.4} ===",
+        elapsed_llm, total_in, total_out, est_usd
+    );
+    println!(
+        "Summary: YES(high)={}, YES(med/low)={}, NO(killed)={}, ERR={}",
+        yes_high.len(),
+        yes_med_low.len(),
+        no_count,
+        errors
+    );
+
+    println!("\n--- YES (HIGH CONFIDENCE) ---");
+    for o in &yes_high {
+        let v = o.verdict.as_ref().unwrap();
+        println!(
+            "[HIGH {:?}] {} | {}:{} ({}) | boundary=`{}`\n  Q: {}\n  Trigger: {}\n  Reason: {}",
+            o.query.assumption.source,
+            o.query.repo,
+            o.query.assumption.file_path,
+            o.query.assumption.line,
+            o.query.assumption.function,
+            o.query.boundary_symbol,
+            o.query.minimal_premise,
+            v.concrete_trigger,
+            v.reason
+        );
+    }
+
+    println!("\n--- YES (MEDIUM/LOW CONFIDENCE) ---");
+    for o in &yes_med_low {
+        let v = o.verdict.as_ref().unwrap();
+        println!(
+            "[{} {:?}] {} | {}:{} ({}) | boundary=`{}`\n  Q: {}\n  Trigger: {}\n  Reason: {}",
+            v.confidence.to_uppercase(),
+            o.query.assumption.source,
+            o.query.repo,
+            o.query.assumption.file_path,
+            o.query.assumption.line,
+            o.query.assumption.function,
+            o.query.boundary_symbol,
+            o.query.minimal_premise,
+            v.concrete_trigger,
+            v.reason
+        );
+    }
+}
+
+#[test]
+#[ignore = "Real-repo CSC slop truth test across all 10 full flagship repos after fixing DP depth truncation & leaf CSE inflation"]
+fn formal_csc_real_repo_truth_test() {
+    let base = Path::new(r"D:\Sniff-cache\tmp\stage2-flagships");
+    let repos = [
+        "pallets_flask",
+        "fastapi_fastapi",
+        "langchain-ai_langgraph",
+        "openai_openai-python",
+        "usestrix_strix",
+        "vuejs_vue",
+        "honojs_hono",
+        "colinhacks_zod",
+        "trpc_trpc",
+        "Fission-AI_OpenSpec",
+    ];
+
+    println!("\n=== REAL-REPO CSC SLOP TRUTH TEST (10 FULL FLAGSHIPS, $0) ===");
+    let mut total_funcs = 0usize;
+    let mut total_strong = 0usize;
+    let mut total_deforest = 0usize;
+    let mut total_dead_param_funcs = 0usize;
+    let mut all_hits = Vec::new();
+
+    for dir_name in repos {
+        let repo = base.join(dir_name);
+        if !repo.is_dir() {
+            continue;
+        }
+        let t0 = std::time::Instant::now();
+        let mut repo_funcs = 0usize;
+        let mut repo_hits = Vec::new();
+        let mut repo_deforest = 0usize;
+        let mut repo_dead_p = 0usize;
+
+        for entry in ignore::WalkBuilder::new(&repo).build().flatten() {
+            let p = entry.path();
+            if !p.is_file() {
+                continue;
+            }
+            let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("");
+            if !matches!(ext, "py" | "ts" | "tsx" | "js" | "jsx") {
+                continue;
+            }
+            let Ok(rel_p) = p.strip_prefix(&repo) else {
+                continue;
+            };
+            let rel = rel_p.to_string_lossy().replace('\\', "/");
+            let lower = rel.to_ascii_lowercase();
+            let skip = lower.split('/').any(|s| {
+                matches!(
+                    s,
+                    "node_modules"
+                        | "dist"
+                        | "build"
+                        | "docs"
+                        | "docs_src"
+                        | "fixtures"
+                        | "__fixtures__"
+                        | "tests"
+                        | "test"
+                        | "__tests__"
+                        | "bench"
+                        | "benchmarks"
+                        | "examples"
+                        | "scripts"
+                        | "website"
+                        | "types"
+                        | "assets"
+                        | "static"
+                )
+            }) || lower.contains(".test.")
+                || lower.contains(".spec.")
+                || lower.contains(".min.")
+                || lower.ends_with(".d.ts")
+                || lower.starts_with("test_")
+                || lower.contains("/test_");
+            if skip {
+                continue;
+            }
+            let Ok(src) = std::fs::read_to_string(p) else {
+                continue;
+            };
+            if src.lines().any(|l| l.len() > 2000) || super::slop::is_generated_source(&src) {
+                continue;
+            }
+            let Some(ir) = lower_source_file(&rel, &src) else {
+                continue;
+            };
+            let mut name_counts = std::collections::HashMap::<&str, usize>::new();
+            for f in &ir.functions {
+                *name_counts.entry(f.name.as_str()).or_insert(0) += 1;
+            }
+            let internal_helpers: Vec<_> = ir
+                .functions
+                .iter()
+                .filter(|f| !f.is_exported && name_counts.get(f.name.as_str()) == Some(&1))
+                .collect();
+
+            for func in &ir.functions {
+                repo_funcs += 1;
+                let callees: Vec<_> = internal_helpers
+                    .iter()
+                    .copied()
+                    .filter(|h| {
+                        h.name != func.name
+                            && func.nodes.iter().any(|n| {
+                                matches!(&n.op, super::RvsdgOp::Call { callee, .. } if callee == &h.name)
+                            })
+                    })
+                    .collect();
+                let cert = compress_subsystem(func, &callees);
+
+                // Explicitly report our two prior false-over-compression regressions!
+                if (dir_name == "fastapi_fastapi" && func.name == "get_openapi_path")
+                    || (dir_name == "usestrix_strix" && func.name == "run_strix_scan")
+                {
+                    println!(
+                        "  [REGRESSION CHECK] {} | rho={:.1}% ({}->{}) dead_params={:?} deforest={} dead_br={} inlined={:?}",
+                        cert.root_function,
+                        cert.slop_quotient * 100.0,
+                        cert.original_cost,
+                        cert.minimal_cost,
+                        cert.dead_params,
+                        cert.deforested_fields,
+                        cert.collapsed_branches,
+                        cert.inlined_wrappers
+                    );
+                }
+
+                if cert.deforested_fields > 0 {
+                    repo_deforest += 1;
+                }
+                if !cert.dead_params.is_empty() && func.is_exported {
+                    repo_dead_p += 1;
+                }
+                if cert.original_cost >= 24
+                    && cert.slop_quotient >= 0.35
+                    && (cert.deforested_fields > 0
+                        || cert.collapsed_branches >= 2
+                        || !cert.dead_params.is_empty())
+                {
+                    repo_hits.push((dir_name.to_string(), cert));
+                }
+            }
+        }
+        repo_hits.sort_by(|a, b| {
+            b.1.dead_computation_cost
+                .cmp(&a.1.dead_computation_cost)
+                .then_with(|| a.1.root_function.cmp(&b.1.root_function))
+        });
+        total_funcs += repo_funcs;
+        total_strong += repo_hits.len();
+        total_deforest += repo_deforest;
+        total_dead_param_funcs += repo_dead_p;
+        println!(
+            "[{dir_name}] {repo_funcs} funcs in {}ms | strong_slop={} | deforest_hits={repo_deforest} | exported_dead_param_funcs={repo_dead_p}",
+            t0.elapsed().as_millis(),
+            repo_hits.len()
+        );
+        for (_, c) in repo_hits.iter().take(2) {
+            println!(
+                "   [CSC] {} rho={:.1}% ({}->{}) deforest={} dead_br={} clones={} dead_params={:?} inlined={:?}",
+                c.root_function,
+                c.slop_quotient * 100.0,
+                c.original_cost,
+                c.minimal_cost,
+                c.deforested_fields,
+                c.collapsed_branches,
+                c.merged_clones,
+                c.dead_params,
+                c.inlined_wrappers
+            );
+        }
+        all_hits.extend(repo_hits);
+    }
+    all_hits.sort_by_key(|b| std::cmp::Reverse(b.1.dead_computation_cost));
+    println!(
+        "\n=== CSC TOTAL: {total_funcs} funcs | strong_slop={total_strong} | deforest_hits={total_deforest} | exported_dead_param_funcs={total_dead_param_funcs} ==="
+    );
+    println!("\n--- TOP 10 CONSTRUCTIVE SLOP CERTIFICATES ACROSS ALL 10 REPOS ---");
+    for (repo, c) in all_hits.iter().take(10) {
+        println!(
+            "[{repo}] {} | rho={:.1}% ({}->{}) deforest={} dead_br={} clones={} dead_params={:?} inlined={:?}",
+            c.root_function,
+            c.slop_quotient * 100.0,
+            c.original_cost,
+            c.minimal_cost,
+            c.deforested_fields,
+            c.collapsed_branches,
+            c.merged_clones,
+            c.dead_params,
+            c.inlined_wrappers
+        );
+        for step in c.proof_steps.iter().take(4) {
+            println!("    - [{}] {}", step.rule, step.detail);
+        }
+    }
+}
+
+#[test]
+fn phase4_cross_file_slop_proves_passthrough_constant_plumbing_and_clones() {
+    use super::slop::{SlopKind, analyze_cross_file_slop};
+    use std::collections::{BTreeMap, HashMap};
+
+    let f1 = r#"
+def entry_point(user_id, payload, region):
+    a = _relay_order(user_id, payload, region)
+    b = _execute_billing(user_id, payload, legacy_mode=False)
+    c = _execute_billing(user_id, payload, legacy_mode=False)
+    d = _execute_billing(user_id, payload, legacy_mode=False)
+    return (a, b, c, d)
+
+def _relay_order(user_id, payload, region):
+    return _dispatch_order(user_id, payload, region)
+
+def _dispatch_order(user_id, payload, region):
+    return send_wire(user_id, payload, region)
+
+def _execute_billing(user_id, payload, legacy_mode=False):
+    if legacy_mode:
+        return run_old_v1(user_id, payload)
+    return run_new_v2(user_id, payload)
+
+def process_invoice_v1(items, client, tax_rate):
+    total = 0
+    out = []
+    for item in items:
+        if item.active:
+            price = compute_price(item.sku, item.qty)
+            tax = compute_tax(price, tax_rate)
+            line_sum = price + tax
+            total = total + line_sum
+            record = make_line(item.sku, line_sum)
+            out.append(record)
+    if total == 0:
+        raise ValueError("empty invoice")
+    receipt = client.submit(out, total)
+    log_audit(receipt.id, total)
+    return receipt
+"#;
+    let f2 = r#"
+def process_invoice_v2(entries, gateway, rate):
+    grand = 0
+    rows = []
+    for entry in entries:
+        if entry.active:
+            base = compute_price(entry.sku, entry.qty)
+            duty = compute_tax(base, rate)
+            subtotal = base + duty
+            grand = grand + subtotal
+            rec = make_line(entry.sku, subtotal)
+            rows.append(rec)
+    if grand == 0:
+        raise ValueError("empty invoice")
+    res = gateway.submit(rows, grand)
+    log_audit(res.id, grand)
+    return res
+"#;
+
+    let ir1 = lower_source_file("billing_v1.py", f1).unwrap();
+    let ir2 = lower_source_file("billing_v2.py", f2).unwrap();
+    let mut files = BTreeMap::new();
+    let mut summaries = HashMap::new();
+    for ir in [ir1, ir2] {
+        for f in &ir.functions {
+            summaries.insert(
+                (ir.file_path.clone(), f.qual_name.clone(), f.start_line),
+                FunctionSummary::from_rvsdg(f),
+            );
+        }
+        files.insert(ir.file_path.clone(), ir);
+    }
+    let cone = LocalConeIndex {
+        repo_root: Path::new(".").to_path_buf(),
+        files_indexed: files.len(),
+        files,
+        summaries,
+        call_edges: Vec::new(),
+        elapsed_ms: 0,
+    };
+
+    let candidates = analyze_cross_file_slop(&cone);
+    assert!(
+        candidates.iter().any(|c| c.kind == SlopKind::PassThroughWrapper && c.primary_function == "_relay_order"),
+        "expected S1 pass-through chain on _relay_order: {candidates:?}"
+    );
+    assert!(
+        candidates
+            .iter()
+            .any(|c| c.kind == SlopKind::ConstantPlumbedParam
+                && c.primary_function == "_execute_billing"
+                && c.proof_fact.contains("legacy_mode")),
+        "expected S2 constant-plumbed legacy_mode on _execute_billing: {candidates:?}"
+    );
+    assert!(
+        candidates
+            .iter()
+            .any(|c| c.kind == SlopKind::SemanticClonePair
+                && c.primary_function.starts_with("process_invoice")),
+        "expected S3 cross-file semantic clone between process_invoice_v1 and process_invoice_v2: {candidates:?}"
+    );
+}
+
+#[test]
+#[ignore = "Live ~$0.015 truth test: runs cross-file RVSDG slop proofs (S1/S2/S3) + inverted DeepSeek intent oracle across all 10 full flagship repos"]
+fn formal_cross_file_slop_truth_test() {
+    use super::oracle;
+    use super::slop::{SlopKind, analyze_cross_file_slop};
+    use std::collections::{BTreeMap, HashMap};
+
+    let cfg = oracle::OracleConfig::from_env()
+        .expect("OracleConfig requires SNIFF_API_KEY / DEEPSEEK_API_KEY");
+    println!(
+        "\n=== LIVE CROSS-FILE STRUCTURAL SLOP TRUTH TEST (S1/S2/S3 + {}, 10 FULL FLAGSHIPS) ===",
+        cfg.model
+    );
+
+    let base = Path::new(r"D:\Sniff-cache\tmp\stage2-flagships");
+    let repos = [
+        "pallets_flask",
+        "fastapi_fastapi",
+        "langchain-ai_langgraph",
+        "openai_openai-python",
+        "usestrix_strix",
+        "vuejs_vue",
+        "honojs_hono",
+        "colinhacks_zod",
+        "trpc_trpc",
+        "Fission-AI_OpenSpec",
+    ];
+
+    let mut s1_by_repo: Vec<(String, Vec<oracle::SlopOracleQuery>)> = Vec::new();
+    let mut s2_by_repo: Vec<(String, Vec<oracle::SlopOracleQuery>)> = Vec::new();
+    let mut s3_by_repo: Vec<(String, Vec<oracle::SlopOracleQuery>)> = Vec::new();
+    let mut total_s1 = 0usize;
+    let mut total_s2 = 0usize;
+    let mut total_s3 = 0usize;
+
+    let t_scan = std::time::Instant::now();
+    for dir_name in repos {
+        let repo = base.join(dir_name);
+        if !repo.is_dir() {
+            continue;
+        }
+        let mut files_map = BTreeMap::new();
+        let mut summaries = HashMap::new();
+        let mut sources: HashMap<String, String> = HashMap::new();
+
+        for entry in ignore::WalkBuilder::new(&repo).build().flatten() {
+            let p = entry.path();
+            if !p.is_file() {
+                continue;
+            }
+            let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("");
+            if !matches!(ext, "py" | "ts" | "tsx" | "js" | "jsx") {
+                continue;
+            }
+            let Ok(rel_p) = p.strip_prefix(&repo) else {
+                continue;
+            };
+            let rel = rel_p.to_string_lossy().replace('\\', "/");
+            let lower = rel.to_ascii_lowercase();
+            let skip = lower.split('/').any(|s| {
+                matches!(
+                    s,
+                    "node_modules"
+                        | "dist"
+                        | "build"
+                        | "docs"
+                        | "docs_src"
+                        | "fixtures"
+                        | "__fixtures__"
+                        | "tests"
+                        | "test"
+                        | "__tests__"
+                        | "bench"
+                        | "benchmarks"
+                        | "examples"
+                        | "scripts"
+                        | "website"
+                        | "types"
+                        | "assets"
+                        | "static"
+                )
+            }) || lower.contains(".test.")
+                || lower.contains(".spec.")
+                || lower.contains(".min.")
+                || lower.ends_with(".d.ts")
+                || lower.starts_with("test_")
+                || lower.contains("/test_");
+            if skip {
+                continue;
+            }
+            let Ok(src) = std::fs::read_to_string(p) else {
+                continue;
+            };
+            if src.lines().any(|l| l.len() > 2000) || super::slop::is_generated_source(&src) {
+                continue;
+            }
+            if let Some(ir) = lower_source_file(&rel, &src) {
+                for f in &ir.functions {
+                    summaries.insert(
+                        (ir.file_path.clone(), f.qual_name.clone(), f.start_line),
+                        FunctionSummary::from_rvsdg(f),
+                    );
+                }
+                sources.insert(rel.clone(), src);
+                files_map.insert(rel, ir);
+            }
+        }
+
+        let cone = LocalConeIndex {
+            repo_root: repo.clone(),
+            files_indexed: files_map.len(),
+            files: files_map,
+            summaries,
+            call_edges: Vec::new(),
+            elapsed_ms: 0,
+        };
+
+        let candidates = analyze_cross_file_slop(&cone);
+        let mut r_s1 = Vec::new();
+        let mut r_s2 = Vec::new();
+        let mut r_s3 = Vec::new();
+
+        for c in candidates {
+            let primary_code = sources
+                .get(&c.primary_file)
+                .map(|s| {
+                    oracle::extract_function_excerpt(s, c.primary_line, c.primary_end_line, None)
+                })
+                .unwrap_or_default();
+            let secondary_code = match (&c.secondary_file, c.secondary_line, c.secondary_end_line) {
+                (Some(sf), Some(sl), Some(se)) => sources
+                    .get(sf)
+                    .map(|s| oracle::extract_function_excerpt(s, sl, se, None))
+                    .unwrap_or_default(),
+                _ => String::new(),
+            };
+            let q = oracle::SlopOracleQuery {
+                repo: dir_name.to_string(),
+                candidate: c,
+                primary_code,
+                secondary_code,
+            };
+            match q.candidate.kind {
+                SlopKind::PassThroughWrapper => r_s1.push(q),
+                SlopKind::ConstantPlumbedParam => r_s2.push(q),
+                SlopKind::SemanticClonePair => r_s3.push(q),
+            }
+        }
+        total_s1 += r_s1.len();
+        total_s2 += r_s2.len();
+        total_s3 += r_s3.len();
+        println!(
+            "  [{dir_name}] S1_passthrough={} | S2_const_plumbing={} | S3_semantic_clones={}",
+            r_s1.len(),
+            r_s2.len(),
+            r_s3.len()
+        );
+        s1_by_repo.push((dir_name.to_string(), r_s1));
+        s2_by_repo.push((dir_name.to_string(), r_s2));
+        s3_by_repo.push((dir_name.to_string(), r_s3));
+    }
+    println!(
+        "Cross-file slop scan done in {:.2}s | Total S1={total_s1}, S2={total_s2}, S3={total_s3}",
+        t_scan.elapsed().as_secs_f64()
+    );
+
+    let mut batch: Vec<oracle::SlopOracleQuery> = Vec::new();
+    let take_stratified = |buckets: &[(String, Vec<oracle::SlopOracleQuery>)],
+                           limit: usize,
+                           out: &mut Vec<oracle::SlopOracleQuery>| {
+        let start = out.len();
+        let mut round = 0usize;
+        while out.len() - start < limit {
+            let mut added = false;
+            for (_, list) in buckets {
+                if out.len() - start >= limit {
+                    break;
+                }
+                if let Some(q) = list.get(round) {
+                    out.push(q.clone());
+                    added = true;
+                }
+            }
+            if !added {
+                break;
+            }
+            round += 1;
+        }
+        out.len() - start
+    };
+    let n1 = take_stratified(&s1_by_repo, 15, &mut batch);
+    let n2 = take_stratified(&s2_by_repo, 15, &mut batch);
+    let n3 = take_stratified(&s3_by_repo, 15, &mut batch);
+
+    println!(
+        "\nSending {} slop candidates to DeepSeek ({n1} S1 + {n2} S2 + {n3} S3)...",
+        batch.len()
+    );
+    let t_llm = std::time::Instant::now();
+    let outcomes = oracle::adjudicate_slop_batch(&cfg, batch, 4);
+    let elapsed_llm = t_llm.elapsed().as_secs_f64();
+
+    let mut total_in = 0usize;
+    let mut total_out = 0usize;
+    let mut yes_high = Vec::new();
+    let mut yes_med = Vec::new();
+    let mut fact_rejected = 0usize;
+    let mut no_count = 0usize;
+    let mut err_count = 0usize;
+
+    for o in outcomes {
+        total_in += o.prompt_tokens;
+        total_out += o.completion_tokens;
+        match &o.verdict {
+            Ok(v) if !v.fact_verified => fact_rejected += 1,
+            Ok(v) if v.is_slop => {
+                if v.confidence.eq_ignore_ascii_case("high") {
+                    yes_high.push(o);
+                } else {
+                    yes_med.push(o);
+                }
+            }
+            Ok(_) => no_count += 1,
+            Err(e) => {
+                err_count += 1;
+                println!("  [ERR] {} -> {e}", o.query.candidate.primary_file);
+            }
+        }
+    }
+
+    let est_usd = (total_in as f64 * 0.28 + total_out as f64 * 0.42) / 1_000_000.0;
+    println!(
+        "\n=== SLOP ORACLE RESULTS in {:.2}s | tokens: in={} out={} | est_cost=${:.4} ===",
+        elapsed_llm, total_in, total_out, est_usd
+    );
+    println!(
+        "Summary: SLOP(high)={}, SLOP(med/low)={}, INTENTIONAL(killed)={}, FACT_REJECTED={}, ERR={}",
+        yes_high.len(),
+        yes_med.len(),
+        no_count,
+        fact_rejected,
+        err_count
+    );
+
+    println!("\n--- CONFIRMED SLOP (HIGH CONFIDENCE) ---");
+    for o in &yes_high {
+        let v = o.verdict.as_ref().unwrap();
+        let c = &o.query.candidate;
+        println!(
+            "[HIGH {:?}] {} | {}:{} ({}) | {}\n  Fix: {}\n  Reason: {}",
+            c.kind,
+            o.query.repo,
+            c.primary_file,
+            c.primary_line,
+            c.primary_function,
+            c.proof_fact,
+            v.actionable_fix,
+            v.reason
+        );
+    }
+
+    println!("\n--- CONFIRMED SLOP (MEDIUM/LOW CONFIDENCE) ---");
+    for o in &yes_med {
+        let v = o.verdict.as_ref().unwrap();
+        let c = &o.query.candidate;
+        println!(
+            "[{} {:?}] {} | {}:{} ({}) | {}\n  Fix: {}\n  Reason: {}",
+            v.confidence.to_uppercase(),
+            c.kind,
+            o.query.repo,
+            c.primary_file,
+            c.primary_line,
+            c.primary_function,
+            c.proof_fact,
+            v.actionable_fix,
+            v.reason
+        );
+    }
+}
+
+#[test]
+#[ignore = "Generic live dual-engine audit (Half 1 Broken Contracts + Half 2 Structural Slop) over comma-separated label=path pairs in SNIFF_FORMAL_AUDIT_REPOS"]
+fn formal_multi_repo_live_audit() {
+    use super::oracle;
+    use super::slop::{SlopKind, analyze_cross_file_slop};
+    use std::collections::{BTreeMap, HashMap, HashSet};
+
+    let spec = std::env::var("SNIFF_FORMAL_AUDIT_REPOS")
+        .expect("set SNIFF_FORMAL_AUDIT_REPOS=label1=path1;label2=path2");
+    let cfg = oracle::OracleConfig::from_env()
+        .expect("OracleConfig requires SNIFF_API_KEY / DEEPSEEK_API_KEY");
+    let max_per_repo_bugs: usize = std::env::var("SNIFF_AUDIT_BUG_CAP")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(6);
+    let max_per_repo_slop: usize = std::env::var("SNIFF_AUDIT_SLOP_CAP")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(8);
+
+    let pairs: Vec<(String, std::path::PathBuf)> = spec
+        .split(';')
+        .filter_map(|part| {
+            let (label, path) = part.split_once('=')?;
+            let p = std::path::PathBuf::from(path.trim());
+            p.is_dir().then(|| (label.trim().to_string(), p))
+        })
+        .collect();
+
+    println!(
+        "\n=== DUAL FORMAL ENGINE LIVE AUDIT ({} repos, model={}) ===",
+        pairs.len(),
+        cfg.model
+    );
+
+    let mut bug_queries: Vec<oracle::OracleQuery> = Vec::new();
+    let mut slop_queries: Vec<oracle::SlopOracleQuery> = Vec::new();
+    let mut sat_findings: Vec<(String, super::aar::ResolvedAssumption)> = Vec::new();
+
+    for (label, repo) in &pairs {
+        let t0 = std::time::Instant::now();
+        let mut files_map = BTreeMap::new();
+        let mut summaries = HashMap::new();
+        let mut sources: HashMap<String, String> = HashMap::new();
+        let mut func_spans: HashMap<(String, String), (usize, usize)> = HashMap::new();
+        let mut class_ctors: HashMap<(String, String), (usize, usize)> = HashMap::new();
+        let mut callee_defs: HashMap<String, (String, usize, usize)> = HashMap::new();
+        let mut func_count = 0usize;
+
+        for entry in ignore::WalkBuilder::new(repo).build().flatten() {
+            let p = entry.path();
+            if !p.is_file() {
+                continue;
+            }
+            let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("");
+            if !matches!(ext, "py" | "ts" | "tsx" | "js" | "jsx" | "rs") {
+                continue;
+            }
+            let Ok(rel_p) = p.strip_prefix(repo) else {
+                continue;
+            };
+            let rel = rel_p.to_string_lossy().replace('\\', "/");
+            let lower = rel.to_ascii_lowercase();
+            let skip = lower.split('/').any(|s| {
+                matches!(
+                    s,
+                    "node_modules"
+                        | "target"
+                        | "dist"
+                        | "build"
+                        | ".next"
+                        | ".venv"
+                        | "venv"
+                        | "__pycache__"
+                        | "docs"
+                        | "docs_src"
+                        | "fixtures"
+                        | "gold_fixtures"
+                        | "__fixtures__"
+                        | "tests"
+                        | "test"
+                        | "__tests__"
+                        | "bench"
+                        | "benchmarks"
+                        | "examples"
+                        | "scripts"
+                        | "website"
+                        | "types"
+                        | "assets"
+                        | "static"
+                        | "vendor"
+                        | "migrations"
+                )
+            }) || lower.contains(".test.")
+                || lower.contains(".spec.")
+                || lower.contains(".min.")
+                || lower.ends_with(".d.ts")
+                || lower.starts_with("test_")
+                || lower.contains("/test_");
+            if skip {
+                continue;
+            }
+            let Ok(src) = std::fs::read_to_string(p) else {
+                continue;
+            };
+            if src.lines().any(|l| l.len() > 2000) || super::slop::is_generated_source(&src) {
+                continue;
+            }
+            if let Some(ir) = lower_source_file(&rel, &src) {
+                for f in &ir.functions {
+                    func_count += 1;
+                    func_spans.insert(
+                        (rel.clone(), f.qual_name.clone()),
+                        (f.start_line, f.end_line),
+                    );
+                    if (f.name == "constructor" || f.name == "__init__")
+                        && let Some((cls, _)) = f.qual_name.split_once('.')
+                    {
+                        class_ctors
+                            .insert((rel.clone(), cls.to_string()), (f.start_line, f.end_line));
+                    }
+                    if f.qual_name == f.name {
+                        callee_defs
+                            .entry(f.name.clone())
+                            .or_insert_with(|| (rel.clone(), f.start_line, f.end_line));
+                    }
+                    summaries.insert(
+                        (ir.file_path.clone(), f.qual_name.clone(), f.start_line),
+                        FunctionSummary::from_rvsdg(f),
+                    );
+                }
+                sources.insert(rel.clone(), src);
+                files_map.insert(rel, ir);
+            }
+        }
+
+        let cone = LocalConeIndex {
+            repo_root: repo.clone(),
+            files_indexed: files_map.len(),
+            files: files_map,
+            summaries,
+            call_edges: Vec::new(),
+            elapsed_ms: t0.elapsed().as_millis(),
+        };
+
+        let lookup_extra = |rel_file: &str, func_qual: &str, sym: &str| -> String {
+            let mut out = String::new();
+            let clean = sym
+                .trim_start_matches("try:")
+                .trim_start_matches("resource:")
+                .trim_end_matches("()");
+            if let Some((cfile, cstart, cend)) = callee_defs.get(clean)
+                && let Some(csrc) = sources.get(cfile)
+            {
+                out.push_str(&format!("Callee `{clean}` in {cfile}:{cstart}-{cend}:\n"));
+                out.push_str(&oracle::extract_function_excerpt(
+                    csrc, *cstart, *cend, None,
+                ));
+            }
+            if let Some((cls, _)) = func_qual.split_once('.')
+                && let Some(&(cs, ce)) = class_ctors.get(&(rel_file.to_string(), cls.to_string()))
+                && let Some(csrc) = sources.get(rel_file)
+            {
+                out.push_str(&format!(
+                    "Enclosing class `{cls}` constructor ({cs}-{ce}):\n"
+                ));
+                out.push_str(&oracle::extract_function_excerpt(csrc, cs, ce, None));
+            }
+            out
+        };
+
+        // Half 1: SAT + A3 + OPEN(psi)
+        let mut unsat = 0usize;
+        let mut repo_sat = 0usize;
+        let mut repo_a3 = Vec::new();
+        let mut repo_open = Vec::new();
+        let mut seen_bug = HashSet::<(String, String, String)>::new();
+
+        for a in mine_may_belief_outliers(&cone) {
+            if let ResolutionVerdict::AbductivelyOpen {
+                ref boundary_symbol,
+                ..
+            } = a.verdict
+                && seen_bug.insert((
+                    a.file_path.clone(),
+                    a.function.clone(),
+                    boundary_symbol.clone(),
+                ))
+            {
+                let src = sources.get(&a.file_path).map(String::as_str).unwrap_or("");
+                let (fs, fe) = func_spans
+                    .get(&(a.file_path.clone(), a.function.clone()))
+                    .copied()
+                    .unwrap_or((a.line, a.line + 10));
+                let extra = lookup_extra(&a.file_path, &a.function, boundary_symbol);
+                if let Some(q) = oracle::make_query(label, a, src, fs, fe, extra) {
+                    repo_a3.push(q);
+                }
+            }
+        }
+        for ir in cone.files.values() {
+            for func in &ir.functions {
+                for r in resolve_function_assumptions(func, ir, Some(&cone)) {
+                    match &r.verdict {
+                        ResolutionVerdict::ProvenImpossible => unsat += 1,
+                        ResolutionVerdict::ProvenViolated { .. } => {
+                            repo_sat += 1;
+                            sat_findings.push((label.clone(), r));
+                        }
+                        ResolutionVerdict::AbductivelyOpen {
+                            boundary_symbol, ..
+                        } => {
+                            if boundary_symbol.starts_with("silent_catch:") {
+                                continue;
+                            }
+                            if seen_bug.insert((
+                                r.file_path.clone(),
+                                r.function.clone(),
+                                boundary_symbol.clone(),
+                            )) {
+                                let src =
+                                    sources.get(&r.file_path).map(String::as_str).unwrap_or("");
+                                let extra =
+                                    lookup_extra(&r.file_path, &r.function, boundary_symbol);
+                                if let Some(q) = oracle::make_query(
+                                    label,
+                                    r,
+                                    src,
+                                    func.start_line,
+                                    func.end_line,
+                                    extra,
+                                ) {
+                                    repo_open.push(q);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Half 2: Cross-file S1/S2/S3
+        let slop_cands = analyze_cross_file_slop(&cone);
+        let s1_n = slop_cands
+            .iter()
+            .filter(|c| c.kind == SlopKind::PassThroughWrapper)
+            .count();
+        let s2_n = slop_cands
+            .iter()
+            .filter(|c| c.kind == SlopKind::ConstantPlumbedParam)
+            .count();
+        let s3_n = slop_cands
+            .iter()
+            .filter(|c| c.kind == SlopKind::SemanticClonePair)
+            .count();
+
+        println!(
+            "  [{label}] {} files, {func_count} funcs in {}ms | UNSAT={unsat} SAT={repo_sat} A3={} OPEN={} | S1={s1_n} S2={s2_n} S3={s3_n}",
+            cone.files_indexed,
+            t0.elapsed().as_millis(),
+            repo_a3.len(),
+            repo_open.len()
+        );
+
+        // Select capped bug queries per repo (prefer A3 first, then OPEN)
+        let mut taken_bugs = 0usize;
+        for q in repo_a3 {
+            if taken_bugs >= max_per_repo_bugs {
+                break;
+            }
+            bug_queries.push(q);
+            taken_bugs += 1;
+        }
+        for q in repo_open {
+            if taken_bugs >= max_per_repo_bugs {
+                break;
+            }
+            bug_queries.push(q);
+            taken_bugs += 1;
+        }
+
+        // Select capped slop queries per repo (balanced across S1, S2, S3)
+        let mut by_kind: [Vec<_>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+        for c in slop_cands {
+            let primary_code = sources
+                .get(&c.primary_file)
+                .map(|s| {
+                    oracle::extract_function_excerpt(s, c.primary_line, c.primary_end_line, None)
+                })
+                .unwrap_or_default();
+            let secondary_code = match (&c.secondary_file, c.secondary_line, c.secondary_end_line) {
+                (Some(sf), Some(sl), Some(se)) => sources
+                    .get(sf)
+                    .map(|s| oracle::extract_function_excerpt(s, sl, se, None))
+                    .unwrap_or_default(),
+                _ => String::new(),
+            };
+            let idx = match c.kind {
+                SlopKind::PassThroughWrapper => 0,
+                SlopKind::ConstantPlumbedParam => 1,
+                SlopKind::SemanticClonePair => 2,
+            };
+            by_kind[idx].push(oracle::SlopOracleQuery {
+                repo: label.clone(),
+                candidate: c,
+                primary_code,
+                secondary_code,
+            });
+        }
+        let mut taken_slop = 0usize;
+        let mut r = 0usize;
+        while taken_slop < max_per_repo_slop {
+            let mut added = false;
+            for bucket in &by_kind {
+                if taken_slop >= max_per_repo_slop {
+                    break;
+                }
+                if let Some(q) = bucket.get(r) {
+                    slop_queries.push(q.clone());
+                    taken_slop += 1;
+                    added = true;
+                }
+            }
+            if !added {
+                break;
+            }
+            r += 1;
+        }
+    }
+
+    println!(
+        "\n--- DETERMINISTIC SAT WITNESSES ({}) ---",
+        sat_findings.len()
+    );
+    for (repo, sat) in &sat_findings {
+        if let ResolutionVerdict::ProvenViolated { witness } = &sat.verdict {
+            println!(
+                "  [SAT {:?}] {repo} | {}:{} ({}) -> {witness}",
+                sat.source, sat.file_path, sat.line, sat.function
+            );
+        }
+    }
+
+    println!(
+        "\nRunning DeepSeek oracle: {} bug queries + {} slop queries...",
+        bug_queries.len(),
+        slop_queries.len()
+    );
+    let t_llm = std::time::Instant::now();
+    let bug_outcomes = oracle::adjudicate_batch(&cfg, bug_queries, 4);
+    let slop_outcomes = oracle::adjudicate_slop_batch(&cfg, slop_queries, 4);
+
+    let mut total_in = 0usize;
+    let mut total_out = 0usize;
+    let mut bug_yes = Vec::new();
+    let mut bug_no = 0usize;
+    for o in bug_outcomes {
+        total_in += o.prompt_tokens;
+        total_out += o.completion_tokens;
+        match &o.verdict {
+            Ok(v) if v.fact_verified && v.can_violate => bug_yes.push(o),
+            Ok(_) => bug_no += 1,
+            Err(e) => println!("  [BUG-ERR] {} -> {e}", o.query.assumption.file_path),
+        }
+    }
+    let mut slop_yes = Vec::new();
+    let mut slop_no = 0usize;
+    let mut slop_fact_rej = 0usize;
+    for o in slop_outcomes {
+        total_in += o.prompt_tokens;
+        total_out += o.completion_tokens;
+        match &o.verdict {
+            Ok(v) if !v.fact_verified => slop_fact_rej += 1,
+            Ok(v) if v.is_slop => slop_yes.push(o),
+            Ok(_) => slop_no += 1,
+            Err(e) => println!("  [SLOP-ERR] {} -> {e}", o.query.candidate.primary_file),
+        }
+    }
+
+    let est_usd = (total_in as f64 * 0.28 + total_out as f64 * 0.42) / 1_000_000.0;
+    println!(
+        "\n=== AUDIT COMPLETE in {:.2}s | tokens: in={total_in} out={total_out} | est_cost=${est_usd:.4} ===",
+        t_llm.elapsed().as_secs_f64()
+    );
+    println!(
+        "Bugs: YES={}, NO={bug_no} | Slop: YES={}, INTENTIONAL={slop_no}, FACT_REJECTED={slop_fact_rej}",
+        bug_yes.len(),
+        slop_yes.len()
+    );
+
+    println!("\n--- CONFIRMED BUGS (ORACLE YES) ---");
+    for o in &bug_yes {
+        let v = o.verdict.as_ref().unwrap();
+        println!(
+            "[{} {:?}] {} | {}:{} ({}) | boundary=`{}`\n  Q: {}\n  Trigger: {}\n  Reason: {}",
+            v.confidence.to_uppercase(),
+            o.query.assumption.source,
+            o.query.repo,
+            o.query.assumption.file_path,
+            o.query.assumption.line,
+            o.query.assumption.function,
+            o.query.boundary_symbol,
+            o.query.minimal_premise,
+            v.concrete_trigger,
+            v.reason
+        );
+    }
+
+    println!("\n--- CONFIRMED SLOP (ORACLE YES) ---");
+    for o in &slop_yes {
+        let v = o.verdict.as_ref().unwrap();
+        let c = &o.query.candidate;
+        println!(
+            "[{} {:?}] {} | {}:{} ({}) | {}\n  Fix: {}\n  Reason: {}",
+            v.confidence.to_uppercase(),
+            c.kind,
+            o.query.repo,
+            c.primary_file,
+            c.primary_line,
+            c.primary_function,
+            c.proof_fact,
+            v.actionable_fix,
+            v.reason
+        );
+    }
+}
