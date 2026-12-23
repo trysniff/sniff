@@ -822,8 +822,5 @@ fn is_sync_async_mirror_pair(file_a: &str, qual_a: &str, file_b: &str, qual_b: &
     }
     // Zod v3 vs v4 parallel legacy/next major-version directories!
     let strip_ver = |f: &str| f.replace("/v3/", "/vX/").replace("/v4/", "/vX/");
-    if strip_ver(file_a) == strip_ver(file_b) && file_a != file_b {
-        return true;
-    }
-    false
+    strip_ver(file_a) == strip_ver(file_b) && file_a != file_b
 }
