@@ -399,9 +399,6 @@ fn ingest_document(
     } else {
         document.language.clone()
     };
-    if index.documents.contains_key(&path) {
-        return Err(format!("SCIP index contains duplicate document {}", path.0));
-    }
     let encoding = match ranges::position_encoding(document) {
         Ok(encoding) => encoding,
         Err(error) if document.position_encoding.value() == 0 => {
@@ -409,6 +406,22 @@ fn ingest_document(
         }
         Err(error) => return Err(error),
     };
+    if let Some(existing) = index.documents.get(&path) {
+        if !typescript_provider
+            || existing.language != language
+            || existing.position_encoding != encoding
+        {
+            return Err(format!("SCIP index contains duplicate document {}", path.0));
+        }
+        record_provider_diagnostic(
+            index,
+            format!(
+                "{} emitted duplicate project-reference document {:?}; kept first complete document",
+                provider_name, path.0
+            ),
+        );
+        return Ok(());
+    }
 
     for information in &document.symbols {
         if contains_malformed_local_identity(information, provider_with_local_symbols) {

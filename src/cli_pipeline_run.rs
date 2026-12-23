@@ -548,10 +548,15 @@ pub async fn run(
         return Ok(3);
     }
     eprintln!("Building compiler semantic index...");
+    let context_files_for_scope: Vec<crate::types::FileRecord> = if scope.is_scoped() {
+        filter_context_files_to_scoped_language_families(&all_file_records, &file_records)
+    } else {
+        all_file_records.clone()
+    };
     let (compiler_method_evidence, compiler_cache_disposition) =
         super::preflight::build_compiler_method_contexts(
             &repository_root,
-            &all_file_records,
+            &context_files_for_scope,
             &semantic_cache,
         )
         .await
@@ -591,7 +596,7 @@ pub async fn run(
             compiler_returned_callables: &compiler_method_evidence.returned_callables,
             compiler_method_references: &compiler_method_evidence.references,
             repository_root: &repository_root,
-            extra_context_files: &all_file_records,
+            extra_context_files: &context_files_for_scope,
             proof_test_command: proof_commands.test_command.as_deref(),
             proof_differential_command: proof_commands.differential_command.as_deref(),
         },
@@ -642,6 +647,32 @@ pub async fn run(
         has_issues,
         run_report.stats.ai_failed_reviews,
     ))
+}
+
+fn indexer_language_family(language: &str) -> &'static str {
+    match language.to_ascii_lowercase().as_str() {
+        "javascript" | "typescript" => "js_ts",
+        "python" => "python",
+        "rust" => "rust",
+        "go" => "go",
+        "kotlin" => "kotlin",
+        _ => "other",
+    }
+}
+
+fn filter_context_files_to_scoped_language_families(
+    all_files: &[crate::types::FileRecord],
+    scoped_files: &[crate::types::FileRecord],
+) -> Vec<crate::types::FileRecord> {
+    let families: std::collections::HashSet<&'static str> = scoped_files
+        .iter()
+        .map(|file| indexer_language_family(&file.language))
+        .collect();
+    all_files
+        .iter()
+        .filter(|file| families.contains(indexer_language_family(&file.language)))
+        .cloned()
+        .collect()
 }
 
 #[cfg(test)]
@@ -892,5 +923,33 @@ mod tests {
         assert!(err.contains("invalid git revision"));
 
         fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn scoped_context_filter_isolates_unrelated_language_families() {
+        let mk = |path: &str, language: &str| FileRecord {
+            file_path: path.to_string(),
+            source: String::new(),
+            language: language.to_string(),
+            methods: Vec::new(),
+        };
+        let all = vec![
+            mk("libs/core/retry.py", "python"),
+            mk("libs/core/graph.py", "python"),
+            mk("libs/studio/app.ts", "typescript"),
+            mk("libs/studio/config.js", "javascript"),
+        ];
+
+        let py_only = super::filter_context_files_to_scoped_language_families(&all, &all[0..1]);
+        assert_eq!(py_only.len(), 2);
+        assert!(py_only.iter().all(|f| f.language == "python"));
+
+        let ts_only = super::filter_context_files_to_scoped_language_families(&all, &all[2..3]);
+        assert_eq!(ts_only.len(), 2);
+        assert!(
+            ts_only
+                .iter()
+                .all(|f| f.language == "typescript" || f.language == "javascript")
+        );
     }
 }

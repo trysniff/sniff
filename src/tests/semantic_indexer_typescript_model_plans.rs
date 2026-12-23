@@ -254,3 +254,78 @@ fn duplicate_worlds_and_unrelated_partial_scan_worlds_are_handled_explicitly() {
         1
     );
 }
+
+#[test]
+fn degraded_configs_are_accounted_for_and_subsumed_monorepo_worlds_are_pruned() {
+    let mut degraded_model = output();
+    let world = &mut degraded_model["worlds"][0];
+    world["rootConfig"] = Value::Null;
+    world["inferred"] = json!(true);
+    world["configClosure"] = json!([]);
+    world["projects"][0]["configPath"] = Value::Null;
+    world["projects"][0]["configReads"] = json!([]);
+    degraded_model["degradedConfigs"] = json!(["tsconfig.json"]);
+    let fallback = plans(&degraded_model).unwrap();
+    assert_eq!(fallback.len(), 1);
+    assert!(fallback[0].compiler_project.is_none());
+
+    // Root tsconfig.json covers both a.ts and b.ts; package build config covers only a.ts
+    // -> subsumed build world should be pruned to avoid redundant scip-typescript runs.
+    let subsumed = json!({
+        "schemaVersion": 2,
+        "typescriptVersion": pinned_compiler_version().unwrap(),
+        "worlds": [
+            {
+                "rootConfig": "tsconfig.json",
+                "rootSourceFiles": ["packages/a/a.ts", "packages/b/b.ts"],
+                "inferred": false,
+                "configClosure": ["tsconfig.json"],
+                "diagnostics": [],
+                "projects": [{
+                    "configPath": "tsconfig.json",
+                    "configReads": ["tsconfig.json"],
+                    "diagnostics": [],
+                    "effectiveOptions": {"strict": true},
+                    "references": [],
+                    "selectedSourceFiles": ["packages/a/a.ts", "packages/b/b.ts"]
+                }],
+                "selectedSourceFiles": ["packages/a/a.ts", "packages/b/b.ts"],
+                "ignoredSourceFiles": []
+            },
+            {
+                "rootConfig": "packages/a/tsconfig.build.json",
+                "rootSourceFiles": ["packages/a/a.ts"],
+                "inferred": false,
+                "configClosure": ["packages/a/tsconfig.build.json"],
+                "diagnostics": [],
+                "projects": [{
+                    "configPath": "packages/a/tsconfig.build.json",
+                    "configReads": ["packages/a/tsconfig.build.json"],
+                    "diagnostics": [],
+                    "effectiveOptions": {"strict": true},
+                    "references": [],
+                    "selectedSourceFiles": ["packages/a/a.ts"]
+                }],
+                "selectedSourceFiles": ["packages/a/a.ts"],
+                "ignoredSourceFiles": ["packages/b/b.ts"]
+            }
+        ]
+    });
+    let kept = plans_from_output(
+        &serde_json::to_vec(&subsumed).unwrap(),
+        &[
+            "packages/a/tsconfig.build.json".to_string(),
+            "tsconfig.json".to_string(),
+        ],
+        &["packages/a/a.ts".to_string(), "packages/b/b.ts".to_string()],
+        &"a".repeat(64),
+        &bindings(&"b".repeat(64)),
+        |_| Ok(()),
+    )
+    .unwrap();
+    assert_eq!(kept.len(), 1);
+    assert_eq!(
+        kept[0].compiler_project,
+        Some(RepositoryPath("tsconfig.json".to_string()))
+    );
+}

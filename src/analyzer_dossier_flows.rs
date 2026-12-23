@@ -2226,6 +2226,95 @@ function _formatStackKey(key: string, maxLen = 64): number {
                 .any(|f| f.kind == FlowFactKind::NeverPassedInternalParam),
             "numeric tuning default `maxLen = 64` must NOT trigger NeverPassedInternalParam: {facts:?}"
         );
+
+        // Recursive self-call passing accumulator `seen=seen` must NOT trigger NeverPassedInternalParam.
+        let py_rec_src = r#"def include_router(router, target, prefix=""):
+    if not prefix and getattr(target, "prefix", ""):
+        prefix = target.prefix
+    if _contains_router(router, target):
+        raise ValueError("Cannot include a router within itself")
+    if not hasattr(router, "routes"):
+        router.routes = []
+    seen_paths = set(router.routes)
+    for route in getattr(target, "routes", []):
+        if route is None:
+            continue
+        normalized = _normalize_route(route, prefix)
+        if normalized in seen_paths:
+            continue
+        seen_paths.add(normalized)
+        router.routes.append(normalized)
+    return True
+
+def _contains_router(router, target, seen=None):
+    if seen is None:
+        seen = set()
+    if id(router) in seen:
+        return False
+    seen.add(id(router))
+    if router is target:
+        return True
+    for child in getattr(router, "children", []):
+        if child is None:
+            continue
+        _normalize_route(getattr(child, "prefix", ""), "")
+        if _contains_router(child, target, seen=seen):
+            return True
+    return False
+
+def _normalize_route(route, prefix):
+    cleaned = prefix.strip("/")
+    path = f"/{cleaned}/{route}" if cleaned else f"/{route}"
+    if path.startswith("//"):
+        path = path[1:]
+    if path.endswith("/") and len(path) > 1:
+        path = path[:-1]
+    if "/./" in path:
+        path = path.replace("/./", "/")
+    if "/../" in path:
+        path = path.replace("/../", "/")
+    if not path.startswith("/"):
+        path = f"/{path}"
+    if len(path) > 200:
+        path = path[:200]
+    if " " in path:
+        path = path.replace(" ", "%20")
+    if "\t" in path:
+        path = path.replace("\t", "")
+    if "\n" in path:
+        path = path.replace("\n", "")
+    if "\r" in path:
+        path = path.replace("\r", "")
+    if path == "":
+        return "/"
+    return path
+"#;
+        let mut f_py =
+            parse_source_for_review_checked("fastapi/routing.py", py_rec_src.as_bytes()).unwrap();
+        add_ref(&mut f_py, "_contains_router", "fastapi/routing.py", 4);
+        add_ref(&mut f_py, "_normalize_route", "fastapi/routing.py", 12);
+        add_ref(&mut f_py, "_normalize_route", "fastapi/routing.py", 30);
+        let files_py = vec![f_py];
+        let by_lower_py = HashMap::from([("fastapi/routing.py".to_string(), 0usize)]);
+        let py_flows = carve_connected_flows(
+            &files_py,
+            &by_lower_py,
+            &HashSet::new(),
+            &[],
+            None,
+            &HashSet::new(),
+            10,
+        );
+        assert_eq!(py_flows.len(), 1);
+        assert!(
+            !py_flows[0]
+                .fact_sheet
+                .facts
+                .iter()
+                .any(|f| f.kind == FlowFactKind::NeverPassedInternalParam),
+            "recursive self-call passing `seen=seen` must NOT trigger NeverPassedInternalParam: {:?}",
+            py_flows[0].fact_sheet.facts
+        );
     }
 
     #[test]

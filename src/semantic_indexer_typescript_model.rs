@@ -290,6 +290,35 @@ fn discover_configs(root: &Path) -> Result<Vec<String>, String> {
                 require_plain_file(root, &relative)?;
                 configs.insert(relative);
             } else if metadata.is_dir() && !metadata.file_type().is_symlink() {
+                let dir_name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                if matches!(
+                    dir_name.as_str(),
+                    "dist"
+                        | "build"
+                        | "out"
+                        | "target"
+                        | "coverage"
+                        | ".next"
+                        | ".nuxt"
+                        | ".turbo"
+                        | ".cache"
+                        | "fixtures"
+                        | "__fixtures__"
+                        | "gold_fixtures"
+                        | "fixture"
+                        | "docs"
+                        | "doc"
+                        | "docs_src"
+                        | "doc_src"
+                        | "generated"
+                        | "gen"
+                        | "vendor"
+                        | "venv"
+                        | ".venv"
+                        | "__pycache__"
+                ) {
+                    continue;
+                }
                 pending.push(path);
             } else if metadata.file_type().is_symlink()
                 && fs::metadata(&path).is_ok_and(|metadata| metadata.is_dir())

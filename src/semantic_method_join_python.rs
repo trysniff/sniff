@@ -178,6 +178,7 @@ pub(super) fn excluded_reason(file: &FileRecord, method: &MethodRecord) -> Optio
         target_line: method.start_line,
         excluded_context: None,
         conditional_duplicate_names: HashSet::new(),
+        enclosing_params: HashSet::new(),
         found: None,
     };
     visitor.visit_block(module.body);
@@ -200,6 +201,7 @@ struct PythonExclusionVisitor<'a> {
     target_line: usize,
     excluded_context: Option<String>,
     conditional_duplicate_names: HashSet<String>,
+    enclosing_params: HashSet<String>,
     found: Option<String>,
 }
 
@@ -247,6 +249,13 @@ impl PythonExclusionVisitor<'_> {
             );
             return;
         }
+        if decorators.iter().any(is_property_accessor_decorator) {
+            self.found = Some(
+                "Python @property setter/deleter/getter accessor has no separate scip-python definition"
+                    .to_string(),
+            );
+            return;
+        }
         if let Some(reason) = self.excluded_context.as_ref() {
             self.found = Some(reason.clone());
             return;
@@ -256,7 +265,32 @@ impl PythonExclusionVisitor<'_> {
                 "Python conditional if/else redefinition has no unique scip-python definition per branch"
                     .to_string(),
             );
+            return;
         }
+        if self.enclosing_params.contains(name) {
+            self.found = Some(
+                "Python nested function rebinding an enclosing parameter name has no separate scip-python definition"
+                    .to_string(),
+            );
+        }
+    }
+}
+
+fn collect_arg_names(args: &rustpython_ast::Arguments, out: &mut HashSet<String>) {
+    for arg in &args.posonlyargs {
+        out.insert(arg.def.arg.to_string());
+    }
+    for arg in &args.args {
+        out.insert(arg.def.arg.to_string());
+    }
+    if let Some(vararg) = &args.vararg {
+        out.insert(vararg.arg.to_string());
+    }
+    for arg in &args.kwonlyargs {
+        out.insert(arg.def.arg.to_string());
+    }
+    if let Some(kwarg) = &args.kwarg {
+        out.insert(kwarg.arg.to_string());
     }
 }
 
@@ -268,14 +302,20 @@ impl Visitor for PythonExclusionVisitor<'_> {
     fn visit_stmt_function_def(&mut self, node: rustpython_ast::StmtFunctionDef) {
         self.check_function(node.name.as_str(), node.range, &node.decorator_list);
         if self.found.is_none() {
+            let previous_params = self.enclosing_params.clone();
+            collect_arg_names(&node.args, &mut self.enclosing_params);
             self.visit_block(node.body);
+            self.enclosing_params = previous_params;
         }
     }
 
     fn visit_stmt_async_function_def(&mut self, node: rustpython_ast::StmtAsyncFunctionDef) {
         self.check_function(node.name.as_str(), node.range, &node.decorator_list);
         if self.found.is_none() {
+            let previous_params = self.enclosing_params.clone();
+            collect_arg_names(&node.args, &mut self.enclosing_params);
             self.visit_block(node.body);
+            self.enclosing_params = previous_params;
         }
     }
 
@@ -328,6 +368,13 @@ fn is_overload_decorator(expr: &Expr) -> bool {
         Expr::Attribute(attr) => attr.attr.as_str() == "overload",
         _ => false,
     }
+}
+
+fn is_property_accessor_decorator(expr: &Expr) -> bool {
+    matches!(
+        expr,
+        Expr::Attribute(attr) if matches!(attr.attr.as_str(), "setter" | "deleter" | "getter")
+    )
 }
 
 fn conditional_if_reason(test: &Expr) -> Option<String> {
@@ -463,5 +510,86 @@ def _launch_with_pipe():
             reason.is_some(),
             "nested def after `if sys.platform == \"win32\": raise` should be marked compiler-excluded"
         );
+    }
+
+    #[test]
+    fn marks_property_setter_and_deleter_as_compiler_excluded() {
+        let src = r#"class App:
+    @property
+    def debug(self) -> bool:
+        return self._debug
+
+    @debug.setter
+    def debug(self, value: bool) -> None:
+        self._debug = value
+
+    @debug.deleter
+    def debug(self) -> None:
+        del self._debug
+"#;
+        let file = FileRecord {
+            file_path: "src/flask/sansio/app.py".to_string(),
+            language: "python".to_string(),
+            source: src.to_string(),
+            methods: vec![],
+        };
+        let setter = MethodRecord {
+            file_path: file.file_path.clone(),
+            name: "debug".to_string(),
+            source: "def debug(self, value: bool) -> None:\n    self._debug = value".to_string(),
+            loc: 2,
+            start_line: 7,
+            end_line: 8,
+            is_exported: false,
+            language: "python".to_string(),
+            nesting_depth: 1,
+            param_count: 2,
+            references: vec![],
+            real_ref_count: 0,
+        };
+        let deleter = MethodRecord {
+            start_line: 11,
+            end_line: 12,
+            ..setter.clone()
+        };
+        let getter = MethodRecord {
+            start_line: 3,
+            end_line: 4,
+            ..setter.clone()
+        };
+        assert!(excluded_reason(&file, &setter).is_some());
+        assert!(excluded_reason(&file, &deleter).is_some());
+        assert!(excluded_reason(&file, &getter).is_none());
+    }
+
+    #[test]
+    fn marks_nested_function_rebinding_enclosing_parameter_as_compiler_excluded() {
+        let src = r#"def build_chain(write_value_fn=None):
+    if write_value_fn is None:
+        def write_value_fn(step: int):
+            return step
+    return write_value_fn(1)
+"#;
+        let file = FileRecord {
+            file_path: "spec/_delta_fixtures.py".to_string(),
+            language: "python".to_string(),
+            source: src.to_string(),
+            methods: vec![],
+        };
+        let nested = MethodRecord {
+            file_path: file.file_path.clone(),
+            name: "write_value_fn".to_string(),
+            source: "def write_value_fn(step: int):\n    return step".to_string(),
+            loc: 2,
+            start_line: 3,
+            end_line: 4,
+            is_exported: false,
+            language: "python".to_string(),
+            nesting_depth: 1,
+            param_count: 1,
+            references: vec![],
+            real_ref_count: 0,
+        };
+        assert!(excluded_reason(&file, &nested).is_some());
     }
 }

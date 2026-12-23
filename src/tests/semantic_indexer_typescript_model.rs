@@ -16,6 +16,8 @@ fn normal_config_census_does_not_require_git_and_includes_nested_roots() {
         "packages/js/jsconfig.json",
         "node_modules/dependency/tsconfig.json",
         ".sniff/tsconfig.json",
+        "build/fixtures/jsx-types/tsconfig.json",
+        "packages/docs/tsconfig.json",
     ] {
         write(root.path(), path, "{}");
     }

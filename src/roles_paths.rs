@@ -54,7 +54,10 @@ pub fn is_test_path(normalized: &str, name: &str) -> bool {
 }
 
 pub fn is_docs_path(normalized: &str) -> bool {
-    contains_any(normalized, &["/docs/", "/doc/"]) || starts_with_segment(normalized, "docs")
+    contains_any(normalized, &["/docs/", "/doc/", "/docs_src/", "/doc_src/"])
+        || starts_with_segment(normalized, "docs")
+        || starts_with_segment(normalized, "docs_src")
+        || starts_with_segment(normalized, "doc_src")
 }
 
 pub fn is_generated_path(normalized: &str, name: &str) -> bool {
@@ -193,5 +196,12 @@ mod tests {
         ));
         assert!(!is_generated_path("src/typedpkg/api.pyi", "api.pyi"));
         assert!(is_generated_path("src/generated/api.pyi", "api.pyi"));
+    }
+
+    #[test]
+    fn docs_src_tutorial_directories_are_classified_as_docs() {
+        assert!(super::is_docs_path("docs_src/body/tutorial001.py"));
+        assert!(super::is_docs_path("repo/docs_src/body/tutorial001.py"));
+        assert!(!super::is_docs_path("fastapi/routing.py"));
     }
 }

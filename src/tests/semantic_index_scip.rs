@@ -490,6 +490,24 @@ fn unsafe_or_duplicate_document_paths_fail_closed() {
     duplicate.documents.push(document("src/./main.rs"));
     let error = ingest(&root, &duplicate).unwrap_err();
     assert!(error.contains("duplicate document"), "{error}");
+
+    let mut ts_dup = base_index();
+    ts_dup
+        .metadata
+        .as_mut()
+        .unwrap()
+        .tool_info
+        .as_mut()
+        .unwrap()
+        .name = "scip-typescript".to_string();
+    let mut ts_doc_a = document("src/utils/html.ts");
+    ts_doc_a.language = "typescript".to_string();
+    let mut ts_doc_b = document("src/utils/html.ts");
+    ts_doc_b.language = "typescript".to_string();
+    ts_dup.documents.push(ts_doc_a);
+    ts_dup.documents.push(ts_doc_b);
+    let merged = ingest(&root, &ts_dup).unwrap();
+    assert_eq!(merged.documents.len(), 1);
     fs::remove_dir_all(root).ok();
 }
 

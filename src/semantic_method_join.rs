@@ -466,7 +466,7 @@ fn compiler_excluded_reason(file: &FileRecord, method: &MethodRecord) -> Option<
             .checked_sub(1)
             .and_then(|line| file.source.lines().nth(line))
             .map(str::trim_start);
-        if first_line.as_ref().is_some_and(|line| line.contains("=>")) {
+        if is_js_ts_arrow_or_anonymous_default(file, method, first_line) {
             return Some(
                 "scip-typescript emitted no stable callable definition for this function expression"
                     .to_string(),
@@ -475,6 +475,8 @@ fn compiler_excluded_reason(file: &FileRecord, method: &MethodRecord) -> Option<
         if let Some(first_line) = first_line {
             let name_call = format!("{}(", method.name);
             let name_generic = format!("{}<", method.name);
+            let quoted_double_call = format!("\"{}\"(", method.name);
+            let quoted_single_call = format!("'{}'(", method.name);
             let top_level_declaration = first_line.starts_with("function ")
                 || first_line.starts_with("async function ")
                 || first_line.starts_with("export function ")
@@ -484,7 +486,10 @@ fn compiler_excluded_reason(file: &FileRecord, method: &MethodRecord) -> Option<
                 || first_line.starts_with("var ");
             if (method.name == "constructor" && first_line.contains("constructor"))
                 || (!top_level_declaration
-                    && (first_line.contains(&name_call) || first_line.contains(&name_generic)))
+                    && (first_line.contains(&name_call)
+                        || first_line.contains(&name_generic)
+                        || first_line.contains(&quoted_double_call)
+                        || first_line.contains(&quoted_single_call)))
                 || (first_line.contains("function ") && first_line.contains(&method.name))
             {
                 return Some(
@@ -498,6 +503,59 @@ fn compiler_excluded_reason(file: &FileRecord, method: &MethodRecord) -> Option<
         return python_exclusions::excluded_reason(file, method);
     }
     None
+}
+
+fn is_js_ts_arrow_or_anonymous_default(
+    file: &FileRecord,
+    method: &MethodRecord,
+    first_line: Option<&str>,
+) -> bool {
+    let Some(first_line) = first_line else {
+        return false;
+    };
+    if first_line.contains("=>") {
+        return true;
+    }
+    if method.name == "default"
+        && (first_line.starts_with("export default function(")
+            || first_line.starts_with("export default async function("))
+    {
+        return true;
+    }
+    let Some(start_idx) = method.start_line.checked_sub(1) else {
+        return false;
+    };
+    let max_lines = method
+        .end_line
+        .saturating_sub(method.start_line)
+        .saturating_add(1)
+        .min(20);
+    let mut paren_depth: usize = 0;
+    let mut seen_paren = false;
+    for line in file.source.lines().skip(start_idx).take(max_lines) {
+        let bytes = line.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'(' => {
+                    paren_depth += 1;
+                    seen_paren = true;
+                }
+                b')' => {
+                    paren_depth = paren_depth.saturating_sub(1);
+                }
+                b'=' if paren_depth == 0 && i + 1 < bytes.len() && bytes[i + 1] == b'>' => {
+                    return true;
+                }
+                b'{' if paren_depth == 0 && seen_paren => {
+                    return false;
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+    }
+    false
 }
 
 fn python_method_name_range(file: &FileRecord, method: &MethodRecord) -> Option<(u32, u32, u32)> {
@@ -1130,5 +1188,60 @@ mod tests {
         assert_eq!(join.unresolved_count(), 0);
         join.require_complete().unwrap();
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn multiline_default_export_arrow_function_is_compiler_excluded() {
+        let source = "export default (\n  userOptions?: Record<string, string>,\n  extra?: boolean,\n) => {\n  return { userOptions, extra };\n};\n";
+        let file = FileRecord {
+            file_path: "packages/compiler-sfc/src/assetUrl.ts".to_string(),
+            source: source.to_string(),
+            language: "typescript".to_string(),
+            methods: vec![],
+        };
+        let method = MethodRecord {
+            name: "default".to_string(),
+            file_path: file.file_path.clone(),
+            source: source.to_string(),
+            loc: 6,
+            param_count: 2,
+            start_line: 1,
+            end_line: 6,
+            is_exported: true,
+            language: "typescript".to_string(),
+            nesting_depth: 0,
+            references: Vec::new(),
+            real_ref_count: 0,
+        };
+        assert!(
+            compiler_excluded_reason(&file, &method).is_some(),
+            "multi-line anonymous default arrow export should be recognized as arrow expression"
+        );
+    }
+
+    #[test]
+    fn string_literal_object_method_is_compiler_excluded() {
+        let source = "metabench('valid', {\n  \"=== INVALID\"() {\n    return 1;\n  },\n});\n";
+        let file = FileRecord {
+            file_path: "packages/bench/bench-invalid.ts".to_string(),
+            source: source.to_string(),
+            language: "typescript".to_string(),
+            methods: vec![],
+        };
+        let method = MethodRecord {
+            name: "=== INVALID".to_string(),
+            file_path: file.file_path.clone(),
+            source: "\"=== INVALID\"() {\n    return 1;\n  }".to_string(),
+            loc: 3,
+            param_count: 0,
+            start_line: 2,
+            end_line: 4,
+            is_exported: false,
+            language: "typescript".to_string(),
+            nesting_depth: 1,
+            references: Vec::new(),
+            real_ref_count: 0,
+        };
+        assert!(compiler_excluded_reason(&file, &method).is_some());
     }
 }

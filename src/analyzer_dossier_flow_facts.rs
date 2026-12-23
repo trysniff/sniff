@@ -814,13 +814,17 @@ fn detect_never_passed_internal_params(
         }
         let unused_set: HashSet<String> =
             unused_method_parameters(callee_rec).into_iter().collect();
-        // Collect all call argument lists to this internal helper across its in-flow callers.
+        // Collect all call argument lists to this internal helper across its in-flow callers,
+        // plus recursive self-calls inside the helper body (since `callers_of` excludes self-edges).
         let mut all_call_snippets = Vec::<String>::new();
         for &caller_idx in &callers_of[callee_idx] {
             all_call_snippets.extend(call_snippets_for(
                 &member_records[caller_idx].source,
                 &callee_member.method_name,
             ));
+        }
+        if let Some(body_source) = method_body_after_signature(&callee_rec.source) {
+            all_call_snippets.extend(call_snippets_for(body_source, &callee_member.method_name));
         }
         if all_call_snippets.is_empty() {
             continue;
@@ -1772,6 +1776,28 @@ fn count_positional_args(args_snippet: &str) -> usize {
         count += 1;
     }
     count
+}
+
+fn method_body_after_signature(source: &str) -> Option<&str> {
+    let mut paren_depth: usize = 0;
+    let mut seen_paren = false;
+    let bytes = source.as_bytes();
+    for (idx, &b) in bytes.iter().enumerate() {
+        match b {
+            b'(' => {
+                paren_depth += 1;
+                seen_paren = true;
+            }
+            b')' => {
+                paren_depth = paren_depth.saturating_sub(1);
+            }
+            b':' | b'{' if seen_paren && paren_depth == 0 => {
+                return source.get(idx + 1..);
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 fn is_simple_ident(s: &str) -> bool {

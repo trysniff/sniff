@@ -493,9 +493,21 @@ pub(super) async fn prepare_review_artifacts(
         }
     }
     evidence_records.retain(|file| !production_paths.contains(&file.file_path));
+    // Reviewed target files fail closed if likely credentials are present.
+    crate::source_privacy::reject_likely_secrets(file_records).map_err(IoError::other)?;
+    // Unreviewed background context/test/example files that contain likely
+    // credentials are withheld from LLM context rather than aborting a scoped scan.
+    let before_evidence = evidence_records.len();
+    evidence_records
+        .retain(|file| crate::source_privacy::first_likely_secret(&file.source).is_none());
+    let withheld_evidence = before_evidence.saturating_sub(evidence_records.len());
+    if withheld_evidence > 0 {
+        eprintln!(
+            "Withheld {withheld_evidence} unreviewed context/test file(s) with credential-like literals from LLM context."
+        );
+    }
     let mut context_file_records = file_records.to_vec();
     context_file_records.extend(evidence_records.iter().cloned());
-    crate::source_privacy::reject_likely_secrets(&context_file_records).map_err(IoError::other)?;
     let scan_id = llm_client.as_ref().map(|client| {
         crate::review_journal::scan_id(&context_file_records, &client.review_context_key())
     });

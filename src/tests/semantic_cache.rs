@@ -329,3 +329,15 @@ fn compiler_evidence_cache_hits_invalidates_on_edit_and_rejects_tampering() {
 
     fs::remove_dir_all(root).ok();
 }
+
+#[test]
+fn oversized_cache_artifact_skips_persistence_instead_of_failing_scan() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("cache/aa/oversized.json");
+    let big = "x".repeat(512);
+    write_json_artifact_bounded(&path, &big, 64, "test").unwrap();
+    assert!(
+        !path.exists(),
+        "oversized artifact should be skipped cleanly without failing"
+    );
+}

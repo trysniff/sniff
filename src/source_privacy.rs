@@ -186,6 +186,9 @@ fn is_secret_key_name(key: &str) -> bool {
     ];
     let normalized = key.replace('-', "_");
     let segments = normalized.split('_').collect::<Vec<_>>();
+    if segments.contains(&"public") || normalized.contains("publishable") {
+        return false;
+    }
     if segments
         .last()
         .is_some_and(|last| NON_SECRET_SUFFIXES.contains(last))
@@ -256,6 +259,9 @@ fn leading_quoted_literal(rhs: &str) -> Option<&str> {
 
 fn looks_like_secret_literal(value: &str) -> bool {
     if value.len() < 20 {
+        return false;
+    }
+    if value.starts_with("phc_") || value.starts_with("pk_live_") || value.starts_with("pk_test_") {
         return false;
     }
     if value.chars().any(char::is_whitespace) {
@@ -398,5 +404,17 @@ mod tests {
         assert_eq!(findings[0].kind, "credential-like assignment");
         assert_eq!(findings[1].line, 2);
         assert_eq!(findings[1].kind, "credential-like assignment");
+    }
+
+    #[test]
+    fn ignores_public_client_telemetry_and_publishable_keys() {
+        let files = vec![file(
+            "const POSTHOG_API_KEY = 'phc_Hthu8YvaIJ9QaFKyTG4TbVwkbd5ktcAFzVTKeMmoW2g';\n\
+             _POSTHOG_PUBLIC_API_KEY = \"phc_7rO3XRuNT5sgSKAl6HDIrWdSGh1COzxw0vxVIAR6vVZ\"\n\
+             const STRIPE_KEY = 'pk_live_AbCdEf1234567890XyZ012345';\n",
+        )];
+
+        assert!(find_likely_secrets(&files).is_empty());
+        assert!(reject_likely_secrets(&files).is_ok());
     }
 }

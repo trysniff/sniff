@@ -183,10 +183,15 @@ function parseProject(configRepositoryPath) {
     },
     readFile(fileName) {
       const resolved = path.resolve(fileName);
-      if (resolved.toLowerCase().endsWith('.json')) {
+      const relative = path.relative(root, resolved);
+      if (relative === '' || relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
+        return undefined;
+      }
+      const content = ts.sys.readFile(fileName);
+      if (content !== undefined && resolved.toLowerCase().endsWith('.json')) {
         configReads.add(repositoryPath(resolved, 'compiler configuration read'));
       }
-      return ts.sys.readFile(fileName);
+      return content;
     },
   };
   const parsed = ts.getParsedCommandLineOfConfigFile(configAbsolute, {}, host);
@@ -286,6 +291,75 @@ function looseSourceWorld(looseSources) {
   };
 }
 
+function isRecoverableConfigDiagnostic(diag) {
+  // Missing external npm package in "extends" (e.g. @tsconfig/esm, expo/tsconfig.base)
+  // when node_modules is not installed. Still fail closed on missing local relative paths.
+  if (diag.code === 6053 && typeof diag.message === 'string') {
+    const match = diag.message.match(/^File '([^']+)' not found\.$/);
+    if (match) {
+      const target = match[1];
+      if (
+        !target.startsWith('./') &&
+        !target.startsWith('../') &&
+        !target.startsWith('/') &&
+        !isSourceFile(target)
+      ) {
+        return true;
+      }
+    }
+  }
+  // Missing framework-generated config (e.g. .nuxt/tsconfig.server.json,
+  // .svelte-kit/tsconfig.json, .next/types) when framework codegen has not been run.
+  if (
+    diag.code === 5083 &&
+    typeof diag.message === 'string' &&
+    /[\\/](\.nuxt|\.svelte-kit|\.next|\.astro|\.expo|\.wxt|\.output|dist|build)[\\/]/i.test(
+      diag.message,
+    )
+  ) {
+    return true;
+  }
+  // Newer TypeScript 5.7+ compiler options or lib/target/module enum values (e.g. ES2024,
+  // erasableSyntaxOnly) unsupported by the pinned TypeScript version, or empty configs
+  // whose includes matched only excluded test/generated directories.
+  if (
+    diag.code === 6046 ||
+    diag.code === 5023 ||
+    diag.code === 5098 ||
+    diag.code === 5109 ||
+    diag.code === 5110 ||
+    diag.code === 18003
+  ) {
+    return true;
+  }
+  return false;
+}
+
+const degradedConfigs = new Set();
+let changed = true;
+while (changed) {
+  changed = false;
+  for (const [config, project] of projects.entries()) {
+    if (degradedConfigs.has(config)) {
+      continue;
+    }
+    const recoverableSelf =
+      project.diagnostics.length > 0 &&
+      project.diagnostics.every(isRecoverableConfigDiagnostic);
+    const referencesDegraded = project.references.some((ref) => degradedConfigs.has(ref));
+    const extendsDegraded = project.configReads.some(
+      (read) => read !== config && degradedConfigs.has(read),
+    );
+    if (recoverableSelf || referencesDegraded || extendsDegraded) {
+      degradedConfigs.add(config);
+      changed = true;
+    }
+  }
+}
+for (const config of degradedConfigs) {
+  projects.delete(config);
+}
+
 let worlds;
 if (projects.size === 0) {
   if (sourceFiles.length === 0) {
@@ -333,4 +407,5 @@ process.stdout.write(`${JSON.stringify({
   schemaVersion: SCHEMA_VERSION,
   typescriptVersion: ts.version,
   worlds,
+  degradedConfigs: sortedUnique(degradedConfigs),
 })}\n`);

@@ -31,7 +31,12 @@ pub(super) fn plans_from_output(
     let required = paths(sources, "TypeScript source scope", &mut require_file)?;
     let expected_configs = paths(configs, "TypeScript configuration scope", &mut require_file)?;
     let output = parse_output(stdout)?;
-    let mut covered_configs = BTreeSet::new();
+    let degraded = paths(
+        &output.degraded_configs,
+        "TypeScript degraded configs",
+        &mut require_file,
+    )?;
+    let mut covered_configs = degraded;
     let mut covered_sources = BTreeSet::new();
     let mut roots = BTreeSet::new();
     let mut plans = Vec::new();
@@ -142,8 +147,36 @@ pub(super) fn plans_from_output(
                 .to_string(),
         );
     }
-    plans.sort_by(|left, right| left.identity.cmp(&right.identity));
-    Ok(plans)
+    // Prune strictly subsumed monorepo worlds (e.g. tsconfig.build.json + tsconfig.test.json
+    // duplicating files already covered by root tsconfig.json) while guaranteeing full
+    // coverage of every required document.
+    plans.sort_by(|left, right| {
+        right
+            .selected_documents
+            .len()
+            .cmp(&left.selected_documents.len())
+            .then_with(|| {
+                left.compiler_project
+                    .is_none()
+                    .cmp(&right.compiler_project.is_none())
+            })
+            .then_with(|| left.compiler_project.cmp(&right.compiler_project))
+            .then_with(|| left.identity.cmp(&right.identity))
+    });
+    let mut pruned_plans = Vec::with_capacity(plans.len());
+    let mut covered_by_kept = BTreeSet::new();
+    for plan in plans {
+        if plan
+            .selected_documents
+            .iter()
+            .any(|doc| !covered_by_kept.contains(doc))
+        {
+            covered_by_kept.extend(plan.selected_documents.iter().cloned());
+            pruned_plans.push(plan);
+        }
+    }
+    pruned_plans.sort_by(|left, right| left.identity.cmp(&right.identity));
+    Ok(pruned_plans)
 }
 
 fn validate_world(

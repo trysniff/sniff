@@ -557,11 +557,10 @@ fn write_json_artifact_bounded<T: Serialize>(
     let bytes = serde_json::to_vec(artifact)
         .map_err(|error| format!("failed to serialize semantic cache artifact: {error}"))?;
     if bytes.len() as u64 > max_bytes {
-        return Err(format!(
-            "semantic cache artifact at {} exceeds {} bytes",
-            path.display(),
-            max_bytes
-        ));
+        // Large repositories or files can produce serialized cache payloads above
+        // the on-disk read guard. Skip persisting this artifact instead of aborting
+        // the scan; subsequent runs simply treat it as a cache miss.
+        return Ok(());
     }
 
     static NEXT_TEMP_FILE: AtomicU64 = AtomicU64::new(0);

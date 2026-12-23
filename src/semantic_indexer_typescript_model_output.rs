@@ -10,6 +10,8 @@ pub(crate) struct CompilerOutput {
     pub(crate) schema_version: u32,
     pub(crate) typescript_version: String,
     pub(crate) worlds: Vec<CompilerWorld>,
+    #[serde(default)]
+    pub(crate) degraded_configs: Vec<String>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
