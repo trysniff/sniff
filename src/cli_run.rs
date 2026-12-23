@@ -1,5 +1,7 @@
+use crate::formal::pipeline::{CheckMode, ScanOptions, run_cli_scan};
 use crate::reporter::ReportFormat;
 use clap::{Parser, Subcommand};
+use std::path::PathBuf;
 
 #[path = "cli_pipeline.rs"]
 mod pipeline;
@@ -73,6 +75,35 @@ pub struct CliArgs {
         help = "report output format (md writes sniff-report.md; json writes sniff-report.json and prints JSON to stdout)"
     )]
     pub format: ReportFormat,
+
+    #[arg(
+        long,
+        value_enum,
+        default_value_t = CheckMode::All,
+        help = "which checks to run: all (broken contracts + structural slop), contracts, or slop"
+    )]
+    pub check: CheckMode,
+
+    #[arg(
+        long,
+        help = "run deterministic static analysis only at $0 LLM cost (no API key required)"
+    )]
+    pub offline: bool,
+
+    #[arg(
+        long,
+        default_value_t = 60,
+        value_name = "N",
+        help = "maximum number of binary oracle queries per scan"
+    )]
+    pub max_queries: usize,
+
+    #[arg(
+        long,
+        value_name = "FILE",
+        help = "write the report to this file path instead of sniff-report.md / sniff-report.json"
+    )]
+    pub output: Option<PathBuf>,
 }
 
 #[derive(Subcommand, Debug)]
@@ -167,15 +198,22 @@ pub async fn run(args: CliArgs) -> Result<i32, Box<dyn std::error::Error>> {
         }
         None if args.estimate => pipeline::estimate(&args.path, args.skip_dotenv, &scope).await,
         None => {
-            pipeline::run(
-                &args.path,
-                args.skip_dotenv,
-                args.yes,
-                args.budget_usd,
-                &scope,
-                args.format,
-            )
-            .await
+            let opts = ScanOptions {
+                target_path: PathBuf::from(&args.path),
+                diff: scope.diff,
+                only: scope.only,
+                check: args.check,
+                offline: args.offline,
+                format: args.format,
+                output: args.output,
+                max_queries: args.max_queries,
+                budget_usd: args.budget_usd,
+                skip_dotenv: args.skip_dotenv,
+            };
+            tokio::task::spawn_blocking(move || run_cli_scan(&opts).map_err(|err| err.to_string()))
+                .await
+                .map_err(|err| format!("scan worker panicked: {err}"))?
+                .map_err(|err| -> Box<dyn std::error::Error> { err.into() })
         }
     }
 }
@@ -323,5 +361,32 @@ mod tests {
         let resume_json = CliArgs::try_parse_from(["sniff", "resume", "repo", "--format", "json"])
             .expect("resume json format");
         assert_eq!(resume_json.format, crate::reporter::ReportFormat::Json);
+    }
+
+    #[test]
+    fn parses_offline_check_mode_and_max_queries_flags() {
+        let args = CliArgs::try_parse_from([
+            "sniff",
+            "--offline",
+            "--check",
+            "contracts",
+            "--max-queries",
+            "25",
+            "--output",
+            "out.json",
+            "--format",
+            "json",
+            "repo",
+        ])
+        .expect("new engine flags");
+
+        assert!(args.offline);
+        assert_eq!(args.check, super::CheckMode::Contracts);
+        assert_eq!(args.max_queries, 25);
+        assert_eq!(
+            args.output.as_deref(),
+            Some(std::path::Path::new("out.json"))
+        );
+        assert_eq!(args.format, crate::reporter::ReportFormat::Json);
     }
 }

@@ -1,0 +1,409 @@
+use std::io::{Read, Write};
+use std::net::{Shutdown, TcpListener};
+use std::path::Path;
+use std::process::{Command, Output};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
+use std::time::Duration;
+use tempfile::TempDir;
+
+fn run_sniff(cwd: &Path, args: &[&str], extra_env: &[(&str, &str)]) -> Output {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_sniff"));
+    cmd.current_dir(cwd).args(args);
+    for (k, _) in std::env::vars_os() {
+        let ks = k.to_string_lossy();
+        if ks.starts_with("SNIFF_") || ks == "DEEPSEEK_API_KEY" || ks == "OPENAI_API_KEY" {
+            cmd.env_remove(k);
+        }
+    }
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
+    cmd.output().expect("sniff CLI must run")
+}
+
+fn init_git(root: &Path) {
+    let run = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(root)
+            .output()
+            .expect("git must run");
+        assert!(out.status.success(), "git {args:?} failed: {out:?}");
+    };
+    run(&["init", "--quiet"]);
+    run(&[
+        "-c",
+        "user.name=Sniff Tests",
+        "-c",
+        "user.email=sniff-tests@example.invalid",
+        "add",
+        ".",
+    ]);
+    run(&[
+        "-c",
+        "user.name=Sniff Tests",
+        "-c",
+        "user.email=sniff-tests@example.invalid",
+        "commit",
+        "--quiet",
+        "-m",
+        "initial",
+    ]);
+}
+
+fn spawn_mock_oracle(responses: Vec<String>) -> (String, Arc<AtomicUsize>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock oracle");
+    let addr = listener.local_addr().expect("mock addr");
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_ref = Arc::clone(&hits);
+
+    thread::spawn(move || {
+        for content_json in responses {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            hits_ref.fetch_add(1, Ordering::SeqCst);
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut buf = [0u8; 8192];
+            let _ = stream.read(&mut buf);
+
+            let body = serde_json::json!({
+                "choices": [{
+                    "message": { "content": content_json }
+                }],
+                "usage": {
+                    "prompt_tokens": 120,
+                    "completion_tokens": 35
+                }
+            })
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+            let _ = stream.shutdown(Shutdown::Both);
+        }
+    });
+
+    (format!("http://{addr}/v1/chat/completions"), hits)
+}
+
+#[test]
+fn offline_scan_finds_sat_contract_and_rust_clone_and_outputs_valid_json() {
+    let tmp = TempDir::with_prefix("sniff-engine-offline-").unwrap();
+    std::fs::write(
+        tmp.path().join("parse.py"),
+        r#"
+def split_prefix(text: str) -> str:
+    idx = text.find(":")
+    return text[:idx]
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        tmp.path().join("a.rs"),
+        r#"
+pub fn find_matching_paren(source: &str, open_idx: usize) -> Option<usize> {
+    let trimmed = source.trim_end();
+    if trimmed.is_empty() || open_idx >= trimmed.len() {
+        return None;
+    }
+    let mut depth = 0usize;
+    let bytes = trimmed.as_bytes();
+    for idx in open_idx..bytes.len() {
+        let ch = bytes[idx];
+        if ch == b'(' {
+            depth += 1;
+        } else if ch == b')' {
+            depth -= 1;
+            if depth == 0 {
+                return Some(idx);
+            }
+        }
+    }
+    None
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        tmp.path().join("b.rs"),
+        r#"
+pub fn matching_parenthesis(text: &str, start_pos: usize) -> Option<usize> {
+    let cleaned = text.trim_end();
+    if cleaned.is_empty() || start_pos >= cleaned.len() {
+        return None;
+    }
+    let mut level = 0usize;
+    let raw = cleaned.as_bytes();
+    for pos in start_pos..raw.len() {
+        let b = raw[pos];
+        if b == b'(' {
+            level += 1;
+        } else if b == b')' {
+            level -= 1;
+            if level == 0 {
+                return Some(pos);
+            }
+        }
+    }
+    None
+}
+"#,
+    )
+    .unwrap();
+
+    let out = run_sniff(
+        tmp.path(),
+        &["--skip-dotenv", "--offline", "--format", "json", "."],
+        &[],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let parsed: serde_json::Value =
+        serde_json::from_str(&stdout).expect("stdout must be valid JSON");
+    assert_eq!(parsed["schema_version"], 1);
+    assert_eq!(parsed["stats"]["offline"], true);
+    let findings = parsed["findings"].as_array().expect("findings array");
+    assert!(
+        findings.iter().any(|f| f["category"] == "contract"
+            && f["tier"] == "critical"
+            && f["file"] == "parse.py"),
+        "expected critical SAT finding in parse.py: {findings:?}"
+    );
+    assert!(
+        findings
+            .iter()
+            .any(|f| f["category"] == "slop" && f["kind"] == "s3-semantic-clone"),
+        "expected S3 clone finding across a.rs/b.rs: {findings:?}"
+    );
+    assert!(tmp.path().join("sniff-report.json").exists());
+
+    // Verify --check contracts isolates contracts only
+    let contracts_only = run_sniff(
+        tmp.path(),
+        &[
+            "--skip-dotenv",
+            "--offline",
+            "--check",
+            "contracts",
+            "--format",
+            "json",
+            ".",
+        ],
+        &[],
+    );
+    let cjson: serde_json::Value =
+        serde_json::from_slice(&contracts_only.stdout).expect("valid json");
+    assert!(
+        cjson["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|f| f["category"] == "contract")
+    );
+}
+
+#[test]
+fn clean_repo_exits_zero_and_writes_markdown_report() {
+    let tmp = TempDir::with_prefix("sniff-engine-clean-").unwrap();
+    std::fs::write(
+        tmp.path().join("clean.py"),
+        r#"
+def safe_split(text: str) -> str:
+    idx = text.find(":")
+    if idx >= 0:
+        return text[:idx]
+    return text
+"#,
+    )
+    .unwrap();
+
+    let out = run_sniff(tmp.path(), &["--skip-dotenv", "--offline", "."], &[]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let md = std::fs::read_to_string(tmp.path().join("sniff-report.md")).expect("report written");
+    assert!(md.contains("No verified contract violations or structural slop findings detected."));
+}
+
+#[test]
+fn diff_and_only_scoping_keeps_full_repo_context_while_filtering_findings() {
+    let tmp = TempDir::with_prefix("sniff-engine-scope-").unwrap();
+    std::fs::write(
+        tmp.path().join("clean.py"),
+        "def ok(x: int) -> int:\n    return x + 1\n",
+    )
+    .unwrap();
+    init_git(tmp.path());
+
+    // Add an untracked buggy file after initial commit
+    std::fs::write(
+        tmp.path().join("changed.py"),
+        "def bad(s: str) -> str:\n    i = s.find(':')\n    return s[:i]\n",
+    )
+    .unwrap();
+
+    let only_clean = run_sniff(
+        tmp.path(),
+        &["--skip-dotenv", "--offline", "--only", "clean.py", "."],
+        &[],
+    );
+    assert_eq!(only_clean.status.code(), Some(0));
+
+    let diff_out = run_sniff(
+        tmp.path(),
+        &[
+            "--skip-dotenv",
+            "--offline",
+            "--diff",
+            "HEAD",
+            "--format",
+            "json",
+            ".",
+        ],
+        &[],
+    );
+    assert_eq!(diff_out.status.code(), Some(1));
+    let parsed: serde_json::Value = serde_json::from_slice(&diff_out.stdout).unwrap();
+    assert_eq!(parsed["stats"]["files_indexed"], 2);
+    assert_eq!(parsed["stats"]["files_in_scope"], 1);
+    assert!(
+        parsed["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|f| f["file"] == "changed.py")
+    );
+}
+
+#[test]
+fn online_binary_oracle_verifies_and_rejects_candidates_and_respects_zero_budget() {
+    let tmp = TempDir::with_prefix("sniff-engine-online-").unwrap();
+    std::fs::write(
+        tmp.path().join("a3.ts"),
+        r#"
+export function c1(s: string) { try { return JSON.parse(s); } catch { return null; } }
+export function c2(s: string) { try { return JSON.parse(s); } catch { return null; } }
+export function c3(s: string) { try { return JSON.parse(s); } catch { return null; } }
+export function c4(s: string) { try { return JSON.parse(s); } catch { return null; } }
+export function c5(s: string) { try { return JSON.parse(s); } catch { return null; } }
+
+export function unguardedParser(raw: string, fallback: string) {
+    const trimmed = raw.trim();
+    const prefix = trimmed.slice(0, 8);
+    if (!prefix) {
+        return fallback;
+    }
+    const parsed = JSON.parse(trimmed);
+    const key = parsed.id;
+    return key || fallback;
+}
+"#,
+    )
+    .unwrap();
+
+    // 1. Missing API key without --offline fails cleanly with exit 2 and mentions --offline
+    let missing_key = run_sniff(tmp.path(), &["--skip-dotenv", "."], &[]);
+    assert_eq!(missing_key.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&missing_key.stderr).contains("--offline"));
+
+    // 2. --budget-usd 0 pauses before sending any oracle HTTP request
+    let (unused_url, unused_hits) = spawn_mock_oracle(vec![]);
+    let zero_budget = run_sniff(
+        tmp.path(),
+        &[
+            "--skip-dotenv",
+            "--budget-usd",
+            "0",
+            "--format",
+            "json",
+            ".",
+        ],
+        &[
+            ("SNIFF_API_KEY", "test-key"),
+            ("SNIFF_ENDPOINT", &unused_url),
+            ("SNIFF_MODEL", "mock-model"),
+        ],
+    );
+    assert_eq!(zero_budget.status.code(), Some(0));
+    assert_eq!(unused_hits.load(Ordering::SeqCst), 0);
+    let zb_json: serde_json::Value = serde_json::from_slice(&zero_budget.stdout).unwrap();
+    assert_eq!(zb_json["stats"]["budget_paused"], true);
+
+    // 3. Verified oracle YES -> Critical finding in Markdown + JSON
+    let (yes_url, yes_hits) = spawn_mock_oracle(vec![
+        r#"{"fact_verified": true, "can_violate": true, "confidence": "high", "concrete_trigger": "unguardedParser('{bad', 'fb')", "reason": "JSON.parse throws SyntaxError on malformed input."}"#.to_string(),
+    ]);
+    let verified = run_sniff(
+        tmp.path(),
+        &[
+            "--skip-dotenv",
+            "--check",
+            "contracts",
+            "--max-queries",
+            "1",
+            "--format",
+            "json",
+            ".",
+        ],
+        &[
+            ("SNIFF_API_KEY", "test-key"),
+            ("SNIFF_ENDPOINT", &yes_url),
+            ("SNIFF_MODEL", "mock-model"),
+        ],
+    );
+    assert_eq!(
+        verified.status.code(),
+        Some(1),
+        "stderr: {}",
+        String::from_utf8_lossy(&verified.stderr)
+    );
+    assert_eq!(yes_hits.load(Ordering::SeqCst), 1);
+    let vjson: serde_json::Value = serde_json::from_slice(&verified.stdout).unwrap();
+    let findings = vjson["findings"].as_array().unwrap();
+    assert_eq!(findings.len(), 1);
+    assert_eq!(findings[0]["tier"], "critical");
+    assert_eq!(findings[0]["verification"], "oracle-verified");
+
+    // 4. Oracle fact_verified: false -> cleanly rejected (0 findings, exit 0)
+    let (rej_url, rej_hits) = spawn_mock_oracle(vec![
+        r#"{"fact_verified": false, "can_violate": true, "confidence": "high", "concrete_trigger": "", "reason": "Static premise not present."}"#.to_string(),
+    ]);
+    let rejected = run_sniff(
+        tmp.path(),
+        &[
+            "--skip-dotenv",
+            "--check",
+            "contracts",
+            "--max-queries",
+            "1",
+            "--format",
+            "json",
+            ".",
+        ],
+        &[
+            ("SNIFF_API_KEY", "test-key"),
+            ("SNIFF_ENDPOINT", &rej_url),
+            ("SNIFF_MODEL", "mock-model"),
+        ],
+    );
+    assert_eq!(rejected.status.code(), Some(0));
+    assert_eq!(rej_hits.load(Ordering::SeqCst), 1);
+    let rjson: serde_json::Value = serde_json::from_slice(&rejected.stdout).unwrap();
+    assert_eq!(rjson["stats"]["oracle_rejected"], 1);
+    assert!(rjson["findings"].as_array().unwrap().is_empty());
+}

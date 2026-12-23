@@ -14,6 +14,8 @@ pub(crate) mod lower_python;
 pub(crate) mod lower_rust;
 pub(crate) mod lower_ts;
 pub(crate) mod oracle;
+pub(crate) mod pipeline;
+pub(crate) mod report;
 pub(crate) mod slop;
 pub(crate) mod summaries;
 

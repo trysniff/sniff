@@ -21,28 +21,39 @@ impl OracleConfig {
     /// Resolve from `.env` + environment variables (`SNIFF_API_KEY`, `SNIFF_ENDPOINT`, `SNIFF_MODEL`),
     /// falling back to `DEEPSEEK_API_KEY` / `OPENAI_API_KEY`. Never logs or prints secrets.
     pub(crate) fn from_env() -> Result<Self, String> {
-        let _ = dotenvy::dotenv();
-        let resolved = crate::config_loader::resolve_config(Path::new(".")).unwrap_or_default();
+        Self::resolve(Path::new("."), false)
+    }
+
+    pub(crate) fn resolve(repo_root: &Path, skip_dotenv: bool) -> Result<Self, String> {
+        if !skip_dotenv {
+            let _ = dotenvy::dotenv();
+        }
+        let resolved = crate::config_loader::resolve_config(repo_root).unwrap_or_default();
         let api_key = crate::env_value::read("SNIFF_API_KEY")
             .or_else(|| crate::env_value::read("DEEPSEEK_API_KEY"))
             .or_else(|| crate::env_value::read("OPENAI_API_KEY"))
             .filter(|v| !v.is_empty())
             .ok_or_else(|| {
-                "missing API key (set SNIFF_API_KEY or DEEPSEEK_API_KEY in .env)".to_string()
+                "missing API key: set SNIFF_API_KEY (or DEEPSEEK_API_KEY), or re-run with `--offline` for $0 deterministic analysis".to_string()
             })?;
-        let mut endpoint = if !resolved.llm.endpoint.trim().is_empty() {
-            resolved.llm.endpoint.trim().to_string()
-        } else {
-            "https://api.deepseek.com/v1/chat/completions".to_string()
-        };
+        let raw_endpoint = crate::env_value::read("SNIFF_ENDPOINT")
+            .filter(|v| !v.trim().is_empty())
+            .or_else(|| {
+                let s = resolved.llm.endpoint.trim();
+                (!s.is_empty()).then(|| s.to_string())
+            })
+            .unwrap_or_else(|| "https://api.deepseek.com/v1/chat/completions".to_string());
+        let mut endpoint = raw_endpoint.trim().to_string();
         if !endpoint.ends_with("/chat/completions") {
             endpoint = format!("{}/chat/completions", endpoint.trim_end_matches('/'));
         }
-        let model = if !resolved.model.trim().is_empty() {
-            resolved.model.trim().to_string()
-        } else {
-            "deepseek-chat".to_string()
-        };
+        let model = crate::env_value::read("SNIFF_MODEL")
+            .filter(|v| !v.trim().is_empty())
+            .or_else(|| {
+                let s = resolved.model.trim();
+                (!s.is_empty()).then(|| s.to_string())
+            })
+            .unwrap_or_else(|| "deepseek-chat".to_string());
         Ok(Self {
             endpoint,
             api_key,
