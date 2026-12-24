@@ -42,6 +42,8 @@ pub struct ScanOptions {
     pub include_open: bool,
     pub format: ReportFormat,
     pub output: Option<PathBuf>,
+    pub baseline: Option<PathBuf>,
+    pub write_baseline: Option<PathBuf>,
     pub max_queries: usize,
     pub budget_usd: Option<f64>,
     pub skip_dotenv: bool,
@@ -58,6 +60,8 @@ impl Default for ScanOptions {
             include_open: false,
             format: ReportFormat::Md,
             output: None,
+            baseline: None,
+            write_baseline: None,
             max_queries: 60,
             budget_usd: None,
             skip_dotenv: false,
@@ -377,6 +381,73 @@ pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
         }
     }
 
+    // Load optional baseline snapshot before filtering/oracle adjudication.
+    let baseline_set: HashSet<(String, String, String)> = match opts.baseline.as_deref() {
+        Some(path) => load_baseline_entries(path)?,
+        None => HashSet::new(),
+    };
+    let mut suppressed_count = 0usize;
+    let is_suppressed = |file: &str, line: usize, kind: &str, function: &str| -> bool {
+        if baseline_set.contains(&(file.to_string(), kind.to_string(), function.to_string())) {
+            return true;
+        }
+        let Some(src) = ctx.sources.get(file) else {
+            return false;
+        };
+        let fn_start = ctx
+            .func_spans
+            .get(&(file.to_string(), function.to_string()))
+            .map(|&(s, _)| s);
+        is_suppressed_inline(src, line, fn_start, kind)
+    };
+
+    // Filter inline-suppressed & baselined candidates before oracle adjudication to avoid wasting queries.
+    let filter_bug_vec = |qs: Vec<OracleQuery>, sup: &mut usize| -> Vec<OracleQuery> {
+        qs.into_iter()
+            .filter(|q| {
+                let kind = contract_kind(q);
+                if is_suppressed(
+                    &q.assumption.file_path,
+                    q.assumption.line,
+                    &kind,
+                    &q.assumption.function,
+                ) {
+                    *sup += 1;
+                    false
+                } else {
+                    true
+                }
+            })
+            .collect()
+    };
+    async_queries = filter_bug_vec(async_queries, &mut suppressed_count);
+    drifted_queries.retain(|(q, _)| {
+        if is_suppressed(
+            &q.assumption.file_path,
+            q.assumption.line,
+            "d1-drifted-clone-missing-guard",
+            &q.assumption.function,
+        ) {
+            suppressed_count += 1;
+            false
+        } else {
+            true
+        }
+    });
+    a3_queries = filter_bug_vec(a3_queries, &mut suppressed_count);
+    swallow_queries = filter_bug_vec(swallow_queries, &mut suppressed_count);
+    leak_queries = filter_bug_vec(leak_queries, &mut suppressed_count);
+    open_queries = filter_bug_vec(open_queries, &mut suppressed_count);
+    slop_candidates.retain(|c| {
+        let kind = slop_kind_label(c.kind.clone());
+        if is_suppressed(&c.primary_file, c.primary_line, kind, &c.primary_function) {
+            suppressed_count += 1;
+            false
+        } else {
+            true
+        }
+    });
+
     // --- Build findings (Deterministic SAT + Online Oracle or Offline Candidates) ---
     let mut findings: Vec<Finding> = Vec::new();
     let mut next_id = 1usize;
@@ -397,12 +468,16 @@ pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
         )) {
             continue;
         }
-        sat_proven += 1;
         let kind = match sat.source {
             AssumptionSource::MustBeliefContradiction => "a2-must-belief-contradiction",
             AssumptionSource::AdversarialOutcomeProbe => "sat-sentinel-violation",
             _ => "sat-contract-violation",
         };
+        if is_suppressed(&sat.file_path, sat.line, kind, &sat.function) {
+            suppressed_count += 1;
+            continue;
+        }
+        sat_proven += 1;
         findings.push(Finding {
             id: format!("SNF-{next_id:03}"),
             tier: FindingTier::Critical,
@@ -432,6 +507,7 @@ pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
         unsat_killed,
         sat_proven,
         offline: opts.offline,
+        suppressed: suppressed_count,
         ..ScanStats::default()
     };
 
@@ -578,15 +654,20 @@ pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
         }
     } else if let Some(cfg) = oracle_cfg {
         // Online mode: allocate max_queries across Half 1 (bugs) and Half 2 (slop).
-        // Prioritize highest-signal contract classes first: D2 unawaited async, D1 drifted clones,
-        // A3 outliers, D3 mutation swallows, ResourceLeaks, then general OPEN boundaries.
-        let mut all_bug_q = Vec::new();
-        all_bug_q.extend(async_queries);
-        all_bug_q.extend(drifted_queries.into_iter().map(|(q, _)| q));
-        all_bug_q.extend(a3_queries);
-        all_bug_q.extend(swallow_queries);
-        all_bug_q.extend(leak_queries);
-        all_bug_q.extend(open_queries);
+        // Round-robin across contract buckets (`D2`, `D1`, `D3`, `A3`, `ResourceLeak`, `OPEN`)
+        // so one prolific category (e.g. `D1`) cannot starve other bug classes!
+        let drifted_only: Vec<OracleQuery> = drifted_queries.into_iter().map(|(q, _)| q).collect();
+        let all_bug_q = select_balanced_bugs(
+            [
+                async_queries,
+                drifted_only,
+                swallow_queries,
+                a3_queries,
+                leak_queries,
+                open_queries,
+            ],
+            opts.max_queries,
+        );
 
         let repo_label = repo_root
             .file_name()
@@ -850,6 +931,23 @@ pub fn run_cli_scan(opts: &ScanOptions) -> Result<i32, Box<dyn std::error::Error
             report.stats.estimated_cost_usd
         );
     }
+    if let Some(baseline_out) = opts.write_baseline.as_deref() {
+        let count = write_baseline_entries(baseline_out, &report.findings)
+            .map_err(std::io::Error::other)?;
+        eprintln!(
+            "Wrote {count} baseline entry(ies) to {}",
+            baseline_out.display()
+        );
+        return Ok(0);
+    }
+
+    if report.stats.suppressed > 0 {
+        eprintln!(
+            "Suppressed {} finding(s) via inline `sniff-ignore` or baseline",
+            report.stats.suppressed
+        );
+    }
+
     if report.findings.is_empty() {
         eprintln!(
             "Clean: 0 findings. Report written to {}",
@@ -928,6 +1026,133 @@ fn allocate_query_budgets(
             (b + b_extra, s + s_extra)
         }
     }
+}
+
+fn select_balanced_bugs(buckets: [Vec<OracleQuery>; 6], limit: usize) -> Vec<OracleQuery> {
+    let mut out = Vec::new();
+    let mut iters: [std::vec::IntoIter<OracleQuery>; 6] = buckets.map(IntoIterator::into_iter);
+    while out.len() < limit {
+        let mut added = false;
+        for it in &mut iters {
+            if out.len() >= limit {
+                break;
+            }
+            if let Some(q) = it.next() {
+                out.push(q);
+                added = true;
+            }
+        }
+        if !added {
+            break;
+        }
+    }
+    out
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct BaselineFile {
+    schema_version: u32,
+    entries: Vec<BaselineEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+struct BaselineEntry {
+    file: String,
+    kind: String,
+    function: String,
+}
+
+fn load_baseline_entries(path: &Path) -> Result<HashSet<(String, String, String)>, String> {
+    let raw = std::fs::read_to_string(path)
+        .map_err(|e| format!("failed to read baseline `{}`: {e}", path.display()))?;
+    let parsed: BaselineFile = serde_json::from_str(&raw)
+        .map_err(|e| format!("failed to parse baseline `{}`: {e}", path.display()))?;
+    Ok(parsed
+        .entries
+        .into_iter()
+        .map(|e| (e.file.replace('\\', "/"), e.kind, e.function))
+        .collect())
+}
+
+fn write_baseline_entries(path: &Path, findings: &[Finding]) -> Result<usize, String> {
+    let mut entries: Vec<BaselineEntry> = findings
+        .iter()
+        .map(|f| BaselineEntry {
+            file: f.file.replace('\\', "/"),
+            kind: f.kind.clone(),
+            function: f.function.clone(),
+        })
+        .collect();
+    entries.sort();
+    entries.dedup();
+    let count = entries.len();
+    let payload = BaselineFile {
+        schema_version: 1,
+        entries,
+    };
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create baseline dir `{}`: {e}", parent.display()))?;
+    }
+    let json = serde_json::to_string_pretty(&payload)
+        .map_err(|e| format!("failed to serialize baseline: {e}"))?;
+    std::fs::write(path, json)
+        .map_err(|e| format!("failed to write baseline `{}`: {e}", path.display()))?;
+    Ok(count)
+}
+
+fn line_has_sniff_ignore(line_text: &str, kind: &str) -> bool {
+    let lower = line_text.to_ascii_lowercase();
+    let Some(idx) = lower.find("sniff-ignore") else {
+        return false;
+    };
+    // Require comment context (`//`, `#`, `/*`) before `sniff-ignore` so string literals aren't accidentally matched.
+    let prefix = &lower[..idx];
+    if !prefix.contains("//") && !prefix.contains('#') && !prefix.contains("/*") {
+        return false;
+    }
+    let after = lower[idx + "sniff-ignore".len()..].trim_start();
+    if let Some(bracketed) = after.strip_prefix('[')
+        && let Some(end) = bracketed.find(']')
+    {
+        let target_kind = kind.to_ascii_lowercase();
+        return bracketed[..end]
+            .split(',')
+            .map(str::trim)
+            .any(|tok| !tok.is_empty() && (tok == "*" || tok == target_kind));
+    }
+    true
+}
+
+fn is_suppressed_inline(
+    source: &str,
+    line: usize,
+    func_start_line: Option<usize>,
+    kind: &str,
+) -> bool {
+    let lines: Vec<&str> = source.lines().collect();
+    let mut check_lines = Vec::with_capacity(4);
+    if line >= 1 {
+        check_lines.push(line);
+        if line >= 2 {
+            check_lines.push(line - 1);
+        }
+    }
+    if let Some(fs) = func_start_line
+        && fs >= 1
+    {
+        check_lines.push(fs);
+        if fs >= 2 {
+            check_lines.push(fs - 1);
+        }
+    }
+    check_lines.into_iter().any(|lno| {
+        lines
+            .get(lno.saturating_sub(1))
+            .is_some_and(|txt| line_has_sniff_ignore(txt, kind))
+    })
 }
 
 fn select_balanced_slop(

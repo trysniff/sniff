@@ -104,6 +104,12 @@ pub struct ScanStats {
     pub elapsed_ms: u128,
     pub offline: bool,
     pub budget_paused: bool,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub suppressed: usize,
+}
+
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

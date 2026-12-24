@@ -96,6 +96,20 @@ pub struct CliArgs {
         help = "write the report to this file path instead of sniff-report.md / sniff-report.json"
     )]
     pub output: Option<PathBuf>,
+
+    #[arg(
+        long,
+        value_name = "FILE",
+        help = "suppress findings already recorded in this JSON baseline snapshot"
+    )]
+    pub baseline: Option<PathBuf>,
+
+    #[arg(
+        long,
+        value_name = "FILE",
+        help = "write surfaced findings as a JSON baseline snapshot to this file path"
+    )]
+    pub write_baseline: Option<PathBuf>,
 }
 
 #[derive(Subcommand, Debug)]
@@ -114,6 +128,9 @@ pub fn run(args: CliArgs) -> Result<i32, Box<dyn std::error::Error>> {
     if args.command.is_some() && args.budget_usd.is_some() {
         return Err("--budget-usd is only valid for a scan".into());
     }
+    if args.command.is_some() && (args.baseline.is_some() || args.write_baseline.is_some()) {
+        return Err("--baseline and --write-baseline are only valid for a scan".into());
+    }
 
     match args.command {
         Some(CliCommand::Doctor { path }) => run_doctor(Path::new(&path), args.skip_dotenv),
@@ -127,6 +144,8 @@ pub fn run(args: CliArgs) -> Result<i32, Box<dyn std::error::Error>> {
                 include_open: args.include_open,
                 format: args.format,
                 output: args.output,
+                baseline: args.baseline,
+                write_baseline: args.write_baseline,
                 max_queries: args.max_queries,
                 budget_usd: args.budget_usd,
                 skip_dotenv: args.skip_dotenv,
@@ -206,5 +225,25 @@ mod tests {
         assert_eq!(args.max_queries, 25);
         assert_eq!(args.output.as_deref(), Some(Path::new("out.json")));
         assert_eq!(args.format, ReportFormat::Json);
+    }
+
+    #[test]
+    fn parses_baseline_and_include_open_flags() {
+        let args = CliArgs::try_parse_from([
+            "sniff",
+            "--offline",
+            "--include-open",
+            "--baseline",
+            "base.json",
+            "--write-baseline",
+            "next.json",
+            "repo",
+        ])
+        .expect("baseline flags");
+
+        assert!(args.offline);
+        assert!(args.include_open);
+        assert_eq!(args.baseline.as_deref(), Some(Path::new("base.json")));
+        assert_eq!(args.write_baseline.as_deref(), Some(Path::new("next.json")));
     }
 }

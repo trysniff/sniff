@@ -1337,12 +1337,23 @@ impl TsLowerCtx<'_> {
                     .push_node(RvsdgOp::ObjPack { fields }, line, &self.path_conds)
             }
             Expression::TemplateLiteral(tl) => {
-                let fields: Vec<(String, NodeId)> = tl
+                let mut fields: Vec<(String, NodeId)> = tl
                     .expressions
                     .iter()
                     .enumerate()
                     .map(|(i, e)| (i.to_string(), self.lower_expr(e, env)))
                     .collect();
+                for (i, q) in tl.quasis.iter().enumerate() {
+                    let raw = q.value.raw.as_str();
+                    if !raw.is_empty() {
+                        let qn = self.func.push_node(
+                            RvsdgOp::Const(ConstVal::Str(raw.to_string())),
+                            line,
+                            &self.path_conds,
+                        );
+                        fields.push((format!("quasi_{i}"), qn));
+                    }
+                }
                 self.func
                     .push_node(RvsdgOp::ObjPack { fields }, line, &self.path_conds)
             }

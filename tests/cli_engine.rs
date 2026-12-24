@@ -407,3 +407,111 @@ export function unguardedParser(raw: string, fallback: string) {
     assert_eq!(rjson["stats"]["oracle_rejected"], 1);
     assert!(rjson["findings"].as_array().unwrap().is_empty());
 }
+
+#[test]
+fn baseline_write_and_filter_survives_line_shifts_and_flags_new_regressions() {
+    let tmp = TempDir::with_prefix("sniff-baseline-").unwrap();
+    let py_file = tmp.path().join("parse.py");
+    std::fs::write(
+        &py_file,
+        r#"
+def legacy_slice(text: str) -> str:
+    idx = text.find(":")
+    return text[:idx]
+"#,
+    )
+    .unwrap();
+    let baseline_path = tmp.path().join(".sniff-baseline.json");
+
+    // 1. --write-baseline snapshots existing finding and exits 0.
+    let write_out = run_sniff(
+        tmp.path(),
+        &[
+            "--skip-dotenv",
+            "--offline",
+            "--write-baseline",
+            baseline_path.to_str().unwrap(),
+            "--format",
+            "json",
+            ".",
+        ],
+        &[],
+    );
+    assert_eq!(
+        write_out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&write_out.stderr)
+    );
+    assert!(baseline_path.exists());
+
+    // 2. Shift line numbers in parse.py and re-run with --baseline -> 0 findings, exit 0!
+    std::fs::write(
+        &py_file,
+        r#"
+# Added header comments to shift line numbers down.
+# Still the exact same legacy function.
+
+
+def legacy_slice(text: str) -> str:
+    idx = text.find(":")
+    return text[:idx]
+"#,
+    )
+    .unwrap();
+    let clean_out = run_sniff(
+        tmp.path(),
+        &[
+            "--skip-dotenv",
+            "--offline",
+            "--baseline",
+            baseline_path.to_str().unwrap(),
+            "--format",
+            "json",
+            ".",
+        ],
+        &[],
+    );
+    assert_eq!(
+        clean_out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&clean_out.stderr)
+    );
+    let cjson: serde_json::Value = serde_json::from_slice(&clean_out.stdout).unwrap();
+    assert!(cjson["findings"].as_array().unwrap().is_empty());
+    assert_eq!(cjson["stats"]["suppressed"], 1);
+
+    // 3. Introduce a NEW bug -> --baseline surfaces ONLY the new finding (exit 1).
+    std::fs::write(
+        &py_file,
+        r#"
+def legacy_slice(text: str) -> str:
+    idx = text.find(":")
+    return text[:idx]
+
+def new_regression(text: str) -> str:
+    pos = text.rfind("/")
+    return text[:pos]
+"#,
+    )
+    .unwrap();
+    let reg_out = run_sniff(
+        tmp.path(),
+        &[
+            "--skip-dotenv",
+            "--offline",
+            "--baseline",
+            baseline_path.to_str().unwrap(),
+            "--format",
+            "json",
+            ".",
+        ],
+        &[],
+    );
+    assert_eq!(reg_out.status.code(), Some(1));
+    let rjson: serde_json::Value = serde_json::from_slice(&reg_out.stdout).unwrap();
+    let findings = rjson["findings"].as_array().unwrap();
+    assert_eq!(findings.len(), 1);
+    assert_eq!(findings[0]["function"], "new_regression");
+}

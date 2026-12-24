@@ -974,6 +974,92 @@ def legitimate_param_guard(user):
 }
 
 #[test]
+fn template_literal_startswith_guard_and_inline_suppressions() {
+    use super::aar::{ResolutionVerdict, resolve_function_assumptions};
+    use super::pipeline::{CheckMode, ScanOptions, run_scan};
+
+    // 1. Template literal `path.startsWith(`${root}/`)` guards `path.lastIndexOf('/')`,
+    //    while unguarded `dirname` (`path.slice(0, path.lastIndexOf('/'))`) still triggers SAT!
+    let ts_src = r#"
+export function gitTreeStatus(root: string, filePath: string): string {
+    let path = `${root}/${filePath}`;
+    while (path === root || path.startsWith(`${root}/`)) {
+        if (path === root) break;
+        path = path.slice(0, path.lastIndexOf('/'));
+    }
+    return path;
+}
+
+export function unsafeDirname(path: string): string {
+    return path.slice(0, path.lastIndexOf('/'));
+}
+"#;
+    let ir = lower_source_file("tree.ts", ts_src).unwrap();
+    let safe_fn = ir
+        .functions
+        .iter()
+        .find(|f| f.name == "gitTreeStatus")
+        .unwrap();
+    let bad_fn = ir
+        .functions
+        .iter()
+        .find(|f| f.name == "unsafeDirname")
+        .unwrap();
+    let safe_res = resolve_function_assumptions(safe_fn, &ir, None);
+    let bad_res = resolve_function_assumptions(bad_fn, &ir, None);
+    assert!(
+        !safe_res
+            .iter()
+            .any(|r| matches!(r.verdict, ResolutionVerdict::ProvenViolated { .. })),
+        "template-literal startsWith(`${{root}}/`) must guard lastIndexOf('/'): {safe_res:?}"
+    );
+    assert!(
+        bad_res
+            .iter()
+            .any(|r| matches!(r.verdict, ResolutionVerdict::ProvenViolated { .. })),
+        "unguarded dirname slice(0, lastIndexOf('/')) must still emit SAT: {bad_res:?}"
+    );
+
+    // 2. Inline `# sniff-ignore` (unscoped & scoped by kind) suppresses matching findings only.
+    let tmp = tempfile::TempDir::with_prefix("sniff-inline-ignore-").unwrap();
+    std::fs::write(
+        tmp.path().join("suppressed.py"),
+        r#"
+def ignored_unscoped(text: str) -> str:
+    idx = text.find(":")
+    return text[:idx]  # sniff-ignore
+
+def ignored_scoped(text: str) -> str:
+    idx = text.find(":")
+    # sniff-ignore[sat-sentinel-violation]
+    return text[:idx]
+
+def ignored_wrong_kind(text: str) -> str:
+    idx = text.find(":")
+    # sniff-ignore[s3-semantic-clone]
+    return text[:idx]
+"#,
+    )
+    .unwrap();
+    let report = run_scan(&ScanOptions {
+        target_path: tmp.path().to_path_buf(),
+        check: CheckMode::Contracts,
+        offline: true,
+        skip_dotenv: true,
+        ..ScanOptions::default()
+    })
+    .unwrap();
+    assert_eq!(
+        report.findings.len(),
+        1,
+        "expected only `ignored_wrong_kind` to survive inline suppressions: {:?}",
+        report.findings
+    );
+    assert_eq!(report.findings[0].function, "ignored_wrong_kind");
+    assert_eq!(report.stats.suppressed, 2);
+}
+
+#[test]
 fn trust_hardening_a3_resource_leak_s2_unsafe_switch_and_offline_default() {
     use super::aar::{ResolutionVerdict, mine_may_belief_outliers, resolve_function_assumptions};
     use super::pipeline::{CheckMode, ScanOptions, run_scan};

@@ -2225,6 +2225,50 @@ fn refine_env_for_path<'a>(
             search_by_recv,
         );
     }
+    // Disjunctive syllogism: `(A || B) && !A |- B` (e.g. `while (p === root || p.startsWith(`${root}/`)) { if (p === root) break; ... }`).
+    let negated_ops: Vec<&RvsdgOp> = path_conds
+        .iter()
+        .filter(|pc| pc.negated && pc.cond.0 < func.nodes.len())
+        .map(|pc| &func.node(pc.cond).op)
+        .collect();
+    if !negated_ops.is_empty() {
+        for pc in path_conds {
+            if !pc.negated
+                && pc.cond.0 < func.nodes.len()
+                && let RvsdgOp::Binary {
+                    op: BinOp::Or,
+                    lhs,
+                    rhs,
+                } = &func.node(pc.cond).op
+            {
+                if lhs.0 < func.nodes.len()
+                    && negated_ops.iter().any(|op| *op == &func.node(*lhs).op)
+                {
+                    apply_cond(
+                        func,
+                        *rhs,
+                        false,
+                        &mut env,
+                        &mut unsat,
+                        callee_outcomes,
+                        search_by_recv,
+                    );
+                } else if rhs.0 < func.nodes.len()
+                    && negated_ops.iter().any(|op| *op == &func.node(*rhs).op)
+                {
+                    apply_cond(
+                        func,
+                        *lhs,
+                        false,
+                        &mut env,
+                        &mut unsat,
+                        callee_outcomes,
+                        search_by_recv,
+                    );
+                }
+            }
+        }
+    }
     (env, unsat)
 }
 
@@ -2453,11 +2497,23 @@ fn apply_cond(
             ) && let Some(guard_recv) = receiver
                 && let Some(search_ids) = search_by_recv.get(guard_recv)
             {
-                let guard_str = args.first().and_then(|&a| match &func.node(a).op {
-                    RvsdgOp::Const(ConstVal::Str(s)) => Some(s.as_str()),
-                    _ => None,
-                });
                 let guard_arg0 = args.first().copied();
+                let mut guard_lits: Vec<&str> = Vec::new();
+                if let Some(a0) = guard_arg0 {
+                    match &func.node(a0).op {
+                        RvsdgOp::Const(ConstVal::Str(s)) => guard_lits.push(s.as_str()),
+                        RvsdgOp::ObjPack { fields } => {
+                            for (k, v) in fields {
+                                if k.starts_with("quasi_")
+                                    && let RvsdgOp::Const(ConstVal::Str(s)) = &func.node(*v).op
+                                {
+                                    guard_lits.push(s.as_str());
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
                 for &sid in search_ids {
                     if sid.0 < env.len()
                         && let RvsdgOp::Call { args: sargs, .. } = &func.node(sid).op
@@ -2466,12 +2522,11 @@ fn apply_cond(
                             RvsdgOp::Const(ConstVal::Str(s)) => Some(s.as_str()),
                             _ => None,
                         });
-                        let same_needle = sargs.first().copied() == guard_arg0
-                            || (guard_str.is_some() && guard_str == search_str)
-                            || (matches!(
-                                callee.as_str(),
-                                "startsWith" | "startswith" | "endsWith" | "endswith"
-                            ) && search_str.is_some());
+                        let literal_contains_needle = search_str.is_some_and(|needle| {
+                            !needle.is_empty() && guard_lits.iter().any(|g| g.contains(needle))
+                        });
+                        let same_needle =
+                            sargs.first().copied() == guard_arg0 || literal_contains_needle;
                         if same_needle && env.get(sid.0).interval.lo == Some(-1) {
                             env.get_mut(sid.0).interval.lo = Some(0);
                         }
