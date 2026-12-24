@@ -401,6 +401,19 @@ impl RustLowerCtx<'_> {
             Expr::Binary(b) => {
                 let lhs = self.lower_expr(&b.left, env);
                 let rhs = self.lower_expr(&b.right, env);
+                let is_assign_op = matches!(
+                    b.op,
+                    SynBinOp::AddAssign(_)
+                        | SynBinOp::SubAssign(_)
+                        | SynBinOp::MulAssign(_)
+                        | SynBinOp::DivAssign(_)
+                        | SynBinOp::RemAssign(_)
+                        | SynBinOp::BitXorAssign(_)
+                        | SynBinOp::BitAndAssign(_)
+                        | SynBinOp::BitOrAssign(_)
+                        | SynBinOp::ShlAssign(_)
+                        | SynBinOp::ShrAssign(_)
+                );
                 let op = match b.op {
                     SynBinOp::Add(_) | SynBinOp::AddAssign(_) => BinOp::Add,
                     SynBinOp::Sub(_) | SynBinOp::SubAssign(_) => BinOp::Sub,
@@ -417,8 +430,27 @@ impl RustLowerCtx<'_> {
                     SynBinOp::Or(_) => BinOp::Or,
                     _ => BinOp::Add,
                 };
-                self.func
-                    .push_node(RvsdgOp::Binary { op, lhs, rhs }, line, &self.path_conds)
+                let res =
+                    self.func
+                        .push_node(RvsdgOp::Binary { op, lhs, rhs }, line, &self.path_conds);
+                if is_assign_op {
+                    if let Expr::Path(ep) = b.left.as_ref()
+                        && let Some(id) = ep.path.get_ident()
+                    {
+                        env.insert(id.to_string(), res);
+                    } else {
+                        self.effect = self.func.push_node(
+                            RvsdgOp::Effect {
+                                kind: EffectKind::MutateObj,
+                                args: vec![lhs, res],
+                                effect_in: self.effect,
+                            },
+                            line,
+                            &self.path_conds,
+                        );
+                    }
+                }
+                res
             }
             Expr::Assign(a) => {
                 let rhs = self.lower_expr(&a.right, env);
@@ -541,6 +573,10 @@ impl RustLowerCtx<'_> {
                 let saved_pcs = self.path_conds.len();
                 let saved_eff = self.effect;
                 let mut then_env = env.clone();
+                // Bind `if let Pat = expr { ... }` pattern variables into `then_env`!
+                if let Expr::Let(el) = ei.cond.as_ref() {
+                    self.bind_pat(&el.pat, cond, line, &mut then_env);
+                }
                 self.path_conds.push(PathCond {
                     cond,
                     negated: false,
@@ -719,6 +755,9 @@ impl RustLowerCtx<'_> {
                 let before_env = env.clone();
                 let saved_pcs = self.path_conds.len();
                 let mut body_env = env.clone();
+                if let Expr::Let(el) = wl.cond.as_ref() {
+                    self.bind_pat(&el.pat, cond, line, &mut body_env);
+                }
                 self.path_conds.push(PathCond {
                     cond,
                     negated: false,
@@ -824,8 +863,64 @@ impl RustLowerCtx<'_> {
                 }
                 res
             }
+            Expr::Async(ea) => {
+                let mut local = env.clone();
+                let res = self.lower_block(&ea.block, &mut local).unwrap_or_else(|| {
+                    self.func
+                        .push_node(RvsdgOp::Const(ConstVal::Null), line, &self.path_conds)
+                });
+                for (k, v) in local {
+                    if env.contains_key(&k) {
+                        env.insert(k, v);
+                    }
+                }
+                res
+            }
+            Expr::TryBlock(tb) => {
+                let mut local = env.clone();
+                let res = self.lower_block(&tb.block, &mut local).unwrap_or_else(|| {
+                    self.func
+                        .push_node(RvsdgOp::Const(ConstVal::Null), line, &self.path_conds)
+                });
+                for (k, v) in local {
+                    if env.contains_key(&k) {
+                        env.insert(k, v);
+                    }
+                }
+                res
+            }
+            Expr::Range(er) => {
+                let mut fields = Vec::new();
+                if let Some(start) = er.start.as_deref() {
+                    fields.push(("start".to_string(), self.lower_expr(start, env)));
+                }
+                if let Some(end) = er.end.as_deref() {
+                    fields.push(("end".to_string(), self.lower_expr(end, env)));
+                }
+                self.func
+                    .push_node(RvsdgOp::ObjPack { fields }, line, &self.path_conds)
+            }
+            Expr::Repeat(er) => {
+                let elem = self.lower_expr(&er.expr, env);
+                let len = self.lower_expr(&er.len, env);
+                self.func.push_node(
+                    RvsdgOp::ObjPack {
+                        fields: vec![("elem".to_string(), elem), ("len".to_string(), len)],
+                    },
+                    line,
+                    &self.path_conds,
+                )
+            }
+            Expr::Break(eb) => {
+                if let Some(e) = eb.expr.as_deref() {
+                    self.lower_expr(e, env)
+                } else {
+                    self.func
+                        .push_node(RvsdgOp::Const(ConstVal::Null), line, &self.path_conds)
+                }
+            }
             Expr::Struct(es) => {
-                let fields: Vec<(String, NodeId)> = es
+                let mut fields: Vec<(String, NodeId)> = es
                     .fields
                     .iter()
                     .map(|f| {
@@ -836,6 +931,9 @@ impl RustLowerCtx<'_> {
                         (k, self.lower_expr(&f.expr, env))
                     })
                     .collect();
+                if let Some(rest) = &es.rest {
+                    fields.push(("..".to_string(), self.lower_expr(rest, env)));
+                }
                 self.func
                     .push_node(RvsdgOp::ObjPack { fields }, line, &self.path_conds)
             }

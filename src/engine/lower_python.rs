@@ -5,7 +5,7 @@ use super::{
     SafetyCheck, SinkKind, UnOp, line_starts, offset_to_line,
 };
 use rustpython_ast::{BoolOp, CmpOp, Constant, Expr, Mod, Operator, Ranged, Stmt, UnaryOp};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 pub(crate) fn lower_python_file(file_path: &str, source: &str) -> Option<FileIr> {
     let parsed =
@@ -301,6 +301,7 @@ fn lower_py_function(
         },
         is_init: name == "__init__" && owner_class.is_some(),
         in_with_context: false,
+        global_or_nonlocal_vars: HashSet::new(),
     };
     ctx.lower_stmts(body, &mut env);
     let final_eff = ctx.effect;
@@ -363,6 +364,7 @@ struct PyLowerCtx<'a> {
     owner_prefix: String,
     is_init: bool,
     in_with_context: bool,
+    global_or_nonlocal_vars: HashSet<String>,
 }
 
 impl PyLowerCtx<'_> {
@@ -911,23 +913,23 @@ impl PyLowerCtx<'_> {
             Stmt::Nonlocal(nl) => {
                 let line = self.line_of(nl.range);
                 for name in &nl.names {
-                    let n = self.func.push_node(
-                        RvsdgOp::Unknown(name.to_string()),
-                        line,
-                        &self.path_conds,
-                    );
-                    env.insert(name.to_string(), n);
+                    let s = name.to_string();
+                    self.global_or_nonlocal_vars.insert(s.clone());
+                    let n =
+                        self.func
+                            .push_node(RvsdgOp::Unknown(s.clone()), line, &self.path_conds);
+                    env.insert(s, n);
                 }
             }
             Stmt::Global(gl) => {
                 let line = self.line_of(gl.range);
                 for name in &gl.names {
-                    let n = self.func.push_node(
-                        RvsdgOp::Unknown(name.to_string()),
-                        line,
-                        &self.path_conds,
-                    );
-                    env.insert(name.to_string(), n);
+                    let s = name.to_string();
+                    self.global_or_nonlocal_vars.insert(s.clone());
+                    let n =
+                        self.func
+                            .push_node(RvsdgOp::Unknown(s.clone()), line, &self.path_conds);
+                    env.insert(s, n);
                 }
             }
             _ => {}
@@ -943,7 +945,20 @@ impl PyLowerCtx<'_> {
     ) {
         match target {
             Expr::Name(n) => {
-                env.insert(n.id.to_string(), val);
+                let s = n.id.to_string();
+                env.insert(s.clone(), val);
+                // Assigning to a `global`/`nonlocal` binding is an observable side effect!
+                if self.global_or_nonlocal_vars.contains(&s) {
+                    self.effect = self.func.push_node(
+                        RvsdgOp::Effect {
+                            kind: EffectKind::IoOrGlobal,
+                            args: vec![val],
+                            effect_in: self.effect,
+                        },
+                        line,
+                        &self.path_conds,
+                    );
+                }
             }
             Expr::Tuple(t) => {
                 for (i, elt) in t.elts.iter().enumerate() {

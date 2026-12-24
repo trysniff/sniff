@@ -254,38 +254,19 @@ fn compute_outcome_facts(func: &RvsdgFunction) -> Vec<OutcomeFact> {
                 }
             }
             RvsdgOp::Call { callee, .. }
-                if callee == "find"
-                    || callee == "indexOf"
-                    || callee == "rfind"
-                    || callee == "lastIndexOf" =>
+                if (func.language == "python" && matches!(callee.as_str(), "find" | "rfind"))
+                    || (matches!(func.language.as_str(), "typescript" | "javascript")
+                        && matches!(
+                            callee.as_str(),
+                            "indexOf" | "lastIndexOf" | "findIndex" | "findLastIndex"
+                        )) =>
             {
                 // Only report `CanReturnNegOne` if the return path does NOT already guard
-                // `ret_id != -1` / `ret_id >= 0` / `ret_id > -1`!
-                let guarded_non_neg = pcs.iter().any(|pc| match &func.node(pc.cond).op {
-                    RvsdgOp::Binary { op, lhs, rhs } if *lhs == ret_id => {
-                        if let RvsdgOp::Const(ConstVal::Int(k)) = &func.node(*rhs).op {
-                            let eff_op = if pc.negated {
-                                match op {
-                                    BinOp::Eq => BinOp::Ne,
-                                    BinOp::Ne => BinOp::Eq,
-                                    BinOp::Lt => BinOp::Ge,
-                                    BinOp::Le => BinOp::Gt,
-                                    BinOp::Gt => BinOp::Le,
-                                    BinOp::Ge => BinOp::Lt,
-                                    other => *other,
-                                }
-                            } else {
-                                *op
-                            };
-                            (eff_op == BinOp::Ne && *k == -1)
-                                || (eff_op == BinOp::Ge && *k >= 0)
-                                || (eff_op == BinOp::Gt && *k >= -1)
-                        } else {
-                            false
-                        }
-                    }
-                    _ => false,
-                });
+                // `ret_id != -1` / `ret_id >= 0` / `ret_id > -1` (including compound guards like
+                // `if (lines[0] !== FENCE || closeIndex === -1) throw ...`)!
+                let guarded_non_neg = pcs
+                    .iter()
+                    .any(|pc| cond_guards_non_neg(func, pc.cond, pc.negated, ret_id, 0));
                 if !guarded_non_neg {
                     can_neg1 = true;
                 }
@@ -346,6 +327,63 @@ fn compute_outcome_facts(func: &RvsdgFunction) -> Vec<OutcomeFact> {
         }
     }
     facts
+}
+
+fn cond_guards_non_neg(
+    func: &RvsdgFunction,
+    cond: NodeId,
+    negated: bool,
+    target: NodeId,
+    depth: u8,
+) -> bool {
+    if depth > 4 || cond.0 >= func.nodes.len() {
+        return false;
+    }
+    match &func.node(cond).op {
+        super::RvsdgOp::Unary {
+            op: super::UnOp::Not,
+            arg,
+        } => cond_guards_non_neg(func, *arg, !negated, target, depth + 1),
+        RvsdgOp::Binary {
+            op: BinOp::And,
+            lhs,
+            rhs,
+        } if !negated => {
+            cond_guards_non_neg(func, *lhs, false, target, depth + 1)
+                || cond_guards_non_neg(func, *rhs, false, target, depth + 1)
+        }
+        RvsdgOp::Binary {
+            op: BinOp::Or,
+            lhs,
+            rhs,
+        } if negated => {
+            cond_guards_non_neg(func, *lhs, true, target, depth + 1)
+                || cond_guards_non_neg(func, *rhs, true, target, depth + 1)
+        }
+        RvsdgOp::Binary { op, lhs, rhs } if *lhs == target => {
+            if let RvsdgOp::Const(ConstVal::Int(k)) = &func.node(*rhs).op {
+                let eff_op = if negated {
+                    match op {
+                        BinOp::Eq => BinOp::Ne,
+                        BinOp::Ne => BinOp::Eq,
+                        BinOp::Lt => BinOp::Ge,
+                        BinOp::Le => BinOp::Gt,
+                        BinOp::Gt => BinOp::Le,
+                        BinOp::Ge => BinOp::Lt,
+                        other => *other,
+                    }
+                } else {
+                    *op
+                };
+                (eff_op == BinOp::Ne && *k == -1)
+                    || (eff_op == BinOp::Ge && *k >= 0)
+                    || (eff_op == BinOp::Gt && *k >= -1)
+            } else {
+                false
+            }
+        }
+        _ => false,
+    }
 }
 
 fn expr_guards_node_nonnull(func: &RvsdgFunction, expr: NodeId, target: NodeId) -> bool {

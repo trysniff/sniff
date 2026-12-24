@@ -386,6 +386,34 @@ fn resolve_function_assumptions_with_context(
             }
         }
     }
+    // Transitive same-file `AlwaysThrows` propagation (e.g. `self._invalid_credentials()` -> `self._fail()`).
+    for _ in 0..3 {
+        let mut added = false;
+        for f in &file_ir.functions {
+            if !f.return_nodes.is_empty() || always_throws_names.contains(f.name.as_str()) {
+                continue;
+            }
+            let same_class = owner_class.is_some()
+                && f.qual_name.rsplit_once('.').map(|(c, _)| c) == owner_class;
+            if f.qual_name != f.name && !same_class {
+                continue;
+            }
+            let calls_noreturn = f.nodes.iter().any(|n| {
+                n.path_conds.is_empty()
+                    && matches!(
+                        &n.op,
+                        RvsdgOp::Call { callee, .. } if always_throws_names.contains(callee.as_str())
+                    )
+            });
+            if calls_noreturn {
+                always_throws_names.insert(f.name.as_str());
+                added = true;
+            }
+        }
+        if !added {
+            break;
+        }
+    }
     let noreturn_guards: Vec<(usize, &[PathCond])> = if always_throws_names.is_empty() {
         Vec::new()
     } else {
@@ -732,7 +760,18 @@ fn resolve_function_assumptions_with_context(
     }
 
     // A2: Engler Must-Belief Contradiction — UNGUARDED deref of `x` dominates a later `if x is None` / `if x is not None`!
+    // Exclude null-checks that are part of a `while` loop (`Theta.cond`), since loop headers are
+    // re-evaluated on subsequent iterations after loop-body reassignments (`while cur is not None: cur = cur.parent`).
+    let mut theta_cond_nodes: HashSet<NodeId> = HashSet::new();
+    for n in &func.nodes {
+        if let RvsdgOp::Theta { cond, .. } = &n.op {
+            collect_cond_subnodes(func, *cond, &mut theta_cond_nodes, 0);
+        }
+    }
     for node in &func.nodes {
+        if theta_cond_nodes.contains(&node.id) {
+            continue;
+        }
         let checked_target = match &node.op {
             RvsdgOp::Unary {
                 op: UnOp::IsNull | UnOp::IsNotNull,
@@ -753,10 +792,16 @@ fn resolve_function_assumptions_with_context(
                 }
                 // Never emit a critical must-belief crash contradiction if the target value itself
                 // was ALREADY constructed or defaulted to a guaranteed non-null value before the
-                // dereference (e.g. `if x is None: x = {}` producing a non-null Gamma/ObjPack).
+                // dereference (e.g. `if x is None: x = {}` or `meta = message.meta or {}`).
                 let concretely_nonnull = matches!(
                     func.node(target).op,
-                    RvsdgOp::Gamma { .. } | RvsdgOp::ObjPack { .. } | RvsdgOp::Const(_)
+                    RvsdgOp::Gamma { .. }
+                        | RvsdgOp::ObjPack { .. }
+                        | RvsdgOp::Const(_)
+                        | RvsdgOp::Binary {
+                            op: BinOp::Or | BinOp::NullCoalesce,
+                            ..
+                        }
                 ) && {
                     let (sc_env, sc_unsat) = refine_env_for_path(
                         func,
@@ -1061,6 +1106,22 @@ pub(crate) fn mine_unawaited_async_calls(cone: &LocalConeIndex) -> Vec<ResolvedA
     // Track async/sync definition counts plus defining file/class for unique async methods
     // so bare method names (`initialize`, `delete_by_id`, `onFinish`, `destroy_binding`) never
     // collide with unrelated classes, third-party libraries, callbacks, or context-manager locals.
+    // For JS/TS, an `async` function with 0 `await`s and no non-const returned expression executes
+    // completely synchronously (e.g. `export const handleError = async (e) => { toast.info(e); }`),
+    // whereas Python `async def` coroutines NEVER execute at all unless awaited.
+    let is_genuinely_async = |f: &RvsdgFunction| -> bool {
+        if !f.is_async {
+            return false;
+        }
+        if f.language == "python" {
+            return true;
+        }
+        !f.awaited_nodes.is_empty()
+            || f.return_nodes
+                .iter()
+                .any(|&(rid, _, _)| !matches!(f.node(rid).op, RvsdgOp::Const(_)))
+    };
+
     let mut def_counts: HashMap<(&str, &str), (usize, usize, usize)> = HashMap::new();
     let mut unique_async_method_origin: HashMap<(&str, &str), (&str, &str)> = HashMap::new();
     for (file, ir) in &cone.files {
@@ -1068,7 +1129,7 @@ pub(crate) fn mine_unawaited_async_calls(cone: &LocalConeIndex) -> Vec<ResolvedA
             let entry = def_counts
                 .entry((f.language.as_str(), f.name.as_str()))
                 .or_insert((0, 0, 0));
-            if f.is_async {
+            if is_genuinely_async(f) {
                 if let Some((cls, _)) = f.qual_name.rsplit_once('.') {
                     entry.1 += 1;
                     unique_async_method_origin
@@ -1165,7 +1226,7 @@ pub(crate) fn mine_unawaited_async_calls(cone: &LocalConeIndex) -> Vec<ResolvedA
         let mut same_file_async_free: HashSet<&str> = HashSet::new();
         let mut same_class_async_methods: HashMap<&str, HashSet<&str>> = HashMap::new();
         for f in &ir.functions {
-            if f.is_async {
+            if is_genuinely_async(f) {
                 if let Some((cls, _)) = f.qual_name.rsplit_once('.') {
                     same_class_async_methods
                         .entry(cls)
@@ -2701,6 +2762,20 @@ fn cond_guards_target_nonnull(
             builtin_guard || summary_guard || cond == target
         }
         _ => !negated && cond == target,
+    }
+}
+
+fn collect_cond_subnodes(func: &RvsdgFunction, id: NodeId, out: &mut HashSet<NodeId>, depth: u8) {
+    if depth > 6 || id.0 >= func.nodes.len() || !out.insert(id) {
+        return;
+    }
+    match &func.node(id).op {
+        RvsdgOp::Unary { arg, .. } => collect_cond_subnodes(func, *arg, out, depth + 1),
+        RvsdgOp::Binary { lhs, rhs, .. } => {
+            collect_cond_subnodes(func, *lhs, out, depth + 1);
+            collect_cond_subnodes(func, *rhs, out, depth + 1);
+        }
+        _ => {}
     }
 }
 

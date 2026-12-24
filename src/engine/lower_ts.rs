@@ -992,6 +992,126 @@ impl TsLowerCtx<'_> {
                 self.func
                     .push_node(RvsdgOp::Unknown("this".into()), line, &self.path_conds)
             }
+            Expression::UpdateExpression(u) => {
+                let one =
+                    self.func
+                        .push_node(RvsdgOp::Const(ConstVal::Int(1)), line, &self.path_conds);
+                let op = match u.operator {
+                    oxc_syntax::operator::UpdateOperator::Increment => BinOp::Add,
+                    oxc_syntax::operator::UpdateOperator::Decrement => BinOp::Sub,
+                };
+                match &u.argument {
+                    oxc_ast::ast::SimpleAssignmentTarget::AssignmentTargetIdentifier(id) => {
+                        let prev = env.get(id.name.as_str()).copied().unwrap_or_else(|| {
+                            self.func.push_node(
+                                RvsdgOp::Unknown(id.name.to_string()),
+                                line,
+                                &self.path_conds,
+                            )
+                        });
+                        let updated = self.func.push_node(
+                            RvsdgOp::Binary {
+                                op,
+                                lhs: prev,
+                                rhs: one,
+                            },
+                            line,
+                            &self.path_conds,
+                        );
+                        env.insert(id.name.to_string(), updated);
+                        updated
+                    }
+                    oxc_ast::ast::SimpleAssignmentTarget::StaticMemberExpression(sm) => {
+                        let obj = self.lower_expr(&sm.object, env);
+                        let got = self.func.push_node(
+                            RvsdgOp::ObjGet {
+                                base: obj,
+                                field: sm.property.name.to_string(),
+                                safe_default: false,
+                            },
+                            line,
+                            &self.path_conds,
+                        );
+                        let updated = self.func.push_node(
+                            RvsdgOp::Binary {
+                                op,
+                                lhs: got,
+                                rhs: one,
+                            },
+                            line,
+                            &self.path_conds,
+                        );
+                        self.effect = self.func.push_node(
+                            RvsdgOp::Effect {
+                                kind: EffectKind::MutateObj,
+                                args: vec![obj, updated],
+                                effect_in: self.effect,
+                            },
+                            line,
+                            &self.path_conds,
+                        );
+                        updated
+                    }
+                    oxc_ast::ast::SimpleAssignmentTarget::ComputedMemberExpression(cm) => {
+                        let obj = self.lower_expr(&cm.object, env);
+                        let prop = self.lower_expr(&cm.expression, env);
+                        let got = self.func.push_node(
+                            RvsdgOp::IndexGet {
+                                base: obj,
+                                index: prop,
+                            },
+                            line,
+                            &self.path_conds,
+                        );
+                        let updated = self.func.push_node(
+                            RvsdgOp::Binary {
+                                op,
+                                lhs: got,
+                                rhs: one,
+                            },
+                            line,
+                            &self.path_conds,
+                        );
+                        self.effect = self.func.push_node(
+                            RvsdgOp::Effect {
+                                kind: EffectKind::MutateObj,
+                                args: vec![obj, prop, updated],
+                                effect_in: self.effect,
+                            },
+                            line,
+                            &self.path_conds,
+                        );
+                        updated
+                    }
+                    oxc_ast::ast::SimpleAssignmentTarget::PrivateFieldExpression(pf) => {
+                        let obj = self.lower_expr(&pf.object, env);
+                        let updated = self.func.push_node(
+                            RvsdgOp::Binary {
+                                op,
+                                lhs: obj,
+                                rhs: one,
+                            },
+                            line,
+                            &self.path_conds,
+                        );
+                        self.effect = self.func.push_node(
+                            RvsdgOp::Effect {
+                                kind: EffectKind::MutateObj,
+                                args: vec![obj, updated],
+                                effect_in: self.effect,
+                            },
+                            line,
+                            &self.path_conds,
+                        );
+                        updated
+                    }
+                    _ => self.func.push_node(
+                        RvsdgOp::Unknown("update".into()),
+                        line,
+                        &self.path_conds,
+                    ),
+                }
+            }
             Expression::UnaryExpression(u) => {
                 let arg = self.lower_expr(&u.argument, env);
                 let op = match u.operator {
@@ -1136,58 +1256,7 @@ impl TsLowerCtx<'_> {
                         }
                     }
                 };
-                match &a.left {
-                    AssignmentTarget::AssignmentTargetIdentifier(id) => {
-                        env.insert(id.name.to_string(), rhs);
-                    }
-                    AssignmentTarget::StaticMemberExpression(sm) => {
-                        if self.is_ctor
-                            && matches!(sm.object, Expression::ThisExpression(_))
-                            && self.path_conds.is_empty()
-                            && !matches!(self.func.node(rhs).op, RvsdgOp::Const(ConstVal::Null))
-                        {
-                            let fname = sm.property.name.to_string();
-                            if !self.func.guaranteed_nonnull_fields.contains(&fname) {
-                                self.func.guaranteed_nonnull_fields.push(fname);
-                            }
-                        }
-                        self.effect = self.func.push_node(
-                            RvsdgOp::Effect {
-                                kind: EffectKind::MutateObj,
-                                args: vec![rhs],
-                                effect_in: self.effect,
-                            },
-                            line,
-                            &self.path_conds,
-                        );
-                    }
-                    AssignmentTarget::ComputedMemberExpression(cm) => {
-                        let obj = self.lower_expr(&cm.object, env);
-                        let prop = self.lower_expr(&cm.expression, env);
-                        self.effect = self.func.push_node(
-                            RvsdgOp::Effect {
-                                kind: EffectKind::MutateObj,
-                                args: vec![obj, prop, rhs],
-                                effect_in: self.effect,
-                            },
-                            line,
-                            &self.path_conds,
-                        );
-                    }
-                    AssignmentTarget::PrivateFieldExpression(pf) => {
-                        let obj = self.lower_expr(&pf.object, env);
-                        self.effect = self.func.push_node(
-                            RvsdgOp::Effect {
-                                kind: EffectKind::MutateObj,
-                                args: vec![obj, rhs],
-                                effect_in: self.effect,
-                            },
-                            line,
-                            &self.path_conds,
-                        );
-                    }
-                    _ => {}
-                }
+                self.bind_assign_target(&a.left, rhs, line, env);
                 rhs
             }
             Expression::ObjectExpression(obj) => {
@@ -1375,6 +1444,194 @@ impl TsLowerCtx<'_> {
             _ => self
                 .func
                 .push_node(RvsdgOp::Unknown("expr".into()), line, &self.path_conds),
+        }
+    }
+
+    fn bind_assign_target(
+        &mut self,
+        target: &AssignmentTarget<'_>,
+        rhs: NodeId,
+        line: usize,
+        env: &mut HashMap<String, NodeId>,
+    ) {
+        match target {
+            AssignmentTarget::AssignmentTargetIdentifier(id) => {
+                env.insert(id.name.to_string(), rhs);
+            }
+            AssignmentTarget::StaticMemberExpression(sm) => {
+                if self.is_ctor
+                    && matches!(sm.object, Expression::ThisExpression(_))
+                    && self.path_conds.is_empty()
+                    && !matches!(self.func.node(rhs).op, RvsdgOp::Const(ConstVal::Null))
+                {
+                    let fname = sm.property.name.to_string();
+                    if !self.func.guaranteed_nonnull_fields.contains(&fname) {
+                        self.func.guaranteed_nonnull_fields.push(fname);
+                    }
+                }
+                let obj = self.lower_expr(&sm.object, env);
+                self.effect = self.func.push_node(
+                    RvsdgOp::Effect {
+                        kind: EffectKind::MutateObj,
+                        args: vec![obj, rhs],
+                        effect_in: self.effect,
+                    },
+                    line,
+                    &self.path_conds,
+                );
+            }
+            AssignmentTarget::ComputedMemberExpression(cm) => {
+                let obj = self.lower_expr(&cm.object, env);
+                let prop = self.lower_expr(&cm.expression, env);
+                self.effect = self.func.push_node(
+                    RvsdgOp::Effect {
+                        kind: EffectKind::MutateObj,
+                        args: vec![obj, prop, rhs],
+                        effect_in: self.effect,
+                    },
+                    line,
+                    &self.path_conds,
+                );
+            }
+            AssignmentTarget::PrivateFieldExpression(pf) => {
+                let obj = self.lower_expr(&pf.object, env);
+                self.effect = self.func.push_node(
+                    RvsdgOp::Effect {
+                        kind: EffectKind::MutateObj,
+                        args: vec![obj, rhs],
+                        effect_in: self.effect,
+                    },
+                    line,
+                    &self.path_conds,
+                );
+            }
+            AssignmentTarget::ArrayAssignmentTarget(arr) => {
+                for (i, el) in arr.elements.iter().enumerate() {
+                    if let Some(maybe_default) = el {
+                        let idx = self.func.push_node(
+                            RvsdgOp::Const(ConstVal::Int(i as i64)),
+                            line,
+                            &self.path_conds,
+                        );
+                        let got = self.func.push_node(
+                            RvsdgOp::IndexGet {
+                                base: rhs,
+                                index: idx,
+                            },
+                            line,
+                            &self.path_conds,
+                        );
+                        self.bind_maybe_default_assign_target(maybe_default, got, line, env);
+                    }
+                }
+                if let Some(rest) = &arr.rest {
+                    self.bind_assign_target(&rest.target, rhs, line, env);
+                }
+            }
+            AssignmentTarget::ObjectAssignmentTarget(obj) => {
+                for prop in &obj.properties {
+                    match prop {
+                        oxc_ast::ast::AssignmentTargetProperty::AssignmentTargetPropertyIdentifier(
+                            p,
+                        ) => {
+                            let got = self.func.push_node(
+                                RvsdgOp::ObjGet {
+                                    base: rhs,
+                                    field: p.binding.name.to_string(),
+                                    safe_default: false,
+                                },
+                                line,
+                                &self.path_conds,
+                            );
+                            env.insert(p.binding.name.to_string(), got);
+                        }
+                        oxc_ast::ast::AssignmentTargetProperty::AssignmentTargetPropertyProperty(
+                            p,
+                        ) => {
+                            let k = prop_key_name(&p.name).unwrap_or_else(|| "_dyn".to_string());
+                            let got = self.func.push_node(
+                                RvsdgOp::ObjGet {
+                                    base: rhs,
+                                    field: k,
+                                    safe_default: false,
+                                },
+                                line,
+                                &self.path_conds,
+                            );
+                            self.bind_maybe_default_assign_target(&p.binding, got, line, env);
+                        }
+                    }
+                }
+                if let Some(rest) = &obj.rest {
+                    self.bind_assign_target(&rest.target, rhs, line, env);
+                }
+            }
+            AssignmentTarget::TSAsExpression(a) => {
+                if let Some(id) = a
+                    .expression
+                    .without_parenthesized()
+                    .get_identifier_reference()
+                {
+                    env.insert(id.name.to_string(), rhs);
+                }
+            }
+            AssignmentTarget::TSNonNullExpression(a) => {
+                if let Some(id) = a
+                    .expression
+                    .without_parenthesized()
+                    .get_identifier_reference()
+                {
+                    env.insert(id.name.to_string(), rhs);
+                }
+            }
+            AssignmentTarget::TSTypeAssertion(a) => {
+                if let Some(id) = a
+                    .expression
+                    .without_parenthesized()
+                    .get_identifier_reference()
+                {
+                    env.insert(id.name.to_string(), rhs);
+                }
+            }
+            AssignmentTarget::TSSatisfiesExpression(a) => {
+                if let Some(id) = a
+                    .expression
+                    .without_parenthesized()
+                    .get_identifier_reference()
+                {
+                    env.insert(id.name.to_string(), rhs);
+                }
+            }
+            AssignmentTarget::TSInstantiationExpression(_) => {}
+        }
+    }
+
+    fn bind_maybe_default_assign_target(
+        &mut self,
+        target: &oxc_ast::ast::AssignmentTargetMaybeDefault<'_>,
+        val: NodeId,
+        line: usize,
+        env: &mut HashMap<String, NodeId>,
+    ) {
+        match target {
+            oxc_ast::ast::AssignmentTargetMaybeDefault::AssignmentTargetWithDefault(d) => {
+                let def = self.lower_expr(&d.init, env);
+                let coalesced = self.func.push_node(
+                    RvsdgOp::Binary {
+                        op: BinOp::NullCoalesce,
+                        lhs: val,
+                        rhs: def,
+                    },
+                    line,
+                    &self.path_conds,
+                );
+                self.bind_assign_target(&d.binding, coalesced, line, env);
+            }
+            other => {
+                if let Some(at) = other.as_assignment_target() {
+                    self.bind_assign_target(at, val, line, env);
+                }
+            }
         }
     }
 

@@ -2001,6 +2001,208 @@ mod unit_tests {
 }
 
 #[test]
+fn lowering_summaries_a2_d2_s2_precision_regressions() {
+    use super::aar::mine_unawaited_async_calls;
+    use super::summaries::OutcomeFact;
+    use std::collections::{BTreeMap, HashMap};
+
+    // 1. TS `ctx.varCounter++` (UpdateExpression) must mark `ctx` as live (no false S2).
+    let ts_update = r#"
+function newVar(ctx: { varCounter: number }): string {
+    return `v${ctx.varCounter++}`;
+}
+"#;
+    let upd_ir = lower_source_file("compile.ts", ts_update).unwrap();
+    let upd_sum = FunctionSummary::from_rvsdg(&upd_ir.functions[0]);
+    assert_eq!(
+        upd_sum.param_interferes,
+        vec![true],
+        "ctx.varCounter++ must make `ctx` interfere with effects/outputs"
+    );
+
+    // 2. TS destructuring assignment `[nodeToReplace, currentNode] = ...` + compound `||` guard on `indexOf`.
+    let ts_destr = r#"
+function frontmatterCloseIndex(lines: string[]): number {
+    const closeIndex = lines.indexOf("---", 1);
+    if (lines[0] !== "---" || closeIndex === -1) throw new Error("no frontmatter");
+    return closeIndex;
+}
+
+export function insertFrontmatter(skillMd: string) {
+    const lines = skillMd.split("\n");
+    const closeIndex = frontmatterCloseIndex(lines);
+    return lines.slice(1, closeIndex);
+}
+
+export function replaceEntity(node: any, match: any, createNode: any) {
+    if (!node.isSimpleText()) return;
+    let currentNode = node;
+    let nodeToReplace;
+    if (match.start === 0) {
+        [nodeToReplace, currentNode] = currentNode.splitText(match.end);
+    } else {
+        [, nodeToReplace, currentNode] = currentNode.splitText(match.start, match.end);
+    }
+    nodeToReplace.replace(createNode(nodeToReplace));
+    if (currentNode == null) return;
+}
+"#;
+    let destr_ir = lower_source_file("editor.ts", ts_destr).unwrap();
+    let fm_sum = FunctionSummary::from_rvsdg(
+        destr_ir
+            .functions
+            .iter()
+            .find(|f| f.name == "frontmatterCloseIndex")
+            .unwrap(),
+    );
+    assert!(
+        !fm_sum.outcomes.contains(&OutcomeFact::CanReturnNegOne),
+        "compound `if (a || closeIndex === -1) throw` must prevent CanReturnNegOne: {:?}",
+        fm_sum.outcomes
+    );
+    for f in &destr_ir.functions {
+        let sats: Vec<_> = resolve_function_assumptions(f, &destr_ir, None)
+            .into_iter()
+            .filter(|r| matches!(r.verdict, ResolutionVerdict::ProvenViolated { .. }))
+            .collect();
+        assert!(
+            sats.is_empty(),
+            "TS destructuring / compound-guarded summary in `{}` produced false SAT: {sats:?}",
+            f.qual_name
+        );
+    }
+
+    // 3. Rust `let Some(x) = x else { return ... }; async { serialize(&x) }.await` keeps `x` live.
+    let rs_async = r#"
+async fn run_response_callback(cache_policy: Option<String>, data: String) -> String {
+    let Some(cache_policy) = cache_policy else {
+        return data;
+    };
+    async {
+        write_atomic(&cache_policy, &data);
+        data
+    }
+    .await
+}
+"#;
+    let rs_ir = lower_source_file("cached_client.rs", rs_async).unwrap();
+    let rs_sum = FunctionSummary::from_rvsdg(&rs_ir.functions[0]);
+    assert_eq!(
+        rs_sum.param_interferes,
+        vec![true, true],
+        "Rust `async {{ ... }}` block must keep `cache_policy` live"
+    );
+
+    // 4. Python `global` assignment emits side effect; `meta = x or {}` + `while cur is not None`
+    //    do not trigger A2; transitive `self._invalid_credentials()` -> `self._fail()` narrows SAT.
+    let py_cases = r#"
+def _set_task_join_will_block(blocks):
+    global _task_join_will_block
+    _task_join_will_block = blocks
+
+def transform_meta(message):
+    meta = message.meta or {}
+    filename = meta.get("file_name", None)
+    return meta.copy() if meta is not None else {}
+
+def detect_cycle(nodes, nodes_by_id):
+    for n in nodes:
+        cur_id = n.get("id", "")
+        cur = n
+        depth = 0
+        while cur is not None and depth < 64:
+            parent = cur.get("parentId")
+            cur = nodes_by_id.get(parent)
+            depth += 1
+    return True
+
+class LoginService:
+    def _fail(self, err):
+        raise err
+
+    def _invalid_credentials(self, email):
+        self._fail(ValueError(email))
+
+    def login(self, candidates, email):
+        account = None
+        for c in candidates:
+            if c.matches(email):
+                account = c
+                break
+        if account is None:
+            self._invalid_credentials(email)
+        return account.id
+"#;
+    let py_ir = lower_source_file("py_reg.py", py_cases).unwrap();
+    let glob_sum = FunctionSummary::from_rvsdg(
+        py_ir
+            .functions
+            .iter()
+            .find(|f| f.name == "_set_task_join_will_block")
+            .unwrap(),
+    );
+    assert_eq!(
+        glob_sum.param_interferes,
+        vec![true],
+        "Python `global` write must mark `blocks` live"
+    );
+    for f in &py_ir.functions {
+        let sats: Vec<_> = resolve_function_assumptions(f, &py_ir, None)
+            .into_iter()
+            .filter(|r| matches!(r.verdict, ResolutionVerdict::ProvenViolated { .. }))
+            .collect();
+        assert!(
+            sats.is_empty(),
+            "Python PR1 regression `{}` produced false SAT: {sats:?}",
+            f.qual_name
+        );
+    }
+
+    // 5. D2: TS `async` function with 0 `await`s and no return (`handleError`) must NOT fire D2,
+    //    while a real `async` function containing `await` (`persistAudit`) MUST still fire D2.
+    let ts_d2 = r#"
+export const handleError = async (msg: string) => {
+    logToast(msg);
+};
+export const persistAudit = async (id: string) => {
+    await sendAuditRequest(id);
+};
+export async function submitOrder(id: string) {
+    handleError("warn");
+    persistAudit(id);
+    return id;
+}
+"#;
+    let d2_ir = lower_source_file("orders.ts", ts_d2).unwrap();
+    let mut files = BTreeMap::new();
+    let mut sums = HashMap::new();
+    for f in &d2_ir.functions {
+        sums.insert(
+            ("orders.ts".to_string(), f.qual_name.clone(), f.start_line),
+            FunctionSummary::from_rvsdg(f),
+        );
+    }
+    files.insert("orders.ts".to_string(), d2_ir);
+    let d2_cone = LocalConeIndex {
+        repo_root: std::path::PathBuf::from("."),
+        files_indexed: 1,
+        files,
+        summaries: sums,
+        call_edges: Vec::new(),
+        elapsed_ms: 0,
+    };
+    let d2_hits = mine_unawaited_async_calls(&d2_cone);
+    assert!(
+        !d2_hits.iter().any(|h| h.predicate.contains("handleError")),
+        "sync-body async `handleError` (0 awaits) must not fire D2: {d2_hits:?}"
+    );
+    assert!(
+        d2_hits.iter().any(|h| h.predicate.contains("persistAudit")),
+        "genuinely async `persistAudit` (contains await) must still fire D2: {d2_hits:?}"
+    );
+}
+
+#[test]
 fn procedural_bloat_suite_b1_b2_b3_and_r7_r9_separates_bloat_from_cohesive_code() {
     use super::bloat::{
         detect_b1_control_flag_spaghetti, detect_b2_mixed_concerns, detect_b3_wheel_reinvention,
