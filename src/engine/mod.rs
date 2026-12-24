@@ -24,7 +24,7 @@ pub(crate) mod summaries;
 mod tests;
 
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -212,6 +212,9 @@ pub(crate) struct RvsdgFunction {
     /// Extra branch-local exit guards active at the end of a `Gamma`'s `(then, else)` branches
     /// (e.g. `if (x) { const f = find(); if (f === null) throw; y = f; }`).
     pub(crate) gamma_branch_pcs: HashMap<NodeId, (Vec<PathCond>, Vec<PathCond>)>,
+    /// `Gamma` nodes produced at loop exits by `merge_loop_exit_env` (joining a pre-loop value
+    /// with a loop-body assignment).
+    pub(crate) loop_exit_gammas: HashSet<NodeId>,
 }
 
 impl RvsdgFunction {
@@ -250,6 +253,7 @@ impl RvsdgFunction {
             final_effect: entry_effect,
             guaranteed_nonnull_fields: Vec::new(),
             gamma_branch_pcs: HashMap::new(),
+            loop_exit_gammas: HashSet::new(),
         }
     }
 
@@ -361,6 +365,7 @@ pub(crate) fn merge_loop_exit_env(
                 line,
                 path_conds,
             );
+            func.loop_exit_gammas.insert(g);
             after.insert(k, g);
         }
     }

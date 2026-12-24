@@ -594,6 +594,10 @@ impl PyLowerCtx<'_> {
                 let eff_in = self.effect;
                 let before_env = env.clone();
                 let saved_pcs = self.path_conds.len();
+                self.path_conds.push(PathCond {
+                    cond,
+                    negated: false,
+                });
                 self.lower_stmts(&w.body, env);
                 self.path_conds.truncate(saved_pcs);
                 let eff_out = self.effect;
@@ -609,6 +613,70 @@ impl PyLowerCtx<'_> {
                     line,
                     &self.path_conds,
                 );
+            }
+            Stmt::Match(m) => {
+                let line = self.line_of(m.range);
+                let subj = self.lower_expr(&m.subject, env);
+                let saved_pcs = self.path_conds.len();
+                let pre_env = env.clone();
+                let pre_eff = self.effect;
+                let mut surviving: Vec<(HashMap<String, NodeId>, NodeId)> = Vec::new();
+                let mut has_exhaustive_wildcard = false;
+
+                for (i, case) in m.cases.iter().enumerate() {
+                    let is_wildcard = case.guard.is_none()
+                        && matches!(
+                            &case.pattern,
+                            rustpython_ast::Pattern::MatchAs(ma) if ma.pattern.is_none()
+                        );
+                    if is_wildcard {
+                        has_exhaustive_wildcard = true;
+                    }
+                    let idx_c = self.func.push_node(
+                        RvsdgOp::Const(ConstVal::Int(i as i64)),
+                        line,
+                        &self.path_conds,
+                    );
+                    let arm_cond = self.func.push_node(
+                        RvsdgOp::Binary {
+                            op: BinOp::Eq,
+                            lhs: subj,
+                            rhs: idx_c,
+                        },
+                        line,
+                        &self.path_conds,
+                    );
+                    self.path_conds.push(PathCond {
+                        cond: arm_cond,
+                        negated: false,
+                    });
+                    let mut arm_env = pre_env.clone();
+                    self.effect = pre_eff;
+                    if let rustpython_ast::Pattern::MatchAs(ma) = &case.pattern
+                        && let Some(name) = &ma.name
+                    {
+                        arm_env.insert(name.to_string(), subj);
+                    }
+                    if let Some(guard) = &case.guard {
+                        let gcond = self.lower_expr(guard, &mut arm_env);
+                        self.path_conds.push(PathCond {
+                            cond: gcond,
+                            negated: false,
+                        });
+                    }
+                    self.lower_stmts(&case.body, &mut arm_env);
+                    let arm_eff = self.effect;
+                    self.path_conds.truncate(saved_pcs);
+                    if !stmts_always_terminate(&case.body) {
+                        surviving.push((arm_env, arm_eff));
+                    }
+                }
+                if !has_exhaustive_wildcard {
+                    surviving.push((pre_env, pre_eff));
+                }
+                if !surviving.is_empty() {
+                    self.merge_py_branch_envs(surviving, subj, line, env);
+                }
             }
             Stmt::Try(t) => {
                 let line = self.line_of(t.range);
@@ -1524,6 +1592,7 @@ impl PyLowerCtx<'_> {
         env: &HashMap<String, NodeId>,
     ) -> NodeId {
         let mut local = env.clone();
+        let saved_pcs = self.path_conds.len();
         let mut fields = Vec::new();
         for (gi, g) in generators.iter().enumerate() {
             let iter_id = self.lower_expr(&g.iter, &mut local);
@@ -1535,12 +1604,17 @@ impl PyLowerCtx<'_> {
             for (ii, cond) in g.ifs.iter().enumerate() {
                 let cid = self.lower_expr(cond, &mut local);
                 fields.push((format!("if_{gi}_{ii}"), cid));
+                self.path_conds.push(PathCond {
+                    cond: cid,
+                    negated: false,
+                });
             }
         }
         for (ei, e) in elts.iter().enumerate() {
             let eid = self.lower_expr(e, &mut local);
             fields.push((format!("elt_{ei}"), eid));
         }
+        self.path_conds.truncate(saved_pcs);
         self.func
             .push_node(RvsdgOp::ObjPack { fields }, line, &self.path_conds)
     }

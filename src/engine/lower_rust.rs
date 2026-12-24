@@ -463,20 +463,27 @@ impl RustLowerCtx<'_> {
                     .push_node(RvsdgOp::IndexGet { base, index }, line, &self.path_conds)
             }
             Expr::Call(c) => {
-                let callee = match c.func.as_ref() {
-                    Expr::Path(ep) => ep
-                        .path
-                        .segments
-                        .last()
-                        .map(|s| s.ident.to_string())
-                        .unwrap_or_else(|| "<call>".to_string()),
-                    _ => "<call>".to_string(),
+                let (callee, receiver) = match c.func.as_ref() {
+                    Expr::Path(ep) => {
+                        let name = ep
+                            .path
+                            .segments
+                            .last()
+                            .map(|s| s.ident.to_string())
+                            .unwrap_or_else(|| "<call>".to_string());
+                        let recv = ep
+                            .path
+                            .get_ident()
+                            .and_then(|id| env.get(&id.to_string()).copied());
+                        (name, recv)
+                    }
+                    other => ("<call>".to_string(), Some(self.lower_expr(other, env))),
                 };
                 let args: Vec<NodeId> = c.args.iter().map(|a| self.lower_expr(a, env)).collect();
                 let cid = self.func.push_node(
                     RvsdgOp::Call {
                         callee,
-                        receiver: None,
+                        receiver,
                         args,
                         kwargs: Vec::new(),
                         effect_in: self.effect,
@@ -573,19 +580,44 @@ impl RustLowerCtx<'_> {
                     line,
                     &self.path_conds,
                 );
+                // Merge outer variable reassignments across `if`/`else` arms so mutated bindings
+                // (e.g. `if cond { x = Some(v); }`) flow into subsequent statements/loop exits.
+                for (k, orig) in env.clone() {
+                    let t_val = then_env.get(&k).copied().unwrap_or(orig);
+                    let e_val = else_env.get(&k).copied().unwrap_or(orig);
+                    if t_val != e_val {
+                        let mg = self.func.push_node(
+                            RvsdgOp::Gamma {
+                                cond,
+                                then_val: t_val,
+                                else_val: e_val,
+                                then_effect: te,
+                                else_effect: ee,
+                            },
+                            line,
+                            &self.path_conds,
+                        );
+                        env.insert(k, mg);
+                    } else if t_val != orig {
+                        env.insert(k, t_val);
+                    }
+                }
                 self.effect = g;
                 g
             }
             Expr::Match(em) => {
                 let disc = self.lower_expr(&em.expr, env);
                 let saved_pcs = self.path_conds.len();
+                let orig_env = env.clone();
+                let mut merged_env = env.clone();
                 let mut acc = disc;
                 for (i, arm) in em.arms.iter().enumerate() {
-                    let mut arm_env = env.clone();
-                    self.bind_pat(&arm.pat, disc, arm.span().start().line, &mut arm_env);
+                    let mut arm_env = orig_env.clone();
+                    let arm_line = arm.span().start().line;
+                    self.bind_pat(&arm.pat, disc, arm_line, &mut arm_env);
                     let idx_c = self.func.push_node(
                         RvsdgOp::Const(ConstVal::Int(i as i64)),
-                        arm.span().start().line,
+                        arm_line,
                         &self.path_conds,
                     );
                     let cond = self.func.push_node(
@@ -594,7 +626,7 @@ impl RustLowerCtx<'_> {
                             lhs: disc,
                             rhs: idx_c,
                         },
-                        arm.span().start().line,
+                        arm_line,
                         &self.path_conds,
                     );
                     self.path_conds.push(PathCond {
@@ -603,6 +635,25 @@ impl RustLowerCtx<'_> {
                     });
                     let av = self.lower_expr(&arm.body, &mut arm_env);
                     self.path_conds.truncate(saved_pcs);
+                    for (k, &prev) in orig_env.iter() {
+                        if let Some(&after) = arm_env.get(k)
+                            && after != prev
+                        {
+                            let cur = merged_env.get(k).copied().unwrap_or(prev);
+                            let mg = self.func.push_node(
+                                RvsdgOp::Gamma {
+                                    cond,
+                                    then_val: after,
+                                    else_val: cur,
+                                    then_effect: self.effect,
+                                    else_effect: self.effect,
+                                },
+                                arm_line,
+                                &self.path_conds,
+                            );
+                            merged_env.insert(k.clone(), mg);
+                        }
+                    }
                     acc = self.func.push_node(
                         RvsdgOp::Gamma {
                             cond,
@@ -611,15 +662,18 @@ impl RustLowerCtx<'_> {
                             then_effect: self.effect,
                             else_effect: self.effect,
                         },
-                        arm.span().start().line,
+                        arm_line,
                         &self.path_conds,
                     );
                 }
+                *env = merged_env;
                 acc
             }
             Expr::ForLoop(fl) => {
                 let iter_n = self.lower_expr(&fl.expr, env);
                 let eff_in = self.effect;
+                let before_env = env.clone();
+                let saved_pcs = self.path_conds.len();
                 let mut body_env = env.clone();
                 let item = self.func.push_node(
                     RvsdgOp::Unknown("loop_item".into()),
@@ -628,7 +682,23 @@ impl RustLowerCtx<'_> {
                 );
                 self.bind_pat(&fl.pat, item, line, &mut body_env);
                 let _ = self.lower_block(&fl.body, &mut body_env);
+                self.path_conds.truncate(saved_pcs);
                 let eff_out = self.effect;
+                super::merge_loop_exit_env(
+                    self.func,
+                    &self.path_conds,
+                    &before_env,
+                    &mut body_env,
+                    iter_n,
+                    eff_in,
+                    eff_out,
+                    line,
+                );
+                for (k, v) in body_env {
+                    if before_env.contains_key(&k) {
+                        env.insert(k, v);
+                    }
+                }
                 let th = self.func.push_node(
                     RvsdgOp::Theta {
                         cond: iter_n,
@@ -646,9 +716,31 @@ impl RustLowerCtx<'_> {
             Expr::While(wl) => {
                 let cond = self.lower_expr(&wl.cond, env);
                 let eff_in = self.effect;
+                let before_env = env.clone();
+                let saved_pcs = self.path_conds.len();
                 let mut body_env = env.clone();
+                self.path_conds.push(PathCond {
+                    cond,
+                    negated: false,
+                });
                 let _ = self.lower_block(&wl.body, &mut body_env);
+                self.path_conds.truncate(saved_pcs);
                 let eff_out = self.effect;
+                super::merge_loop_exit_env(
+                    self.func,
+                    &self.path_conds,
+                    &before_env,
+                    &mut body_env,
+                    cond,
+                    eff_in,
+                    eff_out,
+                    line,
+                );
+                for (k, v) in body_env {
+                    if before_env.contains_key(&k) {
+                        env.insert(k, v);
+                    }
+                }
                 let th = self.func.push_node(
                     RvsdgOp::Theta {
                         cond,
@@ -670,9 +762,27 @@ impl RustLowerCtx<'_> {
                     line,
                     &self.path_conds,
                 );
+                let before_env = env.clone();
+                let saved_pcs = self.path_conds.len();
                 let mut body_env = env.clone();
                 let _ = self.lower_block(&lp.body, &mut body_env);
+                self.path_conds.truncate(saved_pcs);
                 let eff_out = self.effect;
+                super::merge_loop_exit_env(
+                    self.func,
+                    &self.path_conds,
+                    &before_env,
+                    &mut body_env,
+                    cond,
+                    eff_in,
+                    eff_out,
+                    line,
+                );
+                for (k, v) in body_env {
+                    if before_env.contains_key(&k) {
+                        env.insert(k, v);
+                    }
+                }
                 let th = self.func.push_node(
                     RvsdgOp::Theta {
                         cond,
@@ -689,10 +799,17 @@ impl RustLowerCtx<'_> {
             }
             Expr::Block(eb) => {
                 let mut local = env.clone();
-                self.lower_block(&eb.block, &mut local).unwrap_or_else(|| {
+                let res = self.lower_block(&eb.block, &mut local).unwrap_or_else(|| {
                     self.func
                         .push_node(RvsdgOp::Const(ConstVal::Null), line, &self.path_conds)
-                })
+                });
+                // Propagate reassignments to outer `let mut` bindings out of the block scope.
+                for (k, v) in local {
+                    if env.contains_key(&k) {
+                        env.insert(k, v);
+                    }
+                }
+                res
             }
             Expr::Struct(es) => {
                 let fields: Vec<(String, NodeId)> = es

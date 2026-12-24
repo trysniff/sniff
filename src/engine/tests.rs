@@ -974,6 +974,392 @@ def legitimate_param_guard(user):
 }
 
 #[test]
+fn stress_test_precision_regressions_all_eight_classes() {
+    use super::aar::{
+        AssumptionSource, ResolutionVerdict, mine_unawaited_async_calls,
+        resolve_function_assumptions,
+    };
+    use super::bloat::detect_b2_mixed_concerns;
+    use super::slop::{
+        SlopKind, analyze_cross_file_slop, detect_drifted_clone_guards,
+        detect_s4_dead_internal_helpers, detect_s5_ceremony_compression,
+    };
+    use super::summaries::{FunctionSummary, LocalConeIndex};
+    use std::collections::{BTreeMap, HashMap, HashSet};
+
+    // 1. A2 must-belief: Python comprehension filter & already-proven-nonnull default must NOT fire A2.
+    let py_a2 = r#"
+def comp_filter(items):
+    return {
+        parsed.id: parsed.value
+        for parsed in items
+        if parsed is not None
+    }
+
+def defaulted_param(hidden_params=None):
+    if hidden_params is None:
+        hidden_params = {}
+    val = hidden_params.get("k", 1)
+    if hidden_params is not None:
+        return val + 1
+    return 0
+"#;
+    let a2_ir = lower_source_file("a2_ok.py", py_a2).unwrap();
+    for f in &a2_ir.functions {
+        let res = resolve_function_assumptions(f, &a2_ir, None);
+        assert!(
+            !res.iter()
+                .any(|r| r.source == AssumptionSource::MustBeliefContradiction),
+            "unexpected A2 false positive in `{}`: {res:?}",
+            f.name
+        );
+    }
+
+    // 2. SAT Rust loop-populated Option (`let mut x = None; for ... { match ... { x = Some(...) } } x.unwrap()`).
+    let rs_loop_opt = r#"
+pub fn parse_bounds(bounds: &[u32]) -> u32 {
+    let mut last_span = None;
+    let mut found = false;
+    for b in bounds {
+        match b {
+            0 => { found = true; break; }
+            v => { last_span = Some(*v); }
+        }
+    }
+    if !found {
+        return last_span.unwrap();
+    }
+    0
+}
+"#;
+    let rs_ir = lower_source_file("ty.rs", rs_loop_opt).unwrap();
+    let rs_res = resolve_function_assumptions(&rs_ir.functions[0], &rs_ir, None);
+    assert!(
+        !rs_res
+            .iter()
+            .any(|r| matches!(r.verdict, ResolutionVerdict::ProvenViolated { .. })),
+        "loop-populated Option in Rust must not emit false SAT critical: {rs_res:?}"
+    );
+
+    // 3. SAT guards: `while boundary > 0`, TS `includes ? indexOf`, Python `match/case _`, and `AlwaysThrows`.
+    let py_guards = r#"
+def scan_prefix(tool_name: str, sep: str):
+    boundary = tool_name.rfind(sep)
+    while boundary > 0:
+        part = tool_name[:boundary]
+        if part:
+            return part
+        boundary = tool_name.rfind(sep, 0, boundary - 1)
+    return None
+
+def match_exhaustive(mode: str):
+    source = None
+    match mode:
+        case "a":
+            source = make_a()
+        case "b":
+            source = make_b()
+        case _:
+            return {}
+    return source.load()
+
+class AuthSvc:
+    def _fail(self):
+        raise ValueError("invalid")
+
+    def login(self, items):
+        account = None
+        for it in items:
+            account = it
+        if account is None:
+            self._fail()
+        return account.id
+"#;
+    let py_g_ir = lower_source_file("guards_ok.py", py_guards).unwrap();
+    for f in &py_g_ir.functions {
+        let res = resolve_function_assumptions(f, &py_g_ir, None);
+        assert!(
+            !res.iter()
+                .any(|r| matches!(r.verdict, ResolutionVerdict::ProvenViolated { .. })),
+            "guarded `{}` must not emit SAT violation: {res:?}",
+            f.name
+        );
+    }
+
+    let ts_inc = r#"
+export function splitQuery(text: string): string {
+    const queryStart = text.includes("?") ? text.indexOf("?") : text.length;
+    return text.slice(0, queryStart);
+}
+"#;
+    let ts_inc_ir = lower_source_file("mapper.ts", ts_inc).unwrap();
+    let ts_inc_res = resolve_function_assumptions(&ts_inc_ir.functions[0], &ts_inc_ir, None);
+    assert!(
+        !ts_inc_res
+            .iter()
+            .any(|r| matches!(r.verdict, ResolutionVerdict::ProvenViolated { .. })),
+        "includes('?') ? indexOf('?') guard must not emit SAT: {ts_inc_res:?}"
+    );
+
+    // 4. D2 unawaited async: must NOT collide on unrelated external receivers, callback params, or context locals.
+    let py_d2_other = r#"
+class OtherService:
+    async def destroy_binding(self):
+        return 1
+
+    async def delete_by_id(self, x):
+        return x
+
+    async def _release_slot(self):
+        return 1
+"#;
+    let py_d2_caller = r#"
+class Consumer:
+    def run_sync(self, backend, collection, item_id):
+        with backend.binding_destroyer() as destroy_binding:
+            destroy_binding(item_id)
+        collection.data.delete_by_id(item_id)
+
+    async def release(self):
+        if self._release_slot is not None:
+            self._release_slot()
+        await self.real_async_cleanup()
+
+    async def real_async_cleanup(self):
+        return 1
+
+    async def buggy_missing_await(self):
+        self.real_async_cleanup()
+"#;
+    let mut d2_files = BTreeMap::new();
+    let mut d2_sums = HashMap::new();
+    for (p, s) in [("other.py", py_d2_other), ("consumer.py", py_d2_caller)] {
+        let ir = lower_source_file(p, s).unwrap();
+        for f in &ir.functions {
+            d2_sums.insert(
+                (p.to_string(), f.qual_name.clone(), f.start_line),
+                FunctionSummary::from_rvsdg(f),
+            );
+        }
+        d2_files.insert(p.to_string(), ir);
+    }
+    let d2_cone = LocalConeIndex {
+        repo_root: std::path::PathBuf::from("."),
+        files_indexed: 2,
+        files: d2_files,
+        summaries: d2_sums,
+        call_edges: Vec::new(),
+        elapsed_ms: 0,
+    };
+    let d2_hits = mine_unawaited_async_calls(&d2_cone);
+    assert!(
+        d2_hits
+            .iter()
+            .any(|h| h.function == "Consumer.buggy_missing_await"),
+        "expected genuine same-class unawaited async call to fire D2: {d2_hits:?}"
+    );
+    assert!(
+        !d2_hits.iter().any(|h| matches!(
+            h.function.as_str(),
+            "Consumer.run_sync" | "Consumer.release"
+        )),
+        "external receiver / ctx local / callable field must NOT fire D2: {d2_hits:?}"
+    );
+
+    // 5. D1 drifted clone: symmetric twins that BOTH have guarded + unguarded `find()` must NOT fire.
+    let rs_twins = r#"
+pub fn twin_a(xs: &[i32], ys: &[i32], k: i32) -> i32 {
+    let a = xs.iter().find(|v| **v == k);
+    if a.is_some() {
+        return 1;
+    }
+    let b = ys.iter().find(|v| **v == k).unwrap();
+    let c = b + 1;
+    let d = c + 2;
+    let e = d + 3;
+    e + 4
+}
+
+pub fn twin_b(xs: &[i32], ys: &[i32], k: i32) -> i32 {
+    let a = xs.iter().find(|v| **v == k);
+    if a.is_some() {
+        return 2;
+    }
+    let b = ys.iter().find(|v| **v == k).unwrap();
+    let c = b + 1;
+    let d = c + 2;
+    let e = d + 3;
+    e + 5
+}
+"#;
+    let d1_ir = lower_source_file("twins.rs", rs_twins).unwrap();
+    let mut d1_files = BTreeMap::new();
+    let mut d1_sums = HashMap::new();
+    for f in &d1_ir.functions {
+        d1_sums.insert(
+            ("twins.rs".to_string(), f.qual_name.clone(), f.start_line),
+            FunctionSummary::from_rvsdg(f),
+        );
+    }
+    d1_files.insert("twins.rs".to_string(), d1_ir);
+    let d1_cone = LocalConeIndex {
+        repo_root: std::path::PathBuf::from("."),
+        files_indexed: 1,
+        files: d1_files,
+        summaries: d1_sums,
+        call_edges: Vec::new(),
+        elapsed_ms: 0,
+    };
+    let d1_hits = detect_drifted_clone_guards(&d1_cone);
+    assert!(
+        d1_hits.is_empty(),
+        "symmetric twins that both guard and unwrap `find` must not fire D1: {d1_hits:?}"
+    );
+
+    // 6. S2 dead params: Rust closure param `f` & TS `throw new Err({ modelType })` must NOT fire S2.
+    let rs_closure_param = r#"
+struct Q;
+impl Q {
+    fn with_locked<R>(&self, f: impl FnOnce(u32) -> R) -> R {
+        self.with_inner(|inner| f(inner))
+    }
+    pub fn a(&self) -> u32 { self.with_locked(|x| x + 1) }
+    pub fn b(&self) -> u32 { self.with_locked(|x| x + 2) }
+    pub fn c(&self) -> u32 { self.with_locked(|x| x + 3) }
+}
+"#;
+    let ts_new_throw = r#"
+export class Reg {
+    private splitId(id: string, modelType: string): string {
+        const idx = id.indexOf(":");
+        if (idx === -1) {
+            throw new NoSuchModelError({ id, modelType, message: `bad ${modelType}` });
+        }
+        return id.slice(0, idx);
+    }
+    a(id: string) { return this.splitId(id, "lm"); }
+    b(id: string) { return this.splitId(id, "emb"); }
+    c(id: string) { return this.splitId(id, "img"); }
+}
+"#;
+    for (fname, src) in [("q.rs", rs_closure_param), ("reg.ts", ts_new_throw)] {
+        let ir = lower_source_file(fname, src).unwrap();
+        let mut files = BTreeMap::new();
+        let mut sums = HashMap::new();
+        for f in &ir.functions {
+            sums.insert(
+                (fname.to_string(), f.qual_name.clone(), f.start_line),
+                FunctionSummary::from_rvsdg(f),
+            );
+        }
+        files.insert(fname.to_string(), ir);
+        let cone = LocalConeIndex {
+            repo_root: std::path::PathBuf::from("."),
+            files_indexed: 1,
+            files,
+            summaries: sums,
+            call_edges: Vec::new(),
+            elapsed_ms: 0,
+        };
+        let s2_hits: Vec<_> = analyze_cross_file_slop(&cone)
+            .into_iter()
+            .filter(|c| c.kind == SlopKind::ConstantPlumbedParam)
+            .collect();
+        assert!(
+            s2_hits.is_empty(),
+            "closure param / new-throw arg in `{fname}` must not fire S2: {s2_hits:?}"
+        );
+    }
+
+    // 7. S4 dead helpers: JS/TS `$` in identifier (`get$ref`) must be recognized as referenced.
+    let ts_dollar = r#"
+const get$ref = (x: string) => {
+    const a = x.trim();
+    const b = a.toLowerCase();
+    const c = b.replace(" ", "_");
+    const d = c + "_ref";
+    const e = d.slice(0, 32);
+    const f = e + "_ok";
+    return f;
+};
+export function parseDef(x: string) {
+    return get$ref(x);
+}
+"#;
+    let d_ir = lower_source_file("parse.ts", ts_dollar).unwrap();
+    let mut s4_files = BTreeMap::new();
+    let mut s4_sums = HashMap::new();
+    let mut s4_srcs = HashMap::new();
+    for f in &d_ir.functions {
+        s4_sums.insert(
+            ("parse.ts".to_string(), f.qual_name.clone(), f.start_line),
+            FunctionSummary::from_rvsdg(f),
+        );
+    }
+    s4_files.insert("parse.ts".to_string(), d_ir);
+    s4_srcs.insert("parse.ts".to_string(), ts_dollar.to_string());
+    let s4_cone = LocalConeIndex {
+        repo_root: std::path::PathBuf::from("__nonexistent_test_root__"),
+        files_indexed: 1,
+        files: s4_files,
+        summaries: s4_sums,
+        call_edges: Vec::new(),
+        elapsed_ms: 0,
+    };
+    let s4_hits = detect_s4_dead_internal_helpers(&s4_cone, &s4_srcs);
+    assert!(
+        s4_hits.is_empty(),
+        "referenced JS identifier with `$` (`get$ref`) must not fire S4: {s4_hits:?}"
+    );
+
+    // 8. S5 must not fire purely for calling two clean helper methods with 0 deforestation/branch collapse,
+    // and B2 must skip Alembic migration `upgrade()`.
+    let rs_clean = r#"
+struct Cur { ptr: usize }
+impl Cur {
+    fn ignore_none(&mut self) { self.ptr += 1; }
+    fn entry(&self) -> usize { self.ptr * 2 }
+    pub(crate) fn skip(&mut self) -> usize {
+        self.ignore_none();
+        let e = self.entry();
+        if e == 0 { return 0; }
+        if e == 1 { return 2; }
+        e + 1
+    }
+}
+"#;
+    let s5_ir = lower_source_file("cur.rs", rs_clean).unwrap();
+    let mut s5_files = BTreeMap::new();
+    let mut s5_sums = HashMap::new();
+    for f in &s5_ir.functions {
+        s5_sums.insert(
+            ("cur.rs".to_string(), f.qual_name.clone(), f.start_line),
+            FunctionSummary::from_rvsdg(f),
+        );
+    }
+    s5_files.insert("cur.rs".to_string(), s5_ir);
+    let s5_cone = LocalConeIndex {
+        repo_root: std::path::PathBuf::from("."),
+        files_indexed: 1,
+        files: s5_files,
+        summaries: s5_sums,
+        call_edges: Vec::new(),
+        elapsed_ms: 0,
+    };
+    assert!(
+        detect_s5_ceremony_compression(&s5_cone, &HashSet::new()).is_empty(),
+        "clean helper calls with 0 deforestation/branch collapse must not fire S5"
+    );
+
+    let mig_py = "def upgrade():\n".to_string() + &"    op.create_table('t')\n".repeat(75);
+    let mig_ir = lower_source_file("api/migrations/versions/001.py", &mig_py).unwrap();
+    assert!(
+        detect_b2_mixed_concerns("api/migrations/versions/001.py", &mig_ir.functions[0]).is_none(),
+        "migration upgrade() must not fire B2"
+    );
+}
+
+#[test]
 fn procedural_bloat_suite_b1_b2_b3_and_r7_r9_separates_bloat_from_cohesive_code() {
     use super::bloat::{
         detect_b1_control_flag_spaghetti, detect_b2_mixed_concerns, detect_b3_wheel_reinvention,

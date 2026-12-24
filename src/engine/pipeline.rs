@@ -1,8 +1,9 @@
 //! Production scan pipeline for the Mini-RVSDG contract & structural slop engine.
 
 use super::aar::{
-    AssumptionSource, ResolutionVerdict, ResolvedAssumption, detect_s6_dead_defensive_branches,
-    mine_may_belief_outliers, mine_unawaited_async_calls, resolve_function_assumptions,
+    AssumptionSource, RepoAarCache, ResolutionVerdict, ResolvedAssumption,
+    detect_s6_dead_defensive_branches_cached, mine_may_belief_outliers, mine_unawaited_async_calls,
+    resolve_function_assumptions_cached,
 };
 use super::lower_source_file;
 use super::oracle::{
@@ -119,6 +120,8 @@ pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
     let mut swallow_queries: Vec<OracleQuery> = Vec::new();
     let mut leak_queries: Vec<OracleQuery> = Vec::new();
     let mut open_queries: Vec<OracleQuery> = Vec::new();
+
+    let aar_cache = RepoAarCache::build(&ctx.cone);
 
     // --- Half 1: Broken Contracts ---
     if matches!(opts.check, CheckMode::All | CheckMode::Contracts) {
@@ -254,14 +257,14 @@ pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
             }
         }
 
-        // Per-function AAR resolution
+        // Per-function AAR resolution (uses repo-wide precomputed cache for O(N) scaling)
         for ir in ctx.cone.files.values() {
-            let file_scoped = is_in_scope(&ir.file_path);
+            if !is_in_scope(&ir.file_path) {
+                continue;
+            }
+            let file_outcomes = aar_cache.file_callee_outcomes(ir, &ctx.cone);
             for func in &ir.functions {
-                if !file_scoped {
-                    continue;
-                }
-                for r in resolve_function_assumptions(func, ir, Some(&ctx.cone)) {
+                for r in resolve_function_assumptions_cached(func, ir, &file_outcomes, &aar_cache) {
                     match &r.verdict {
                         ResolutionVerdict::ProvenImpossible => unsat_killed += 1,
                         ResolutionVerdict::ProvenViolated { .. } => {
@@ -346,8 +349,9 @@ pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
             if !is_in_scope(&ir.file_path) {
                 continue;
             }
+            let file_outcomes = aar_cache.file_callee_outcomes(ir, &ctx.cone);
             for func in &ir.functions {
-                for cand in detect_s6_dead_defensive_branches(func, ir, Some(&ctx.cone)) {
+                for cand in detect_s6_dead_defensive_branches_cached(func, &file_outcomes) {
                     already_flagged
                         .insert((cand.primary_file.clone(), cand.primary_function.clone()));
                     slop_candidates.push(cand);

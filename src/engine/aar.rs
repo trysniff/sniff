@@ -236,6 +236,75 @@ pub(crate) struct ResolvedAssumption {
     pub(crate) thin_slice_lines: Vec<usize>,
 }
 
+/// Repo-wide precomputed AAR lookup tables built ONCE per scan (`O(N)` instead of `O(N^2)`).
+pub(crate) struct RepoAarCache {
+    unique_free_outcomes: HashMap<String, Vec<OutcomeFact>>,
+    known_nonnull_fields: BTreeSet<String>,
+}
+
+impl RepoAarCache {
+    pub(crate) fn build(cone: &LocalConeIndex) -> Self {
+        let mut counts: HashMap<&str, usize> = HashMap::new();
+        let mut first: HashMap<&str, &Vec<OutcomeFact>> = HashMap::new();
+        for sum in cone.summaries.values() {
+            if sum.qual_name == sum.name {
+                *counts.entry(sum.name.as_str()).or_insert(0) += 1;
+                first.entry(sum.name.as_str()).or_insert(&sum.outcomes);
+            }
+        }
+        let mut unique_free_outcomes = HashMap::new();
+        for (name, cnt) in counts {
+            if cnt == 1
+                && let Some(outcomes) = first.get(name)
+                && !outcomes.is_empty()
+            {
+                unique_free_outcomes.insert(name.to_string(), (*outcomes).clone());
+            }
+        }
+        let mut known_nonnull_fields = BTreeSet::new();
+        for ir in cone.files.values() {
+            for fields in ir.class_nonnull_fields.values() {
+                known_nonnull_fields.extend(fields.iter().cloned());
+            }
+        }
+        Self {
+            unique_free_outcomes,
+            known_nonnull_fields,
+        }
+    }
+
+    pub(crate) fn file_callee_outcomes(
+        &self,
+        file_ir: &FileIr,
+        cone: &LocalConeIndex,
+    ) -> HashMap<String, Vec<OutcomeFact>> {
+        let mut callee_outcomes: HashMap<String, Vec<OutcomeFact>> = HashMap::new();
+        for f in &file_ir.functions {
+            if f.qual_name == f.name
+                && let Some(sum) = cone.summaries.get(&(
+                    file_ir.file_path.clone(),
+                    f.qual_name.clone(),
+                    f.start_line,
+                ))
+                && !sum.outcomes.is_empty()
+            {
+                callee_outcomes
+                    .entry(f.name.clone())
+                    .or_default()
+                    .extend(sum.outcomes.iter().cloned());
+            }
+        }
+        for imp in &file_ir.imports {
+            if !callee_outcomes.contains_key(&imp.local_name)
+                && let Some(outcomes) = self.unique_free_outcomes.get(&imp.local_name)
+            {
+                callee_outcomes.insert(imp.local_name.clone(), outcomes.clone());
+            }
+        }
+        callee_outcomes
+    }
+}
+
 /// Resolve all mechanical assumptions (A1–A4) across a function using its enclosing `FileIr`
 /// and optional interprocedural `LocalConeIndex` summaries.
 pub(crate) fn resolve_function_assumptions(
@@ -243,11 +312,7 @@ pub(crate) fn resolve_function_assumptions(
     file_ir: &FileIr,
     cone: Option<&LocalConeIndex>,
 ) -> Vec<ResolvedAssumption> {
-    let mut results = Vec::new();
     let callee_outcomes = build_scoped_callee_outcomes(file_ir, cone);
-    let base_facts = compute_base_facts(func, &callee_outcomes);
-
-    // Collect known non-null class fields across the cone (for constructor-guaranteed fields like `ModelField.alias`).
     let mut known_nonnull_fields: BTreeSet<String> = file_ir
         .class_nonnull_fields
         .values()
@@ -261,11 +326,89 @@ pub(crate) fn resolve_function_assumptions(
             }
         }
     }
+    resolve_function_assumptions_with_context(
+        func,
+        file_ir,
+        &callee_outcomes,
+        &known_nonnull_fields,
+    )
+}
+
+pub(crate) fn resolve_function_assumptions_cached(
+    func: &RvsdgFunction,
+    file_ir: &FileIr,
+    callee_outcomes: &HashMap<String, Vec<OutcomeFact>>,
+    cache: &RepoAarCache,
+) -> Vec<ResolvedAssumption> {
+    resolve_function_assumptions_with_context(
+        func,
+        file_ir,
+        callee_outcomes,
+        &cache.known_nonnull_fields,
+    )
+}
+
+fn resolve_function_assumptions_with_context(
+    func: &RvsdgFunction,
+    file_ir: &FileIr,
+    callee_outcomes: &HashMap<String, Vec<OutcomeFact>>,
+    known_nonnull_fields: &BTreeSet<String>,
+) -> Vec<ResolvedAssumption> {
+    let mut results = Vec::new();
+    let base_facts = compute_base_facts(func, callee_outcomes);
+
+    // Collect `AlwaysThrows` (`NoReturn`) helper call sites in this function so an earlier
+    // `if cond: self._fail(...)` narrows subsequent checks with `!cond`.
+    let owner_class = func.qual_name.rsplit_once('.').map(|(cls, _)| cls);
+    let mut always_throws_names: HashSet<&str> = HashSet::new();
+    for (name, outs) in callee_outcomes {
+        if outs.iter().any(|o| matches!(o, OutcomeFact::AlwaysThrows)) {
+            always_throws_names.insert(name.as_str());
+        }
+    }
+    for f in &file_ir.functions {
+        if f.return_nodes.is_empty() && !f.throw_nodes.is_empty() {
+            let same_class = owner_class.is_some()
+                && f.qual_name.rsplit_once('.').map(|(c, _)| c) == owner_class;
+            if f.qual_name == f.name || same_class {
+                always_throws_names.insert(f.name.as_str());
+            }
+        }
+    }
+    let noreturn_guards: Vec<(usize, &[PathCond])> = if always_throws_names.is_empty() {
+        Vec::new()
+    } else {
+        func.nodes
+            .iter()
+            .filter_map(|n| {
+                if let RvsdgOp::Call { callee, .. } = &n.op
+                    && !n.path_conds.is_empty()
+                    && always_throws_names.contains(callee.as_str())
+                {
+                    Some((n.line, n.path_conds.as_slice()))
+                } else {
+                    None
+                }
+            })
+            .collect()
+    };
 
     // A1 & A4: Evaluate every SafetyCheck sink against refined path conditions!
     for check in &func.safety_checks {
+        let mut effective_pcs = check.path_conds.clone();
+        for &(nr_line, nr_pcs) in &noreturn_guards {
+            if nr_line < check.line
+                && let Some((last_pc, prefix)) = nr_pcs.split_last()
+                && check.path_conds.starts_with(prefix)
+            {
+                effective_pcs.push(PathCond {
+                    cond: last_pc.cond,
+                    negated: !last_pc.negated,
+                });
+            }
+        }
         let (refined, path_unsat) =
-            refine_env_for_path(func, &base_facts, &check.path_conds, &callee_outcomes);
+            refine_env_for_path(func, &base_facts, &effective_pcs, callee_outcomes);
         if path_unsat {
             // Dead/contradictory path — cannot reach sink!
             continue;
@@ -585,12 +728,27 @@ pub(crate) fn resolve_function_assumptions(
         };
         if let Some(target) = checked_target
             && let Some(earlier_deref) = func.safety_checks.iter().find(|sc| {
-                sc.sink == SinkKind::DerefNonNull
-                    && sc.target == target
-                    && sc.line < node.line
-                    && sc.path_conds.len() <= node.path_conds.len()
-                    && node.path_conds.starts_with(&sc.path_conds)
-                    && !path_conds_guard_nonnull(func, &sc.path_conds, target, &callee_outcomes)
+                if sc.sink != SinkKind::DerefNonNull
+                    || sc.target != target
+                    || sc.line >= node.line
+                    || sc.path_conds.len() > node.path_conds.len()
+                    || !node.path_conds.starts_with(&sc.path_conds)
+                    || path_conds_guard_nonnull(func, &sc.path_conds, target, callee_outcomes)
+                {
+                    return false;
+                }
+                // Never emit a critical must-belief crash contradiction if the target value itself
+                // was ALREADY constructed or defaulted to a guaranteed non-null value before the
+                // dereference (e.g. `if x is None: x = {}` producing a non-null Gamma/ObjPack).
+                let concretely_nonnull = matches!(
+                    func.node(target).op,
+                    RvsdgOp::Gamma { .. } | RvsdgOp::ObjPack { .. } | RvsdgOp::Const(_)
+                ) && {
+                    let (sc_env, sc_unsat) =
+                        refine_env_for_path(func, &base_facts, &sc.path_conds, callee_outcomes);
+                    sc_unsat || sc_env[target.0].nullability == NullState::MustBeNonNull
+                };
+                !concretely_nonnull
             })
         {
             let name = earlier_deref
@@ -790,16 +948,22 @@ pub(crate) fn mine_may_belief_outliers(cone: &LocalConeIndex) -> Vec<ResolvedAss
 /// D2: Detect unawaited calls to unambiguously `async` repo-defined functions whose returned
 /// coroutine/Promise is completely discarded (not `await`ed, returned, stored, chained, or passed).
 pub(crate) fn mine_unawaited_async_calls(cone: &LocalConeIndex) -> Vec<ResolvedAssumption> {
-    // (async_free_defs, async_method_defs, sync_defs)
+    // Track async/sync definition counts plus defining file/class for unique async methods
+    // so bare method names (`initialize`, `delete_by_id`, `onFinish`, `destroy_binding`) never
+    // collide with unrelated classes, third-party libraries, callbacks, or context-manager locals.
     let mut def_counts: HashMap<(&str, &str), (usize, usize, usize)> = HashMap::new();
-    for ir in cone.files.values() {
+    let mut unique_async_method_origin: HashMap<(&str, &str), (&str, &str)> = HashMap::new();
+    for (file, ir) in &cone.files {
         for f in &ir.functions {
             let entry = def_counts
                 .entry((f.language.as_str(), f.name.as_str()))
                 .or_insert((0, 0, 0));
             if f.is_async {
-                if f.qual_name.contains('.') {
+                if let Some((cls, _)) = f.qual_name.rsplit_once('.') {
                     entry.1 += 1;
+                    unique_async_method_origin
+                        .entry((f.language.as_str(), f.name.as_str()))
+                        .or_insert((file.as_str(), cls));
                 } else {
                     entry.0 += 1;
                 }
@@ -888,6 +1052,26 @@ pub(crate) fn mine_unawaited_async_calls(cone: &LocalConeIndex) -> Vec<ResolvedA
 
     let mut findings = Vec::new();
     for (rel, ir) in &cone.files {
+        let mut same_file_async_free: HashSet<&str> = HashSet::new();
+        let mut same_class_async_methods: HashMap<&str, HashSet<&str>> = HashMap::new();
+        for f in &ir.functions {
+            if f.is_async {
+                if let Some((cls, _)) = f.qual_name.rsplit_once('.') {
+                    same_class_async_methods
+                        .entry(cls)
+                        .or_default()
+                        .insert(f.name.as_str());
+                } else {
+                    same_file_async_free.insert(f.name.as_str());
+                }
+            }
+        }
+        let imported_locals: HashSet<&str> = ir
+            .imports
+            .iter()
+            .map(|imp| imp.local_name.as_str())
+            .collect();
+
         for func in &ir.functions {
             let is_py = func.language == "python";
             let is_ts = matches!(func.language.as_str(), "typescript" | "javascript");
@@ -898,6 +1082,7 @@ pub(crate) fn mine_unawaited_async_calls(cone: &LocalConeIndex) -> Vec<ResolvedA
                 continue;
             }
 
+            let owner_class = func.qual_name.rsplit_once('.').map(|(c, _)| c);
             let used = collect_value_consumers(func);
             for node in &func.nodes {
                 let RvsdgOp::Call {
@@ -906,7 +1091,7 @@ pub(crate) fn mine_unawaited_async_calls(cone: &LocalConeIndex) -> Vec<ResolvedA
                 else {
                     continue;
                 };
-                if is_shadowed_stdlib_name(callee) {
+                if is_shadowed_stdlib_name(callee) || used.contains(&node.id) {
                     continue;
                 }
                 let Some(&(async_free, async_method, sync_any)) =
@@ -917,13 +1102,60 @@ pub(crate) fn mine_unawaited_async_calls(cone: &LocalConeIndex) -> Vec<ResolvedA
                 if sync_any > 0 {
                     continue;
                 }
-                // Match free-call vs method-call shape to avoid shadowing stdlib methods on other types.
-                let shape_matches = if receiver.is_none() {
-                    async_free >= 1
-                } else {
-                    async_method >= 1 && callee.len() >= 8
+
+                let resolved_async = match receiver {
+                    None => {
+                        // Free call `foo()`: must be defined async in this file OR explicitly
+                        // imported here (never a bare-name collision with an unimported module).
+                        same_file_async_free.contains(callee.as_str())
+                            || (async_free >= 1 && imported_locals.contains(callee.as_str()))
+                    }
+                    Some(rid) => match &func.node(*rid).op {
+                        // Calling a callback parameter (`onFinish()`) or context-manager binding
+                        // (`with ... as destroy_binding: destroy_binding()`) is not a repo def.
+                        RvsdgOp::Param { name, .. } if name != "self" && name != "cls" => false,
+                        RvsdgOp::Unknown(s) if s.starts_with("ctx_entered_") => false,
+                        // `self.foo()` / `this.foo()`: require `foo` to actually be an `async`
+                        // method on the same class (avoids instance callable fields like `self._cb()`).
+                        RvsdgOp::Param { name, .. } if name == "self" || name == "cls" => {
+                            owner_class.is_some_and(|cls| {
+                                same_class_async_methods
+                                    .get(cls)
+                                    .is_some_and(|ms| ms.contains(callee.as_str()))
+                            })
+                        }
+                        RvsdgOp::Unknown(s) if s == "this" => owner_class.is_some_and(|cls| {
+                            same_class_async_methods
+                                .get(cls)
+                                .is_some_and(|ms| ms.contains(callee.as_str()))
+                        }),
+                        // External receiver `obj.foo()`: require a unique repo-wide async method
+                        // whose defining class or module is actually in this file or imported here.
+                        _ => {
+                            async_method == 1
+                                && callee.len() >= 10
+                                && unique_async_method_origin
+                                    .get(&(func.language.as_str(), callee.as_str()))
+                                    .is_some_and(|&(def_file, def_cls)| {
+                                        if def_file == rel.as_str() {
+                                            return true;
+                                        }
+                                        let def_stem = std::path::Path::new(def_file)
+                                            .file_stem()
+                                            .and_then(|s| s.to_str())
+                                            .unwrap_or("");
+                                        ir.imports.iter().any(|imp| {
+                                            imp.local_name == def_cls
+                                                || imp.imported_name == def_cls
+                                                || (!def_stem.is_empty()
+                                                    && def_stem.len() >= 4
+                                                    && imp.module_spec.contains(def_stem))
+                                        })
+                                    })
+                        }
+                    },
                 };
-                if !shape_matches || used.contains(&node.id) {
+                if !resolved_async {
                     continue;
                 }
                 findings.push(ResolvedAssumption {
@@ -959,6 +1191,13 @@ pub(crate) fn detect_s6_dead_defensive_branches(
     cone: Option<&LocalConeIndex>,
 ) -> Vec<super::slop::StructuralSlopCandidate> {
     let callee_outcomes = build_scoped_callee_outcomes(file_ir, cone);
+    detect_s6_dead_defensive_branches_cached(func, &callee_outcomes)
+}
+
+pub(crate) fn detect_s6_dead_defensive_branches_cached(
+    func: &RvsdgFunction,
+    callee_outcomes: &HashMap<String, Vec<OutcomeFact>>,
+) -> Vec<super::slop::StructuralSlopCandidate> {
     let mut results = Vec::new();
     let mut seen_lines = HashSet::<usize>::new();
 
@@ -1022,7 +1261,7 @@ pub(crate) fn detect_s6_dead_defensive_branches(
                 )
             })
         } else {
-            path_conds_guard_nonnull(func, &cond_node.path_conds, target, &callee_outcomes)
+            path_conds_guard_nonnull(func, &cond_node.path_conds, target, callee_outcomes)
         };
         let proven_nonnull_reason = match &target_node.op {
             RvsdgOp::ObjPack { .. } => Some(format!(
@@ -1189,6 +1428,10 @@ fn collect_value_consumers(func: &RvsdgFunction) -> HashSet<NodeId> {
 }
 
 fn find_mutating_callee_in_try(func: &RvsdgFunction, try_guard: NodeId) -> Option<String> {
+    let fpath_l = func.file_path.to_ascii_lowercase();
+    if fpath_l.contains("/migrations/") || fpath_l.contains("\\migrations\\") {
+        return None;
+    }
     let fname_l = func.name.to_ascii_lowercase();
     if matches!(
         fname_l.as_str(),
@@ -1202,6 +1445,8 @@ fn find_mutating_callee_in_try(func: &RvsdgFunction, try_guard: NodeId) -> Optio
             | "finalize"
             | "stop"
             | "disconnect"
+            | "upgrade"
+            | "downgrade"
             | "__del__"
             | "__exit__"
             | "__aexit__"
@@ -1744,7 +1989,19 @@ fn compute_base_facts(
                 } else if else_unsat && !then_unsat {
                     then_env[then_val.0].clone()
                 } else {
-                    then_env[then_val.0].join(&else_env[else_val.0])
+                    let mut joined = then_env[then_val.0].join(&else_env[else_val.0]);
+                    // A loop-populated nullable/Option (`let mut x = None; for ... { x = Some(...) }`)
+                    // depends on unmodeled collection/iteration invariants; never promote its
+                    // 0-iteration exit branch into an unconditional formal `SAT` crash proof!
+                    if func.loop_exit_gammas.contains(&node.id)
+                        && joined.nullability == NullState::MayBeNull
+                        && (then_env[then_val.0].nullability != NullState::MustBeNull
+                            || else_env[else_val.0].nullability != NullState::MustBeNull)
+                    {
+                        joined.from_unmodeled_boundary = true;
+                        joined.boundary_origin = None;
+                    }
+                    joined
                 }
             }
         };
@@ -1943,7 +2200,52 @@ fn apply_cond(
                 _ => {}
             }
         }
-        RvsdgOp::Call { callee, args, .. } if !negated => {
+        RvsdgOp::Call {
+            callee,
+            receiver,
+            args,
+            ..
+        } if !negated => {
+            // Substring containment guards (`s.includes("?") ? s.indexOf("?") : ...`,
+            // `s.startsWith(root + "/")` guarding `s.lastIndexOf("/")`) prove `>= 0` for
+            // `indexOf`/`lastIndexOf`/`find`/`rfind` on the same receiver!
+            if matches!(
+                callee.as_str(),
+                "includes" | "contains" | "startsWith" | "startswith" | "endsWith" | "endswith"
+            ) && let Some(guard_recv) = receiver
+            {
+                let guard_str = args.first().and_then(|&a| match &func.node(a).op {
+                    RvsdgOp::Const(ConstVal::Str(s)) => Some(s.as_str()),
+                    _ => None,
+                });
+                let guard_arg0 = args.first().copied();
+                for n in &func.nodes {
+                    if n.id.0 < env.len()
+                        && let RvsdgOp::Call {
+                            callee: sc,
+                            receiver: Some(sr),
+                            args: sargs,
+                            ..
+                        } = &n.op
+                        && matches!(sc.as_str(), "indexOf" | "lastIndexOf" | "find" | "rfind")
+                        && sr == guard_recv
+                    {
+                        let search_str = sargs.first().and_then(|&a| match &func.node(a).op {
+                            RvsdgOp::Const(ConstVal::Str(s)) => Some(s.as_str()),
+                            _ => None,
+                        });
+                        let same_needle = sargs.first().copied() == guard_arg0
+                            || (guard_str.is_some() && guard_str == search_str)
+                            || (matches!(
+                                callee.as_str(),
+                                "startsWith" | "startswith" | "endsWith" | "endswith"
+                            ) && search_str.is_some());
+                        if same_needle && env[n.id.0].interval.lo == Some(-1) {
+                            env[n.id.0].interval.lo = Some(0);
+                        }
+                    }
+                }
+            }
             // Built-in or summary-proven type-guard call (`isinstance(x, T)`, `is_dict(x)`,
             // `_is_frontmatter_mapping(x)`, `Array.isArray(x)`) narrows guarded arg to non-null!
             if matches!(

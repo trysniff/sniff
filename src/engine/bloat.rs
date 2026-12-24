@@ -185,6 +185,29 @@ pub(crate) fn detect_b1_control_flag_spaghetti(
         }
     }
 
+    // Precompute 1-hop boolean wrapper map (`arg -> wrapping Not/Truthy/And/Or nodes`) in O(V)
+    // so flag-span checks stay strictly linear even on multi-thousand-node functions.
+    let mut bool_wrappers: HashMap<NodeId, Vec<NodeId>> = HashMap::new();
+    for other in &func.nodes {
+        match &other.op {
+            RvsdgOp::Unary {
+                op: UnOp::Not | UnOp::Truthy,
+                arg,
+            } => {
+                bool_wrappers.entry(*arg).or_default().push(other.id);
+            }
+            RvsdgOp::Binary {
+                op: BinOp::And | BinOp::Or,
+                lhs,
+                rhs,
+            } => {
+                bool_wrappers.entry(*lhs).or_default().push(other.id);
+                bool_wrappers.entry(*rhs).or_default().push(other.id);
+            }
+            _ => {}
+        }
+    }
+
     // Collect distinct control-flag definitions (separated by distinct definition lines).
     let mut flag_lines = BTreeSet::<usize>::new();
     let mut max_span = 0usize;
@@ -213,24 +236,13 @@ pub(crate) fn detect_b1_control_flag_spaghetti(
                 }
             }
         }
-        // Also follow 1 hop through `Not`/`And`/`Or` consumers
-        for other in &func.nodes {
-            let wraps_flag = match &other.op {
-                RvsdgOp::Unary {
-                    op: UnOp::Not | UnOp::Truthy,
-                    arg,
-                } => *arg == n.id,
-                RvsdgOp::Binary {
-                    op: BinOp::And | BinOp::Or,
-                    lhs,
-                    rhs,
-                } => *lhs == n.id || *rhs == n.id,
-                _ => false,
-            };
-            if wraps_flag && let Some(lines) = control_use_lines.get(&other.id) {
-                for &ul in lines {
-                    if ul >= n.line + 3 {
-                        distant_use = distant_use.max(ul - n.line);
+        if let Some(wrappers) = bool_wrappers.get(&n.id) {
+            for &wid in wrappers {
+                if let Some(lines) = control_use_lines.get(&wid) {
+                    for &ul in lines {
+                        if ul >= n.line + 3 {
+                            distant_use = distant_use.max(ul - n.line);
+                        }
                     }
                 }
             }
@@ -304,6 +316,13 @@ pub(crate) fn detect_b2_mixed_concerns(
     file: &str,
     func: &RvsdgFunction,
 ) -> Option<StructuralSlopCandidate> {
+    let lower_file = file.to_ascii_lowercase();
+    if lower_file.contains("/migrations/")
+        || lower_file.contains("\\migrations\\")
+        || matches!(func.name.as_str(), "upgrade" | "downgrade")
+    {
+        return None;
+    }
     let loc = func.end_line.saturating_sub(func.start_line) + 1;
     if loc < 70 || is_exempt_orchestrator_name(&func.name) {
         return None;
@@ -325,7 +344,7 @@ pub(crate) fn detect_b2_mixed_concerns(
             roots.push((n.id, callee.clone(), n.line));
         }
     }
-    if roots.len() < 3 {
+    if roots.len() < 3 || roots.len() > 160 {
         return None;
     }
 

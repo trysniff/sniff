@@ -861,69 +861,94 @@ fn compare_twin_guards(
     }
 
     // 2. Asymmetric null/result check on a shared non-trivial callee
+    let node_is_null_checked = |func: &RvsdgFunction, cid: super::NodeId| -> bool {
+        func.nodes.iter().any(|other| match &other.op {
+            RvsdgOp::Unary {
+                op:
+                    super::UnOp::IsNull
+                    | super::UnOp::IsNotNull
+                    | super::UnOp::Not
+                    | super::UnOp::Truthy,
+                arg,
+            } => *arg == cid,
+            RvsdgOp::Gamma { cond, .. } => *cond == cid,
+            RvsdgOp::Binary {
+                op: super::BinOp::And | super::BinOp::Or,
+                lhs,
+                rhs,
+            } => *lhs == cid || *rhs == cid,
+            _ => false,
+        })
+    };
+    let find_unguarded_deref_line = |func: &RvsdgFunction, cid: super::NodeId| -> Option<usize> {
+        func.safety_checks
+            .iter()
+            .find(|sc| {
+                sc.sink == super::SinkKind::DerefNonNull
+                    && sc.target == cid
+                    && !sc.path_conds.iter().any(|pc| {
+                        matches!(
+                            &func.node(pc.cond).op,
+                            RvsdgOp::Unary { arg, .. } if *arg == cid
+                        ) || pc.cond == cid
+                    })
+            })
+            .map(|sc| sc.line)
+    };
+
     let mut g_checked = BTreeSet::<&str>::new();
+    let mut g_unguarded = BTreeSet::<&str>::new();
     for n in &guarded.func.nodes {
         if let RvsdgOp::Call { callee, .. } = &n.op
             && callee.len() >= 4
             && !is_trivial_shared_callee(callee)
         {
-            let cid = n.id;
-            let checked = guarded.func.nodes.iter().any(|other| match &other.op {
-                RvsdgOp::Unary {
-                    op:
-                        super::UnOp::IsNull
-                        | super::UnOp::IsNotNull
-                        | super::UnOp::Not
-                        | super::UnOp::Truthy,
-                    arg,
-                } => *arg == cid,
-                RvsdgOp::Gamma { cond, .. } => *cond == cid,
-                _ => false,
-            });
-            if checked {
+            if node_is_null_checked(guarded.func, n.id) {
                 g_checked.insert(callee.as_str());
+            } else if find_unguarded_deref_line(guarded.func, n.id).is_some() {
+                g_unguarded.insert(callee.as_str());
             }
+        }
+    }
+    let mut u_checked = BTreeSet::<&str>::new();
+    for n in &unguarded.func.nodes {
+        if let RvsdgOp::Call { callee, .. } = &n.op
+            && callee.len() >= 4
+            && !is_trivial_shared_callee(callee)
+            && node_is_null_checked(unguarded.func, n.id)
+        {
+            u_checked.insert(callee.as_str());
         }
     }
     for n in &unguarded.func.nodes {
         if let RvsdgOp::Call { callee, .. } = &n.op
             && g_checked.contains(callee.as_str())
+            && !g_unguarded.contains(callee.as_str())
+            && !u_checked.contains(callee.as_str())
+            && let Some(sink_line) = find_unguarded_deref_line(unguarded.func, n.id)
         {
-            let cid = n.id;
-            let deref = unguarded.func.safety_checks.iter().find(|sc| {
-                sc.sink == super::SinkKind::DerefNonNull
-                    && sc.target == cid
-                    && !sc.path_conds.iter().any(|pc| {
-                        matches!(
-                            &unguarded.func.node(pc.cond).op,
-                            RvsdgOp::Unary { arg, .. } if *arg == cid
-                        ) || pc.cond == cid
-                    })
+            return Some(DriftedCloneCandidate {
+                unguarded_file: unguarded.file.to_string(),
+                unguarded_function: unguarded.func.qual_name.clone(),
+                unguarded_start_line: unguarded.func.start_line,
+                unguarded_end_line: unguarded.func.end_line,
+                sink_line,
+                guarded_file: guarded.file.to_string(),
+                guarded_function: guarded.func.qual_name.clone(),
+                guarded_start_line: guarded.func.start_line,
+                guarded_end_line: guarded.func.end_line,
+                boundary_symbol: format!("drifted_null:{callee}"),
+                minimal_premise: format!(
+                    "Twin `{}` ({}:{}, {:.0}% RVSDG overlap) null-checks `{callee}()`, but `{}` dereferences `{callee}()` unguarded at line {}; is this missing null check a drifted-clone bug?",
+                    guarded.func.qual_name,
+                    guarded.file,
+                    guarded.func.start_line,
+                    sim * 100.0,
+                    unguarded.func.qual_name,
+                    sink_line
+                ),
+                score: sim + 0.12,
             });
-            if let Some(sc) = deref {
-                return Some(DriftedCloneCandidate {
-                    unguarded_file: unguarded.file.to_string(),
-                    unguarded_function: unguarded.func.qual_name.clone(),
-                    unguarded_start_line: unguarded.func.start_line,
-                    unguarded_end_line: unguarded.func.end_line,
-                    sink_line: sc.line,
-                    guarded_file: guarded.file.to_string(),
-                    guarded_function: guarded.func.qual_name.clone(),
-                    guarded_start_line: guarded.func.start_line,
-                    guarded_end_line: guarded.func.end_line,
-                    boundary_symbol: format!("drifted_null:{callee}"),
-                    minimal_premise: format!(
-                        "Twin `{}` ({}:{}, {:.0}% RVSDG overlap) null-checks `{callee}()`, but `{}` dereferences `{callee}()` unguarded at line {}; is this missing null check a drifted-clone bug?",
-                        guarded.func.qual_name,
-                        guarded.file,
-                        guarded.func.start_line,
-                        sim * 100.0,
-                        unguarded.func.qual_name,
-                        sc.line
-                    ),
-                    score: sim + 0.12,
-                });
-            }
         }
     }
 
@@ -1289,8 +1314,11 @@ pub(crate) fn detect_s5_ceremony_compression(
                 })
                 .collect();
             let cert = super::csc::compress_subsystem(func, &callees);
+            // Require genuine multi-layer ceremony compression: inlined helper(s) unlocking
+            // deforestation (`>= 2` fields) or redundant branch collapse (`>= 2` branches),
+            // rather than merely inlining normal modular helpers or echoing S2 dead params!
             let strong_witness = !cert.inlined_wrappers.is_empty()
-                && (cert.deforested_fields >= 2 || cert.inlined_wrappers.len() >= 2);
+                && (cert.deforested_fields >= 2 || cert.collapsed_branches >= 2);
             if cert.original_cost >= 40
                 && cert.minimal_cost > 0
                 && cert.dead_computation_cost >= 25
@@ -1347,13 +1375,13 @@ pub(crate) fn detect_s5_ceremony_compression(
 }
 
 fn extract_ident_tokens(src: &str) -> impl Iterator<Item = &str> {
-    src.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+    src.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$'))
         .filter(|tok| {
             !tok.is_empty()
                 && tok
                     .as_bytes()
                     .first()
-                    .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
+                    .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_' || *b == b'$')
         })
 }
 

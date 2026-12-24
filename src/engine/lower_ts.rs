@@ -744,6 +744,10 @@ impl TsLowerCtx<'_> {
                 let eff_in = self.effect;
                 let before_env = env.clone();
                 let saved_pcs = self.path_conds.len();
+                self.path_conds.push(PathCond {
+                    cond,
+                    negated: false,
+                });
                 self.lower_stmt(&w.body, env);
                 self.path_conds.truncate(saved_pcs);
                 let eff_out = self.effect;
@@ -1259,6 +1263,34 @@ impl TsLowerCtx<'_> {
                 }
             },
             Expression::CallExpression(c) => self.lower_call(c, false, line, env),
+            Expression::NewExpression(ne) => {
+                let callee = match ne.callee.without_parenthesized() {
+                    Expression::Identifier(id) => id.name.to_string(),
+                    Expression::StaticMemberExpression(s) => s.property.name.to_string(),
+                    _ => "<new>".to_string(),
+                };
+                let args: Vec<NodeId> = ne
+                    .arguments
+                    .iter()
+                    .filter_map(|a| match a {
+                        Argument::SpreadElement(sp) => Some(self.lower_expr(&sp.argument, env)),
+                        other => other.as_expression().map(|e| self.lower_expr(e, env)),
+                    })
+                    .collect();
+                let cid = self.func.push_node(
+                    RvsdgOp::Call {
+                        callee,
+                        receiver: None,
+                        args,
+                        kwargs: Vec::new(),
+                        effect_in: self.effect,
+                    },
+                    line,
+                    &self.path_conds,
+                );
+                self.effect = cid;
+                cid
+            }
             Expression::AwaitExpression(a) => {
                 let inner = self.lower_expr(&a.argument, env);
                 self.func.awaited_nodes.push(inner);
