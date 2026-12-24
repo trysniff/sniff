@@ -594,6 +594,7 @@ impl PyLowerCtx<'_> {
                 let line = self.line_of(w.range);
                 let cond = self.lower_expr(&w.test, env);
                 let eff_in = self.effect;
+                self.widen_py_mutated_empty_collections(&w.body, line, "loop_mutated", env);
                 let before_env = env.clone();
                 let saved_pcs = self.path_conds.len();
                 self.path_conds.push(PathCond {
@@ -830,6 +831,7 @@ impl PyLowerCtx<'_> {
             Stmt::FunctionDef(f) => {
                 let line = self.line_of(f.range);
                 let captured = collect_py_captured_env_nodes(&f.body, env);
+                self.widen_py_mutated_empty_collections(&f.body, line, "closure_mut", env);
                 let closure_node = self.func.push_node(
                     RvsdgOp::ObjPack { fields: captured },
                     line,
@@ -854,6 +856,7 @@ impl PyLowerCtx<'_> {
             Stmt::AsyncFunctionDef(f) => {
                 let line = self.line_of(f.range);
                 let captured = collect_py_captured_env_nodes(&f.body, env);
+                self.widen_py_mutated_empty_collections(&f.body, line, "closure_mut", env);
                 let closure_node = self.func.push_node(
                     RvsdgOp::ObjPack { fields: captured },
                     line,
@@ -1632,6 +1635,7 @@ impl PyLowerCtx<'_> {
         let line = self.line_of(range);
         let iter_node = self.lower_expr(iter, env);
         let eff_in = self.effect;
+        self.widen_py_mutated_empty_collections(body, line, "loop_mutated", env);
         let before_env = env.clone();
         let saved_pcs = self.path_conds.len();
         let item =
@@ -1680,6 +1684,37 @@ impl PyLowerCtx<'_> {
             line,
             &self.path_conds,
         );
+    }
+
+    fn widen_py_mutated_empty_collections(
+        &mut self,
+        stmts: &[Stmt],
+        line: usize,
+        tag: &str,
+        env: &mut HashMap<String, NodeId>,
+    ) {
+        let empty_vars: HashSet<String> = env
+            .iter()
+            .filter(|&(_, &id)| {
+                matches!(
+                    self.func.node(id).op,
+                    RvsdgOp::Const(ConstVal::EmptyList | ConstVal::EmptyObj)
+                )
+            })
+            .map(|(k, _)| k.clone())
+            .collect();
+        if empty_vars.is_empty() {
+            return;
+        }
+        let mutated = collect_py_mutated_collections(stmts, &empty_vars);
+        for name in mutated {
+            let widened = self.func.push_node(
+                RvsdgOp::Unknown(format!("{tag}:{name}")),
+                line,
+                &self.path_conds,
+            );
+            env.insert(name, widened);
+        }
     }
 
     fn merge_loop_exit_env(
@@ -1799,6 +1834,69 @@ impl PyLowerCtx<'_> {
         *env = acc_env;
         self.effect = acc_eff;
     }
+}
+
+fn collect_py_mutated_collections(
+    stmts: &[Stmt],
+    candidates: &HashSet<String>,
+) -> std::collections::BTreeSet<String> {
+    struct MutCollector<'a> {
+        candidates: &'a HashSet<String>,
+        mutated: std::collections::BTreeSet<String>,
+    }
+    impl rustpython_ast::Visitor for MutCollector<'_> {
+        fn visit_expr_call(&mut self, node: rustpython_ast::ExprCall) {
+            let callee_name = match node.func.as_ref() {
+                Expr::Name(n) => n.id.as_str(),
+                Expr::Attribute(a) => {
+                    if let Expr::Name(n) = a.value.as_ref()
+                        && self.candidates.contains(n.id.as_str())
+                        && matches!(
+                            a.attr.as_str(),
+                            "append" | "extend" | "insert" | "add" | "update" | "setdefault"
+                        )
+                    {
+                        self.mutated.insert(n.id.to_string());
+                    }
+                    a.attr.as_str()
+                }
+                _ => "",
+            };
+            if !is_pure_py_builtin(callee_name) {
+                for arg in node
+                    .args
+                    .iter()
+                    .chain(node.keywords.iter().map(|kw| &kw.value))
+                {
+                    if let Expr::Name(n) = arg
+                        && self.candidates.contains(n.id.as_str())
+                    {
+                        self.mutated.insert(n.id.to_string());
+                    }
+                }
+            }
+            self.generic_visit_expr_call(node);
+        }
+        fn visit_stmt_assign(&mut self, node: rustpython_ast::StmtAssign) {
+            for target in &node.targets {
+                if let Expr::Subscript(sub) = target
+                    && let Expr::Name(n) = sub.value.as_ref()
+                    && self.candidates.contains(n.id.as_str())
+                {
+                    self.mutated.insert(n.id.to_string());
+                }
+            }
+            self.generic_visit_stmt_assign(node);
+        }
+    }
+    let mut collector = MutCollector {
+        candidates,
+        mutated: std::collections::BTreeSet::new(),
+    };
+    for s in stmts {
+        rustpython_ast::Visitor::visit_stmt(&mut collector, s.clone());
+    }
+    collector.mutated
 }
 
 fn collect_py_captured_env_nodes(

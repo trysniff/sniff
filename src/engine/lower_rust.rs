@@ -333,6 +333,11 @@ impl RustLowerCtx<'_> {
             }
             Pat::Reference(pr) => self.bind_pat(&pr.pat, val, line, env),
             Pat::Type(pt) => self.bind_pat(&pt.pat, val, line, env),
+            Pat::Or(po) => {
+                if let Some(first) = po.cases.first() {
+                    self.bind_pat(first, val, line, env);
+                }
+            }
             _ => {}
         }
     }
@@ -669,6 +674,13 @@ impl RustLowerCtx<'_> {
                         cond,
                         negated: false,
                     });
+                    if let Some((_, guard_expr)) = &arm.guard {
+                        let gcond = self.lower_expr(guard_expr, &mut arm_env);
+                        self.path_conds.push(PathCond {
+                            cond: gcond,
+                            negated: false,
+                        });
+                    }
                     let av = self.lower_expr(&arm.body, &mut arm_env);
                     self.path_conds.truncate(saved_pcs);
                     for (k, &prev) in orig_env.iter() {

@@ -55,6 +55,7 @@ struct CallSiteInfo<'a> {
     arg_consts: Vec<Option<ConstVal>>,
     kwarg_consts: HashMap<String, Option<ConstVal>>,
     has_spread_or_star: bool,
+    has_receiver: bool,
 }
 
 /// Detect auto-generated source files (e.g. Stainless OpenAPI SDKs, protobuf, codegen)
@@ -115,6 +116,7 @@ pub(crate) fn analyze_cross_file_slop(cone: &LocalConeIndex) -> Vec<StructuralSl
                     }
                     RvsdgOp::Call {
                         callee,
+                        receiver,
                         args,
                         kwargs,
                         ..
@@ -153,6 +155,7 @@ pub(crate) fn analyze_cross_file_slop(cone: &LocalConeIndex) -> Vec<StructuralSl
                                 arg_consts,
                                 kwarg_consts,
                                 has_spread_or_star,
+                                has_receiver: receiver.is_some(),
                             });
                     }
                     _ => {}
@@ -443,20 +446,36 @@ fn detect_s2_constant_plumbed_params(
         if func.is_exported || is_ignored_wrapper_name(&func.name) {
             continue;
         }
-        let Some(callers) = calls_by_callee.get(name) else {
+        let Some(all_callers) = calls_by_callee.get(name) else {
             continue;
         };
-        if callers.len() < 3 || callers.iter().any(|c| c.has_spread_or_star) {
-            continue;
-        }
-
-        let summary = FunctionSummary::from_rvsdg(func);
         let has_self = func.params.first().is_some_and(|&pid| {
             matches!(
                 &func.node(pid).op,
                 RvsdgOp::Param { name, .. } if name == "self" || name == "cls"
             )
         });
+        let is_nested_or_method = func.qual_name.contains('.');
+        // Scope call sites for methods & nested functions so a local nested helper
+        // (`workers.maybe_list` in one file) never matches unrelated free calls (`maybe_list()`)
+        // across other files, and instance methods only match received calls (`obj.m()`).
+        let callers: Vec<&CallSiteInfo<'_>> = all_callers
+            .iter()
+            .filter(|c| {
+                if has_self {
+                    c.has_receiver
+                } else if is_nested_or_method {
+                    c.caller_file == file || c.has_receiver
+                } else {
+                    true
+                }
+            })
+            .collect();
+        if callers.len() < 3 || callers.iter().any(|c| c.has_spread_or_star) {
+            continue;
+        }
+
+        let summary = FunctionSummary::from_rvsdg(func);
 
         for (p_idx, &pid) in func.params.iter().enumerate() {
             let RvsdgOp::Param {
@@ -481,7 +500,7 @@ fn detect_s2_constant_plumbed_params(
             let mut observed_vals: Vec<ConstVal> = Vec::with_capacity(callers.len());
             let mut all_const = true;
             let mut all_omitted = true;
-            for cs in callers {
+            for cs in &callers {
                 if let Some(kw_val) = cs.kwarg_consts.get(pname) {
                     all_omitted = false;
                     if let Some(cv) = kw_val {
@@ -536,6 +555,11 @@ fn detect_s2_constant_plumbed_params(
                 });
             } else if all_const && !observed_vals.is_empty() {
                 let first = &observed_vals[0];
+                // Skip Python `LOAD_FAST` global-binding defaults (`def f(..., isinstance=isinstance,
+                // mktime=time.mktime)`) where the omitted default is an arbitrary non-literal (`Unknown`).
+                if all_omitted && matches!(first, ConstVal::Unknown) {
+                    continue;
+                }
                 if observed_vals.iter().all(|v| v == first) {
                     // Extra high-signal filter: parameter actually controls a branch (`Gamma`) or
                     // is a bool/null/str option plumbed across >= 3 sites!
@@ -1339,20 +1363,22 @@ pub(crate) fn detect_s5_ceremony_compression(
     cone: &LocalConeIndex,
     already_flagged: &HashSet<(String, String)>,
 ) -> Vec<StructuralSlopCandidate> {
-    // 1. Index uniquely-defined small/medium repo helpers and how many files call each callee.
+    // 1. Index uniquely-defined small/medium repo helpers and how many distinct caller functions call each callee.
     let mut repo_name_counts = HashMap::<(&str, &str), usize>::new();
-    let mut caller_files_by_callee = HashMap::<(&str, &str), HashSet<&str>>::new();
+    let mut caller_funcs_by_callee = HashMap::<(&str, &str), HashSet<(&str, &str)>>::new();
     for (file, ir) in &cone.files {
         for f in &ir.functions {
             *repo_name_counts
                 .entry((f.language.as_str(), f.name.as_str()))
                 .or_insert(0) += 1;
             for n in &f.nodes {
-                if let RvsdgOp::Call { callee, .. } = &n.op {
-                    caller_files_by_callee
+                if let RvsdgOp::Call { callee, .. } = &n.op
+                    && callee != &f.name
+                {
+                    caller_funcs_by_callee
                         .entry((f.language.as_str(), callee.as_str()))
                         .or_default()
-                        .insert(file.as_str());
+                        .insert((file.as_str(), f.qual_name.as_str()));
                 }
             }
         }
@@ -1369,9 +1395,9 @@ pub(crate) fn detect_s5_ceremony_compression(
                 && !f.return_nodes.is_empty()
                 && f.nodes.len() <= 160
                 && loc <= 80
-                && caller_files_by_callee
+                && caller_funcs_by_callee
                     .get(&key)
-                    .is_some_and(|fs| fs.len() <= 2)
+                    .is_some_and(|cs| cs.len() <= 2)
             {
                 unique_cross_file_helpers.insert(key, (file.as_str(), f));
             }
@@ -1450,7 +1476,8 @@ pub(crate) fn detect_s5_ceremony_compression(
                         unique_cross_file_helpers
                             .get(&(func.language.as_str(), callee.as_str()))
                             .and_then(|&(hfile, hfn)| {
-                                (monorepo_package_id(hfile) == root_pkg).then_some(hfn)
+                                (hfile != file.as_str() && monorepo_package_id(hfile) == root_pkg)
+                                    .then_some(hfn)
                             })
                     });
                     if let Some(h) = resolved {

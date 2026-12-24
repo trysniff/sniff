@@ -2669,9 +2669,54 @@ fn apply_cond(
             fc.non_empty = true;
             fc.nonzero = true;
         }
+        RvsdgOp::Gamma {
+            cond: gcond,
+            then_val,
+            else_val,
+            ..
+        } if !negated => {
+            if env.get(cond.0).nullability == NullState::MustBeNull {
+                *unsat = true;
+            }
+            let fc = env.get_mut(cond.0);
+            fc.nullability = NullState::MustBeNonNull;
+            fc.non_empty = true;
+            fc.nonzero = true;
+            // Correlated boolean/nullable flag implication:
+            // - `Gamma(c, t, false|null)` is truthy => `c` MUST be true!
+            // - `Gamma(c, false|null, e)` is truthy => `c` MUST be false!
+            let else_falsy = matches!(
+                func.node(*else_val).op,
+                RvsdgOp::Const(ConstVal::Bool(false) | ConstVal::Null)
+            );
+            let then_falsy = matches!(
+                func.node(*then_val).op,
+                RvsdgOp::Const(ConstVal::Bool(false) | ConstVal::Null)
+            );
+            if else_falsy && !then_falsy && *gcond != cond {
+                apply_cond(
+                    func,
+                    *gcond,
+                    false,
+                    env,
+                    unsat,
+                    callee_outcomes,
+                    search_by_recv,
+                );
+            } else if then_falsy && !else_falsy && *gcond != cond {
+                apply_cond(
+                    func,
+                    *gcond,
+                    true,
+                    env,
+                    unsat,
+                    callee_outcomes,
+                    search_by_recv,
+                );
+            }
+        }
         RvsdgOp::Param { .. }
         | RvsdgOp::ObjGet { .. }
-        | RvsdgOp::Gamma { .. }
         | RvsdgOp::Const(_)
         | RvsdgOp::Unknown(_)
         | RvsdgOp::ObjPack { .. }

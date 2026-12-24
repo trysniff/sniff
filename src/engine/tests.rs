@@ -2488,6 +2488,194 @@ fn format_error(has_sub: bool, has_arg: bool, has_val: bool, out: &mut String) {
 }
 
 #[test]
+fn pass2_precision_regressions_all_seven_classes() {
+    use super::slop::{SlopKind, analyze_cross_file_slop, detect_s5_ceremony_compression};
+    use std::collections::{BTreeMap, HashMap, HashSet};
+
+    // 1. Rust `match` arm guards (`if conflicts.contains(package, extra)`) & `Pat::Or` keep guard params live.
+    let rs_guard = r#"
+fn selected_conflict(node: Kind, package: &str, conflicts: &Conflicts) -> Option<String> {
+    match node {
+        Kind::Extra(extra) | Kind::Group(extra) if conflicts.contains(package, extra) => {
+            Some(package.to_string())
+        }
+        _ => None,
+    }
+}
+"#;
+    let rs_ir = lower_source_file("lock.rs", rs_guard).unwrap();
+    let rs_sum = FunctionSummary::from_rvsdg(&rs_ir.functions[0]);
+    assert_eq!(
+        rs_sum.param_interferes,
+        vec![true, true, true],
+        "Rust match arm guard must keep `conflicts` live"
+    );
+
+    // 2. JS hoisted `function initSuite() { suite = ... }` called before declaration line.
+    let ts_hoisted = r#"
+export function createSuiteCollector(name: string) {
+    let suite: any;
+    initSuite();
+    const collector = { name, file: suite.file };
+    function initSuite() {
+        suite = { file: name };
+    }
+    return collector;
+}
+"#;
+    let ts_ir = lower_source_file("suite.ts", ts_hoisted).unwrap();
+    let ts_sats: Vec<_> = resolve_function_assumptions(&ts_ir.functions[0], &ts_ir, None)
+        .into_iter()
+        .filter(|r| matches!(r.verdict, ResolutionVerdict::ProvenViolated { .. }))
+        .collect();
+    assert!(
+        ts_sats.is_empty(),
+        "JS hoisted function mutating outer `let suite` must not fire false SAT: {ts_sats:?}"
+    );
+
+    // 3-5. Python correlated boolean flag (`is_multiserver`), loop-mutated empty list (`heapq.heappush`),
+    //      and closure-mutated empty list (`def lookup(): outcome.append(...)`).
+    let py_cases = r#"
+def sanitize_url(authority, flag):
+    server_sep = None
+    if flag:
+        server_sep = ","
+    is_multiserver = False
+    if server_sep is not None:
+        if len(authority) > 1:
+            is_multiserver = True
+    if not is_multiserver:
+        return authority
+    return server_sep.join(["a", "b"])
+
+def query_heap(items, count):
+    top_results_heap = []
+    for dist, kbid in items:
+        if len(top_results_heap) < count:
+            heapq.heappush(top_results_heap, (dist, kbid))
+        elif dist > top_results_heap[0][0]:
+            heapq.heapreplace(top_results_heap, (dist, kbid))
+    return top_results_heap
+
+def resolve_address(host):
+    outcome = []
+    def lookup():
+        outcome.append(host)
+    run_thread(lookup)
+    return outcome[0]
+"#;
+    let py_ir = lower_source_file("py_pass2.py", py_cases).unwrap();
+    for f in &py_ir.functions {
+        let sats: Vec<_> = resolve_function_assumptions(f, &py_ir, None)
+            .into_iter()
+            .filter(|r| matches!(r.verdict, ResolutionVerdict::ProvenViolated { .. }))
+            .collect();
+        assert!(
+            sats.is_empty(),
+            "Python pass-2 regression `{}` produced false SAT: {sats:?}",
+            f.qual_name
+        );
+    }
+
+    // 6. S5 must NOT inline a 3-caller same-file helper via `unique_cross_file_helpers` fallback.
+    let ts_s5 = r#"
+function createEntry(cfg: any) {
+    return { a: cfg.a, b: cfg.b, c: cfg.c, d: cfg.d, e: cfg.e, f: cfg.f };
+}
+export function prefetchEntry(cfg: any) {
+    const x = createEntry(cfg);
+    return x.a + x.b + x.c + x.d + x.e + x.f;
+}
+export function fetchEntry(cfg: any) {
+    const x = createEntry(cfg);
+    return x.a + x.b + x.c + x.d + x.e + x.f;
+}
+export function ensureEntry(cfg: any) {
+    const x = createEntry(cfg);
+    return x.a + x.b + x.c + x.d + x.e + x.f;
+}
+"#;
+    let s5_ir = lower_source_file("entry.ts", ts_s5).unwrap();
+    let mut s5_files = BTreeMap::new();
+    let mut s5_sums = HashMap::new();
+    for f in &s5_ir.functions {
+        s5_sums.insert(
+            ("entry.ts".to_string(), f.qual_name.clone(), f.start_line),
+            FunctionSummary::from_rvsdg(f),
+        );
+    }
+    s5_files.insert("entry.ts".to_string(), s5_ir);
+    let s5_cone = LocalConeIndex {
+        repo_root: std::path::PathBuf::from("."),
+        files_indexed: 1,
+        files: s5_files,
+        summaries: s5_sums,
+        call_edges: Vec::new(),
+        elapsed_ms: 0,
+    };
+    assert!(
+        detect_s5_ceremony_compression(&s5_cone, &HashSet::new()).is_empty(),
+        "3-caller same-file helper must not sneak through unique_cross_file_helpers in S5"
+    );
+
+    // 7. S2 must skip Python `LOAD_FAST` global-binding defaults (`isinstance=isinstance`) and
+    //    must not match a nested helper (`workers.maybe_list`) against free calls in another file.
+    let py_a = r#"
+def _prepared(x, isinstance=isinstance, mktime=time.mktime):
+    if isinstance(x, int):
+        return mktime(x)
+    return 0
+
+def caller_a(v):
+    return _prepared(v) + _prepared(v) + _prepared(v)
+
+def workers():
+    def maybe_list(val, sep=","):
+        if sep:
+            return val.split(sep)
+        return [val]
+    return maybe_list("a,b")
+"#;
+    let py_b = r#"
+def other_file_caller(v):
+    a = maybe_list(v)
+    b = maybe_list(v)
+    c = maybe_list(v)
+    d = maybe_list(v)
+    return (a, b, c, d)
+"#;
+    let ir_a = lower_source_file("canvas.py", py_a).unwrap();
+    let ir_b = lower_source_file("other.py", py_b).unwrap();
+    let mut s2_files = BTreeMap::new();
+    let mut s2_sums = HashMap::new();
+    for (fname, ir) in [("canvas.py", ir_a), ("other.py", ir_b)] {
+        for f in &ir.functions {
+            s2_sums.insert(
+                (fname.to_string(), f.qual_name.clone(), f.start_line),
+                FunctionSummary::from_rvsdg(f),
+            );
+        }
+        s2_files.insert(fname.to_string(), ir);
+    }
+    let s2_cone = LocalConeIndex {
+        repo_root: std::path::PathBuf::from("."),
+        files_indexed: 2,
+        files: s2_files,
+        summaries: s2_sums,
+        call_edges: Vec::new(),
+        elapsed_ms: 0,
+    };
+    let s2_hits: Vec<_> = analyze_cross_file_slop(&s2_cone)
+        .into_iter()
+        .filter(|c| c.kind == SlopKind::ConstantPlumbedParam)
+        .collect();
+    assert!(
+        s2_hits.is_empty(),
+        "LOAD_FAST global defaults and cross-file nested helper collisions must not fire S2: {s2_hits:?}"
+    );
+}
+
+#[test]
 fn procedural_bloat_suite_b1_b2_b3_and_r7_r9_separates_bloat_from_cohesive_code() {
     use super::bloat::{
         detect_b1_control_flag_spaghetti, detect_b2_mixed_concerns, detect_b3_wheel_reinvention,

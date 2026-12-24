@@ -366,12 +366,14 @@ fn lower_ts_function(
         env.insert(pname, id);
     }
 
+    let hoisted_fn_mutations = collect_ts_hoisted_fn_mutations(&body.statements);
     let mut ctx = TsLowerCtx {
         starts,
         func: &mut func,
         effect: NodeId(0),
         path_conds: Vec::new(),
         is_ctor: name == "constructor" && owner_class.is_some(),
+        hoisted_fn_mutations,
     };
     // Bind destructured parameter patterns (`({ children, fallback })`) into `env` so
     // they resolve as real parameters instead of falling through as unbound/null.
@@ -448,6 +450,7 @@ struct TsLowerCtx<'a> {
     effect: NodeId,
     path_conds: Vec<PathCond>,
     is_ctor: bool,
+    hoisted_fn_mutations: HashMap<String, Vec<String>>,
 }
 
 impl TsLowerCtx<'_> {
@@ -1822,6 +1825,42 @@ impl TsLowerCtx<'_> {
             );
             env.insert(id.name.to_string(), non_empty_seq);
         }
+        // Calling a JS-hoisted nested `function initSuite()` defined later in this function may
+        // assign outer `let` bindings before its declaration line is lowered!
+        if receiver.is_none()
+            && let Some(mutated_names) = self.hoisted_fn_mutations.get(&callee).cloned()
+        {
+            for mname in mutated_names {
+                if let Some(&prev) = env.get(&mname) {
+                    let dyn_val = self.func.push_node(
+                        RvsdgOp::Unknown(format!("closure_mut:{mname}")),
+                        line,
+                        &self.path_conds,
+                    );
+                    if matches!(self.func.node(prev).op, RvsdgOp::Const(ConstVal::Null)) {
+                        env.insert(mname, dyn_val);
+                    } else {
+                        let cond = self.func.push_node(
+                            RvsdgOp::Unknown("hoisted_call".into()),
+                            line,
+                            &self.path_conds,
+                        );
+                        let g = self.func.push_node(
+                            RvsdgOp::Gamma {
+                                cond,
+                                then_val: dyn_val,
+                                else_val: prev,
+                                then_effect: self.effect,
+                                else_effect: self.effect,
+                            },
+                            line,
+                            &self.path_conds,
+                        );
+                        env.insert(mname, g);
+                    }
+                }
+            }
+        }
         // Passing an empty collection literal (`const xs = []`) to a non-pure helper
         // (`getPointSnaps(..., xs)`) may populate it in place — widen it!
         if !is_pure_ts_builtin(&callee) {
@@ -2058,6 +2097,23 @@ fn ts_expr_ident(expr: &Expression<'_>) -> Option<String> {
         }
         _ => None,
     }
+}
+
+fn collect_ts_hoisted_fn_mutations(stmts: &[Statement<'_>]) -> HashMap<String, Vec<String>> {
+    let mut map = HashMap::new();
+    for s in stmts {
+        if let Statement::FunctionDeclaration(f) = s
+            && let Some(id) = &f.id
+            && let Some(body) = &f.body
+        {
+            let mut mutated = std::collections::BTreeSet::new();
+            collect_ts_assigned_idents(&body.statements, &mut mutated);
+            if !mutated.is_empty() {
+                map.insert(id.name.to_string(), mutated.into_iter().collect());
+            }
+        }
+    }
+    map
 }
 
 fn collect_ts_assigned_idents(
