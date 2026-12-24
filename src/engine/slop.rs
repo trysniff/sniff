@@ -1583,6 +1583,7 @@ pub(crate) fn detect_s7_single_impl_abstractions(
             || lower == "index.ts"
             || lower.ends_with("/__init__.py")
             || lower == "__init__.py"
+            || is_test_source_path(&lower)
         {
             continue;
         }
@@ -1592,7 +1593,11 @@ pub(crate) fn detect_s7_single_impl_abstractions(
             || lower.ends_with(".mts")
             || lower.ends_with(".cts")
         {
+            let in_str = compute_multiline_string_mask(&lines, "ts");
             for (idx, line) in lines.iter().enumerate() {
+                if in_str[idx] {
+                    continue;
+                }
                 let t = line.trim();
                 let (kind_label, rest) = if let Some(r) = t
                     .strip_prefix("export interface ")
@@ -1625,7 +1630,11 @@ pub(crate) fn detect_s7_single_impl_abstractions(
                 }
             }
         } else if lower.ends_with(".py") {
+            let in_str = compute_multiline_string_mask(&lines, "py");
             for (idx, line) in lines.iter().enumerate() {
+                if in_str[idx] {
+                    continue;
+                }
                 let indent = line.len() - line.trim_start().len();
                 let t = line.trim();
                 let Some(rest) = t.strip_prefix("class ") else {
@@ -1661,8 +1670,15 @@ pub(crate) fn detect_s7_single_impl_abstractions(
                 }
             }
         } else if lower.ends_with(".rs") {
+            let in_str = compute_multiline_string_mask(&lines, "rs");
             for (idx, line) in lines.iter().enumerate() {
+                if in_str[idx] {
+                    continue;
+                }
                 let t = line.trim();
+                if t.starts_with("#[cfg(test)]") {
+                    break;
+                }
                 // Only internal Rust traits (`trait Foo` or `pub(crate) trait Foo`); skip public `pub trait`.
                 let rest = if let Some(r) = t.strip_prefix("trait ") {
                     r
@@ -1865,6 +1881,205 @@ fn is_data_interface_name(name: &str) -> bool {
     suffixes.iter().any(|s| name.ends_with(s))
 }
 
+fn is_test_source_path(lower: &str) -> bool {
+    let norm = lower.replace('\\', "/");
+    norm == "tests.rs"
+        || norm.ends_with("/tests.rs")
+        || norm.ends_with("_test.rs")
+        || norm.ends_with("_tests.rs")
+        || norm.ends_with(".test.ts")
+        || norm.ends_with(".spec.ts")
+        || norm.ends_with(".test.tsx")
+        || norm.ends_with(".spec.tsx")
+        || norm.ends_with("_test.py")
+        || norm.ends_with("/conftest.py")
+        || norm == "conftest.py"
+        || norm.starts_with("test_")
+        || norm.contains("/test_")
+        || norm.contains("/tests/")
+        || norm.contains("/test/")
+        || norm.contains("/testing/")
+        || norm.contains("/__tests__/")
+        || norm.contains("/fixtures/")
+        || norm.contains("/mocks/")
+}
+
+/// Returns `mask[i] == true` when line `i` starts inside an open multiline string literal
+/// (Rust raw strings `r#"..."#`, Python `"""`/`'''`, TS/JS template literals / block comments).
+fn compute_multiline_string_mask(lines: &[&str], lang: &str) -> Vec<bool> {
+    let mut mask = vec![false; lines.len()];
+    match lang {
+        "rs" => {
+            let mut raw_hashes: Option<usize> = None;
+            let mut block_comment_depth: usize = 0;
+            for (idx, line) in lines.iter().enumerate() {
+                mask[idx] = raw_hashes.is_some() || block_comment_depth > 0;
+                let b = line.as_bytes();
+                let mut i = 0;
+                while i < b.len() {
+                    if let Some(nh) = raw_hashes {
+                        if b[i] == b'"' {
+                            let mut h = 0;
+                            while i + 1 + h < b.len() && b[i + 1 + h] == b'#' && h < nh {
+                                h += 1;
+                            }
+                            if h == nh {
+                                raw_hashes = None;
+                                i += 1 + nh;
+                                continue;
+                            }
+                        }
+                        i += 1;
+                    } else if block_comment_depth > 0 {
+                        if i + 1 < b.len() && b[i] == b'/' && b[i + 1] == b'*' {
+                            block_comment_depth += 1;
+                            i += 2;
+                        } else if i + 1 < b.len() && b[i] == b'*' && b[i + 1] == b'/' {
+                            block_comment_depth -= 1;
+                            i += 2;
+                        } else {
+                            i += 1;
+                        }
+                    } else if i + 1 < b.len() && b[i] == b'/' && b[i + 1] == b'/' {
+                        break;
+                    } else if i + 1 < b.len() && b[i] == b'/' && b[i + 1] == b'*' {
+                        block_comment_depth += 1;
+                        i += 2;
+                    } else if b[i] == b'r' {
+                        let prev_ok = i == 0
+                            || (!(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_'))
+                            || (b[i - 1] == b'b'
+                                && (i == 1
+                                    || !(b[i - 2].is_ascii_alphanumeric() || b[i - 2] == b'_')));
+                        if prev_ok {
+                            let mut j = i + 1;
+                            while j < b.len() && b[j] == b'#' {
+                                j += 1;
+                            }
+                            if j < b.len() && b[j] == b'"' {
+                                raw_hashes = Some(j - (i + 1));
+                                i = j + 1;
+                                continue;
+                            }
+                        }
+                        i += 1;
+                    } else if b[i] == b'"' {
+                        i += 1;
+                        while i < b.len() {
+                            if b[i] == b'\\' {
+                                i += 2;
+                            } else if b[i] == b'"' {
+                                i += 1;
+                                break;
+                            } else {
+                                i += 1;
+                            }
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+        }
+        "py" => {
+            let mut triple: Option<u8> = None;
+            for (idx, line) in lines.iter().enumerate() {
+                mask[idx] = triple.is_some();
+                let b = line.as_bytes();
+                let mut i = 0;
+                while i < b.len() {
+                    if let Some(q) = triple {
+                        if b[i] == b'\\' {
+                            i += 2;
+                        } else if i + 2 < b.len() && b[i] == q && b[i + 1] == q && b[i + 2] == q {
+                            triple = None;
+                            i += 3;
+                        } else {
+                            i += 1;
+                        }
+                    } else if b[i] == b'#' {
+                        break;
+                    } else if i + 2 < b.len()
+                        && (b[i] == b'"' || b[i] == b'\'')
+                        && b[i + 1] == b[i]
+                        && b[i + 2] == b[i]
+                    {
+                        triple = Some(b[i]);
+                        i += 3;
+                    } else if b[i] == b'"' || b[i] == b'\'' {
+                        let q = b[i];
+                        i += 1;
+                        while i < b.len() {
+                            if b[i] == b'\\' {
+                                i += 2;
+                            } else if b[i] == q {
+                                i += 1;
+                                break;
+                            } else {
+                                i += 1;
+                            }
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+        }
+        _ => {
+            let mut in_template = false;
+            let mut in_block_comment = false;
+            for (idx, line) in lines.iter().enumerate() {
+                mask[idx] = in_template || in_block_comment;
+                let b = line.as_bytes();
+                let mut i = 0;
+                while i < b.len() {
+                    if in_block_comment {
+                        if i + 1 < b.len() && b[i] == b'*' && b[i + 1] == b'/' {
+                            in_block_comment = false;
+                            i += 2;
+                        } else {
+                            i += 1;
+                        }
+                    } else if in_template {
+                        if b[i] == b'\\' {
+                            i += 2;
+                        } else if b[i] == b'`' {
+                            in_template = false;
+                            i += 1;
+                        } else {
+                            i += 1;
+                        }
+                    } else if i + 1 < b.len() && b[i] == b'/' && b[i + 1] == b'/' {
+                        break;
+                    } else if i + 1 < b.len() && b[i] == b'/' && b[i + 1] == b'*' {
+                        in_block_comment = true;
+                        i += 2;
+                    } else if b[i] == b'`' {
+                        in_template = true;
+                        i += 1;
+                    } else if b[i] == b'"' || b[i] == b'\'' {
+                        let q = b[i];
+                        i += 1;
+                        while i < b.len() {
+                            if b[i] == b'\\' {
+                                i += 2;
+                            } else if b[i] == q {
+                                i += 1;
+                                break;
+                            } else {
+                                i += 1;
+                            }
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+        }
+    }
+    mask
+}
+
 fn scan_brace_block_methods(lines: &[&str], start_idx: usize, lang: &str) -> (usize, usize) {
     let mut depth: i32 = 0;
     let mut opened = false;
@@ -1932,7 +2147,12 @@ fn collect_concrete_impls<'a>(
     target_names: &HashSet<&'a str>,
     out: &mut HashMap<&'a str, Vec<(&'a str, String, usize)>>,
 ) {
-    for (idx, line) in src.lines().enumerate() {
+    let lines: Vec<&str> = src.lines().collect();
+    let in_str = compute_multiline_string_mask(&lines, lang);
+    for (idx, line) in lines.iter().enumerate() {
+        if in_str[idx] {
+            continue;
+        }
         let t = line.trim();
         match lang {
             "ts" => {

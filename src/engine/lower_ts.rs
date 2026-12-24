@@ -592,8 +592,12 @@ impl TsLowerCtx<'_> {
                                 merged.insert(k, g);
                             }
                             (Some(t), None) => {
-                                let n = self.func.push_node(
-                                    RvsdgOp::Const(ConstVal::Null),
+                                // An identifier bound only in one branch and not in the local `env`
+                                // is typically an outer/module-level lazy singleton (`if (!s) s = ...`),
+                                // whose unchanged value in the other branch is the existing outer binding,
+                                // not literal `null`.
+                                let outer = self.func.push_node(
+                                    RvsdgOp::Unknown(k.clone()),
                                     line,
                                     &self.path_conds,
                                 );
@@ -601,7 +605,7 @@ impl TsLowerCtx<'_> {
                                     RvsdgOp::Gamma {
                                         cond,
                                         then_val: t,
-                                        else_val: n,
+                                        else_val: outer,
                                         then_effect: then_eff,
                                         else_effect: else_eff,
                                     },
@@ -611,15 +615,15 @@ impl TsLowerCtx<'_> {
                                 merged.insert(k, g);
                             }
                             (None, Some(e)) => {
-                                let n = self.func.push_node(
-                                    RvsdgOp::Const(ConstVal::Null),
+                                let outer = self.func.push_node(
+                                    RvsdgOp::Unknown(k.clone()),
                                     line,
                                     &self.path_conds,
                                 );
                                 let g = self.func.push_node(
                                     RvsdgOp::Gamma {
                                         cond,
-                                        then_val: n,
+                                        then_val: outer,
                                         else_val: e,
                                         then_effect: then_eff,
                                         else_effect: else_eff,
@@ -1304,6 +1308,17 @@ impl TsLowerCtx<'_> {
                 // can assign outer `let` bindings.
                 self.widen_closure_mutations(&arrow.body.statements, line, env);
                 let mut local = env.clone();
+                // Deferred arrow callbacks may execute after outer uninitialized `let` bindings
+                // are assigned (e.g. `let bootstrap; const cb = () => bootstrap.cfg; bootstrap = init();`).
+                for (k, v) in local.iter_mut() {
+                    if matches!(self.func.node(*v).op, RvsdgOp::Const(ConstVal::Null)) {
+                        *v = self.func.push_node(
+                            RvsdgOp::Unknown(format!("captured:{k}")),
+                            line,
+                            &self.path_conds,
+                        );
+                    }
+                }
                 for (i, p) in arrow.params.items.iter().enumerate() {
                     let n = self.func.push_node(
                         RvsdgOp::Unknown(format!("cb_arg_{i}")),
@@ -1429,17 +1444,10 @@ impl TsLowerCtx<'_> {
                 )
             }
             MemberExpression::ComputedMemberExpression(c) => {
+                // In JS/TS, out-of-bounds indexing (`arr[0]`) evaluates to `undefined` and never
+                // throws an IndexError (e.g. `arr[0]?.offset ?? 0` is safe), so do not emit `SeqNonEmpty`.
                 let base = self.lower_expr(&c.object, env);
                 let idx = self.lower_expr(&c.expression, env);
-                if matches!(eval_simple_ts_const(&c.expression), ConstVal::Int(0)) {
-                    self.func.safety_checks.push(SafetyCheck {
-                        sink: SinkKind::SeqNonEmpty,
-                        target: base,
-                        target_name: ts_expr_ident(&c.object),
-                        line,
-                        path_conds: self.path_conds.clone(),
-                    });
-                }
                 self.func.push_node(
                     RvsdgOp::IndexGet { base, index: idx },
                     line,
@@ -1540,9 +1548,9 @@ impl TsLowerCtx<'_> {
             line,
             &self.path_conds,
         );
-        // Track in-place array mutation (`xs.push(v)` / `xs.unshift(v)`) so `const xs = []`
-        // is no longer proven permanently empty after mutation.
-        if matches!(callee.as_str(), "push" | "unshift")
+        // Track in-place array mutation (`xs.push(v)` / `xs.unshift(v)` / `xs.splice(...)`) so
+        // `const xs = []` is no longer proven permanently empty after mutation.
+        if matches!(callee.as_str(), "push" | "unshift" | "splice")
             && let Expression::StaticMemberExpression(s) = c.callee.without_parenthesized()
             && let Expression::Identifier(id) = s.object.without_parenthesized()
             && env.contains_key(id.name.as_str())
@@ -1556,6 +1564,27 @@ impl TsLowerCtx<'_> {
                 &self.path_conds,
             );
             env.insert(id.name.to_string(), non_empty_seq);
+        }
+        // Passing an empty collection literal (`const xs = []`) to a non-pure helper
+        // (`getPointSnaps(..., xs)`) may populate it in place — widen it!
+        if !is_pure_ts_builtin(&callee) {
+            for arg in &c.arguments {
+                if let Some(Expression::Identifier(id)) =
+                    arg.as_expression().map(|e| e.without_parenthesized())
+                    && let Some(&cur_id) = env.get(id.name.as_str())
+                    && matches!(
+                        self.func.node(cur_id).op,
+                        RvsdgOp::Const(ConstVal::EmptyList | ConstVal::EmptyObj)
+                    )
+                {
+                    let widened = self.func.push_node(
+                        RvsdgOp::Unknown(format!("mutated_arg:{}", id.name)),
+                        line,
+                        &self.path_conds,
+                    );
+                    env.insert(id.name.to_string(), widened);
+                }
+            }
         }
         if matches!(callee.as_str(), "acquire" | "createConnection" | "openSync")
             || (callee == "acquire" && receiver.is_some())

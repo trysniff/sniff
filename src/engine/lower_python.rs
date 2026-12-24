@@ -583,10 +583,10 @@ impl PyLowerCtx<'_> {
                 }
             }
             Stmt::For(f) => {
-                self.lower_py_for(&f.iter, &f.target, &f.body, f.range, env);
+                self.lower_py_for(&f.iter, &f.target, &f.body, &f.orelse, f.range, env);
             }
             Stmt::AsyncFor(f) => {
-                self.lower_py_for(&f.iter, &f.target, &f.body, f.range, env);
+                self.lower_py_for(&f.iter, &f.target, &f.body, &f.orelse, f.range, env);
             }
             Stmt::While(w) => {
                 let line = self.line_of(w.range);
@@ -601,7 +601,35 @@ impl PyLowerCtx<'_> {
                 self.lower_stmts(&w.body, env);
                 self.path_conds.truncate(saved_pcs);
                 let eff_out = self.effect;
+                let body_env = env.clone();
                 self.merge_loop_exit_env(&before_env, env, cond, eff_in, eff_out, line);
+                if !w.orelse.is_empty() {
+                    let orelse_guard = self.func.push_node(
+                        RvsdgOp::Unknown("loop_else".into()),
+                        line,
+                        &self.path_conds,
+                    );
+                    let mut orelse_env = env.clone();
+                    let saved_eff = self.effect;
+                    self.path_conds.push(PathCond {
+                        cond: orelse_guard,
+                        negated: false,
+                    });
+                    self.lower_stmts(&w.orelse, &mut orelse_env);
+                    let orelse_eff = self.effect;
+                    self.path_conds.truncate(saved_pcs);
+                    if stmts_always_exit_fn(&w.orelse) {
+                        *env = body_env;
+                        self.effect = eff_out;
+                    } else {
+                        self.merge_py_branch_envs(
+                            vec![(env.clone(), saved_eff), (orelse_env, orelse_eff)],
+                            orelse_guard,
+                            line,
+                            env,
+                        );
+                    }
+                }
                 self.effect = self.func.push_node(
                     RvsdgOp::Theta {
                         cond,
@@ -1031,7 +1059,20 @@ impl PyLowerCtx<'_> {
                 let lhs = self.lower_expr(&b.left, env);
                 let rhs = self.lower_expr(&b.right, env);
                 let op = map_py_binop(b.op);
-                if matches!(op, BinOp::Div | BinOp::Mod) {
+                let is_py_str_format_mod = op == BinOp::Mod
+                    && (matches!(
+                        b.left.as_ref(),
+                        Expr::Constant(c) if matches!(c.value, Constant::Str(_) | Constant::Bytes(_))
+                    ) || matches!(b.left.as_ref(), Expr::JoinedStr(_))
+                        || matches!(
+                            b.right.as_ref(),
+                            Expr::Dict(_) | Expr::Tuple(_) | Expr::List(_)
+                        )
+                        || matches!(
+                            b.right.as_ref(),
+                            Expr::Constant(c) if matches!(c.value, Constant::Str(_) | Constant::Bytes(_))
+                        ));
+                if op == BinOp::Div || (op == BinOp::Mod && !is_py_str_format_mod) {
                     self.func.safety_checks.push(SafetyCheck {
                         sink: SinkKind::DivNonZero,
                         target: rhs,
@@ -1300,10 +1341,13 @@ impl PyLowerCtx<'_> {
                     line,
                     &self.path_conds,
                 );
-                // Track in-place collection mutation (`xs.append(v)` / `xs.extend(v)` / `xs.insert(...)`)
-                // so a previously empty `xs = []` is no longer proven permanently empty!
-                if matches!(callee.as_str(), "append" | "extend" | "insert")
-                    && let Expr::Attribute(a) = c.func.as_ref()
+                // Track in-place collection mutation (`xs.append(v)` / `xs.extend(v)` / `xs.insert(...)` /
+                // `d.update(...)` / `d.setdefault(...)` / `s.add(...)`) so a previously empty literal is
+                // no longer proven permanently empty!
+                if matches!(
+                    callee.as_str(),
+                    "append" | "extend" | "insert" | "add" | "update" | "setdefault"
+                ) && let Expr::Attribute(a) = c.func.as_ref()
                     && let Expr::Name(n) = a.value.as_ref()
                     && env.contains_key(n.id.as_str())
                 {
@@ -1316,6 +1360,26 @@ impl PyLowerCtx<'_> {
                         &self.path_conds,
                     );
                     env.insert(n.id.to_string(), non_empty_seq);
+                }
+                // Passing an empty collection literal variable (`xs = []`) into a non-pure helper
+                // (`populate(xs)`) may mutate it in place — widen it so `xs[0]` isn't falsely proved empty.
+                if !is_pure_py_builtin(&callee) {
+                    for arg_expr in c.args.iter().chain(c.keywords.iter().map(|kw| &kw.value)) {
+                        if let Expr::Name(n) = arg_expr
+                            && let Some(&cur_id) = env.get(n.id.as_str())
+                            && matches!(
+                                self.func.node(cur_id).op,
+                                RvsdgOp::Const(ConstVal::EmptyList | ConstVal::EmptyObj)
+                            )
+                        {
+                            let widened = self.func.push_node(
+                                RvsdgOp::Unknown(format!("mutated_arg:{}", n.id)),
+                                line,
+                                &self.path_conds,
+                            );
+                            env.insert(n.id.to_string(), widened);
+                        }
+                    }
                 }
                 // Track unmanaged resource/lock acquisition outside `with`/`async with`:
                 // e.g. `lock.acquire()` or `conn = sqlite3.connect(...)` or `f = open(...)`.
@@ -1441,24 +1505,22 @@ impl PyLowerCtx<'_> {
                 self.lower_expr(&lam.body, &mut local)
             }
             Expr::Yield(y) => {
-                let val = y
-                    .value
-                    .as_deref()
-                    .map(|e| self.lower_expr(e, env))
-                    .unwrap_or_else(|| {
-                        self.func
-                            .push_node(RvsdgOp::Const(ConstVal::Null), line, &self.path_conds)
-                    });
+                let emitted = y.value.as_deref().map(|e| self.lower_expr(e, env));
                 self.effect = self.func.push_node(
                     RvsdgOp::Effect {
                         kind: EffectKind::IoOrGlobal,
-                        args: vec![val],
+                        args: emitted.into_iter().collect(),
                         effect_in: self.effect,
                     },
                     line,
                     &self.path_conds,
                 );
-                val
+                // `res = yield` evaluates to the value sent via `gen.send(...)`, never `None`!
+                self.func.push_node(
+                    RvsdgOp::Unknown("yield_recv".into()),
+                    line,
+                    &self.path_conds,
+                )
             }
             Expr::YieldFrom(yf) => {
                 let val = self.lower_expr(&yf.value, env);
@@ -1471,7 +1533,11 @@ impl PyLowerCtx<'_> {
                     line,
                     &self.path_conds,
                 );
-                val
+                self.func.push_node(
+                    RvsdgOp::Unknown("yield_from_result".into()),
+                    line,
+                    &self.path_conds,
+                )
             }
             Expr::NamedExpr(ne) => self.lower_expr(&ne.value, env),
             Expr::Starred(st) => self.lower_expr(&st.value, env),
@@ -1544,6 +1610,7 @@ impl PyLowerCtx<'_> {
         iter: &Expr,
         target: &Expr,
         body: &[Stmt],
+        orelse: &[Stmt],
         range: rustpython_ast::text_size::TextRange,
         env: &mut HashMap<String, NodeId>,
     ) {
@@ -1559,7 +1626,34 @@ impl PyLowerCtx<'_> {
         self.lower_stmts(body, env);
         self.path_conds.truncate(saved_pcs);
         let eff_out = self.effect;
+        let body_env = env.clone();
         self.merge_loop_exit_env(&before_env, env, iter_node, eff_in, eff_out, line);
+        if !orelse.is_empty() {
+            let orelse_guard =
+                self.func
+                    .push_node(RvsdgOp::Unknown("loop_else".into()), line, &self.path_conds);
+            let mut orelse_env = env.clone();
+            let saved_eff = self.effect;
+            self.path_conds.push(PathCond {
+                cond: orelse_guard,
+                negated: false,
+            });
+            self.lower_stmts(orelse, &mut orelse_env);
+            let orelse_eff = self.effect;
+            self.path_conds.truncate(saved_pcs);
+            if stmts_always_exit_fn(orelse) {
+                // `for ... else: return/raise` guarantees the loop exited via `break` in `body`.
+                *env = body_env;
+                self.effect = eff_out;
+            } else {
+                self.merge_py_branch_envs(
+                    vec![(env.clone(), saved_eff), (orelse_env, orelse_eff)],
+                    orelse_guard,
+                    line,
+                    env,
+                );
+            }
+        }
         self.effect = self.func.push_node(
             RvsdgOp::Theta {
                 cond: iter_node,
@@ -1754,6 +1848,12 @@ fn stmts_always_terminate(stmts: &[Stmt]) -> bool {
             Stmt::Return(_) | Stmt::Raise(_) | Stmt::Continue(_) | Stmt::Break(_)
         )
     })
+}
+
+fn stmts_always_exit_fn(stmts: &[Stmt]) -> bool {
+    stmts
+        .last()
+        .is_some_and(|s| matches!(s, Stmt::Return(_) | Stmt::Raise(_)))
 }
 
 fn py_except_is_broad(ty: Option<&Expr>) -> bool {

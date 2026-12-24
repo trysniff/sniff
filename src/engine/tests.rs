@@ -1812,6 +1812,195 @@ impl Cur {
 }
 
 #[test]
+fn wide_sweep_precision_regressions_all_ten_classes() {
+    use super::slop::detect_s7_single_impl_abstractions;
+    use std::collections::{BTreeMap, HashMap};
+
+    // 1. Python `%` string formatting with `{}` must NOT fire DivNonZero, while real `1 / 0`
+    //    and real unguarded `xs = []; xs[0]` still fire SAT.
+    let py_cases = r#"
+def py_str_format_mod(candidate_pat):
+    text_candidate_subs = {}
+    return candidate_pat % text_candidate_subs
+
+def py_bare_yield_recv():
+    res = yield
+    return res.get_result()
+
+def py_correlated_gamma(arm, item):
+    if arm:
+        arm_collection = []
+    if arm:
+        arm_collection.append(item)
+    return 1
+
+def py_for_else_rebind(klass_info, items):
+    for part in items:
+        klass_info.get("related", [])
+        for it in items:
+            if it.is_match():
+                klass_info = it
+                break
+        else:
+            klass_info = None
+            break
+    if klass_info is not None:
+        return klass_info.name
+    return ""
+
+def py_mutated_empty_list_arg():
+    items = []
+    populate_items(items)
+    return items[0]
+
+def py_real_empty_index():
+    xs = []
+    return xs[0]
+
+def py_real_div_zero():
+    d = 0
+    return 10 / d
+"#;
+    let py_ir = lower_source_file("regressions.py", py_cases).unwrap();
+    for f in &py_ir.functions {
+        let sats: Vec<_> = resolve_function_assumptions(f, &py_ir, None)
+            .into_iter()
+            .filter(|r| matches!(r.verdict, ResolutionVerdict::ProvenViolated { .. }))
+            .collect();
+        if matches!(f.name.as_str(), "py_real_empty_index" | "py_real_div_zero") {
+            assert!(
+                !sats.is_empty(),
+                "expected real SAT bug in `{}`",
+                f.qual_name
+            );
+        } else {
+            assert!(
+                sats.is_empty(),
+                "Python regression `{}` produced false SAT: {sats:?}",
+                f.qual_name
+            );
+        }
+    }
+
+    // 6-10. TypeScript/JS regressions:
+    //   - `arr[0]?.offset ?? 0` (out-of-bounds indexing returns undefined, never throws)
+    //   - empty array passed to mutating helper (`getPointSnaps(..., nearestSnapsX)`)
+    //   - truthiness guard on `organizations.find(...) ?? null` (and `Array.find` is NOT `-1`)
+    //   - `typeof block?.text === "string"` and `typeof block?.meta !== "undefined"` narrowing
+    //   - module-level lazy singleton init (`if (!telemetrySingleton) telemetrySingleton = ...`)
+    let ts_cases = r#"
+let telemetrySingleton: { loggerAttached: boolean } | null = null;
+
+export function tsSafeEmptyIndex(getPointSnaps: (xs: any[]) => void) {
+    const nearestSnapsX: any[] = [];
+    getPointSnaps(nearestSnapsX);
+    return nearestSnapsX[0]?.offset ?? 0;
+}
+
+export function tsNullCoalesceTruthiness(organizations: Array<{ id: string; active: boolean }>) {
+    const activeOrg = organizations.find((o) => o.active) ?? null;
+    return activeOrg ? activeOrg.id : null;
+}
+
+export function tsTypeofOptionalChain(block?: { text?: string; meta?: { kind: string } }) {
+    if (typeof block?.text === "string") {
+        return block.text.trim();
+    }
+    if (typeof block?.meta !== "undefined") {
+        return block.meta;
+    }
+    return "";
+}
+
+export function tsLazyModuleSingleton() {
+    if (!telemetrySingleton) {
+        telemetrySingleton = { loggerAttached: false };
+    }
+    telemetrySingleton.loggerAttached = true;
+    return telemetrySingleton.loggerAttached;
+}
+
+export function tsOptionalChainTruthyAnd(raw?: { data?: { ok: boolean } }) {
+    const env = raw && typeof raw === "object" ? raw : undefined;
+    return env?.data && typeof env.data === "object" ? env.data : env;
+}
+
+export function tsDeferredCallbackInit(init: () => { cfg: string }) {
+    let bootstrap: { cfg: string } | undefined;
+    const getCfg = () => bootstrap.cfg;
+    bootstrap = init();
+    return getCfg();
+}
+"#;
+    let ts_ir = lower_source_file("regressions.ts", ts_cases).unwrap();
+    for f in &ts_ir.functions {
+        let sats: Vec<_> = resolve_function_assumptions(f, &ts_ir, None)
+            .into_iter()
+            .filter(|r| matches!(r.verdict, ResolutionVerdict::ProvenViolated { .. }))
+            .collect();
+        assert!(
+            sats.is_empty(),
+            "TS regression `{}` produced false SAT: {sats:?}",
+            f.qual_name
+        );
+    }
+
+    // 5. S7 must skip test files (`tests.rs`) and ignore Rust raw strings / Python docstrings /
+    //    TS template literals containing embedded `trait` / `interface` / `class` fixtures.
+    let rs_raw_fixture = r####"
+pub fn helper() -> &'static str {
+    let embedded = r#"
+trait FakeEmbeddedTrait {
+    fn a(&self) -> usize;
+    fn b(&self) -> usize;
+}
+struct FakeImpl;
+impl FakeEmbeddedTrait for FakeImpl {
+    fn a(&self) -> usize { 1 }
+    fn b(&self) -> usize { 2 }
+}
+"#;
+    embedded
+}
+
+#[cfg(test)]
+mod unit_tests {
+    trait TestOnlyTrait {
+        fn one(&self) -> usize;
+        fn two(&self) -> usize;
+    }
+    struct TestOnlyImpl;
+    impl TestOnlyTrait for TestOnlyImpl {
+        fn one(&self) -> usize { 1 }
+        fn two(&self) -> usize { 2 }
+    }
+}
+"####;
+    let mut srcs = HashMap::new();
+    srcs.insert(
+        "src/prod_with_fixture.rs".to_string(),
+        rs_raw_fixture.to_string(),
+    );
+    srcs.insert(
+        "src/engine/tests.rs".to_string(),
+        rs_raw_fixture.to_string(),
+    );
+    let cone = LocalConeIndex {
+        repo_root: std::path::PathBuf::from("__nonexistent_test_root__"),
+        files_indexed: 0,
+        files: BTreeMap::new(),
+        summaries: HashMap::new(),
+        call_edges: Vec::new(),
+        elapsed_ms: 0,
+    };
+    let s7_hits = detect_s7_single_impl_abstractions(&cone, &srcs);
+    assert!(
+        s7_hits.is_empty(),
+        "S7 must ignore test files, #[cfg(test)] blocks, and multiline raw strings: {s7_hits:?}"
+    );
+}
+
+#[test]
 fn procedural_bloat_suite_b1_b2_b3_and_r7_r9_separates_bloat_from_cohesive_code() {
     use super::bloat::{
         detect_b1_control_flag_spaghetti, detect_b2_mixed_concerns, detect_b3_wheel_reinvention,
