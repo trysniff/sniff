@@ -2726,6 +2726,15 @@ fn apply_cond(
                     }
                 }
             }
+            // Rust `opt.is_some()` / `res.is_ok()` narrows `receiver` to `MustBeNonNull`!
+            if matches!(callee.as_str(), "is_some" | "is_ok")
+                && let Some(recv) = receiver
+                && recv.0 < env.len()
+            {
+                let f = env.get_mut(recv.0);
+                f.nullability = NullState::MustBeNonNull;
+                f.non_empty = true;
+            }
             // Built-in or summary-proven type-guard call (`isinstance(x, T)`, `is_dict(x)`,
             // `_is_frontmatter_mapping(x)`, `Array.isArray(x)`) narrows guarded arg to non-null!
             if matches!(
@@ -2764,6 +2773,18 @@ fn apply_cond(
             fc.nullability = NullState::MustBeNonNull;
             fc.non_empty = true;
             fc.nonzero = true;
+        }
+        RvsdgOp::Call {
+            callee,
+            receiver: Some(recv),
+            ..
+        } if negated && matches!(callee.as_str(), "is_none" | "is_err") => {
+            // Rust `!opt.is_none()` / `!res.is_err()` narrows `receiver` to `MustBeNonNull`!
+            if recv.0 < env.len() {
+                let f = env.get_mut(recv.0);
+                f.nullability = NullState::MustBeNonNull;
+                f.non_empty = true;
+            }
         }
         RvsdgOp::Gamma {
             cond: gcond,

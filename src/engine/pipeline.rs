@@ -1404,10 +1404,13 @@ fn should_skip_path(rel: &str, extra_ignores: &HashSet<String>) -> bool {
                 | "assets"
                 | "static"
                 | "coverage"
+                | "e2e"
         ) || s.ends_with("_benchmark")
             || s.ends_with("_benchmarks")
             || s.ends_with("-benchmark")
             || s.ends_with("-benchmarks")
+            || s.ends_with("-e2e")
+            || s.ends_with("_e2e")
             || extra_ignores.contains(s)
     });
     dir_skip
@@ -1424,6 +1427,8 @@ fn should_skip_path(rel: &str, extra_ignores: &HashSet<String>) -> bool {
         || lower == "conftest.py"
         || lower.starts_with("test_")
         || lower.contains("/test_")
+        || lower.starts_with("test-")
+        || lower.contains("/test-")
 }
 
 fn resolve_scope(

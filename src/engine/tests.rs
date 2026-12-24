@@ -2806,6 +2806,37 @@ def real_leaked_file(path):
             );
         }
     }
+
+    // Rust `if x.is_some()` and `if !x.is_none()` narrow `x.unwrap()` to UNSAT.
+    let rs_opt = r#"
+fn lex_escape(chars: &[u8]) -> usize {
+    let mut decimal_escape_start: Option<usize> = None;
+    let mut out = 0usize;
+    for (i, &ch) in chars.iter().enumerate() {
+        match ch {
+            b'\\' => decimal_escape_start = Some(i),
+            b'8' | b'9' if decimal_escape_start.is_some() => {
+                out += decimal_escape_start.unwrap();
+                decimal_escape_start = None;
+            }
+            _ => {}
+        }
+    }
+    if !decimal_escape_start.is_none() {
+        out += decimal_escape_start.unwrap();
+    }
+    out
+}
+"#;
+    let rs_opt_ir = lower_source_file("escape.rs", rs_opt).unwrap();
+    let rs_sats: Vec<_> = resolve_function_assumptions(&rs_opt_ir.functions[0], &rs_opt_ir, None)
+        .into_iter()
+        .filter(|r| matches!(r.verdict, ResolutionVerdict::ProvenViolated { .. }))
+        .collect();
+    assert!(
+        rs_sats.is_empty(),
+        "Rust `is_some()` / `!is_none()` guards must prove `.unwrap()` UNSAT: {rs_sats:?}"
+    );
 }
 
 #[test]
