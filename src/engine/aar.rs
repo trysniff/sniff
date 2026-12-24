@@ -10,7 +10,7 @@
 use super::summaries::{LocalConeIndex, OutcomeFact};
 use super::{BinOp, ConstVal, FileIr, NodeId, PathCond, RvsdgFunction, RvsdgOp, SinkKind, UnOp};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[allow(clippy::enum_variant_names)]
@@ -493,27 +493,44 @@ pub(crate) fn resolve_function_assumptions(
                 try_line,
                 catch_kind,
             } => {
-                let mut slice_lines: Vec<usize> = (*try_line..=check.line).collect();
-                slice_lines.push(check.line + 1);
-                slice_lines.push(check.line + 2);
-                results.push(ResolvedAssumption {
-                    file_path: func.file_path.clone(),
-                    function: func.qual_name.clone(),
-                    line: check.line,
-                    source: AssumptionSource::NecessaryPrecondition,
-                    predicate: format!(
-                        "{catch_kind} at line {} does not silently mask real failures from try block at line {try_line}",
-                        check.line
-                    ),
-                    verdict: ResolutionVerdict::AbductivelyOpen {
-                        minimal_premise: format!(
-                            "Does `{catch_kind}` at line {} silently swallow a real runtime failure or corrupt downstream state from the effectful `try` block starting at line {try_line} (vs. being a deliberate best-effort cleanup/fallback)?",
+                // D3: Only flag silent swallows when the enclosing function isn't a cleanup/teardown
+                // helper AND the `try` block contains an explicit write/persistence/state-mutating call!
+                if let Some(mut_callee) = find_mutating_callee_in_try(func, check.target) {
+                    let mut slice_lines: Vec<usize> = (*try_line..=check.line).collect();
+                    slice_lines.push(check.line + 1);
+                    slice_lines.push(check.line + 2);
+                    results.push(ResolvedAssumption {
+                        file_path: func.file_path.clone(),
+                        function: func.qual_name.clone(),
+                        line: check.line,
+                        source: AssumptionSource::NecessaryPrecondition,
+                        predicate: format!(
+                            "{catch_kind} at line {} does not silently mask mutation `{mut_callee}()` from try block at line {try_line}",
                             check.line
                         ),
-                        boundary_symbol: format!("silent_catch:{try_line}"),
-                    },
-                    thin_slice_lines: slice_lines,
-                });
+                        verdict: ResolutionVerdict::AbductivelyOpen {
+                            minimal_premise: format!(
+                                "Does `{catch_kind}` at line {} silently swallow a write/mutation failure from `{mut_callee}()` in the `try` block at line {try_line} without re-raising, logging, or returning an error (vs. deliberate best-effort cleanup)?",
+                                check.line
+                            ),
+                            boundary_symbol: format!("mutation_swallow:{try_line}:{mut_callee}"),
+                        },
+                        thin_slice_lines: slice_lines,
+                    });
+                } else {
+                    results.push(ResolvedAssumption {
+                        file_path: func.file_path.clone(),
+                        function: func.qual_name.clone(),
+                        line: check.line,
+                        source: AssumptionSource::NecessaryPrecondition,
+                        predicate: format!(
+                            "{catch_kind} at line {} wraps non-mutating/cleanup try block at line {try_line}",
+                            check.line
+                        ),
+                        verdict: ResolutionVerdict::ProvenImpossible,
+                        thin_slice_lines: thin_slice,
+                    });
+                }
             }
             SinkKind::ResourceLeak {
                 acquire_callee,
@@ -768,6 +785,368 @@ pub(crate) fn mine_may_belief_outliers(cone: &LocalConeIndex) -> Vec<ResolvedAss
         }
     }
     outliers
+}
+
+/// D2: Detect unawaited calls to unambiguously `async` repo-defined functions whose returned
+/// coroutine/Promise is completely discarded (not `await`ed, returned, stored, chained, or passed).
+pub(crate) fn mine_unawaited_async_calls(cone: &LocalConeIndex) -> Vec<ResolvedAssumption> {
+    // (async_free_defs, async_method_defs, sync_defs)
+    let mut def_counts: HashMap<(&str, &str), (usize, usize, usize)> = HashMap::new();
+    for ir in cone.files.values() {
+        for f in &ir.functions {
+            let entry = def_counts
+                .entry((f.language.as_str(), f.name.as_str()))
+                .or_insert((0, 0, 0));
+            if f.is_async {
+                if f.qual_name.contains('.') {
+                    entry.1 += 1;
+                } else {
+                    entry.0 += 1;
+                }
+            } else {
+                entry.2 += 1;
+            }
+        }
+    }
+
+    let is_shadowed_stdlib_name = |name: &str| -> bool {
+        name.len() < 4
+            || name.starts_with("__")
+            || matches!(
+                name,
+                "init"
+                    | "main"
+                    | "close"
+                    | "stop"
+                    | "start"
+                    | "handle"
+                    | "render"
+                    | "mount"
+                    | "setup"
+                    | "dispose"
+                    | "cleanup"
+                    | "reset"
+                    | "refresh"
+                    | "reload"
+                    | "mkdir"
+                    | "cancel"
+                    | "read"
+                    | "write"
+                    | "send"
+                    | "recv"
+                    | "open"
+                    | "flush"
+                    | "wait"
+                    | "poll"
+                    | "emit"
+                    | "push"
+                    | "pop"
+                    | "delete"
+                    | "remove"
+                    | "update"
+                    | "clear"
+                    | "copy"
+                    | "get"
+                    | "set"
+                    | "put"
+                    | "post"
+                    | "patch"
+                    | "fetch"
+                    | "load"
+                    | "dump"
+                    | "parse"
+                    | "run"
+                    | "exec"
+                    | "execute"
+                    | "apply"
+                    | "call"
+                    | "check"
+                    | "verify"
+                    | "validate"
+                    | "connect"
+                    | "disconnect"
+                    | "subscribe"
+                    | "unsubscribe"
+                    | "publish"
+                    | "register"
+                    | "unregister"
+                    | "create"
+                    | "build"
+                    | "encode"
+                    | "decode"
+                    | "format"
+                    | "search"
+                    | "match"
+                    | "find"
+                    | "count"
+                    | "index"
+                    | "items"
+                    | "keys"
+                    | "values"
+            )
+    };
+
+    let mut findings = Vec::new();
+    for (rel, ir) in &cone.files {
+        for func in &ir.functions {
+            let is_py = func.language == "python";
+            let is_ts = matches!(func.language.as_str(), "typescript" | "javascript");
+            if !is_py && !is_ts {
+                continue;
+            }
+            if is_ts && !func.is_async {
+                continue;
+            }
+
+            let used = collect_value_consumers(func);
+            for node in &func.nodes {
+                let RvsdgOp::Call {
+                    callee, receiver, ..
+                } = &node.op
+                else {
+                    continue;
+                };
+                if is_shadowed_stdlib_name(callee) {
+                    continue;
+                }
+                let Some(&(async_free, async_method, sync_any)) =
+                    def_counts.get(&(func.language.as_str(), callee.as_str()))
+                else {
+                    continue;
+                };
+                if sync_any > 0 {
+                    continue;
+                }
+                // Match free-call vs method-call shape to avoid shadowing stdlib methods on other types.
+                let shape_matches = if receiver.is_none() {
+                    async_free >= 1
+                } else {
+                    async_method >= 1 && callee.len() >= 8
+                };
+                if !shape_matches || used.contains(&node.id) {
+                    continue;
+                }
+                findings.push(ResolvedAssumption {
+                    file_path: rel.clone(),
+                    function: func.qual_name.clone(),
+                    line: node.line,
+                    source: AssumptionSource::NecessaryPrecondition,
+                    predicate: format!(
+                        "async call `{callee}()` at line {} is awaited, returned, or scheduled",
+                        node.line
+                    ),
+                    verdict: ResolutionVerdict::AbductivelyOpen {
+                        minimal_premise: format!(
+                            "`{callee}()` is an `async` function, but line {} in `{}` discards its returned Promise/coroutine without `await`, `return`, `.catch()`, or scheduling (e.g. `create_task`/`Promise.all`). Is this a missing `await` bug?",
+                            node.line, func.qual_name
+                        ),
+                        boundary_symbol: format!("unawaited_async:{callee}"),
+                    },
+                    thin_slice_lines: vec![node.line],
+                });
+            }
+        }
+    }
+    findings
+}
+
+fn collect_value_consumers(func: &RvsdgFunction) -> HashSet<NodeId> {
+    let mut used = HashSet::new();
+    for &id in &func.awaited_nodes {
+        used.insert(id);
+    }
+    for &(id, _, _) in &func.return_nodes {
+        used.insert(id);
+    }
+    for &(id, _, _) in &func.throw_nodes {
+        used.insert(id);
+    }
+    for sc in &func.safety_checks {
+        used.insert(sc.target);
+    }
+    for n in &func.nodes {
+        for pc in &n.path_conds {
+            used.insert(pc.cond);
+        }
+        match &n.op {
+            RvsdgOp::Unary { arg, .. } => {
+                used.insert(*arg);
+            }
+            RvsdgOp::Binary { lhs, rhs, .. } => {
+                used.insert(*lhs);
+                used.insert(*rhs);
+            }
+            RvsdgOp::ObjPack { fields } => {
+                for (_, v) in fields {
+                    used.insert(*v);
+                }
+            }
+            RvsdgOp::ObjGet { base, .. } => {
+                used.insert(*base);
+            }
+            RvsdgOp::IndexGet { base, index } => {
+                used.insert(*base);
+                used.insert(*index);
+            }
+            RvsdgOp::Slice { base, start, end } => {
+                used.insert(*base);
+                if let Some(s) = start {
+                    used.insert(*s);
+                }
+                if let Some(e) = end {
+                    used.insert(*e);
+                }
+            }
+            RvsdgOp::Call {
+                receiver,
+                args,
+                kwargs,
+                ..
+            } => {
+                if let Some(r) = receiver {
+                    used.insert(*r);
+                }
+                for &a in args {
+                    used.insert(a);
+                }
+                for (_, a) in kwargs {
+                    used.insert(*a);
+                }
+            }
+            RvsdgOp::Effect { args, .. } => {
+                for &a in args {
+                    used.insert(a);
+                }
+            }
+            RvsdgOp::Gamma {
+                cond,
+                then_val,
+                else_val,
+                ..
+            } => {
+                used.insert(*cond);
+                used.insert(*then_val);
+                used.insert(*else_val);
+            }
+            RvsdgOp::Theta {
+                cond,
+                init_val,
+                body_val,
+                ..
+            } => {
+                used.insert(*cond);
+                used.insert(*init_val);
+                used.insert(*body_val);
+            }
+            RvsdgOp::EffectToken
+            | RvsdgOp::Param { .. }
+            | RvsdgOp::Const(_)
+            | RvsdgOp::Unknown(_) => {}
+        }
+    }
+    used
+}
+
+fn find_mutating_callee_in_try(func: &RvsdgFunction, try_guard: NodeId) -> Option<String> {
+    let fname_l = func.name.to_ascii_lowercase();
+    if matches!(
+        fname_l.as_str(),
+        "close"
+            | "aclose"
+            | "cleanup"
+            | "teardown"
+            | "dispose"
+            | "destroy"
+            | "shutdown"
+            | "finalize"
+            | "stop"
+            | "disconnect"
+            | "__del__"
+            | "__exit__"
+            | "__aexit__"
+    ) || fname_l.starts_with("cleanup_")
+        || fname_l.starts_with("close_")
+        || fname_l.starts_with("try_")
+        || fname_l.starts_with("safe_")
+        || fname_l.starts_with("best_effort")
+    {
+        return None;
+    }
+
+    for n in &func.nodes {
+        let in_this_try = n
+            .path_conds
+            .iter()
+            .any(|pc| pc.cond == try_guard && !pc.negated);
+        if !in_this_try {
+            continue;
+        }
+        let RvsdgOp::Call { callee, .. } = &n.op else {
+            continue;
+        };
+        let cl = callee.to_ascii_lowercase();
+        let is_cleanup_or_telemetry = cl.contains("close")
+            || cl.contains("unlink")
+            || cl.contains("cleanup")
+            || cl.contains("telemetry")
+            || cl.contains("track")
+            || cl.contains("metric")
+            || cl.contains("log")
+            || cl.contains("debug")
+            || cl.contains("warn")
+            || cl.contains("trace")
+            || cl.contains("analytics")
+            || cl.contains("capture")
+            || cl.contains("focus")
+            || cl.contains("blur")
+            || cl.contains("scroll")
+            || cl.contains("cache");
+        if is_cleanup_or_telemetry {
+            continue;
+        }
+        let is_mutation_verb = matches!(
+            cl.as_str(),
+            "write_text"
+                | "write_bytes"
+                | "writefile"
+                | "writefilesync"
+                | "save"
+                | "insert"
+                | "upsert"
+                | "delete"
+                | "commit"
+                | "execute"
+                | "put"
+                | "post"
+                | "patch"
+                | "publish"
+                | "persist"
+                | "upload"
+                | "checkpoint"
+                | "rename"
+                | "chmod"
+                | "chown"
+                | "charge"
+                | "transfer"
+                | "submit"
+                | "enqueue"
+        ) || cl.starts_with("save_")
+            || cl.starts_with("write_")
+            || cl.starts_with("update_")
+            || cl.starts_with("upsert_")
+            || cl.starts_with("insert_")
+            || cl.starts_with("delete_")
+            || cl.starts_with("persist_")
+            || cl.starts_with("commit_")
+            || cl.starts_with("publish_")
+            || cl.starts_with("send_")
+            || cl.starts_with("upsert")
+            || cl.starts_with("persist");
+        if is_mutation_verb {
+            return Some(callee.clone());
+        }
+    }
+    None
 }
 
 fn is_infallible_builtin_callee(name: &str) -> bool {

@@ -86,6 +86,7 @@ pub(crate) fn lower_python_file(file_path: &str, source: &str) -> Option<FileIr>
                     &f.body,
                     f.range,
                     is_exported,
+                    false,
                     &mut functions,
                 );
             }
@@ -95,6 +96,7 @@ pub(crate) fn lower_python_file(file_path: &str, source: &str) -> Option<FileIr>
                 if is_exported {
                     exports.push(name.clone());
                 }
+                let is_ctx_mgr = py_has_contextmanager_decorator(&f.decorator_list);
                 lower_py_function(
                     file_path,
                     &starts,
@@ -104,6 +106,7 @@ pub(crate) fn lower_python_file(file_path: &str, source: &str) -> Option<FileIr>
                     &f.body,
                     f.range,
                     is_exported,
+                    !is_ctx_mgr,
                     &mut functions,
                 );
             }
@@ -126,6 +129,7 @@ pub(crate) fn lower_python_file(file_path: &str, source: &str) -> Option<FileIr>
                                 &f.body,
                                 f.range,
                                 is_exported,
+                                false,
                                 &mut functions,
                             );
                             if mname == "__init__"
@@ -141,6 +145,7 @@ pub(crate) fn lower_python_file(file_path: &str, source: &str) -> Option<FileIr>
                         Stmt::AsyncFunctionDef(f) => {
                             let mname = f.name.to_string();
                             let is_exported = !cls_name.starts_with('_') && !mname.starts_with('_');
+                            let is_ctx_mgr = py_has_contextmanager_decorator(&f.decorator_list);
                             lower_py_function(
                                 file_path,
                                 &starts,
@@ -150,6 +155,7 @@ pub(crate) fn lower_python_file(file_path: &str, source: &str) -> Option<FileIr>
                                 &f.body,
                                 f.range,
                                 is_exported,
+                                !is_ctx_mgr,
                                 &mut functions,
                             );
                         }
@@ -169,6 +175,22 @@ pub(crate) fn lower_python_file(file_path: &str, source: &str) -> Option<FileIr>
         functions,
         const_map_keys,
         class_nonnull_fields,
+    })
+}
+
+fn py_has_contextmanager_decorator(decorators: &[Expr]) -> bool {
+    decorators.iter().any(|d| {
+        let name = match d {
+            Expr::Name(n) => n.id.as_str(),
+            Expr::Attribute(a) => a.attr.as_str(),
+            Expr::Call(c) => match c.func.as_ref() {
+                Expr::Name(n) => n.id.as_str(),
+                Expr::Attribute(a) => a.attr.as_str(),
+                _ => "",
+            },
+            _ => "",
+        };
+        matches!(name, "asynccontextmanager" | "contextmanager")
     })
 }
 
@@ -199,6 +221,7 @@ fn lower_py_function(
     body: &[Stmt],
     range: rustpython_ast::text_size::TextRange,
     is_exported: bool,
+    is_async: bool,
     out: &mut Vec<RvsdgFunction>,
 ) {
     let start_line = offset_to_line(starts, u32::from(range.start()) as usize);
@@ -216,6 +239,7 @@ fn lower_py_function(
         end_line,
         is_exported,
     );
+    func.is_async = is_async;
 
     let mut env = HashMap::<String, NodeId>::new();
     let mut param_index = 0usize;
@@ -724,6 +748,7 @@ impl PyLowerCtx<'_> {
                     &f.body,
                     f.range,
                     false,
+                    false,
                     &mut sub,
                 );
                 self.nested_out.extend(sub);
@@ -747,6 +772,7 @@ impl PyLowerCtx<'_> {
                     &f.body,
                     f.range,
                     false,
+                    true,
                     &mut sub,
                 );
                 self.nested_out.extend(sub);
@@ -1254,7 +1280,11 @@ impl PyLowerCtx<'_> {
                 }
                 call_id
             }
-            Expr::Await(a) => self.lower_expr(&a.value, env),
+            Expr::Await(a) => {
+                let inner = self.lower_expr(&a.value, env);
+                self.func.awaited_nodes.push(inner);
+                inner
+            }
             Expr::List(l) => {
                 if l.elts.is_empty() {
                     return self.func.push_node(
@@ -1390,6 +1420,8 @@ impl PyLowerCtx<'_> {
             self.in_with_context = true;
             let ctx_val = self.lower_expr(&item.context_expr, env);
             self.in_with_context = prev_in_with;
+            // `with cm():` / `async with cm():` consumes `cm()` via `__enter__`/`__aenter__`!
+            self.func.awaited_nodes.push(ctx_val);
             if let Some(opt) = &item.optional_vars {
                 // `with cm() as x:` binds `x` to `cm().__enter__()`, not to the raw context manager
                 // wrapper return (prevents confusing nullable factory helpers with `__enter__` value).

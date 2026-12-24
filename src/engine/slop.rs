@@ -549,25 +549,43 @@ fn func_uses_ident_in_nested(func: &RvsdgFunction, pname: &str) -> bool {
     })
 }
 
-/// S3: Cross-file RVSDG semantic clones & half-migrated parallel paths (identifier-invariant
-/// normalized op-bigram + callee/field multiset Jaccard similarity).
-fn detect_s3_semantic_clone_pairs(
-    all_funcs: &[(&str, &RvsdgFunction)],
-) -> Vec<StructuralSlopCandidate> {
-    struct Fingerprint<'a> {
-        file: &'a str,
-        func: &'a RvsdgFunction,
-        loc: usize,
-        op_count: usize,
-        bag: BTreeMap<String, usize>,
-        total_weight: usize,
-        bucket_keys: Vec<String>,
-    }
+/// D1: Drifted-clone missing-guard candidate — twin functions with high RVSDG overlap where
+/// one copy has a safety guard (`try/catch`, null check, or validation throw) omitted by its twin.
+#[derive(Debug, Clone)]
+pub(crate) struct DriftedCloneCandidate {
+    pub(crate) unguarded_file: String,
+    pub(crate) unguarded_function: String,
+    pub(crate) unguarded_start_line: usize,
+    pub(crate) unguarded_end_line: usize,
+    pub(crate) sink_line: usize,
+    pub(crate) guarded_file: String,
+    pub(crate) guarded_function: String,
+    pub(crate) guarded_start_line: usize,
+    pub(crate) guarded_end_line: usize,
+    pub(crate) boundary_symbol: String,
+    pub(crate) minimal_premise: String,
+    pub(crate) score: f64,
+}
 
+struct CloneFingerprint<'a> {
+    file: &'a str,
+    func: &'a RvsdgFunction,
+    loc: usize,
+    op_count: usize,
+    bag: BTreeMap<String, usize>,
+    total_weight: usize,
+    bucket_keys: Vec<String>,
+}
+
+fn build_clone_fingerprints<'a>(
+    all_funcs: &[(&'a str, &'a RvsdgFunction)],
+    min_loc: usize,
+    min_ops: usize,
+) -> Vec<CloneFingerprint<'a>> {
     let mut fps = Vec::new();
     for &(file, func) in all_funcs {
         let loc = func.end_line.saturating_sub(func.start_line) + 1;
-        if loc < 15 || is_ignored_wrapper_name(&func.name) {
+        if loc < min_loc || is_ignored_wrapper_name(&func.name) {
             continue;
         }
         let mut bag = BTreeMap::<String, usize>::new();
@@ -616,11 +634,10 @@ fn detect_s3_semantic_clone_pairs(
                 _ => {}
             }
         }
-        if op_count < 18 || callees.len() < 2 {
+        if op_count < min_ops || callees.len() < 2 {
             continue;
         }
         let total_weight: usize = bag.values().sum();
-        // Bucket by top 3 most specific callees to avoid O(N^2) comparison across 16,000 funcs!
         let mut bucket_keys: Vec<String> = callees
             .into_iter()
             .filter(|c| c.len() >= 5)
@@ -630,7 +647,7 @@ fn detect_s3_semantic_clone_pairs(
             continue;
         }
         bucket_keys.sort();
-        fps.push(Fingerprint {
+        fps.push(CloneFingerprint {
             file,
             func,
             loc,
@@ -640,6 +657,307 @@ fn detect_s3_semantic_clone_pairs(
             bucket_keys,
         });
     }
+    fps
+}
+
+/// D1: Detect drifted clone pairs (`>= 70%` normalized RVSDG overlap) where one twin guards
+/// a shared callee (`try/catch`, null check, or validation throw) and the other twin omits it.
+pub(crate) fn detect_drifted_clone_guards(cone: &LocalConeIndex) -> Vec<DriftedCloneCandidate> {
+    let mut all_funcs: Vec<(&str, &RvsdgFunction)> = Vec::new();
+    for (file, ir) in &cone.files {
+        for f in &ir.functions {
+            all_funcs.push((file.as_str(), f));
+        }
+    }
+    let fps = build_clone_fingerprints(&all_funcs, 12, 12);
+    let mut buckets: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (idx, fp) in fps.iter().enumerate() {
+        for k in &fp.bucket_keys {
+            buckets.entry(k.as_str()).or_default().push(idx);
+        }
+    }
+
+    let mut checked_pairs = HashSet::<(usize, usize)>::new();
+    let mut seen_target = HashSet::<(String, String, String)>::new();
+    let mut out = Vec::new();
+
+    for indices in buckets.values() {
+        if indices.len() < 2 || indices.len() > 45 {
+            continue;
+        }
+        for i in 0..indices.len() {
+            for j in (i + 1)..indices.len() {
+                let a = indices[i].min(indices[j]);
+                let b = indices[i].max(indices[j]);
+                if !checked_pairs.insert((a, b)) {
+                    continue;
+                }
+                let fa = &fps[a];
+                let fb = &fps[b];
+                if fa.func.language != fb.func.language {
+                    continue;
+                }
+                if is_sync_async_mirror_pair(
+                    fa.file,
+                    &fa.func.qual_name,
+                    fb.file,
+                    &fb.func.qual_name,
+                ) {
+                    continue;
+                }
+                let min_ops = fa.op_count.min(fb.op_count);
+                let max_ops = fa.op_count.max(fb.op_count);
+                if min_ops * 10 < max_ops * 6 {
+                    continue;
+                }
+                let sim = weighted_jaccard(&fa.bag, fa.total_weight, &fb.bag, fb.total_weight);
+                if sim < 0.65 {
+                    continue;
+                }
+
+                if let Some(cand) =
+                    compare_twin_guards(fa, fb, sim).or_else(|| compare_twin_guards(fb, fa, sim))
+                    && seen_target.insert((
+                        cand.unguarded_file.clone(),
+                        cand.unguarded_function.clone(),
+                        cand.boundary_symbol.clone(),
+                    ))
+                {
+                    out.push(cand);
+                }
+            }
+        }
+    }
+
+    out.sort_by(|a, b| {
+        b.score
+            .partial_cmp(&a.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.unguarded_file.cmp(&b.unguarded_file))
+            .then_with(|| a.sink_line.cmp(&b.sink_line))
+    });
+    out
+}
+
+fn is_trivial_shared_callee(name: &str) -> bool {
+    matches!(
+        name,
+        "len"
+            | "str"
+            | "int"
+            | "float"
+            | "bool"
+            | "list"
+            | "dict"
+            | "set"
+            | "tuple"
+            | "print"
+            | "push"
+            | "pop"
+            | "append"
+            | "extend"
+            | "insert"
+            | "join"
+            | "split"
+            | "strip"
+            | "trim"
+            | "lower"
+            | "upper"
+            | "replace"
+            | "slice"
+            | "map"
+            | "filter"
+            | "forEach"
+            | "keys"
+            | "values"
+            | "entries"
+            | "items"
+            | "get"
+            | "has"
+            | "log"
+            | "debug"
+            | "info"
+            | "warn"
+            | "error"
+            | "format"
+            | "to_string"
+            | "clone"
+            | "iter"
+            | "collect"
+            | "unwrap"
+    )
+}
+
+fn compare_twin_guards(
+    guarded: &CloneFingerprint<'_>,
+    unguarded: &CloneFingerprint<'_>,
+    sim: f64,
+) -> Option<DriftedCloneCandidate> {
+    // 1. Asymmetric `try/catch` guard on a shared non-trivial callee
+    let mut g_tried = BTreeSet::<&str>::new();
+    let mut g_untried = BTreeSet::<&str>::new();
+    for n in &guarded.func.nodes {
+        if let RvsdgOp::Call { callee, .. } = &n.op
+            && callee.len() >= 4
+            && !is_trivial_shared_callee(callee)
+        {
+            let in_try = n.path_conds.iter().any(|pc| {
+                matches!(&guarded.func.node(pc.cond).op, RvsdgOp::Unknown(s) if s == "try_body")
+            });
+            if in_try {
+                g_tried.insert(callee.as_str());
+            } else {
+                g_untried.insert(callee.as_str());
+            }
+        }
+    }
+    let mut u_tried = BTreeSet::<&str>::new();
+    let mut u_untried = BTreeMap::<&str, usize>::new();
+    for n in &unguarded.func.nodes {
+        if let RvsdgOp::Call { callee, .. } = &n.op
+            && callee.len() >= 4
+            && !is_trivial_shared_callee(callee)
+        {
+            let in_try = n.path_conds.iter().any(|pc| {
+                matches!(&unguarded.func.node(pc.cond).op, RvsdgOp::Unknown(s) if s == "try_body")
+            });
+            if in_try {
+                u_tried.insert(callee.as_str());
+            } else {
+                u_untried.entry(callee.as_str()).or_insert(n.line);
+            }
+        }
+    }
+    for (&callee, &sink_line) in &u_untried {
+        if g_tried.contains(callee) && !g_untried.contains(callee) && !u_tried.contains(callee) {
+            return Some(DriftedCloneCandidate {
+                unguarded_file: unguarded.file.to_string(),
+                unguarded_function: unguarded.func.qual_name.clone(),
+                unguarded_start_line: unguarded.func.start_line,
+                unguarded_end_line: unguarded.func.end_line,
+                sink_line,
+                guarded_file: guarded.file.to_string(),
+                guarded_function: guarded.func.qual_name.clone(),
+                guarded_start_line: guarded.func.start_line,
+                guarded_end_line: guarded.func.end_line,
+                boundary_symbol: format!("drifted_try:{callee}"),
+                minimal_premise: format!(
+                    "Twin `{}` ({}:{}, {:.0}% RVSDG overlap) wraps `{callee}()` in `try/catch`, but `{}` calls `{callee}()` unguarded at line {sink_line}; is this missing error handling a drifted-clone bug?",
+                    guarded.func.qual_name,
+                    guarded.file,
+                    guarded.func.start_line,
+                    sim * 100.0,
+                    unguarded.func.qual_name,
+                ),
+                score: sim + 0.15,
+            });
+        }
+    }
+
+    // 2. Asymmetric null/result check on a shared non-trivial callee
+    let mut g_checked = BTreeSet::<&str>::new();
+    for n in &guarded.func.nodes {
+        if let RvsdgOp::Call { callee, .. } = &n.op
+            && callee.len() >= 4
+            && !is_trivial_shared_callee(callee)
+        {
+            let cid = n.id;
+            let checked = guarded.func.nodes.iter().any(|other| match &other.op {
+                RvsdgOp::Unary {
+                    op:
+                        super::UnOp::IsNull
+                        | super::UnOp::IsNotNull
+                        | super::UnOp::Not
+                        | super::UnOp::Truthy,
+                    arg,
+                } => *arg == cid,
+                RvsdgOp::Gamma { cond, .. } => *cond == cid,
+                _ => false,
+            });
+            if checked {
+                g_checked.insert(callee.as_str());
+            }
+        }
+    }
+    for n in &unguarded.func.nodes {
+        if let RvsdgOp::Call { callee, .. } = &n.op
+            && g_checked.contains(callee.as_str())
+        {
+            let cid = n.id;
+            let deref = unguarded.func.safety_checks.iter().find(|sc| {
+                sc.sink == super::SinkKind::DerefNonNull
+                    && sc.target == cid
+                    && !sc.path_conds.iter().any(|pc| {
+                        matches!(
+                            &unguarded.func.node(pc.cond).op,
+                            RvsdgOp::Unary { arg, .. } if *arg == cid
+                        ) || pc.cond == cid
+                    })
+            });
+            if let Some(sc) = deref {
+                return Some(DriftedCloneCandidate {
+                    unguarded_file: unguarded.file.to_string(),
+                    unguarded_function: unguarded.func.qual_name.clone(),
+                    unguarded_start_line: unguarded.func.start_line,
+                    unguarded_end_line: unguarded.func.end_line,
+                    sink_line: sc.line,
+                    guarded_file: guarded.file.to_string(),
+                    guarded_function: guarded.func.qual_name.clone(),
+                    guarded_start_line: guarded.func.start_line,
+                    guarded_end_line: guarded.func.end_line,
+                    boundary_symbol: format!("drifted_null:{callee}"),
+                    minimal_premise: format!(
+                        "Twin `{}` ({}:{}, {:.0}% RVSDG overlap) null-checks `{callee}()`, but `{}` dereferences `{callee}()` unguarded at line {}; is this missing null check a drifted-clone bug?",
+                        guarded.func.qual_name,
+                        guarded.file,
+                        guarded.func.start_line,
+                        sim * 100.0,
+                        unguarded.func.qual_name,
+                        sc.line
+                    ),
+                    score: sim + 0.12,
+                });
+            }
+        }
+    }
+
+    // 3. Asymmetric validation throw on very close twins (`>= 78%` overlap)
+    if sim >= 0.78 && !guarded.func.throw_nodes.is_empty() && unguarded.func.throw_nodes.is_empty()
+    {
+        return Some(DriftedCloneCandidate {
+            unguarded_file: unguarded.file.to_string(),
+            unguarded_function: unguarded.func.qual_name.clone(),
+            unguarded_start_line: unguarded.func.start_line,
+            unguarded_end_line: unguarded.func.end_line,
+            sink_line: unguarded.func.start_line,
+            guarded_file: guarded.file.to_string(),
+            guarded_function: guarded.func.qual_name.clone(),
+            guarded_start_line: guarded.func.start_line,
+            guarded_end_line: guarded.func.end_line,
+            boundary_symbol: format!("drifted_throw:{}", guarded.func.name),
+            minimal_premise: format!(
+                "Twin `{}` ({}:{}, {:.0}% RVSDG overlap) has {} explicit raise/throw validation guard(s), whereas `{}` has none; is `{}` missing a validation/security check present in its twin?",
+                guarded.func.qual_name,
+                guarded.file,
+                guarded.func.start_line,
+                sim * 100.0,
+                guarded.func.throw_nodes.len(),
+                unguarded.func.qual_name,
+                unguarded.func.qual_name,
+            ),
+            score: sim,
+        });
+    }
+
+    None
+}
+
+/// S3: Cross-file RVSDG semantic clones & half-migrated parallel paths (identifier-invariant
+/// normalized op-bigram + callee/field multiset Jaccard similarity).
+fn detect_s3_semantic_clone_pairs(
+    all_funcs: &[(&str, &RvsdgFunction)],
+) -> Vec<StructuralSlopCandidate> {
+    let fps = build_clone_fingerprints(all_funcs, 15, 18);
 
     // Build inverted index by callee bucket (cap bucket size to skip ubiquitous builtins like `append`/`push`).
     let mut buckets: HashMap<&str, Vec<usize>> = HashMap::new();

@@ -130,7 +130,7 @@ fn lower_top_stmt(
                 if let Some(body) = &f.body {
                     lower_ts_function(
                         file_path, language, starts, None, &name, &f.params, body, false, f.span,
-                        true, functions,
+                        true, f.r#async, functions,
                     );
                 }
             }
@@ -147,6 +147,7 @@ fn lower_top_stmt(
                     arrow.expression,
                     arrow.span,
                     true,
+                    arrow.r#async,
                     functions,
                 );
             }
@@ -194,7 +195,7 @@ fn lower_decl(
             }
             lower_ts_function(
                 file_path, language, starts, None, &name, &f.params, body, false, f.span, exported,
-                functions,
+                f.r#async, functions,
             );
         }
         Declaration::VariableDeclaration(vd) => {
@@ -220,6 +221,7 @@ fn lower_decl(
                             arrow.expression,
                             arrow.span,
                             exported,
+                            arrow.r#async,
                             functions,
                         );
                     }
@@ -230,7 +232,7 @@ fn lower_decl(
                             }
                             lower_ts_function(
                                 file_path, language, starts, None, &name, &f.params, body, false,
-                                f.span, exported, functions,
+                                f.span, exported, f.r#async, functions,
                             );
                         }
                     }
@@ -282,6 +284,7 @@ fn lower_decl(
                         false,
                         m.span,
                         is_pub,
+                        m.value.r#async,
                         functions,
                     );
                     if mname == "constructor"
@@ -310,6 +313,7 @@ fn lower_ts_function(
     is_expression_body: bool,
     span: oxc_span::Span,
     is_exported: bool,
+    is_async: bool,
     out: &mut Vec<RvsdgFunction>,
 ) {
     let start_line = offset_to_line(starts, span.start as usize);
@@ -327,6 +331,7 @@ fn lower_ts_function(
         end_line,
         is_exported,
     );
+    func.is_async = is_async;
     let mut env = HashMap::<String, NodeId>::new();
     for (idx, p) in params.items.iter().enumerate() {
         let (pname, has_default, default_val) = match &p.pattern.kind {
@@ -1254,7 +1259,11 @@ impl TsLowerCtx<'_> {
                 }
             },
             Expression::CallExpression(c) => self.lower_call(c, false, line, env),
-            Expression::AwaitExpression(a) => self.lower_expr(&a.argument, env),
+            Expression::AwaitExpression(a) => {
+                let inner = self.lower_expr(&a.argument, env);
+                self.func.awaited_nodes.push(inner);
+                inner
+            }
             Expression::TSAsExpression(a) => self.lower_expr(&a.expression, env),
             Expression::TSNonNullExpression(a) => self.lower_expr(&a.expression, env),
             Expression::TSSatisfiesExpression(a) => self.lower_expr(&a.expression, env),

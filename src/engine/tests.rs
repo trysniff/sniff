@@ -613,6 +613,200 @@ export function sanitizeEvent(event: { breadcrumbs?: unknown[] }) {
 }
 
 #[test]
+fn contract_detectors_d1_drifted_clones_d2_unawaited_async_d3_mutation_swallow() {
+    use super::aar::mine_unawaited_async_calls;
+    use super::slop::detect_drifted_clone_guards;
+    use std::collections::{BTreeMap, HashMap};
+
+    // --- D1: Drifted-clone missing try/catch guard ---
+    let ts_a = r#"
+export function loadPrimaryPayload(rawText: string, defaults: any, flags: any) {
+    const cleaned = rawText.trim();
+    const header = cleaned.slice(0, 16);
+    if (!header || header.length < 4) {
+        return defaults;
+    }
+    let parsed: any = defaults;
+    try {
+        parsed = parseProtocolFrame(cleaned);
+    } catch {
+        return defaults;
+    }
+    const items = normalizeFrameItems(parsed.items, flags.strict);
+    const meta = extractFrameMetadata(parsed.meta, header);
+    const summary = buildFrameSummary(items, meta, header);
+    const digest = computeFrameDigest(summary, items.length);
+    return { header, items, meta, summary, digest };
+}
+"#;
+    let ts_b = r#"
+export function loadSecondaryPayload(inputText: string, fallback: any, options: any) {
+    const trimmed = inputText.trim();
+    const prefix = trimmed.slice(0, 16);
+    if (!prefix || prefix.length < 4) {
+        return fallback;
+    }
+    const decoded = parseProtocolFrame(trimmed);
+    const entries = normalizeFrameItems(decoded.items, options.strict);
+    const info = extractFrameMetadata(decoded.meta, prefix);
+    const overview = buildFrameSummary(entries, info, prefix);
+    const checksum = computeFrameDigest(overview, entries.length);
+    return { prefix, entries, info, overview, checksum };
+}
+"#;
+    let ir_a = lower_source_file("src/primary.ts", ts_a).unwrap();
+    let ir_b = lower_source_file("src/secondary.ts", ts_b).unwrap();
+    let mut files = BTreeMap::new();
+    let mut sums = HashMap::new();
+    for ir in [ir_a, ir_b] {
+        for f in &ir.functions {
+            sums.insert(
+                (ir.file_path.clone(), f.qual_name.clone(), f.start_line),
+                FunctionSummary::from_rvsdg(f),
+            );
+        }
+        files.insert(ir.file_path.clone(), ir);
+    }
+    let d1_cone = LocalConeIndex {
+        repo_root: std::path::PathBuf::from("."),
+        files_indexed: files.len(),
+        files,
+        summaries: sums,
+        call_edges: Vec::new(),
+        elapsed_ms: 0,
+    };
+    let drifted = detect_drifted_clone_guards(&d1_cone);
+    assert!(
+        drifted.iter().any(|d| {
+            d.unguarded_function == "loadSecondaryPayload"
+                && d.guarded_function == "loadPrimaryPayload"
+                && d.boundary_symbol == "drifted_try:parseProtocolFrame"
+        }),
+        "expected D1 drifted try/catch guard between twin loaders: {drifted:?}"
+    );
+
+    // --- D2: Unawaited async calls (Python + TS) ---
+    let py_async = r#"
+async def persist_audit_record(record):
+    return await db_write(record)
+
+async def buggy_handler(record):
+    persist_audit_record(record)
+    return True
+
+async def safe_handler(record):
+    await persist_audit_record(record)
+    return True
+
+def safe_forwarder(record):
+    return persist_audit_record(record)
+
+def safe_scheduled(record):
+    asyncio.create_task(persist_audit_record(record))
+"#;
+    let ts_async = r#"
+export async function syncRemoteState(payload: string) {
+    return await sendState(payload);
+}
+
+export async function buggyAsyncCaller(payload: string) {
+    syncRemoteState(payload);
+    return true;
+}
+
+export async function safeAsyncCaller(payload: string) {
+    await syncRemoteState(payload);
+    void syncRemoteState(payload);
+    syncRemoteState(payload).catch(() => {});
+    return true;
+}
+"#;
+    let py_ir = lower_source_file("svc.py", py_async).unwrap();
+    let ts_ir = lower_source_file("svc.ts", ts_async).unwrap();
+    let mut afiles = BTreeMap::new();
+    let mut asums = HashMap::new();
+    for ir in [py_ir, ts_ir] {
+        for f in &ir.functions {
+            asums.insert(
+                (ir.file_path.clone(), f.qual_name.clone(), f.start_line),
+                FunctionSummary::from_rvsdg(f),
+            );
+        }
+        afiles.insert(ir.file_path.clone(), ir);
+    }
+    let d2_cone = LocalConeIndex {
+        repo_root: std::path::PathBuf::from("."),
+        files_indexed: afiles.len(),
+        files: afiles,
+        summaries: asums,
+        call_edges: Vec::new(),
+        elapsed_ms: 0,
+    };
+    let unawaited = mine_unawaited_async_calls(&d2_cone);
+    assert!(
+        unawaited
+            .iter()
+            .any(|u| u.function == "buggy_handler" && u.file_path == "svc.py"),
+        "expected Python D2 unawaited async finding: {unawaited:?}"
+    );
+    assert!(
+        unawaited
+            .iter()
+            .any(|u| u.function == "buggyAsyncCaller" && u.file_path == "svc.ts"),
+        "expected TS D2 unawaited async finding: {unawaited:?}"
+    );
+    assert!(
+        !unawaited.iter().any(|u| matches!(
+            u.function.as_str(),
+            "safe_handler" | "safe_forwarder" | "safe_scheduled" | "safeAsyncCaller"
+        )),
+        "safe awaited/returned/scheduled/void/catch async calls must not fire D2: {unawaited:?}"
+    );
+
+    // --- D3: Mutation-scoped silent swallow (fires on DB write, skips cleanup/close) ---
+    let py_swallow = r#"
+def save_order(db, order):
+    try:
+        db.commit_order(order)
+    except Exception:
+        pass
+
+def cleanup_socket(sock):
+    try:
+        sock.close()
+    except Exception:
+        pass
+"#;
+    let sw_ir = lower_source_file("orders.py", py_swallow).unwrap();
+    let save_fn = sw_ir
+        .functions
+        .iter()
+        .find(|f| f.name == "save_order")
+        .unwrap();
+    let clean_fn = sw_ir
+        .functions
+        .iter()
+        .find(|f| f.name == "cleanup_socket")
+        .unwrap();
+    let save_res = resolve_function_assumptions(save_fn, &sw_ir, None);
+    let clean_res = resolve_function_assumptions(clean_fn, &sw_ir, None);
+    assert!(
+        save_res.iter().any(|r| matches!(
+            &r.verdict,
+            ResolutionVerdict::AbductivelyOpen { boundary_symbol, .. }
+                if boundary_symbol.starts_with("mutation_swallow:")
+        )),
+        "expected D3 mutation_swallow on db.commit_order: {save_res:?}"
+    );
+    assert!(
+        clean_res
+            .iter()
+            .all(|r| matches!(r.verdict, ResolutionVerdict::ProvenImpossible)),
+        "cleanup_socket close() swallow must be pruned as ProvenImpossible: {clean_res:?}"
+    );
+}
+
+#[test]
 #[ignore = "Benchmarks Phases 1-3 at $0 LLM cost across all 10 cloned flagship repos in D:\\Sniff-cache\\tmp\\stage2-flagships"]
 fn formal_flagship_benchmark() {
     let base = Path::new(r"D:\Sniff-cache\tmp\stage2-flagships");

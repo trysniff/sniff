@@ -2,7 +2,7 @@
 
 use super::aar::{
     AssumptionSource, ResolutionVerdict, ResolvedAssumption, mine_may_belief_outliers,
-    resolve_function_assumptions,
+    mine_unawaited_async_calls, resolve_function_assumptions,
 };
 use super::lower_source_file;
 use super::oracle::{
@@ -14,7 +14,8 @@ use super::report::{
     render_json, render_markdown,
 };
 use super::slop::{
-    SlopKind, StructuralSlopCandidate, analyze_cross_file_slop, is_generated_source,
+    DriftedCloneCandidate, SlopKind, StructuralSlopCandidate, analyze_cross_file_slop,
+    detect_drifted_clone_guards, is_generated_source,
 };
 use super::summaries::{FunctionSummary, LocalConeIndex};
 use clap::ValueEnum;
@@ -111,7 +112,10 @@ pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
 
     let mut unsat_killed = 0usize;
     let mut sat_findings: Vec<ResolvedAssumption> = Vec::new();
+    let mut drifted_queries: Vec<(OracleQuery, DriftedCloneCandidate)> = Vec::new();
+    let mut async_queries: Vec<OracleQuery> = Vec::new();
     let mut a3_queries: Vec<OracleQuery> = Vec::new();
+    let mut swallow_queries: Vec<OracleQuery> = Vec::new();
     let mut leak_queries: Vec<OracleQuery> = Vec::new();
     let mut open_queries: Vec<OracleQuery> = Vec::new();
 
@@ -123,6 +127,99 @@ pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
             .and_then(|s| s.to_str())
             .unwrap_or("repo")
             .to_string();
+
+        // D1: Drifted-clone missing guards (include if either twin is in scope)
+        for dc in detect_drifted_clone_guards(&ctx.cone) {
+            if !is_in_scope(&dc.unguarded_file) && !is_in_scope(&dc.guarded_file) {
+                continue;
+            }
+            if !seen_bug.insert((
+                dc.unguarded_file.clone(),
+                dc.unguarded_function.clone(),
+                dc.boundary_symbol.clone(),
+            )) {
+                continue;
+            }
+            let src = ctx
+                .sources
+                .get(&dc.unguarded_file)
+                .map(String::as_str)
+                .unwrap_or("");
+            let twin_code = ctx
+                .sources
+                .get(&dc.guarded_file)
+                .map(|s| {
+                    format!(
+                        "Guarded twin `{}` in {}:{}-{}:\n{}",
+                        dc.guarded_function,
+                        dc.guarded_file,
+                        dc.guarded_start_line,
+                        dc.guarded_end_line,
+                        extract_function_excerpt(
+                            s,
+                            dc.guarded_start_line,
+                            dc.guarded_end_line,
+                            None
+                        )
+                    )
+                })
+                .unwrap_or_default();
+            let ra = ResolvedAssumption {
+                file_path: dc.unguarded_file.clone(),
+                function: dc.unguarded_function.clone(),
+                line: dc.sink_line,
+                source: AssumptionSource::MayBeliefOutlier,
+                predicate: dc.minimal_premise.clone(),
+                verdict: ResolutionVerdict::AbductivelyOpen {
+                    minimal_premise: dc.minimal_premise.clone(),
+                    boundary_symbol: dc.boundary_symbol.clone(),
+                },
+                thin_slice_lines: vec![dc.sink_line],
+            };
+            if let Some(q) = make_query(
+                &repo_label,
+                ra,
+                src,
+                dc.unguarded_start_line,
+                dc.unguarded_end_line,
+                twin_code,
+            ) {
+                drifted_queries.push((q, dc));
+            }
+        }
+
+        // D2: Unawaited async calls to unambiguously async repo-defined functions
+        for ua in mine_unawaited_async_calls(&ctx.cone) {
+            if !is_in_scope(&ua.file_path) {
+                continue;
+            }
+            if let ResolutionVerdict::AbductivelyOpen {
+                ref boundary_symbol,
+                ..
+            } = ua.verdict
+                && seen_bug.insert((
+                    ua.file_path.clone(),
+                    ua.function.clone(),
+                    boundary_symbol.clone(),
+                ))
+            {
+                let src = ctx
+                    .sources
+                    .get(&ua.file_path)
+                    .map(String::as_str)
+                    .unwrap_or("");
+                let (fs, fe) = ctx
+                    .func_spans
+                    .get(&(ua.file_path.clone(), ua.function.clone()))
+                    .copied()
+                    .unwrap_or((ua.line, ua.line + 10));
+                let extra =
+                    lookup_extra_context(&ctx, &ua.file_path, &ua.function, boundary_symbol);
+                if let Some(q) = make_query(&repo_label, ua, src, fs, fe, extra) {
+                    async_queries.push(q);
+                }
+            }
+        }
 
         // Cross-caller A3 belief outliers (computed across whole repo, filtered to scope)
         for a in mine_may_belief_outliers(&ctx.cone) {
@@ -192,6 +289,8 @@ pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
                                     boundary_symbol,
                                 );
                                 let is_leak = boundary_symbol.starts_with("resource:");
+                                let is_mut_swallow =
+                                    boundary_symbol.starts_with("mutation_swallow:");
                                 if let Some(q) = make_query(
                                     &repo_label,
                                     r,
@@ -202,6 +301,8 @@ pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
                                 ) {
                                     if is_leak {
                                         leak_queries.push(q);
+                                    } else if is_mut_swallow {
+                                        swallow_queries.push(q);
                                     } else {
                                         open_queries.push(q);
                                     }
@@ -284,9 +385,55 @@ pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
         ..ScanStats::default()
     };
 
+    let drifted_meta: HashMap<(String, String, String), (String, usize, String)> = drifted_queries
+        .iter()
+        .map(|(_, dc)| {
+            (
+                (
+                    dc.unguarded_file.clone(),
+                    dc.unguarded_function.clone(),
+                    dc.boundary_symbol.clone(),
+                ),
+                (
+                    dc.guarded_file.clone(),
+                    dc.guarded_start_line,
+                    dc.guarded_function.clone(),
+                ),
+            )
+        })
+        .collect();
+
     if opts.offline {
         // Offline $0 mode: surface top deterministic candidates clearly tagged as offline candidates.
-        for q in a3_queries.into_iter().take(20) {
+        for (q, dc) in drifted_queries.into_iter().take(15) {
+            findings.push(Finding {
+                id: format!("SNF-{next_id:03}"),
+                tier: FindingTier::Medium,
+                category: FindingCategory::Contract,
+                kind: "d1-drifted-clone-missing-guard".to_string(),
+                verification: VerificationMode::OfflineCandidate,
+                confidence: "unverified".to_string(),
+                file: q.assumption.file_path,
+                line: q.assumption.line,
+                end_line: q.assumption.line,
+                function: q.assumption.function,
+                secondary_file: Some(dc.guarded_file),
+                secondary_line: Some(dc.guarded_start_line),
+                secondary_function: Some(dc.guarded_function),
+                proof_fact: q.minimal_premise,
+                detail: format!("Boundary symbol: `{}`", q.boundary_symbol),
+                actionable_fix:
+                    "Verify manually or re-run without `--offline` for oracle confirmation."
+                        .to_string(),
+            });
+            next_id += 1;
+        }
+        for q in async_queries
+            .into_iter()
+            .take(15)
+            .chain(a3_queries.into_iter().take(20))
+            .chain(swallow_queries.into_iter().take(15))
+        {
             findings.push(Finding {
                 id: format!("SNF-{next_id:03}"),
                 tier: FindingTier::Medium,
@@ -355,8 +502,13 @@ pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
         }
     } else if let Some(cfg) = oracle_cfg {
         // Online mode: allocate max_queries across Half 1 (bugs) and Half 2 (slop).
+        // Prioritize highest-signal contract classes first: D2 unawaited async, D1 drifted clones,
+        // A3 outliers, D3 mutation swallows, ResourceLeaks, then general OPEN boundaries.
         let mut all_bug_q = Vec::new();
+        all_bug_q.extend(async_queries);
+        all_bug_q.extend(drifted_queries.into_iter().map(|(q, _)| q));
         all_bug_q.extend(a3_queries);
+        all_bug_q.extend(swallow_queries);
         all_bug_q.extend(leak_queries);
         all_bug_q.extend(open_queries);
 
@@ -430,6 +582,16 @@ pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
                             } else {
                                 FindingTier::Medium
                             };
+                            let (secondary_file, secondary_line, secondary_function) = drifted_meta
+                                .get(&(
+                                    o.query.assumption.file_path.clone(),
+                                    o.query.assumption.function.clone(),
+                                    o.query.boundary_symbol.clone(),
+                                ))
+                                .map(|(sf, sl, sfn)| {
+                                    (Some(sf.clone()), Some(*sl), Some(sfn.clone()))
+                                })
+                                .unwrap_or((None, None, None));
                             findings.push(Finding {
                                 id: format!("SNF-{next_id:03}"),
                                 tier,
@@ -441,9 +603,9 @@ pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
                                 line: o.query.assumption.line,
                                 end_line: o.query.assumption.line,
                                 function: o.query.assumption.function,
-                                secondary_file: None,
-                                secondary_line: None,
-                                secondary_function: None,
+                                secondary_file,
+                                secondary_line,
+                                secondary_function,
                                 proof_fact: o.query.minimal_premise,
                                 detail: v.reason,
                                 actionable_fix: v.concrete_trigger,
@@ -637,7 +799,13 @@ fn estimate_usd(prompt_tokens: usize, completion_tokens: usize) -> f64 {
 }
 
 fn contract_kind(q: &OracleQuery) -> String {
-    if q.boundary_symbol.starts_with("resource:") {
+    if q.boundary_symbol.starts_with("drifted_") {
+        "d1-drifted-clone-missing-guard".to_string()
+    } else if q.boundary_symbol.starts_with("unawaited_async:") {
+        "d2-unawaited-async".to_string()
+    } else if q.boundary_symbol.starts_with("mutation_swallow:") {
+        "d3-mutation-silent-swallow".to_string()
+    } else if q.boundary_symbol.starts_with("resource:") {
         "resource-leak".to_string()
     } else if q.boundary_symbol.starts_with("try:") {
         "a3-missing-error-handling".to_string()
@@ -1011,6 +1179,7 @@ fn lookup_extra_context(ctx: &RepoContext, rel_file: &str, func_qual: &str, sym:
     let clean = sym
         .trim_start_matches("try:")
         .trim_start_matches("resource:")
+        .trim_start_matches("unawaited_async:")
         .trim_end_matches("()");
     if let Some((cfile, cstart, cend)) = ctx.callee_defs.get(clean)
         && let Some(csrc) = ctx.sources.get(cfile)
