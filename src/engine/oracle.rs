@@ -180,39 +180,43 @@ pub(crate) fn extract_thin_slice_excerpt(
     out
 }
 
-/// Adjudicate a batch of `OPEN(ψ)` / `A3` queries using bounded thread concurrency.
-pub(crate) fn adjudicate_batch(
+fn run_batch<Q, O, F>(
     cfg: &OracleConfig,
-    queries: Vec<OracleQuery>,
+    queries: Vec<Q>,
     max_workers: usize,
-) -> Vec<OracleOutcome> {
+    adjudicate: F,
+) -> Vec<O>
+where
+    Q: Send,
+    O: Send,
+    F: Fn(&reqwest::blocking::Client, &OracleConfig, Q) -> O + Sync,
+{
     let workers = max_workers.clamp(1, 6);
     let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(45))
         .build()
         .expect("reqwest blocking client");
 
-    let mut indexed: Vec<(usize, OracleQuery)> = queries.into_iter().enumerate().collect();
-    let mut results: Vec<Option<OracleOutcome>> = (0..indexed.len()).map(|_| None).collect();
+    let mut indexed: Vec<(usize, Q)> = queries.into_iter().enumerate().collect();
+    let mut results: Vec<Option<O>> = (0..indexed.len()).map(|_| None).collect();
 
-    // Chunk across worker threads cleanly with std::thread::scope.
     let chunk_size = indexed.len().div_ceil(workers).max(1);
-    let mut chunks: Vec<Vec<(usize, OracleQuery)>> = Vec::new();
+    let mut chunks: Vec<Vec<(usize, Q)>> = Vec::new();
     while !indexed.is_empty() {
         let take = chunk_size.min(indexed.len());
         chunks.push(indexed.drain(..take).collect());
     }
 
-    let mut collected: Vec<(usize, OracleOutcome)> = Vec::new();
+    let mut collected: Vec<(usize, O)> = Vec::new();
     std::thread::scope(|s| {
         let mut handles = Vec::new();
         for chunk in chunks {
             let client_ref = &client;
+            let adjudicate_ref = &adjudicate;
             handles.push(s.spawn(move || {
                 let mut local = Vec::with_capacity(chunk.len());
                 for (idx, q) in chunk {
-                    let outcome = adjudicate_one(client_ref, cfg, q);
-                    local.push((idx, outcome));
+                    local.push((idx, adjudicate_ref(client_ref, cfg, q)));
                 }
                 local
             }));
@@ -228,6 +232,15 @@ pub(crate) fn adjudicate_batch(
         results[idx] = Some(outcome);
     }
     results.into_iter().flatten().collect()
+}
+
+/// Adjudicate a batch of `OPEN(ψ)` / `A3` queries using bounded thread concurrency.
+pub(crate) fn adjudicate_batch(
+    cfg: &OracleConfig,
+    queries: Vec<OracleQuery>,
+    max_workers: usize,
+) -> Vec<OracleOutcome> {
+    run_batch(cfg, queries, max_workers, adjudicate_one)
 }
 
 fn adjudicate_one(
@@ -250,8 +263,8 @@ Step 1 (`fact_verified`): Inspect the provided code directly. Is the static prem
 - If the code contradicts the premise (e.g. a guard, default argument, optional chain, `try/except`, or `contextlib.suppress` is visible), set `fact_verified: false` and `can_violate: false`.
 
 Step 2 (`can_violate`): If `fact_verified` is true, judge neutrally whether a concrete, realistic runtime call or external input can reach `>>>` and cause an unhandled crash, resource leak, or silent wrong behavior.
-- Set `can_violate: false` if an earlier guard, assertion, constructor/framework invariant, or intentional contract (e.g. thin forwarding wrapper expected to propagate exceptions) prevents a real bug.
-- Set `can_violate: true` when you can name a concrete reachable trigger.
+- Set `can_violate: false` if `>>>` itself handles null/undefined safely (via optional chaining `?.`, `typeof` check, short-circuit `&&`, `||`/`??` fallback, or `try/catch`) OR if an earlier guard, assertion, constructor/framework invariant, or intentional contract prevents a real bug.
+- Set `can_violate: true` ONLY when you can name a concrete reachable trigger that actually crashes, leaks, or produces wrong behavior at `>>>`.
 
 Respond ONLY with valid JSON:
 {\"fact_verified\": true|false, \"can_violate\": true|false, \"confidence\": \"high\"|\"medium\"|\"low\", \"concrete_trigger\": \"...\", \"reason\": \"...\"}";
@@ -501,46 +514,7 @@ pub(crate) fn adjudicate_slop_batch(
     queries: Vec<SlopOracleQuery>,
     max_workers: usize,
 ) -> Vec<SlopOracleOutcome> {
-    let workers = max_workers.clamp(1, 6);
-    let client = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(45))
-        .build()
-        .expect("reqwest blocking client");
-
-    let mut indexed: Vec<(usize, SlopOracleQuery)> = queries.into_iter().enumerate().collect();
-    let mut results: Vec<Option<SlopOracleOutcome>> = (0..indexed.len()).map(|_| None).collect();
-
-    let chunk_size = indexed.len().div_ceil(workers).max(1);
-    let mut chunks: Vec<Vec<(usize, SlopOracleQuery)>> = Vec::new();
-    while !indexed.is_empty() {
-        let take = chunk_size.min(indexed.len());
-        chunks.push(indexed.drain(..take).collect());
-    }
-
-    let mut collected = Vec::new();
-    std::thread::scope(|s| {
-        let mut handles = Vec::new();
-        for chunk in chunks {
-            let client_ref = &client;
-            handles.push(s.spawn(move || {
-                let mut local = Vec::with_capacity(chunk.len());
-                for (idx, q) in chunk {
-                    local.push((idx, adjudicate_slop_one(client_ref, cfg, q)));
-                }
-                local
-            }));
-        }
-        for h in handles {
-            if let Ok(part) = h.join() {
-                collected.extend(part);
-            }
-        }
-    });
-
-    for (idx, outcome) in collected {
-        results[idx] = Some(outcome);
-    }
-    results.into_iter().flatten().collect()
+    run_batch(cfg, queries, max_workers, adjudicate_slop_one)
 }
 
 fn adjudicate_slop_one(

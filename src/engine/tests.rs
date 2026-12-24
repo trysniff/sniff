@@ -568,6 +568,48 @@ pub fn matching_parenthesis(text: &str, start_pos: usize) -> Option<usize> {
             .any(|c| c.kind == SlopKind::SemanticClonePair),
         "Rust identifier-invariant clone pair must be detected by S3: {rs_slop:?}"
     );
+
+    // 6. Context-insensitive callee `CanReturnNull` routes to `AbductivelyOpen` instead of false `SAT`
+    let ts_callee_null = r#"
+function sanitizeValue(value: unknown): unknown {
+    if (value === null || value === undefined) {
+        return null;
+    }
+    return value;
+}
+
+export function sanitizeEvent(event: { breadcrumbs?: unknown[] }) {
+    try {
+        const { ...copy } = event;
+        const sanitized = sanitizeValue(copy) as { breadcrumbs?: unknown[] };
+        if (Array.isArray(sanitized.breadcrumbs)) {
+            return sanitized.breadcrumbs;
+        }
+        return [];
+    } catch {
+        return null;
+    }
+}
+"#;
+    let cn_ir = lower_source_file("sanitize.ts", ts_callee_null).expect("sanitize lowers");
+    let target_fn = cn_ir
+        .functions
+        .iter()
+        .find(|f| f.name == "sanitizeEvent")
+        .expect("sanitizeEvent");
+    let cn_res = resolve_function_assumptions(target_fn, &cn_ir, None);
+    assert!(
+        cn_res
+            .iter()
+            .all(|r| !matches!(r.verdict, ResolutionVerdict::ProvenViolated { .. })),
+        "context-insensitive callee CanReturnNull must not emit deterministic SAT: {cn_res:?}"
+    );
+    assert!(
+        cn_res
+            .iter()
+            .any(|r| matches!(r.verdict, ResolutionVerdict::AbductivelyOpen { .. })),
+        "context-insensitive callee CanReturnNull should route to AbductivelyOpen: {cn_res:?}"
+    );
 }
 
 #[test]

@@ -321,3 +321,42 @@ pub(crate) fn line_starts(source: &str) -> Vec<usize> {
 pub(crate) fn offset_to_line(starts: &[usize], offset: usize) -> usize {
     starts.partition_point(|&s| s <= offset).max(1)
 }
+
+/// Merge variable bindings modified across a loop body with pre-loop bindings using `Gamma` nodes.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn merge_loop_exit_env(
+    func: &mut RvsdgFunction,
+    path_conds: &[PathCond],
+    before: &HashMap<String, NodeId>,
+    after: &mut HashMap<String, NodeId>,
+    cond: NodeId,
+    eff_in: NodeId,
+    eff_out: NodeId,
+    line: usize,
+) {
+    let keys: Vec<String> = before
+        .keys()
+        .chain(after.keys())
+        .cloned()
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    for k in keys {
+        if let (Some(&b), Some(&a)) = (before.get(&k), after.get(&k))
+            && b != a
+        {
+            let g = func.push_node(
+                RvsdgOp::Gamma {
+                    cond,
+                    then_val: a,
+                    else_val: b,
+                    then_effect: eff_out,
+                    else_effect: eff_in,
+                },
+                line,
+                path_conds,
+            );
+            after.insert(k, g);
+        }
+    }
+}

@@ -230,13 +230,23 @@ pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
     let mut findings: Vec<Finding> = Vec::new();
     let mut next_id = 1usize;
 
-    // Deterministic SAT witnesses are always included directly at Critical tier!
-    let sat_proven = sat_findings.len();
+    // Deterministic SAT witnesses are always included directly at Critical tier
+    // (deduplicated per file + function + predicate so repeated derefs on one variable emit once).
+    let mut seen_sat = HashSet::<(String, String, String)>::new();
+    let mut sat_proven = 0usize;
     for sat in sat_findings {
         let witness = match &sat.verdict {
             ResolutionVerdict::ProvenViolated { witness } => witness.clone(),
             _ => continue,
         };
+        if !seen_sat.insert((
+            sat.file_path.clone(),
+            sat.function.clone(),
+            sat.predicate.clone(),
+        )) {
+            continue;
+        }
+        sat_proven += 1;
         let kind = match sat.source {
             AssumptionSource::MustBeliefContradiction => "a2-must-belief-contradiction",
             AssumptionSource::AdversarialOutcomeProbe => "sat-sentinel-violation",

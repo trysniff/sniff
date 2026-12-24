@@ -352,7 +352,8 @@ pub(crate) fn resolve_function_assumptions(
                 } else if fact.nullability == NullState::MayBeNull
                     && fact.from_unmodeled_boundary
                     && let Some(origin) = &fact.boundary_origin
-                    && is_explicitly_nullable_node(func, check.target)
+                    && (fact.concrete_witness_origin.is_some()
+                        || is_explicitly_nullable_node(func, check.target))
                 {
                     results.push(ResolvedAssumption {
                         file_path: func.file_path.clone(),
@@ -362,8 +363,8 @@ pub(crate) fn resolve_function_assumptions(
                         predicate: format!("{label} is not None/null before dereference"),
                         verdict: ResolutionVerdict::AbductivelyOpen {
                             minimal_premise: format!(
-                                "Can `{origin}` be None/null/undefined when `{}` reaches line {}?",
-                                func.qual_name, check.line
+                                "Can `{origin}` be None/null/undefined AND cause an unhandled crash or wrong behavior at line {} in `{}` (not safely guarded by `?.`, `typeof`, `&&`, or fallback)?",
+                                check.line, func.qual_name
                             ),
                             boundary_symbol: origin.clone(),
                         },
@@ -1154,7 +1155,11 @@ fn compute_base_facts(
                     let can_neg1 = outcomes
                         .iter()
                         .any(|o| matches!(o, OutcomeFact::CanReturnNegOne));
-                    let mut f = ValueFact::unknown(Some(format!("{callee}()")), false);
+                    // Context-insensitive callee summaries (`CanReturnNull`) prove that *some*
+                    // argument yields null, not necessarily the concrete arguments at this call
+                    // site (e.g. a recursive sanitizer passed a non-null object literal). Route
+                    // callee nullability through `OPEN(ψ)` rather than unconditional `SAT`.
+                    let mut f = ValueFact::unknown(Some(format!("{callee}()")), can_null);
                     if can_null {
                         f.nullability = NullState::MayBeNull;
                         f.concrete_witness_origin = Some(format!(
@@ -1164,6 +1169,7 @@ fn compute_base_facts(
                         f.nullability = NullState::MustBeNonNull;
                     }
                     if can_neg1 {
+                        f.from_unmodeled_boundary = false;
                         f.interval = IntInterval {
                             lo: Some(-1),
                             hi: None,

@@ -1472,31 +1472,16 @@ impl PyLowerCtx<'_> {
         eff_out: NodeId,
         line: usize,
     ) {
-        let keys: Vec<String> = before
-            .keys()
-            .chain(after.keys())
-            .cloned()
-            .collect::<std::collections::BTreeSet<_>>()
-            .into_iter()
-            .collect();
-        for k in keys {
-            if let (Some(&b), Some(&a)) = (before.get(&k), after.get(&k))
-                && b != a
-            {
-                let g = self.func.push_node(
-                    RvsdgOp::Gamma {
-                        cond,
-                        then_val: a,
-                        else_val: b,
-                        then_effect: eff_out,
-                        else_effect: eff_in,
-                    },
-                    line,
-                    &self.path_conds,
-                );
-                after.insert(k, g);
-            }
-        }
+        super::merge_loop_exit_env(
+            self.func,
+            &self.path_conds,
+            before,
+            after,
+            cond,
+            eff_in,
+            eff_out,
+            line,
+        );
     }
 
     fn lower_py_comp(
