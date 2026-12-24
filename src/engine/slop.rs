@@ -1774,13 +1774,24 @@ pub(crate) fn detect_s7_single_impl_abstractions(
         .collect();
     let mut test_impls: HashSet<String> = HashSet::new();
     if cone.repo_root.is_dir() {
-        for entry in ignore::WalkBuilder::new(&cone.repo_root).build().flatten() {
+        let walker = ignore::WalkBuilder::new(&cone.repo_root)
+            .hidden(true)
+            .git_ignore(true)
+            .filter_entry(|e| !is_skipped_aux_dir(e))
+            .build();
+        for entry in walker.flatten() {
+            if test_impls.len() == needed.len() {
+                break;
+            }
             let p = entry.path();
             if !p.is_file() {
                 continue;
             }
             let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("");
             if !matches!(ext, "py" | "ts" | "tsx" | "js" | "jsx" | "rs") {
+                continue;
+            }
+            if entry.metadata().is_ok_and(|m| m.len() > 262_144) {
                 continue;
             }
             let Ok(rel_p) = p.strip_prefix(&cone.repo_root) else {
@@ -2037,6 +2048,36 @@ fn has_registration_decorator_above(lines: &[&str], start_line: usize) -> bool {
     false
 }
 
+fn is_skipped_aux_dir(entry: &ignore::DirEntry) -> bool {
+    if !entry.file_type().is_some_and(|ft| ft.is_dir()) {
+        return false;
+    }
+    let Some(name) = entry.file_name().to_str() else {
+        return false;
+    };
+    matches!(
+        name,
+        "node_modules"
+            | "target"
+            | "dist"
+            | "build"
+            | ".next"
+            | "venv"
+            | ".venv"
+            | "fixtures"
+            | "__fixtures__"
+            | "resources"
+            | "assets"
+            | "static"
+            | "docs"
+            | "docs_src"
+            | "benchmarks"
+            | "bench"
+            | "vendor"
+            | "coverage"
+    )
+}
+
 fn find_idents_in_non_indexed_files(
     repo_root: &std::path::Path,
     indexed_sources: &HashMap<String, String>,
@@ -2049,12 +2090,16 @@ fn find_idents_in_non_indexed_files(
     let walker = ignore::WalkBuilder::new(repo_root)
         .hidden(true)
         .git_ignore(true)
+        .filter_entry(|e| !is_skipped_aux_dir(e))
         .build();
     for entry in walker.flatten() {
         if found.len() == targets.len() {
             break;
         }
         if !entry.file_type().is_some_and(|ft| ft.is_file()) {
+            continue;
+        }
+        if entry.metadata().is_ok_and(|m| m.len() > 262_144) {
             continue;
         }
         let p = entry.path();

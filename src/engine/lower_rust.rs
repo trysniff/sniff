@@ -811,6 +811,19 @@ impl RustLowerCtx<'_> {
                 }
                 res
             }
+            Expr::Unsafe(eu) => {
+                let mut local = env.clone();
+                let res = self.lower_block(&eu.block, &mut local).unwrap_or_else(|| {
+                    self.func
+                        .push_node(RvsdgOp::Const(ConstVal::Null), line, &self.path_conds)
+                });
+                for (k, v) in local {
+                    if env.contains_key(&k) {
+                        env.insert(k, v);
+                    }
+                }
+                res
+            }
             Expr::Struct(es) => {
                 let fields: Vec<(String, NodeId)> = es
                     .fields

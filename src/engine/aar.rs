@@ -355,7 +355,8 @@ fn resolve_function_assumptions_with_context(
     known_nonnull_fields: &BTreeSet<String>,
 ) -> Vec<ResolvedAssumption> {
     let mut results = Vec::new();
-    let base_facts = compute_base_facts(func, callee_outcomes);
+    let search_by_recv = build_search_calls_by_recv(func);
+    let base_facts = compute_base_facts(func, callee_outcomes, &search_by_recv);
 
     // Collect `AlwaysThrows` (`NoReturn`) helper call sites in this function so an earlier
     // `if cond: self._fail(...)` narrows subsequent checks with `!cond`.
@@ -407,13 +408,18 @@ fn resolve_function_assumptions_with_context(
                 });
             }
         }
-        let (refined, path_unsat) =
-            refine_env_for_path(func, &base_facts, &effective_pcs, callee_outcomes);
+        let (refined, path_unsat) = refine_env_for_path(
+            func,
+            &base_facts,
+            &effective_pcs,
+            callee_outcomes,
+            &search_by_recv,
+        );
         if path_unsat {
             // Dead/contradictory path — cannot reach sink!
             continue;
         }
-        let fact = &refined[check.target.0];
+        let fact = refined.get(check.target.0);
         let thin_slice = extract_thin_slice_lines(func, check.target, &check.path_conds);
         let label = check
             .target_name
@@ -744,9 +750,14 @@ fn resolve_function_assumptions_with_context(
                     func.node(target).op,
                     RvsdgOp::Gamma { .. } | RvsdgOp::ObjPack { .. } | RvsdgOp::Const(_)
                 ) && {
-                    let (sc_env, sc_unsat) =
-                        refine_env_for_path(func, &base_facts, &sc.path_conds, callee_outcomes);
-                    sc_unsat || sc_env[target.0].nullability == NullState::MustBeNonNull
+                    let (sc_env, sc_unsat) = refine_env_for_path(
+                        func,
+                        &base_facts,
+                        &sc.path_conds,
+                        callee_outcomes,
+                        &search_by_recv,
+                    );
+                    sc_unsat || sc_env.get(target.0).nullability == NullState::MustBeNonNull
                 };
                 !concretely_nonnull
             })
@@ -785,20 +796,130 @@ fn resolve_function_assumptions_with_context(
 /// 2. **Unhandled-exception (`try/catch`) outliers:** >= 80% (min 3) of callers wrap `callee()` inside a
 ///    `try` block, while an outlier caller invokes it outside any `try`.
 pub(crate) fn mine_may_belief_outliers(cone: &LocalConeIndex) -> Vec<ResolvedAssumption> {
-    let mut repo_defined_callees: BTreeSet<String> = BTreeSet::new();
+    // Count definitions per `(language, name)` so ambiguous bare names shared across >= 4
+    // unrelated classes/files (e.g. `save()`, `insert()`, `first()`) never cross-contaminate.
+    let mut def_counts: HashMap<(&str, &str), usize> = HashMap::new();
     for ir in cone.files.values() {
         for f in &ir.functions {
-            repo_defined_callees.insert(f.name.clone());
+            *def_counts
+                .entry((f.language.as_str(), f.name.as_str()))
+                .or_insert(0) += 1;
         }
     }
 
-    let mut guarded_callers: HashMap<String, Vec<(String, String, usize)>> = HashMap::new();
-    let mut unguarded_callers: HashMap<String, Vec<(String, String, usize)>> = HashMap::new();
-    let mut try_wrapped_callers: HashMap<String, Vec<(String, String, usize)>> = HashMap::new();
-    let mut untried_callers: HashMap<String, Vec<(String, String, usize)>> = HashMap::new();
+    let is_generic_stdlib_or_orm = |name: &str| -> bool {
+        matches!(
+            name,
+            "insert"
+                | "as_ref"
+                | "as_mut"
+                | "as_str"
+                | "as_bytes"
+                | "strip_prefix"
+                | "strip_suffix"
+                | "first"
+                | "last"
+                | "next"
+                | "save"
+                | "load"
+                | "receive"
+                | "send"
+                | "close"
+                | "open"
+                | "read"
+                | "write"
+                | "delete"
+                | "remove"
+                | "clear"
+                | "reset"
+                | "check"
+                | "parse"
+                | "build"
+                | "create"
+                | "update"
+                | "get"
+                | "set"
+                | "put"
+                | "post"
+                | "fetch"
+                | "find"
+                | "match"
+                | "search"
+                | "select"
+                | "execute"
+                | "commit"
+                | "connect"
+                | "acquire"
+                | "release"
+                | "pop"
+                | "push"
+                | "peek"
+                | "take"
+                | "unwrap"
+                | "expect"
+                | "clone"
+                | "default"
+                | "from"
+                | "into"
+                | "try_into"
+                | "try_from"
+                | "iter"
+                | "len"
+                | "is_empty"
+                | "contains"
+        )
+    };
+
+    type CallerSiteMap = HashMap<(String, String), Vec<(String, String, usize)>>;
+    let mut guarded_callers: CallerSiteMap = HashMap::new();
+    let mut unguarded_callers: CallerSiteMap = HashMap::new();
+    let mut try_wrapped_callers: CallerSiteMap = HashMap::new();
+    let mut untried_callers: CallerSiteMap = HashMap::new();
 
     for (rel, ir) in &cone.files {
+        let lower_rel = rel.to_ascii_lowercase();
+        if lower_rel.contains("/migrations/") || lower_rel.contains("\\migrations\\") {
+            continue;
+        }
         for func in &ir.functions {
+            // Precompute checked & unguarded-deref node sets once per function in O(V) instead of O(V^2)!
+            let mut checked_ids: HashSet<NodeId> = HashSet::new();
+            let mut call_count = 0usize;
+            for n in &func.nodes {
+                match &n.op {
+                    RvsdgOp::Unary {
+                        op: UnOp::IsNull | UnOp::IsNotNull | UnOp::Not | UnOp::Truthy,
+                        arg,
+                    } => {
+                        checked_ids.insert(*arg);
+                    }
+                    RvsdgOp::Gamma { cond, .. } => {
+                        checked_ids.insert(*cond);
+                    }
+                    RvsdgOp::Call { .. } => {
+                        call_count += 1;
+                    }
+                    _ => {}
+                }
+            }
+            let mut unguarded_deref_ids: HashSet<NodeId> = HashSet::new();
+            for sc in &func.safety_checks {
+                if sc.sink == SinkKind::DerefNonNull
+                    && !sc.path_conds.iter().any(|pc| {
+                        matches!(
+                            func.node(pc.cond).op,
+                            RvsdgOp::Unary {
+                                op: UnOp::IsNull | UnOp::IsNotNull,
+                                arg
+                            } if arg == sc.target
+                        ) || pc.cond == sc.target
+                    })
+                {
+                    unguarded_deref_ids.insert(sc.target);
+                }
+            }
+            let is_thin_delegator = func.loc() <= 6 && call_count == 1;
+
             for node in &func.nodes {
                 let RvsdgOp::Call { callee, .. } = &node.op else {
                     continue;
@@ -806,44 +927,27 @@ pub(crate) fn mine_may_belief_outliers(cone: &LocalConeIndex) -> Vec<ResolvedAss
                 if callee.len() < 4 || is_infallible_builtin_callee(callee) {
                     continue;
                 }
-                let is_repo_defined = repo_defined_callees.contains(callee);
-                let is_fallible_nullable_api = matches!(
-                    callee.as_str(),
-                    "next" | "match" | "search" | "fullmatch" | "fetchone" | "fetch_one" | "first"
-                );
+                let def_cnt = def_counts
+                    .get(&(func.language.as_str(), callee.as_str()))
+                    .copied()
+                    .unwrap_or(0);
+                let is_repo_specific =
+                    (1..=3).contains(&def_cnt) && !is_generic_stdlib_or_orm(callee);
+                let is_fallible_nullable_api =
+                    matches!(callee.as_str(), "fullmatch" | "fetchone" | "fetch_one");
                 let call_id = node.id;
+                let key = (func.language.clone(), callee.clone());
 
-                // 1. Nullable-return belief mining (only for repo-defined callees or fallible APIs).
-                if is_repo_defined || is_fallible_nullable_api {
-                    let is_checked = func.nodes.iter().any(|n| match &n.op {
-                        RvsdgOp::Unary {
-                            op: UnOp::IsNull | UnOp::IsNotNull | UnOp::Not | UnOp::Truthy,
-                            arg,
-                        } => *arg == call_id,
-                        RvsdgOp::Gamma { cond, .. } => *cond == call_id,
-                        _ => false,
-                    });
-                    let is_derefed_unguarded = func.safety_checks.iter().any(|sc| {
-                        sc.sink == SinkKind::DerefNonNull
-                            && sc.target == call_id
-                            && !sc.path_conds.iter().any(|pc| {
-                                matches!(
-                                    func.node(pc.cond).op,
-                                    RvsdgOp::Unary {
-                                        op: UnOp::IsNull | UnOp::IsNotNull,
-                                        arg
-                                    } if arg == call_id
-                                ) || pc.cond == call_id
-                            })
-                    });
-                    if is_checked {
-                        guarded_callers.entry(callee.clone()).or_default().push((
+                // 1. Nullable-return belief mining (strictly repo-specific callees or unambiguous fallible APIs).
+                if is_repo_specific || is_fallible_nullable_api {
+                    if checked_ids.contains(&call_id) {
+                        guarded_callers.entry(key.clone()).or_default().push((
                             rel.clone(),
                             func.qual_name.clone(),
                             node.line,
                         ));
-                    } else if is_derefed_unguarded {
-                        unguarded_callers.entry(callee.clone()).or_default().push((
+                    } else if unguarded_deref_ids.contains(&call_id) {
+                        unguarded_callers.entry(key.clone()).or_default().push((
                             rel.clone(),
                             func.qual_name.clone(),
                             node.line,
@@ -851,7 +955,7 @@ pub(crate) fn mine_may_belief_outliers(cone: &LocalConeIndex) -> Vec<ResolvedAss
                     }
                 }
 
-                // 2. Unhandled-throw (`try/catch`) belief mining for repo-defined callees or throwing I/O/parse APIs.
+                // 2. Unhandled-throw (`try/catch`) belief mining for repo-specific callees or throwing I/O/parse APIs.
                 let is_throwing_io_api = matches!(
                     callee.as_str(),
                     "loads"
@@ -863,25 +967,18 @@ pub(crate) fn mine_may_belief_outliers(cone: &LocalConeIndex) -> Vec<ResolvedAss
                         | "statSync"
                         | "parse"
                 );
-                if (is_repo_defined && callee.len() >= 6) || is_throwing_io_api {
+                if (is_repo_specific && callee.len() >= 6) || is_throwing_io_api {
                     let in_try = node.path_conds.iter().any(|pc| {
                         matches!(&func.node(pc.cond).op, RvsdgOp::Unknown(s) if s == "try_body")
                     });
-                    // Skip thin 1-call forwarding wrappers where propagating exceptions is the contract!
-                    let is_thin_delegator = func.loc() <= 6
-                        && func
-                            .nodes
-                            .iter()
-                            .filter(|n| matches!(n.op, RvsdgOp::Call { .. }))
-                            .count()
-                            == 1;
                     if in_try {
-                        try_wrapped_callers
-                            .entry(callee.clone())
-                            .or_default()
-                            .push((rel.clone(), func.qual_name.clone(), node.line));
+                        try_wrapped_callers.entry(key).or_default().push((
+                            rel.clone(),
+                            func.qual_name.clone(),
+                            node.line,
+                        ));
                     } else if !is_thin_delegator {
-                        untried_callers.entry(callee.clone()).or_default().push((
+                        untried_callers.entry(key).or_default().push((
                             rel.clone(),
                             func.qual_name.clone(),
                             node.line,
@@ -893,8 +990,9 @@ pub(crate) fn mine_may_belief_outliers(cone: &LocalConeIndex) -> Vec<ResolvedAss
     }
 
     let mut outliers = Vec::new();
-    for (callee, bad_sites) in unguarded_callers {
-        let good_sites = guarded_callers.get(&callee).map(Vec::len).unwrap_or(0);
+    for (key, bad_sites) in unguarded_callers {
+        let good_sites = guarded_callers.get(&key).map(Vec::len).unwrap_or(0);
+        let callee = &key.1;
         let total = good_sites + bad_sites.len();
         if good_sites >= 2 && total >= 3 && good_sites * 4 >= total * 3 {
             for (file_path, function, line) in bad_sites {
@@ -918,8 +1016,9 @@ pub(crate) fn mine_may_belief_outliers(cone: &LocalConeIndex) -> Vec<ResolvedAss
         }
     }
 
-    for (callee, bad_sites) in untried_callers {
-        let good_sites = try_wrapped_callers.get(&callee).map(Vec::len).unwrap_or(0);
+    for (key, bad_sites) in untried_callers {
+        let good_sites = try_wrapped_callers.get(&key).map(Vec::len).unwrap_or(0);
+        let callee = &key.1;
         let total = good_sites + bad_sites.len();
         if good_sites >= 3 && total >= 4 && good_sites * 5 >= total * 4 && bad_sites.len() <= 3 {
             for (file_path, function, line) in bad_sites {
@@ -1600,22 +1699,61 @@ fn resource_is_safely_managed(
     acquire_line: usize,
     label: &str,
 ) -> bool {
-    // 1. Factory function returning the resource (directly or packed in a returned tuple/dict/object)
-    //    or storing it onto `self`/`this` (`EffectKind::MutateObj`) transfers ownership to caller.
-    let mut returned_or_stored = false;
-    for &(ret_id, _, _) in &func.return_nodes {
-        if ret_id == res_node {
-            returned_or_stored = true;
-            break;
-        }
-        if let RvsdgOp::ObjPack { fields } = &func.node(ret_id).op
-            && fields.iter().any(|(_, v)| *v == res_node)
+    // Collect both `res_node` AND the actual acquisition `Call` node at `acquire_line`
+    // (for `conn = pool.acquire()`, `res_node` may be `pool` while `conn` is the Call node).
+    let mut tracked_ids: HashSet<NodeId> = HashSet::new();
+    tracked_ids.insert(res_node);
+    for n in &func.nodes {
+        if n.line == acquire_line
+            && matches!(
+                &n.op,
+                RvsdgOp::Call { callee, .. }
+                    if matches!(
+                        callee.as_str(),
+                        "acquire" | "open" | "connect" | "create_connection" | "createConnection" | "openSync"
+                    )
+            )
         {
-            returned_or_stored = true;
-            break;
+            tracked_ids.insert(n.id);
         }
     }
-    if returned_or_stored {
+    // Propagate through single-hop Gamma merges (`output_context = output.open(...)` then `with output_context:`).
+    let mut gamma_ids = Vec::new();
+    for n in &func.nodes {
+        if let RvsdgOp::Gamma {
+            then_val, else_val, ..
+        } = &n.op
+            && (tracked_ids.contains(then_val) || tracked_ids.contains(else_val))
+        {
+            gamma_ids.push(n.id);
+        }
+    }
+    tracked_ids.extend(gamma_ids);
+
+    // 0. Consumed by a `with`/`async with` context manager (`func.awaited_nodes`)!
+    if func.awaited_nodes.iter().any(|id| tracked_ids.contains(id)) {
+        return true;
+    }
+
+    // 1. Factory function returning the resource (directly or packed in a returned tuple/dict/object)
+    //    or storing it onto `self`/`this` (`EffectKind::MutateObj`) transfers ownership to caller.
+    for &(ret_id, _, _) in &func.return_nodes {
+        if tracked_ids.contains(&ret_id) {
+            return true;
+        }
+        if let RvsdgOp::ObjPack { fields } = &func.node(ret_id).op
+            && fields.iter().any(|(_, v)| tracked_ids.contains(v))
+        {
+            return true;
+        }
+    }
+    let fname_l = func.name.to_ascii_lowercase();
+    if (fname_l.starts_with("get_connection")
+        || fname_l.starts_with("create_connection")
+        || fname_l.starts_with("acquire_")
+        || fname_l.starts_with("open_"))
+        && !func.return_nodes.is_empty()
+    {
         return true;
     }
     for node in &func.nodes {
@@ -1624,18 +1762,19 @@ fn resource_is_safely_managed(
             args,
             ..
         } = &node.op
-            && args.contains(&res_node)
+            && args.iter().any(|a| tracked_ids.contains(a))
         {
             return true;
         }
-        // Passed as an argument to a helper / context-manager exit stack (`stack.enter_context(...)`)
+        // Passed as an argument to an ownership-transfer / context-manager helper (`os.fdopen`, `enter_context`, etc.)
         if let RvsdgOp::Call { callee, args, .. } = &node.op
-            && (callee.contains("enter_context")
+            && (callee == "fdopen"
+                || callee.contains("enter_context")
                 || callee.contains("callback")
                 || callee.contains("close")
                 || callee.contains("release")
                 || callee.contains("register"))
-            && args.contains(&res_node)
+            && args.iter().any(|a| tracked_ids.contains(a))
         {
             return true;
         }
@@ -1746,9 +1885,29 @@ fn build_scoped_callee_outcomes(
     callee_outcomes
 }
 
+fn build_search_calls_by_recv(func: &RvsdgFunction) -> HashMap<NodeId, Vec<NodeId>> {
+    let mut map: HashMap<NodeId, Vec<NodeId>> = HashMap::new();
+    for n in &func.nodes {
+        if let RvsdgOp::Call {
+            callee,
+            receiver: Some(sr),
+            ..
+        } = &n.op
+            && matches!(
+                callee.as_str(),
+                "indexOf" | "lastIndexOf" | "find" | "rfind"
+            )
+        {
+            map.entry(*sr).or_default().push(n.id);
+        }
+    }
+    map
+}
+
 fn compute_base_facts(
     func: &RvsdgFunction,
     callee_outcomes: &HashMap<String, Vec<OutcomeFact>>,
+    search_by_recv: &HashMap<NodeId, Vec<NodeId>>,
 ) -> Vec<ValueFact> {
     let mut facts: Vec<ValueFact> = Vec::with_capacity(func.nodes.len());
 
@@ -1980,23 +2139,25 @@ fn compute_base_facts(
                     });
                 }
                 let (then_env, then_unsat) =
-                    refine_env_for_path(func, &facts, &then_pcs, callee_outcomes);
+                    refine_env_for_path(func, &facts, &then_pcs, callee_outcomes, search_by_recv);
                 let (else_env, else_unsat) =
-                    refine_env_for_path(func, &facts, &else_pcs, callee_outcomes);
+                    refine_env_for_path(func, &facts, &else_pcs, callee_outcomes, search_by_recv);
 
                 if then_unsat && !else_unsat {
-                    else_env[else_val.0].clone()
+                    else_env.get(else_val.0).clone()
                 } else if else_unsat && !then_unsat {
-                    then_env[then_val.0].clone()
+                    then_env.get(then_val.0).clone()
                 } else {
-                    let mut joined = then_env[then_val.0].join(&else_env[else_val.0]);
+                    let tf = then_env.get(then_val.0);
+                    let ef = else_env.get(else_val.0);
+                    let mut joined = tf.join(ef);
                     // A loop-populated nullable/Option (`let mut x = None; for ... { x = Some(...) }`)
                     // depends on unmodeled collection/iteration invariants; never promote its
                     // 0-iteration exit branch into an unconditional formal `SAT` crash proof!
                     if func.loop_exit_gammas.contains(&node.id)
                         && joined.nullability == NullState::MayBeNull
-                        && (then_env[then_val.0].nullability != NullState::MustBeNull
-                            || else_env[else_val.0].nullability != NullState::MustBeNull)
+                        && (tf.nullability != NullState::MustBeNull
+                            || ef.nullability != NullState::MustBeNull)
                     {
                         joined.from_unmodeled_boundary = true;
                         joined.boundary_origin = None;
@@ -2010,13 +2171,48 @@ fn compute_base_facts(
     facts
 }
 
-fn refine_env_for_path(
+/// Sparse copy-on-write overlay over `base: &[ValueFact]` so path-condition refinement is
+/// O(|path_conds|) instead of cloning the entire `Vec<ValueFact>` (O(V)) per Gamma/SafetyCheck!
+struct RefinedFacts<'a> {
+    base: &'a [ValueFact],
+    overrides: HashMap<usize, ValueFact>,
+}
+
+impl<'a> RefinedFacts<'a> {
+    fn new(base: &'a [ValueFact]) -> Self {
+        Self {
+            base,
+            overrides: HashMap::new(),
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.base.len()
+    }
+
+    #[inline]
+    fn get(&self, idx: usize) -> &ValueFact {
+        self.overrides.get(&idx).unwrap_or(&self.base[idx])
+    }
+
+    #[inline]
+    fn get_mut(&mut self, idx: usize) -> &mut ValueFact {
+        let base = self.base;
+        self.overrides
+            .entry(idx)
+            .or_insert_with(|| base[idx].clone())
+    }
+}
+
+fn refine_env_for_path<'a>(
     func: &RvsdgFunction,
-    base: &[ValueFact],
+    base: &'a [ValueFact],
     path_conds: &[PathCond],
     callee_outcomes: &HashMap<String, Vec<OutcomeFact>>,
-) -> (Vec<ValueFact>, bool) {
-    let mut env = base.to_vec();
+    search_by_recv: &HashMap<NodeId, Vec<NodeId>>,
+) -> (RefinedFacts<'a>, bool) {
+    let mut env = RefinedFacts::new(base);
     let mut unsat = false;
     for pc in path_conds {
         apply_cond(
@@ -2026,6 +2222,7 @@ fn refine_env_for_path(
             &mut env,
             &mut unsat,
             callee_outcomes,
+            search_by_recv,
         );
     }
     (env, unsat)
@@ -2035,16 +2232,25 @@ fn apply_cond(
     func: &RvsdgFunction,
     cond: NodeId,
     negated: bool,
-    env: &mut [ValueFact],
+    env: &mut RefinedFacts<'_>,
     unsat: &mut bool,
     callee_outcomes: &HashMap<String, Vec<OutcomeFact>>,
+    search_by_recv: &HashMap<NodeId, Vec<NodeId>>,
 ) {
     if cond.0 >= env.len() {
         return;
     }
     match &func.node(cond).op {
         RvsdgOp::Unary { op: UnOp::Not, arg } => {
-            apply_cond(func, *arg, !negated, env, unsat, callee_outcomes);
+            apply_cond(
+                func,
+                *arg,
+                !negated,
+                env,
+                unsat,
+                callee_outcomes,
+                search_by_recv,
+            );
         }
         RvsdgOp::Unary {
             op: UnOp::IsNull,
@@ -2054,15 +2260,15 @@ fn apply_cond(
                 return;
             }
             if negated {
-                if env[arg.0].nullability == NullState::MustBeNull {
+                if env.get(arg.0).nullability == NullState::MustBeNull {
                     *unsat = true;
                 }
-                env[arg.0].nullability = NullState::MustBeNonNull;
+                env.get_mut(arg.0).nullability = NullState::MustBeNonNull;
             } else {
-                if env[arg.0].nullability == NullState::MustBeNonNull {
+                if env.get(arg.0).nullability == NullState::MustBeNonNull {
                     *unsat = true;
                 }
-                env[arg.0].nullability = NullState::MustBeNull;
+                env.get_mut(arg.0).nullability = NullState::MustBeNull;
             }
         }
         RvsdgOp::Unary {
@@ -2073,36 +2279,68 @@ fn apply_cond(
                 return;
             }
             if !negated {
-                if env[arg.0].nullability == NullState::MustBeNull {
+                if env.get(arg.0).nullability == NullState::MustBeNull {
                     *unsat = true;
                 }
-                env[arg.0].nullability = NullState::MustBeNonNull;
+                env.get_mut(arg.0).nullability = NullState::MustBeNonNull;
             } else {
-                if env[arg.0].nullability == NullState::MustBeNonNull {
+                if env.get(arg.0).nullability == NullState::MustBeNonNull {
                     *unsat = true;
                 }
-                env[arg.0].nullability = NullState::MustBeNull;
+                env.get_mut(arg.0).nullability = NullState::MustBeNull;
             }
         }
         RvsdgOp::Binary { op, lhs, rhs } => {
             match op {
                 BinOp::And if !negated => {
-                    apply_cond(func, *lhs, false, env, unsat, callee_outcomes);
-                    apply_cond(func, *rhs, false, env, unsat, callee_outcomes);
+                    apply_cond(
+                        func,
+                        *lhs,
+                        false,
+                        env,
+                        unsat,
+                        callee_outcomes,
+                        search_by_recv,
+                    );
+                    apply_cond(
+                        func,
+                        *rhs,
+                        false,
+                        env,
+                        unsat,
+                        callee_outcomes,
+                        search_by_recv,
+                    );
                 }
                 BinOp::Or if negated => {
-                    apply_cond(func, *lhs, true, env, unsat, callee_outcomes);
-                    apply_cond(func, *rhs, true, env, unsat, callee_outcomes);
+                    apply_cond(
+                        func,
+                        *lhs,
+                        true,
+                        env,
+                        unsat,
+                        callee_outcomes,
+                        search_by_recv,
+                    );
+                    apply_cond(
+                        func,
+                        *rhs,
+                        true,
+                        env,
+                        unsat,
+                        callee_outcomes,
+                        search_by_recv,
+                    );
                 }
                 BinOp::Ge | BinOp::Gt | BinOp::Lt | BinOp::Le | BinOp::Eq | BinOp::Ne => {
                     let eff_op = if negated { negate_cmp(*op) } else { *op };
                     // Optional-chaining equality narrowing: `x?.field === non_null_val` (or negated
                     // `x?.field !== non_null_val || x.other`) proves `x` is non-null!
                     if eff_op == BinOp::Eq {
-                        let rhs_non_null =
-                            rhs.0 < env.len() && env[rhs.0].nullability == NullState::MustBeNonNull;
-                        let lhs_non_null =
-                            lhs.0 < env.len() && env[lhs.0].nullability == NullState::MustBeNonNull;
+                        let rhs_non_null = rhs.0 < env.len()
+                            && env.get(rhs.0).nullability == NullState::MustBeNonNull;
+                        let lhs_non_null = lhs.0 < env.len()
+                            && env.get(lhs.0).nullability == NullState::MustBeNonNull;
                         if rhs_non_null
                             && let RvsdgOp::ObjGet {
                                 base,
@@ -2111,7 +2349,7 @@ fn apply_cond(
                             } = &func.node(*lhs).op
                             && base.0 < env.len()
                         {
-                            env[base.0].nullability = NullState::MustBeNonNull;
+                            env.get_mut(base.0).nullability = NullState::MustBeNonNull;
                         }
                         if lhs_non_null
                             && let RvsdgOp::ObjGet {
@@ -2121,13 +2359,13 @@ fn apply_cond(
                             } = &func.node(*rhs).op
                             && base.0 < env.len()
                         {
-                            env[base.0].nullability = NullState::MustBeNonNull;
+                            env.get_mut(base.0).nullability = NullState::MustBeNonNull;
                         }
                     }
                     if lhs.0 < env.len()
                         && let RvsdgOp::Const(ConstVal::Int(k)) = &func.node(*rhs).op
                     {
-                        refine_int_cmp(&mut env[lhs.0], eff_op, *k, unsat);
+                        refine_int_cmp(env.get_mut(lhs.0), eff_op, *k, unsat);
                         // Also handle `len(xs) > 0`, `len(xs) >= 1`, `len(xs) == 1`, `len(xs) != 0`!
                         if let RvsdgOp::Unary {
                             op: UnOp::Len,
@@ -2139,44 +2377,44 @@ fn apply_cond(
                                 || (eff_op == BinOp::Eq && *k >= 1)
                                 || (eff_op == BinOp::Ne && *k == 0))
                         {
-                            env[seq.0].non_empty = true;
+                            env.get_mut(seq.0).non_empty = true;
                         }
                     } else if lhs.0 < env.len() && rhs.0 < env.len() {
                         // Relational interval transfer: e.g. `start > prefix.rfind("}")` where
                         // `rhs.lo == Some(-1)` proves `start >= 0`!
-                        let r_iv = env[rhs.0].interval;
-                        let l_iv = env[lhs.0].interval;
+                        let r_iv = env.get(rhs.0).interval;
+                        let l_iv = env.get(lhs.0).interval;
                         match eff_op {
                             BinOp::Gt => {
                                 if let Some(r_lo) = r_iv.lo {
-                                    refine_int_cmp(&mut env[lhs.0], BinOp::Gt, r_lo, unsat);
+                                    refine_int_cmp(env.get_mut(lhs.0), BinOp::Gt, r_lo, unsat);
                                 }
                                 if let Some(l_hi) = l_iv.hi {
-                                    refine_int_cmp(&mut env[rhs.0], BinOp::Lt, l_hi, unsat);
+                                    refine_int_cmp(env.get_mut(rhs.0), BinOp::Lt, l_hi, unsat);
                                 }
                             }
                             BinOp::Ge => {
                                 if let Some(r_lo) = r_iv.lo {
-                                    refine_int_cmp(&mut env[lhs.0], BinOp::Ge, r_lo, unsat);
+                                    refine_int_cmp(env.get_mut(lhs.0), BinOp::Ge, r_lo, unsat);
                                 }
                                 if let Some(l_hi) = l_iv.hi {
-                                    refine_int_cmp(&mut env[rhs.0], BinOp::Le, l_hi, unsat);
+                                    refine_int_cmp(env.get_mut(rhs.0), BinOp::Le, l_hi, unsat);
                                 }
                             }
                             BinOp::Lt => {
                                 if let Some(r_hi) = r_iv.hi {
-                                    refine_int_cmp(&mut env[lhs.0], BinOp::Lt, r_hi, unsat);
+                                    refine_int_cmp(env.get_mut(lhs.0), BinOp::Lt, r_hi, unsat);
                                 }
                                 if let Some(l_lo) = l_iv.lo {
-                                    refine_int_cmp(&mut env[rhs.0], BinOp::Gt, l_lo, unsat);
+                                    refine_int_cmp(env.get_mut(rhs.0), BinOp::Gt, l_lo, unsat);
                                 }
                             }
                             BinOp::Le => {
                                 if let Some(r_hi) = r_iv.hi {
-                                    refine_int_cmp(&mut env[lhs.0], BinOp::Le, r_hi, unsat);
+                                    refine_int_cmp(env.get_mut(lhs.0), BinOp::Le, r_hi, unsat);
                                 }
                                 if let Some(l_lo) = l_iv.lo {
-                                    refine_int_cmp(&mut env[rhs.0], BinOp::Ge, l_lo, unsat);
+                                    refine_int_cmp(env.get_mut(rhs.0), BinOp::Ge, l_lo, unsat);
                                 }
                             }
                             _ => {}
@@ -2187,14 +2425,14 @@ fn apply_cond(
                     if lhs.0 < env.len()
                         && let RvsdgOp::Unknown(map_name) = &func.node(*rhs).op
                     {
-                        env[lhs.0].proven_in_maps.insert(map_name.clone());
+                        env.get_mut(lhs.0).proven_in_maps.insert(map_name.clone());
                     }
                 }
                 BinOp::NotIn if negated => {
                     if lhs.0 < env.len()
                         && let RvsdgOp::Unknown(map_name) = &func.node(*rhs).op
                     {
-                        env[lhs.0].proven_in_maps.insert(map_name.clone());
+                        env.get_mut(lhs.0).proven_in_maps.insert(map_name.clone());
                     }
                 }
                 _ => {}
@@ -2207,28 +2445,22 @@ fn apply_cond(
             ..
         } if !negated => {
             // Substring containment guards (`s.includes("?") ? s.indexOf("?") : ...`,
-            // `s.startsWith(root + "/")` guarding `s.lastIndexOf("/")`) prove `>= 0` for
-            // `indexOf`/`lastIndexOf`/`find`/`rfind` on the same receiver!
+            // `s.startsWith(root + "/")` guarding `s.lastIndexOf("/")`) prove `>= 0` in O(1)
+            // using precomputed `search_by_recv`!
             if matches!(
                 callee.as_str(),
                 "includes" | "contains" | "startsWith" | "startswith" | "endsWith" | "endswith"
             ) && let Some(guard_recv) = receiver
+                && let Some(search_ids) = search_by_recv.get(guard_recv)
             {
                 let guard_str = args.first().and_then(|&a| match &func.node(a).op {
                     RvsdgOp::Const(ConstVal::Str(s)) => Some(s.as_str()),
                     _ => None,
                 });
                 let guard_arg0 = args.first().copied();
-                for n in &func.nodes {
-                    if n.id.0 < env.len()
-                        && let RvsdgOp::Call {
-                            callee: sc,
-                            receiver: Some(sr),
-                            args: sargs,
-                            ..
-                        } = &n.op
-                        && matches!(sc.as_str(), "indexOf" | "lastIndexOf" | "find" | "rfind")
-                        && sr == guard_recv
+                for &sid in search_ids {
+                    if sid.0 < env.len()
+                        && let RvsdgOp::Call { args: sargs, .. } = &func.node(sid).op
                     {
                         let search_str = sargs.first().and_then(|&a| match &func.node(a).op {
                             RvsdgOp::Const(ConstVal::Str(s)) => Some(s.as_str()),
@@ -2240,8 +2472,8 @@ fn apply_cond(
                                 callee.as_str(),
                                 "startsWith" | "startswith" | "endsWith" | "endswith"
                             ) && search_str.is_some());
-                        if same_needle && env[n.id.0].interval.lo == Some(-1) {
-                            env[n.id.0].interval.lo = Some(0);
+                        if same_needle && env.get(sid.0).interval.lo == Some(-1) {
+                            env.get_mut(sid.0).interval.lo = Some(0);
                         }
                     }
                 }
@@ -2264,8 +2496,9 @@ fn apply_cond(
             ) && let Some(&arg0) = args.first()
                 && arg0.0 < env.len()
             {
-                env[arg0.0].nullability = NullState::MustBeNonNull;
-                env[arg0.0].non_empty = true;
+                let f = env.get_mut(arg0.0);
+                f.nullability = NullState::MustBeNonNull;
+                f.non_empty = true;
             }
             if let Some(outcomes) = callee_outcomes.get(callee.as_str()) {
                 for o in outcomes {
@@ -2273,14 +2506,16 @@ fn apply_cond(
                         && let Some(&guarded) = args.get(*idx)
                         && guarded.0 < env.len()
                     {
-                        env[guarded.0].nullability = NullState::MustBeNonNull;
-                        env[guarded.0].non_empty = true;
+                        let f = env.get_mut(guarded.0);
+                        f.nullability = NullState::MustBeNonNull;
+                        f.non_empty = true;
                     }
                 }
             }
-            env[cond.0].nullability = NullState::MustBeNonNull;
-            env[cond.0].non_empty = true;
-            env[cond.0].nonzero = true;
+            let fc = env.get_mut(cond.0);
+            fc.nullability = NullState::MustBeNonNull;
+            fc.non_empty = true;
+            fc.nonzero = true;
         }
         RvsdgOp::Param { .. }
         | RvsdgOp::ObjGet { .. }
@@ -2294,12 +2529,13 @@ fn apply_cond(
         {
             // Truthiness guard: `if x:` (or `!x || x.foo`) guarantees `x` is non-null, non-empty,
             // and non-zero (and is UNSAT if `x` is proven `MustBeNull`!).
-            if env[cond.0].nullability == NullState::MustBeNull {
+            if env.get(cond.0).nullability == NullState::MustBeNull {
                 *unsat = true;
             }
-            env[cond.0].nullability = NullState::MustBeNonNull;
-            env[cond.0].non_empty = true;
-            env[cond.0].nonzero = true;
+            let fc = env.get_mut(cond.0);
+            fc.nullability = NullState::MustBeNonNull;
+            fc.non_empty = true;
+            fc.nonzero = true;
         }
         _ => {}
     }

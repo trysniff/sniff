@@ -39,6 +39,7 @@ pub struct ScanOptions {
     pub only: Vec<String>,
     pub check: CheckMode,
     pub offline: bool,
+    pub include_open: bool,
     pub format: ReportFormat,
     pub output: Option<PathBuf>,
     pub max_queries: usize,
@@ -54,6 +55,7 @@ impl Default for ScanOptions {
             only: Vec::new(),
             check: CheckMode::All,
             offline: false,
+            include_open: false,
             format: ReportFormat::Md,
             output: None,
             max_queries: 60,
@@ -452,36 +454,10 @@ pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
         .collect();
 
     if opts.offline {
-        // Offline $0 mode: surface top deterministic candidates clearly tagged as offline candidates.
-        for (q, dc) in drifted_queries.into_iter().take(15) {
-            findings.push(Finding {
-                id: format!("SNF-{next_id:03}"),
-                tier: FindingTier::Medium,
-                category: FindingCategory::Contract,
-                kind: "d1-drifted-clone-missing-guard".to_string(),
-                verification: VerificationMode::OfflineCandidate,
-                confidence: "unverified".to_string(),
-                file: q.assumption.file_path,
-                line: q.assumption.line,
-                end_line: q.assumption.line,
-                function: q.assumption.function,
-                secondary_file: Some(dc.guarded_file),
-                secondary_line: Some(dc.guarded_start_line),
-                secondary_function: Some(dc.guarded_function),
-                proof_fact: q.minimal_premise,
-                detail: format!("Boundary symbol: `{}`", q.boundary_symbol),
-                actionable_fix:
-                    "Verify manually or re-run without `--offline` for oracle confirmation."
-                        .to_string(),
-            });
-            next_id += 1;
-        }
-        for q in async_queries
-            .into_iter()
-            .take(15)
-            .chain(a3_queries.into_iter().take(20))
-            .chain(swallow_queries.into_iter().take(15))
-        {
+        // Offline $0 mode: by default emit deterministic / high-precision findings (`SAT`, `A2`,
+        // scoped `D2`, and balanced structural slop). Unverified abductive `OPEN` probes (`D1`,
+        // `A3`, `D3`, `ResourceLeak`) are opt-in via `--include-open`.
+        for q in async_queries.into_iter().take(15) {
             findings.push(Finding {
                 id: format!("SNF-{next_id:03}"),
                 tier: FindingTier::Medium,
@@ -504,27 +480,79 @@ pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
             });
             next_id += 1;
         }
-        for q in leak_queries.into_iter().take(15) {
-            findings.push(Finding {
-                id: format!("SNF-{next_id:03}"),
-                tier: FindingTier::Medium,
-                category: FindingCategory::Contract,
-                kind: "resource-leak".to_string(),
-                verification: VerificationMode::OfflineCandidate,
-                confidence: "unverified".to_string(),
-                file: q.assumption.file_path,
-                line: q.assumption.line,
-                end_line: q.assumption.line,
-                function: q.assumption.function,
-                secondary_file: None,
-                secondary_line: None,
-                secondary_function: None,
-                proof_fact: q.minimal_premise,
-                detail: format!("Boundary symbol: `{}`", q.boundary_symbol),
-                actionable_fix: "Ensure resource cleanup in a `with`/`try..finally` block."
-                    .to_string(),
-            });
-            next_id += 1;
+        if opts.include_open {
+            for (q, dc) in drifted_queries.into_iter().take(15) {
+                findings.push(Finding {
+                    id: format!("SNF-{next_id:03}"),
+                    tier: FindingTier::Medium,
+                    category: FindingCategory::Contract,
+                    kind: "d1-drifted-clone-missing-guard".to_string(),
+                    verification: VerificationMode::OfflineCandidate,
+                    confidence: "unverified".to_string(),
+                    file: q.assumption.file_path,
+                    line: q.assumption.line,
+                    end_line: q.assumption.line,
+                    function: q.assumption.function,
+                    secondary_file: Some(dc.guarded_file),
+                    secondary_line: Some(dc.guarded_start_line),
+                    secondary_function: Some(dc.guarded_function),
+                    proof_fact: q.minimal_premise,
+                    detail: format!("Boundary symbol: `{}`", q.boundary_symbol),
+                    actionable_fix:
+                        "Verify manually or re-run without `--offline` for oracle confirmation."
+                            .to_string(),
+                });
+                next_id += 1;
+            }
+            for q in a3_queries
+                .into_iter()
+                .take(20)
+                .chain(swallow_queries.into_iter().take(15))
+            {
+                findings.push(Finding {
+                    id: format!("SNF-{next_id:03}"),
+                    tier: FindingTier::Medium,
+                    category: FindingCategory::Contract,
+                    kind: contract_kind(&q),
+                    verification: VerificationMode::OfflineCandidate,
+                    confidence: "unverified".to_string(),
+                    file: q.assumption.file_path,
+                    line: q.assumption.line,
+                    end_line: q.assumption.line,
+                    function: q.assumption.function,
+                    secondary_file: None,
+                    secondary_line: None,
+                    secondary_function: None,
+                    proof_fact: q.minimal_premise,
+                    detail: format!("Boundary symbol: `{}`", q.boundary_symbol),
+                    actionable_fix:
+                        "Verify manually or re-run without `--offline` for oracle confirmation."
+                            .to_string(),
+                });
+                next_id += 1;
+            }
+            for q in leak_queries.into_iter().take(15) {
+                findings.push(Finding {
+                    id: format!("SNF-{next_id:03}"),
+                    tier: FindingTier::Medium,
+                    category: FindingCategory::Contract,
+                    kind: "resource-leak".to_string(),
+                    verification: VerificationMode::OfflineCandidate,
+                    confidence: "unverified".to_string(),
+                    file: q.assumption.file_path,
+                    line: q.assumption.line,
+                    end_line: q.assumption.line,
+                    function: q.assumption.function,
+                    secondary_file: None,
+                    secondary_line: None,
+                    secondary_function: None,
+                    proof_fact: q.minimal_premise,
+                    detail: format!("Boundary symbol: `{}`", q.boundary_symbol),
+                    actionable_fix: "Ensure resource cleanup in a `with`/`try..finally` block."
+                        .to_string(),
+                });
+                next_id += 1;
+            }
         }
         for cand in select_balanced_slop(slop_candidates, 30) {
             findings.push(Finding {

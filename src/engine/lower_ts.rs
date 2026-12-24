@@ -1699,13 +1699,24 @@ impl TsLowerCtx<'_> {
         let mut surviving: Vec<(HashMap<String, NodeId>, NodeId)> = Vec::new();
         let mut fallthrough_env: Option<HashMap<String, NodeId>> = None;
 
-        for case in &sw.cases {
+        for (idx, case) in sw.cases.iter().enumerate() {
             let cline = self.line_of(case.span);
-            if case.test.is_none() {
+            let rhs_node = if let Some(test) = &case.test {
+                self.lower_expr(test, env)
+            } else {
                 has_default = true;
-            }
+                self.func.push_node(
+                    RvsdgOp::Const(ConstVal::Int(idx as i64)),
+                    cline,
+                    &self.path_conds,
+                )
+            };
             let guard = self.func.push_node(
-                RvsdgOp::Unknown("switch_case".into()),
+                RvsdgOp::Binary {
+                    op: BinOp::Eq,
+                    lhs: disc,
+                    rhs: rhs_node,
+                },
                 cline,
                 &self.path_conds,
             );

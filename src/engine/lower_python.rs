@@ -1319,7 +1319,17 @@ impl PyLowerCtx<'_> {
                 }
                 // Track unmanaged resource/lock acquisition outside `with`/`async with`:
                 // e.g. `lock.acquire()` or `conn = sqlite3.connect(...)` or `f = open(...)`.
+                // Exclude in-memory PIL/Pillow `Image.open(...)` or `BytesIO` wrappers.
+                let is_in_memory_image_open = callee == "open"
+                    && matches!(
+                        c.func.as_ref(),
+                        Expr::Attribute(a) if matches!(
+                            py_expr_ident(&a.value).as_deref(),
+                            Some("Image" | "PIL" | "xr" | "xarray")
+                        )
+                    );
                 if !self.in_with_context
+                    && !is_in_memory_image_open
                     && ((callee == "acquire" && receiver.is_some())
                         || matches!(callee.as_str(), "open" | "connect" | "create_connection"))
                 {

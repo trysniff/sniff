@@ -61,6 +61,12 @@ pub struct CliArgs {
 
     #[arg(
         long,
+        help = "in --offline mode, also include unverified abductive OPEN probes (A3, D1, D3, ResourceLeak)"
+    )]
+    pub include_open: bool,
+
+    #[arg(
+        long,
         default_value_t = 60,
         value_name = "N",
         help = "maximum number of binary oracle queries per scan"
@@ -118,6 +124,7 @@ pub fn run(args: CliArgs) -> Result<i32, Box<dyn std::error::Error>> {
                 only: args.only,
                 check: args.check,
                 offline: args.offline,
+                include_open: args.include_open,
                 format: args.format,
                 output: args.output,
                 max_queries: args.max_queries,

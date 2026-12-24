@@ -974,6 +974,188 @@ def legitimate_param_guard(user):
 }
 
 #[test]
+fn trust_hardening_a3_resource_leak_s2_unsafe_switch_and_offline_default() {
+    use super::aar::{ResolutionVerdict, mine_may_belief_outliers, resolve_function_assumptions};
+    use super::pipeline::{CheckMode, ScanOptions, run_scan};
+    use super::slop::{SlopKind, analyze_cross_file_slop};
+    use super::summaries::{FunctionSummary, LocalConeIndex};
+    use std::collections::{BTreeMap, HashMap};
+
+    // 1. Rust `unsafe { ... }` block uses param (`into_repr(v)`) -> must NOT fire S2!
+    let rs_unsafe = r#"
+const fn into_repr(v: u32) -> u32 {
+    unsafe { core::mem::transmute(v) }
+}
+pub fn a(x: u32) -> u32 { into_repr(x) }
+pub fn b(x: u32) -> u32 { into_repr(x) }
+pub fn c(x: u32) -> u32 { into_repr(x) }
+"#;
+    // 2. TS `switch (tier)` discriminant -> must NOT fire S2!
+    let ts_switch = r#"
+function tierCapability(tier: string): number {
+    switch (tier) {
+        case "a": return 1;
+        case "b": return 2;
+        default: return 0;
+    }
+}
+export function x() { return tierCapability("a") + tierCapability("b") + tierCapability("c"); }
+"#;
+    for (fname, src) in [("atomic.rs", rs_unsafe), ("tiers.ts", ts_switch)] {
+        let ir = lower_source_file(fname, src).unwrap();
+        let mut files = BTreeMap::new();
+        let mut sums = HashMap::new();
+        for f in &ir.functions {
+            sums.insert(
+                (fname.to_string(), f.qual_name.clone(), f.start_line),
+                FunctionSummary::from_rvsdg(f),
+            );
+        }
+        files.insert(fname.to_string(), ir);
+        let cone = LocalConeIndex {
+            repo_root: std::path::PathBuf::from("."),
+            files_indexed: 1,
+            files,
+            summaries: sums,
+            call_edges: Vec::new(),
+            elapsed_ms: 0,
+        };
+        let s2_hits: Vec<_> = analyze_cross_file_slop(&cone)
+            .into_iter()
+            .filter(|c| c.kind == SlopKind::ConstantPlumbedParam)
+            .collect();
+        assert!(
+            s2_hits.is_empty(),
+            "unsafe block / switch discriminant in `{fname}` must NOT fire S2: {s2_hits:?}"
+        );
+    }
+
+    // 3. ResourceLeak hardening: `Image.open`, `pool.acquire()` returned, `os.fdopen`, and `with ctx:`.
+    let py_res = r#"
+def extract_img(stream):
+    image = Image.open(io.BytesIO(stream.get_data()))
+    return image.convert("RGB")
+
+def get_connection(self):
+    connection = self.pool.acquire()
+    connection.handler = self._h
+    return connection
+
+def overwrite_json(path, data):
+    fd = os.open(path, 1)
+    with os.fdopen(fd, "w") as f:
+        json.dump(data, f)
+
+def migrate_out(output):
+    if output is None:
+        ctx = nullcontext(sys.stdout)
+    else:
+        ctx = output.open("w")
+    with ctx as stream:
+        stream.write("ok")
+"#;
+    let res_ir = lower_source_file("res_ok.py", py_res).unwrap();
+    for f in &res_ir.functions {
+        let leaks: Vec<_> = resolve_function_assumptions(f, &res_ir, None)
+            .into_iter()
+            .filter(|r| {
+                matches!(
+                    &r.verdict,
+                    ResolutionVerdict::AbductivelyOpen { boundary_symbol, .. }
+                        if boundary_symbol.starts_with("resource:")
+                )
+            })
+            .collect();
+        assert!(
+            leaks.is_empty(),
+            "safely managed resource in `{}` must NOT fire ResourceLeak: {leaks:?}",
+            f.name
+        );
+    }
+
+    // 4. A3 hardening: generic stdlib/ORM methods (`insert`, `first`, `as_ref`) must NOT fire A3.
+    let rs_a3 = r#"
+struct M;
+impl M { fn insert(&mut self, k: i32) -> Option<i32> { Some(k) } }
+pub fn c1(m: &mut M) -> i32 { if let Some(v) = m.insert(1) { v } else { 0 } }
+pub fn c2(m: &mut M) -> i32 { if let Some(v) = m.insert(2) { v } else { 0 } }
+pub fn c3(m: &mut M) -> i32 { if let Some(v) = m.insert(3) { v } else { 0 } }
+pub fn c4(m: &mut M) -> i32 { m.insert(4).unwrap() }
+"#;
+    let a3_ir = lower_source_file("m.rs", rs_a3).unwrap();
+    let mut a3_files = BTreeMap::new();
+    let mut a3_sums = HashMap::new();
+    for f in &a3_ir.functions {
+        a3_sums.insert(
+            ("m.rs".to_string(), f.qual_name.clone(), f.start_line),
+            FunctionSummary::from_rvsdg(f),
+        );
+    }
+    a3_files.insert("m.rs".to_string(), a3_ir);
+    let a3_cone = LocalConeIndex {
+        repo_root: std::path::PathBuf::from("."),
+        files_indexed: 1,
+        files: a3_files,
+        summaries: a3_sums,
+        call_edges: Vec::new(),
+        elapsed_ms: 0,
+    };
+    let a3_hits = mine_may_belief_outliers(&a3_cone);
+    assert!(
+        a3_hits.is_empty(),
+        "generic stdlib method `insert` must NOT fire A3: {a3_hits:?}"
+    );
+
+    // 5. Offline default excludes unverified OPEN probes (`d3-mutation-silent-swallow`) unless `--include-open` is set.
+    let tmp = tempfile::TempDir::with_prefix("sniff-offline-open-").unwrap();
+    std::fs::write(
+        tmp.path().join("swallow.py"),
+        r#"
+def save_item(db, item):
+    try:
+        db.commit(item)
+    except Exception:
+        pass
+"#,
+    )
+    .unwrap();
+    let base_report = run_scan(&ScanOptions {
+        target_path: tmp.path().to_path_buf(),
+        check: CheckMode::Contracts,
+        offline: true,
+        include_open: false,
+        skip_dotenv: true,
+        ..ScanOptions::default()
+    })
+    .unwrap();
+    let open_report = run_scan(&ScanOptions {
+        target_path: tmp.path().to_path_buf(),
+        check: CheckMode::Contracts,
+        offline: true,
+        include_open: true,
+        skip_dotenv: true,
+        ..ScanOptions::default()
+    })
+    .unwrap();
+    assert!(
+        !base_report
+            .findings
+            .iter()
+            .any(|f| f.kind == "d3-mutation-silent-swallow"),
+        "default --offline must not emit unverified OPEN D3 probes: {:?}",
+        base_report.findings
+    );
+    assert!(
+        open_report
+            .findings
+            .iter()
+            .any(|f| f.kind == "d3-mutation-silent-swallow"),
+        "--offline --include-open must include unverified OPEN D3 probes: {:?}",
+        open_report.findings
+    );
+}
+
+#[test]
 fn cross_file_architectural_slop_s5_s1_repack_and_s7_single_impl() {
     use super::slop::{
         SlopKind, analyze_cross_file_slop, detect_s5_ceremony_compression,
