@@ -30,7 +30,31 @@ pub(crate) fn lower_ts_file(file_path: &str, source: &str) -> Option<FileIr> {
     let mut exports = Vec::new();
     let mut functions = Vec::new();
     let mut const_map_keys = HashMap::new();
+    let mut module_consts: HashMap<String, ConstVal> = HashMap::new();
     let mut class_nonnull_fields: HashMap<String, Vec<String>> = HashMap::new();
+
+    // Pre-collect module-level scalar `const` declarations (`const MAX_COLS = 78`) so functions
+    // resolve them as exact constants rather than unknown intervals.
+    for stmt in &parsed.program.body {
+        let decl_opt = match stmt {
+            Statement::ExportNamedDeclaration(exp) => exp.declaration.as_ref(),
+            other => other.as_declaration(),
+        };
+        if let Some(Declaration::VariableDeclaration(vd)) = decl_opt
+            && vd.kind == oxc_ast::ast::VariableDeclarationKind::Const
+        {
+            for d in &vd.declarations {
+                if let BindingPatternKind::BindingIdentifier(id) = &d.id.kind
+                    && let Some(init) = &d.init
+                {
+                    let cv = eval_simple_ts_const(init);
+                    if matches!(cv, ConstVal::Int(_) | ConstVal::Bool(_) | ConstVal::Str(_)) {
+                        module_consts.insert(id.name.to_string(), cv);
+                    }
+                }
+            }
+        }
+    }
 
     for stmt in &parsed.program.body {
         lower_top_stmt(
@@ -39,6 +63,7 @@ pub(crate) fn lower_ts_file(file_path: &str, source: &str) -> Option<FileIr> {
             language,
             &starts,
             false,
+            &module_consts,
             &mut imports,
             &mut exports,
             &mut functions,
@@ -65,6 +90,7 @@ fn lower_top_stmt(
     language: &str,
     starts: &[usize],
     exported: bool,
+    module_consts: &HashMap<String, ConstVal>,
     imports: &mut Vec<ImportBinding>,
     exports: &mut Vec<String>,
     functions: &mut Vec<RvsdgFunction>,
@@ -110,6 +136,7 @@ fn lower_top_stmt(
                     language,
                     starts,
                     true,
+                    module_consts,
                     exports,
                     functions,
                     const_map_keys,
@@ -129,8 +156,19 @@ fn lower_top_stmt(
                 exports.push(name.clone());
                 if let Some(body) = &f.body {
                     lower_ts_function(
-                        file_path, language, starts, None, &name, &f.params, body, false, f.span,
-                        true, f.r#async, functions,
+                        file_path,
+                        language,
+                        starts,
+                        module_consts,
+                        None,
+                        &name,
+                        &f.params,
+                        body,
+                        false,
+                        f.span,
+                        true,
+                        f.r#async,
+                        functions,
                     );
                 }
             }
@@ -140,6 +178,7 @@ fn lower_top_stmt(
                     file_path,
                     language,
                     starts,
+                    module_consts,
                     None,
                     "default",
                     &arrow.params,
@@ -161,6 +200,7 @@ fn lower_top_stmt(
                     language,
                     starts,
                     exported,
+                    module_consts,
                     exports,
                     functions,
                     const_map_keys,
@@ -178,6 +218,7 @@ fn lower_decl(
     language: &str,
     starts: &[usize],
     exported: bool,
+    module_consts: &HashMap<String, ConstVal>,
     exports: &mut Vec<String>,
     functions: &mut Vec<RvsdgFunction>,
     const_map_keys: &mut HashMap<String, Vec<String>>,
@@ -194,8 +235,19 @@ fn lower_decl(
                 exports.push(name.clone());
             }
             lower_ts_function(
-                file_path, language, starts, None, &name, &f.params, body, false, f.span, exported,
-                f.r#async, functions,
+                file_path,
+                language,
+                starts,
+                module_consts,
+                None,
+                &name,
+                &f.params,
+                body,
+                false,
+                f.span,
+                exported,
+                f.r#async,
+                functions,
             );
         }
         Declaration::VariableDeclaration(vd) => {
@@ -214,6 +266,7 @@ fn lower_decl(
                             file_path,
                             language,
                             starts,
+                            module_consts,
                             None,
                             &name,
                             &arrow.params,
@@ -231,8 +284,19 @@ fn lower_decl(
                                 exports.push(name.clone());
                             }
                             lower_ts_function(
-                                file_path, language, starts, None, &name, &f.params, body, false,
-                                f.span, exported, f.r#async, functions,
+                                file_path,
+                                language,
+                                starts,
+                                module_consts,
+                                None,
+                                &name,
+                                &f.params,
+                                body,
+                                false,
+                                f.span,
+                                exported,
+                                f.r#async,
+                                functions,
                             );
                         }
                     }
@@ -277,6 +341,7 @@ fn lower_decl(
                         file_path,
                         language,
                         starts,
+                        module_consts,
                         Some(&cls_name),
                         &mname,
                         &m.value.params,
@@ -306,6 +371,7 @@ fn lower_ts_function(
     file_path: &str,
     language: &str,
     starts: &[usize],
+    module_consts: &HashMap<String, ConstVal>,
     owner_class: Option<&str>,
     name: &str,
     params: &FormalParameters<'_>,
@@ -369,6 +435,7 @@ fn lower_ts_function(
     let hoisted_fn_mutations = collect_ts_hoisted_fn_mutations(&body.statements);
     let mut ctx = TsLowerCtx {
         starts,
+        module_consts,
         func: &mut func,
         effect: NodeId(0),
         path_conds: Vec::new(),
@@ -446,6 +513,7 @@ fn prop_key_name(key: &PropertyKey<'_>) -> Option<String> {
 
 struct TsLowerCtx<'a> {
     starts: &'a [usize],
+    module_consts: &'a HashMap<String, ConstVal>,
     func: &'a mut RvsdgFunction,
     effect: NodeId,
     path_conds: Vec<PathCond>,
@@ -718,6 +786,47 @@ impl TsLowerCtx<'_> {
             }
             Statement::ForStatement(f) => {
                 let line = self.line_of(f.span);
+                // Lower `for (let i = 0; ...; i++)` initializer so loop index `i` has a sound
+                // `[0, +inf)` non-negative interval inside the loop body (without pinning `i == 0`).
+                if let Some(init) = &f.init {
+                    match init {
+                        oxc_ast::ast::ForStatementInit::VariableDeclaration(vd) => {
+                            for d in &vd.declarations {
+                                let init_val = match &d.init {
+                                    Some(e) => self.lower_expr(e, env),
+                                    None => self.func.push_node(
+                                        RvsdgOp::Const(ConstVal::Null),
+                                        line,
+                                        &self.path_conds,
+                                    ),
+                                };
+                                let bound_val = if let BindingPatternKind::BindingIdentifier(id) =
+                                    &d.id.kind
+                                    && matches!(
+                                        self.func.node(init_val).op,
+                                        RvsdgOp::Const(ConstVal::Int(v)) if v >= 0
+                                    )
+                                    && f.update.as_ref().is_some_and(|u| {
+                                        ts_expr_is_non_decreasing_update(u, id.name.as_str())
+                                    }) {
+                                    self.func.push_node(
+                                        RvsdgOp::Unknown(format!("nonneg_loop_{}", id.name)),
+                                        line,
+                                        &self.path_conds,
+                                    )
+                                } else {
+                                    init_val
+                                };
+                                self.bind_pattern(&d.id.kind, bound_val, line, env);
+                            }
+                        }
+                        other => {
+                            if let Some(e) = other.as_expression() {
+                                let _ = self.lower_expr(e, env);
+                            }
+                        }
+                    }
+                }
                 let cond = match &f.test {
                     Some(t) => self.lower_expr(t, env),
                     None => self.func.push_node(
@@ -748,6 +857,10 @@ impl TsLowerCtx<'_> {
             Statement::WhileStatement(w) => {
                 let line = self.line_of(w.span);
                 let cond = self.lower_expr(&w.test, env);
+                let is_while_true = matches!(
+                    self.func.node(cond).op,
+                    RvsdgOp::Const(ConstVal::Bool(true))
+                );
                 let eff_in = self.effect;
                 let before_env = env.clone();
                 let saved_pcs = self.path_conds.len();
@@ -759,6 +872,13 @@ impl TsLowerCtx<'_> {
                 self.path_conds.truncate(saved_pcs);
                 let eff_out = self.effect;
                 self.merge_loop_exit_env(&before_env, env, cond, eff_in, eff_out, line);
+                if is_while_true && let Some(break_guard) = find_single_ts_break_guard(&w.body) {
+                    let exit_cond = self.lower_expr(break_guard, env);
+                    self.path_conds.push(PathCond {
+                        cond: exit_cond,
+                        negated: false,
+                    });
+                }
                 self.effect = self.func.push_node(
                     RvsdgOp::Theta {
                         cond,
@@ -983,6 +1103,9 @@ impl TsLowerCtx<'_> {
                 }
                 if let Some(&n) = env.get(id.name.as_str()) {
                     n
+                } else if let Some(cv) = self.module_consts.get(id.name.as_str()) {
+                    self.func
+                        .push_node(RvsdgOp::Const(cv.clone()), line, &self.path_conds)
                 } else {
                     self.func.push_node(
                         RvsdgOp::Unknown(id.name.to_string()),
@@ -1119,6 +1242,7 @@ impl TsLowerCtx<'_> {
                 let arg = self.lower_expr(&u.argument, env);
                 let op = match u.operator {
                     UnaryOperator::LogicalNot => UnOp::Not,
+                    UnaryOperator::BitwiseNot => UnOp::BitNot,
                     UnaryOperator::UnaryNegation => {
                         if let RvsdgOp::Const(ConstVal::Int(n)) = self.func.node(arg).op {
                             return self.func.push_node(
@@ -2096,6 +2220,92 @@ fn ts_expr_ident(expr: &Expression<'_>) -> Option<String> {
             ts_expr_ident(&s.object).map(|b| format!("{b}.{}", s.property.name))
         }
         _ => None,
+    }
+}
+
+fn ts_expr_is_non_decreasing_update(expr: &Expression<'_>, var: &str) -> bool {
+    match expr.without_parenthesized() {
+        Expression::UpdateExpression(u)
+            if matches!(u.operator, oxc_syntax::operator::UpdateOperator::Increment) =>
+        {
+            matches!(
+                &u.argument,
+                oxc_ast::ast::SimpleAssignmentTarget::AssignmentTargetIdentifier(id)
+                    if id.name.as_str() == var
+            )
+        }
+        Expression::AssignmentExpression(a)
+            if matches!(
+                a.operator,
+                oxc_syntax::operator::AssignmentOperator::Addition
+            ) =>
+        {
+            matches!(
+                &a.left,
+                AssignmentTarget::AssignmentTargetIdentifier(id) if id.name.as_str() == var
+            ) && matches!(eval_simple_ts_const(&a.right), ConstVal::Int(k) if k >= 0)
+        }
+        _ => false,
+    }
+}
+
+fn find_single_ts_break_guard<'a>(body: &'a Statement<'a>) -> Option<&'a Expression<'a>> {
+    let stmts: &[Statement<'a>] = match body {
+        Statement::BlockStatement(b) => &b.body,
+        other => std::slice::from_ref(other),
+    };
+    let mut guards: Vec<&'a Expression<'a>> = Vec::new();
+    let mut has_unconditional_or_nested_break = false;
+    fn scan<'a>(
+        stmts: &'a [Statement<'a>],
+        guards: &mut Vec<&'a Expression<'a>>,
+        other_break: &mut bool,
+        in_nested_loop: bool,
+    ) {
+        for s in stmts {
+            match s {
+                Statement::BreakStatement(_) if !in_nested_loop => *other_break = true,
+                Statement::IfStatement(i) if !in_nested_loop => {
+                    let cons_breaks = matches!(&i.consequent, Statement::BreakStatement(_))
+                        || matches!(
+                            &i.consequent,
+                            Statement::BlockStatement(b) if b.body.last().is_some_and(|st| matches!(st, Statement::BreakStatement(_)))
+                        );
+                    if cons_breaks && i.alternate.is_none() {
+                        guards.push(&i.test);
+                    } else {
+                        scan(
+                            std::slice::from_ref(&i.consequent),
+                            guards,
+                            other_break,
+                            false,
+                        );
+                        if let Some(alt) = &i.alternate {
+                            scan(std::slice::from_ref(alt), guards, other_break, false);
+                        }
+                    }
+                }
+                Statement::BlockStatement(b) => scan(&b.body, guards, other_break, in_nested_loop),
+                Statement::ForStatement(_)
+                | Statement::ForInStatement(_)
+                | Statement::ForOfStatement(_)
+                | Statement::WhileStatement(_)
+                | Statement::DoWhileStatement(_)
+                | Statement::SwitchStatement(_) => {}
+                _ => {}
+            }
+        }
+    }
+    scan(
+        stmts,
+        &mut guards,
+        &mut has_unconditional_or_nested_break,
+        false,
+    );
+    if !has_unconditional_or_nested_break && guards.len() == 1 {
+        Some(guards[0])
+    } else {
+        None
     }
 }
 

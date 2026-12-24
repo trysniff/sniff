@@ -186,9 +186,16 @@ impl ValueFact {
             .intersection(&other.proven_in_maps)
             .cloned()
             .collect();
+        let interval = self.interval.join(other.interval);
+        let raw_witness = self
+            .concrete_witness_origin
+            .clone()
+            .or_else(|| other.concrete_witness_origin.clone());
+        let concrete_witness_origin =
+            raw_witness.filter(|w| !(w.contains("-1") && interval.is_non_negative()));
         Self {
             nullability,
-            interval: self.interval.join(other.interval),
+            interval,
             nonzero: self.nonzero && other.nonzero,
             non_empty: self.non_empty && other.non_empty,
             is_empty_collection: self.is_empty_collection && other.is_empty_collection,
@@ -199,10 +206,7 @@ impl ValueFact {
                 .boundary_origin
                 .clone()
                 .or_else(|| other.boundary_origin.clone()),
-            concrete_witness_origin: self
-                .concrete_witness_origin
-                .clone()
-                .or_else(|| other.concrete_witness_origin.clone()),
+            concrete_witness_origin,
         }
     }
 }
@@ -1762,7 +1766,65 @@ fn is_infallible_builtin_callee(name: &str) -> bool {
             | "list"
             | "tuple"
             | "set"
+            | "Date"
+            | "object"
+            | "string"
+            | "number"
+            | "boolean"
+            | "array"
+            | "literal"
+            | "optional"
+            | "nullable"
+            | "record"
+            | "union"
+            | "enum"
     )
+}
+
+fn node_has_value_use(func: &RvsdgFunction, target: NodeId) -> bool {
+    if func.awaited_nodes.contains(&target)
+        || func.return_nodes.iter().any(|&(id, _, _)| id == target)
+        || func.throw_nodes.iter().any(|&(id, _, _)| id == target)
+    {
+        return true;
+    }
+    func.nodes.iter().any(|n| {
+        n.path_conds.iter().any(|pc| pc.cond == target)
+            || match &n.op {
+                RvsdgOp::Unary { arg, .. } => *arg == target,
+                RvsdgOp::Binary { lhs, rhs, .. } => *lhs == target || *rhs == target,
+                RvsdgOp::ObjPack { fields } => fields.iter().any(|(_, v)| *v == target),
+                RvsdgOp::ObjGet { base, .. } => *base == target,
+                RvsdgOp::IndexGet { base, index } => *base == target || *index == target,
+                RvsdgOp::Slice { base, start, end } => {
+                    *base == target || *start == Some(target) || *end == Some(target)
+                }
+                RvsdgOp::Call {
+                    receiver,
+                    args,
+                    kwargs,
+                    ..
+                } => {
+                    *receiver == Some(target)
+                        || args.contains(&target)
+                        || kwargs.iter().any(|(_, v)| *v == target)
+                }
+                RvsdgOp::Effect { args, .. } => args.contains(&target),
+                RvsdgOp::Gamma {
+                    cond,
+                    then_val,
+                    else_val,
+                    ..
+                } => *cond == target || *then_val == target || *else_val == target,
+                RvsdgOp::Theta {
+                    cond,
+                    init_val,
+                    body_val,
+                    ..
+                } => *cond == target || *init_val == target || *body_val == target,
+                _ => false,
+            }
+    })
 }
 
 fn resource_is_safely_managed(
@@ -1775,32 +1837,50 @@ fn resource_is_safely_managed(
     // (for `conn = pool.acquire()`, `res_node` may be `pool` while `conn` is the Call node).
     let mut tracked_ids: HashSet<NodeId> = HashSet::new();
     tracked_ids.insert(res_node);
+    let mut is_void_signal_connect = false;
     for n in &func.nodes {
         if n.line == acquire_line
+            && let RvsdgOp::Call {
+                callee, receiver, ..
+            } = &n.op
             && matches!(
-                &n.op,
-                RvsdgOp::Call { callee, .. }
-                    if matches!(
-                        callee.as_str(),
-                        "acquire" | "open" | "connect" | "create_connection" | "createConnection" | "openSync"
-                    )
+                callee.as_str(),
+                "acquire"
+                    | "open"
+                    | "connect"
+                    | "create_connection"
+                    | "createConnection"
+                    | "openSync"
             )
         {
             tracked_ids.insert(n.id);
+            // Event/signal subscriptions (`post_migrate.connect(handler, sender=self)`) have a
+            // receiver and discard the return value completely — not a leaked connection handle!
+            if callee == "connect" && receiver.is_some() && !node_has_value_use(func, n.id) {
+                is_void_signal_connect = true;
+            }
         }
     }
-    // Propagate through single-hop Gamma merges (`output_context = output.open(...)` then `with output_context:`).
-    let mut gamma_ids = Vec::new();
+    if is_void_signal_connect {
+        return true;
+    }
+    // Propagate through single-hop Gamma merges (`output_context = output.open(...)` then `with output_context:`)
+    // and wrapper constructors (`return File(open(...))` transferring ownership to the caller).
+    let mut derived_ids = Vec::new();
     for n in &func.nodes {
-        if let RvsdgOp::Gamma {
-            then_val, else_val, ..
-        } = &n.op
-            && (tracked_ids.contains(then_val) || tracked_ids.contains(else_val))
-        {
-            gamma_ids.push(n.id);
+        match &n.op {
+            RvsdgOp::Gamma {
+                then_val, else_val, ..
+            } if tracked_ids.contains(then_val) || tracked_ids.contains(else_val) => {
+                derived_ids.push(n.id);
+            }
+            RvsdgOp::Call { args, .. } if args.iter().any(|a| tracked_ids.contains(a)) => {
+                derived_ids.push(n.id);
+            }
+            _ => {}
         }
     }
-    tracked_ids.extend(gamma_ids);
+    tracked_ids.extend(derived_ids);
 
     // 0. Consumed by a `with`/`async with` context manager (`func.awaited_nodes`)!
     if func.awaited_nodes.iter().any(|id| tracked_ids.contains(id)) {
@@ -2011,6 +2091,12 @@ fn compute_base_facts(
             RvsdgOp::Unknown(name) => {
                 let mut f = ValueFact::unknown(Some(name.clone()), true);
                 f.nullability = NullState::MustBeNonNull;
+                if name.starts_with("nonneg_") {
+                    f.interval = IntInterval {
+                        lo: Some(0),
+                        hi: None,
+                    };
+                }
                 f
             }
             RvsdgOp::Unary { op, arg } => match op {
@@ -2048,7 +2134,7 @@ fn compute_base_facts(
                         concrete_witness_origin: a.concrete_witness_origin.clone(),
                     }
                 }
-                UnOp::Not | UnOp::IsNull | UnOp::IsNotNull | UnOp::Truthy => {
+                UnOp::Not | UnOp::IsNull | UnOp::IsNotNull | UnOp::Truthy | UnOp::BitNot => {
                     ValueFact::from_const(&ConstVal::Bool(true))
                 }
             },
@@ -2383,6 +2469,16 @@ fn apply_cond(
                 callee_outcomes,
                 search_by_recv,
             );
+        }
+        RvsdgOp::Unary {
+            op: UnOp::BitNot,
+            arg,
+        } => {
+            // In JS/TS, `~x` is truthy iff `x != -1` (`~(-1) === 0`), so `!!~idx` / `if (~idx)` guards `idx != -1`.
+            if arg.0 < env.len() {
+                let eff_op = if negated { BinOp::Eq } else { BinOp::Ne };
+                refine_int_cmp(env.get_mut(arg.0), eff_op, -1, unsat);
+            }
         }
         RvsdgOp::Unary {
             op: UnOp::IsNull,
@@ -3137,6 +3233,14 @@ fn refine_int_cmp(fact: &mut ValueFact, op: BinOp, k: i64, unsat: &mut bool) {
             }
         }
         _ => {}
+    }
+    if fact.interval.is_non_negative()
+        && fact
+            .concrete_witness_origin
+            .as_deref()
+            .is_some_and(|s| s.contains("-1"))
+    {
+        fact.concrete_witness_origin = None;
     }
     if fact.interval.is_empty() {
         *unsat = true;

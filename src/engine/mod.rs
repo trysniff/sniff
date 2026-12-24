@@ -49,6 +49,7 @@ pub(crate) enum UnOp {
     IsNull,
     IsNotNull,
     Truthy,
+    BitNot,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

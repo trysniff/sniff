@@ -18,7 +18,33 @@ pub(crate) fn lower_python_file(file_path: &str, source: &str) -> Option<FileIr>
     let mut exports = Vec::new();
     let mut functions = Vec::new();
     let mut const_map_keys = HashMap::new();
+    let mut module_consts: HashMap<String, ConstVal> = HashMap::new();
     let mut class_nonnull_fields: HashMap<String, Vec<String>> = HashMap::new();
+
+    // Pre-collect module-level scalar constants (`MAX_LEN = 78`) so functions resolve them accurately.
+    for stmt in &module.body {
+        match stmt {
+            Stmt::Assign(assign) if assign.targets.len() == 1 => {
+                if let Expr::Name(n) = &assign.targets[0] {
+                    let cv = eval_simple_py_const(&assign.value);
+                    if matches!(cv, ConstVal::Int(_) | ConstVal::Bool(_) | ConstVal::Str(_)) {
+                        module_consts.insert(n.id.to_string(), cv);
+                    }
+                }
+            }
+            Stmt::AnnAssign(assign) => {
+                if let Expr::Name(n) = assign.target.as_ref()
+                    && let Some(val) = assign.value.as_deref()
+                {
+                    let cv = eval_simple_py_const(val);
+                    if matches!(cv, ConstVal::Int(_) | ConstVal::Bool(_) | ConstVal::Str(_)) {
+                        module_consts.insert(n.id.to_string(), cv);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
 
     for stmt in &module.body {
         match stmt {
@@ -80,6 +106,7 @@ pub(crate) fn lower_python_file(file_path: &str, source: &str) -> Option<FileIr>
                 lower_py_function(
                     file_path,
                     &starts,
+                    &module_consts,
                     None,
                     &name,
                     &f.args,
@@ -100,6 +127,7 @@ pub(crate) fn lower_python_file(file_path: &str, source: &str) -> Option<FileIr>
                 lower_py_function(
                     file_path,
                     &starts,
+                    &module_consts,
                     None,
                     &name,
                     &f.args,
@@ -123,6 +151,7 @@ pub(crate) fn lower_python_file(file_path: &str, source: &str) -> Option<FileIr>
                             lower_py_function(
                                 file_path,
                                 &starts,
+                                &module_consts,
                                 Some(&cls_name),
                                 &mname,
                                 &f.args,
@@ -149,6 +178,7 @@ pub(crate) fn lower_python_file(file_path: &str, source: &str) -> Option<FileIr>
                             lower_py_function(
                                 file_path,
                                 &starts,
+                                &module_consts,
                                 Some(&cls_name),
                                 &mname,
                                 &f.args,
@@ -215,6 +245,7 @@ fn extract_const_dict_keys(expr: &Expr) -> Option<Vec<String>> {
 fn lower_py_function(
     file_path: &str,
     starts: &[usize],
+    module_consts: &HashMap<String, ConstVal>,
     owner_class: Option<&str>,
     name: &str,
     args: &rustpython_ast::Arguments,
@@ -290,6 +321,7 @@ fn lower_py_function(
 
     let mut ctx = PyLowerCtx {
         starts,
+        module_consts,
         func: &mut func,
         effect: NodeId(0),
         path_conds: Vec::new(),
@@ -356,6 +388,7 @@ fn py_annotation_is_nullable(expr: &Expr) -> bool {
 
 struct PyLowerCtx<'a> {
     starts: &'a [usize],
+    module_consts: &'a HashMap<String, ConstVal>,
     func: &'a mut RvsdgFunction,
     effect: NodeId,
     path_conds: Vec<PathCond>,
@@ -593,6 +626,10 @@ impl PyLowerCtx<'_> {
             Stmt::While(w) => {
                 let line = self.line_of(w.range);
                 let cond = self.lower_expr(&w.test, env);
+                let is_while_true = matches!(
+                    self.func.node(cond).op,
+                    RvsdgOp::Const(ConstVal::Bool(true))
+                );
                 let eff_in = self.effect;
                 self.widen_py_mutated_empty_collections(&w.body, line, "loop_mutated", env);
                 let before_env = env.clone();
@@ -632,6 +669,15 @@ impl PyLowerCtx<'_> {
                             env,
                         );
                     }
+                } else if is_while_true
+                    && let Some(break_guard) = find_single_py_break_guard(&w.body)
+                {
+                    // `while True: ... if cond: break` guarantees `cond` holds after the loop!
+                    let exit_cond = self.lower_expr(break_guard, env);
+                    self.path_conds.push(PathCond {
+                        cond: exit_cond,
+                        negated: false,
+                    });
                 }
                 self.effect = self.func.push_node(
                     RvsdgOp::Theta {
@@ -842,6 +888,7 @@ impl PyLowerCtx<'_> {
                 lower_py_function(
                     self.file_path,
                     self.starts,
+                    self.module_consts,
                     Some(&self.owner_prefix),
                     f.name.as_str(),
                     &f.args,
@@ -867,6 +914,7 @@ impl PyLowerCtx<'_> {
                 lower_py_function(
                     self.file_path,
                     self.starts,
+                    self.module_consts,
                     Some(&self.owner_prefix),
                     f.name.as_str(),
                     &f.args,
@@ -1049,6 +1097,11 @@ impl PyLowerCtx<'_> {
             Expr::Name(n) => {
                 if let Some(&id) = env.get(n.id.as_str()) {
                     id
+                } else if !self.global_or_nonlocal_vars.contains(n.id.as_str())
+                    && let Some(cv) = self.module_consts.get(n.id.as_str())
+                {
+                    self.func
+                        .push_node(RvsdgOp::Const(cv.clone()), line, &self.path_conds)
                 } else {
                     self.func
                         .push_node(RvsdgOp::Unknown(n.id.to_string()), line, &self.path_conds)
@@ -1833,6 +1886,44 @@ impl PyLowerCtx<'_> {
         }
         *env = acc_env;
         self.effect = acc_eff;
+    }
+}
+
+fn find_single_py_break_guard(stmts: &[Stmt]) -> Option<&Expr> {
+    let mut guards: Vec<&Expr> = Vec::new();
+    let mut other_break = false;
+    fn scan<'a>(stmts: &'a [Stmt], guards: &mut Vec<&'a Expr>, other_break: &mut bool) {
+        for s in stmts {
+            match s {
+                Stmt::Break(_) => *other_break = true,
+                Stmt::If(i) => {
+                    let body_breaks = i.body.last().is_some_and(|st| matches!(st, Stmt::Break(_)));
+                    if body_breaks && i.orelse.is_empty() {
+                        guards.push(&i.test);
+                    } else {
+                        scan(&i.body, guards, other_break);
+                        scan(&i.orelse, guards, other_break);
+                    }
+                }
+                Stmt::Try(t) => {
+                    scan(&t.body, guards, other_break);
+                    scan(&t.orelse, guards, other_break);
+                    for h in &t.handlers {
+                        let rustpython_ast::ExceptHandler::ExceptHandler(eh) = h;
+                        scan(&eh.body, guards, other_break);
+                    }
+                }
+                Stmt::With(w) => scan(&w.body, guards, other_break),
+                Stmt::AsyncWith(w) => scan(&w.body, guards, other_break),
+                _ => {}
+            }
+        }
+    }
+    scan(stmts, &mut guards, &mut other_break);
+    if !other_break && guards.len() == 1 {
+        Some(guards[0])
+    } else {
+        None
     }
 }
 

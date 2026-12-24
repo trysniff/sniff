@@ -2676,6 +2676,139 @@ def other_file_caller(v):
 }
 
 #[test]
+fn pass3_precision_regressions_all_six_classes() {
+    // 1. Module scalar const + clearing stale `-1` witness on guarded branch (`wrapDetailLine`),
+    //    `for (let i = 0; ...; i++)` non-negative loop index (`decodePowerShell`),
+    //    JS bitwise-NOT sentinel guard (`!!~idx`), and `while` accumulation under `if (textEnd >= 0)`.
+    let ts_cases = r#"
+const MAX_COLS = 78;
+
+export function wrapDetailLine(line: string): string[] {
+    let remaining = line;
+    const wrapped: string[] = [];
+    while (remaining.length > MAX_COLS) {
+        let splitAt = remaining.lastIndexOf(" ", MAX_COLS);
+        if (splitAt <= 0) {
+            splitAt = MAX_COLS;
+        }
+        wrapped.push(remaining.slice(0, splitAt));
+        remaining = remaining.slice(splitAt).trimStart();
+    }
+    return wrapped;
+}
+
+export function decodePowerShell(body: string): string {
+    let out = "";
+    for (let i = 0; i < body.length; i++) {
+        const closing = body.indexOf("}", i + 3);
+        const hex = closing > i + 3 ? body.slice(i + 3, closing) : "";
+        out += hex;
+    }
+    return out;
+}
+
+export function sirvFallback(single: string): string {
+    const idx = single.lastIndexOf(".");
+    return !!~idx ? single.substring(0, idx) : single;
+}
+
+export function parseHtml(html: string): string {
+    let textEnd = html.indexOf("<");
+    if (textEnd >= 0) {
+        let rest = html.slice(textEnd);
+        while (rest.length > 0) {
+            const next = rest.indexOf("<", 1);
+            if (next < 0) break;
+            textEnd += next;
+            rest = html.slice(textEnd);
+        }
+        return html.substring(0, textEnd);
+    }
+    return html;
+}
+
+export function realTruncateBug(text: string): string {
+    return text.slice(0, text.lastIndexOf(" "));
+}
+"#;
+    let ts_ir = lower_source_file("pass3.ts", ts_cases).unwrap();
+    for f in &ts_ir.functions {
+        let sats: Vec<_> = resolve_function_assumptions(f, &ts_ir, None)
+            .into_iter()
+            .filter(|r| matches!(r.verdict, ResolutionVerdict::ProvenViolated { .. }))
+            .collect();
+        if f.name == "realTruncateBug" {
+            assert!(
+                !sats.is_empty(),
+                "real unguarded `lastIndexOf` slice bug must still fire SAT"
+            );
+        } else {
+            assert!(
+                sats.is_empty(),
+                "TS pass-3 regression `{}` produced false SAT: {sats:?}",
+                f.qual_name
+            );
+        }
+    }
+
+    // 2 & 5. Python `while True: ... if header_end != -1: break`, void signal `post_migrate.connect(...)`,
+    //        and factory `return File(open(...))` transferring ownership.
+    let py_cases = r#"
+def parse_boundary_stream(stream, chunk_size):
+    while True:
+        chunk = stream.read(chunk_size)
+        header_end = chunk.find(b"\r\n\r\n")
+        if header_end != -1:
+            break
+        if len(chunk) < chunk_size:
+            return None
+        chunk_size *= 2
+    return chunk[:header_end]
+
+class AuthConfig:
+    def ready(self):
+        post_migrate.connect(create_permissions, sender=self)
+
+class FileSystemStorage:
+    def _open(self, path, mode="rb"):
+        return File(open(path, mode))
+
+def real_leaked_file(path):
+    f = open(path, "r")
+    data = f.read()
+    return data
+"#;
+    let py_ir = lower_source_file("pass3.py", py_cases).unwrap();
+    for f in &py_ir.functions {
+        let resolved = resolve_function_assumptions(f, &py_ir, None);
+        if f.name == "real_leaked_file" {
+            assert!(
+                resolved
+                    .iter()
+                    .any(|r| matches!(r.verdict, ResolutionVerdict::AbductivelyOpen { .. })),
+                "real unclosed `open()` must still emit ResourceLeak OPEN"
+            );
+        } else {
+            let bad: Vec<_> = resolved
+                .into_iter()
+                .filter(|r| {
+                    matches!(
+                        r.verdict,
+                        ResolutionVerdict::ProvenViolated { .. }
+                            | ResolutionVerdict::AbductivelyOpen { .. }
+                    )
+                })
+                .collect();
+            assert!(
+                bad.is_empty(),
+                "Python pass-3 regression `{}` produced unexpected non-UNSAT: {bad:?}",
+                f.qual_name
+            );
+        }
+    }
+}
+
+#[test]
 fn procedural_bloat_suite_b1_b2_b3_and_r7_r9_separates_bloat_from_cohesive_code() {
     use super::bloat::{
         detect_b1_control_flag_spaghetti, detect_b2_mixed_concerns, detect_b3_wheel_reinvention,
