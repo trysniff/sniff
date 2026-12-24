@@ -630,6 +630,15 @@ pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
                 next_id += 1;
             }
         }
+        // In `--offline` mode without an LLM oracle, hold back broad Tier-2 B3 pure-compute
+        // heuristics unless `--include-open` is explicitly requested (Tier-1 stdlib-utility
+        // B3 candidates still surface offline, and BOTH tiers go to the LLM in online mode).
+        if !opts.include_open {
+            slop_candidates.retain(|c| {
+                !(c.kind == SlopKind::WheelReinvention
+                    && c.proof_fact.contains("broad pure-compute heuristic"))
+            });
+        }
         for cand in select_balanced_slop(slop_candidates, 30) {
             findings.push(Finding {
                 id: format!("SNF-{next_id:03}"),
@@ -1384,6 +1393,7 @@ fn should_skip_path(rel: &str, extra_ignores: &HashSet<String>) -> bool {
                 | "__fixtures__"
                 | "tests"
                 | "test"
+                | "testing"
                 | "__tests__"
                 | "bench"
                 | "benchmarks"
@@ -1394,13 +1404,24 @@ fn should_skip_path(rel: &str, extra_ignores: &HashSet<String>) -> bool {
                 | "assets"
                 | "static"
                 | "coverage"
-        ) || extra_ignores.contains(s)
+        ) || s.ends_with("_benchmark")
+            || s.ends_with("_benchmarks")
+            || s.ends_with("-benchmark")
+            || s.ends_with("-benchmarks")
+            || extra_ignores.contains(s)
     });
     dir_skip
         || lower.contains(".test.")
         || lower.contains(".spec.")
         || lower.contains(".min.")
         || lower.ends_with(".d.ts")
+        || lower.ends_with("_tests.rs")
+        || lower.ends_with("_test.rs")
+        || lower.ends_with("/tests.rs")
+        || lower == "tests.rs"
+        || lower.ends_with("_test.py")
+        || lower.ends_with("/conftest.py")
+        || lower == "conftest.py"
         || lower.starts_with("test_")
         || lower.contains("/test_")
 }

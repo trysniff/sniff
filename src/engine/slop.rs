@@ -230,7 +230,9 @@ fn detect_s1_pass_through_wrappers(
 
         // Case 1a: Multi-hop chain `B -> C -> D` where BOTH `B` and `C` are trivial pass-throughs
         // or pure field-repacking delegates (catches cross-file `service -> adapter -> repo` chains).
-        let is_chain = pass_through_target.contains_key(c_name.as_str());
+        // Skip multi-caller config builders (`distinct_callers > 2` with repacked config fields).
+        let is_chain = pass_through_target.contains_key(c_name.as_str())
+            && (repacked_ops == 0 || distinct_callers.len() <= 2);
         // Case 1b: Single-caller internal pass-through forwarding >= 3 parameters (or repacking >= 2 fields).
         let is_single_caller_internal = !b_func.is_exported
             && distinct_callers.len() == 1
@@ -342,6 +344,7 @@ fn extract_pass_through_target(func: &RvsdgFunction) -> Option<(String, usize, u
 
     let mut calls = Vec::new();
     let mut repacked_ops = 0usize;
+    let mut injected_const_fields = 0usize;
     for n in &func.nodes {
         match &n.op {
             RvsdgOp::Gamma { .. } | RvsdgOp::Theta { .. } | RvsdgOp::Effect { .. } => {
@@ -350,6 +353,11 @@ fn extract_pass_through_target(func: &RvsdgFunction) -> Option<(String, usize, u
             RvsdgOp::Binary { .. } | RvsdgOp::Unary { .. } => return None,
             RvsdgOp::ObjPack { fields } => {
                 repacked_ops += fields.len().max(1);
+                for (_, v) in fields {
+                    if matches!(func.node(*v).op, RvsdgOp::Const(_)) {
+                        injected_const_fields += 1;
+                    }
+                }
             }
             RvsdgOp::ObjGet { .. } => {
                 repacked_ops += 1;
@@ -365,20 +373,35 @@ fn extract_pass_through_target(func: &RvsdgFunction) -> Option<(String, usize, u
             _ => {}
         }
     }
+    // Helpers that inject >= 2 new literal configuration constants into packed objects are
+    // meaningful preset/config builders, not zero-transformation pass-through wrappers.
+    if injected_const_fields >= 2 {
+        return None;
+    }
     if calls.len() != 1 {
         return None;
     }
     let (call_id, callee, passed_count) = calls.into_iter().next()?;
-    if callee == func.name || callee == "<call>" || passed_count == 0 {
+    if callee == func.name
+        || callee == "<call>"
+        || callee.ends_with('!')
+        || matches!(
+            callee.as_str(),
+            "realpath" | "toString" | "String" | "Number" | "Boolean" | "Error"
+        )
+        || passed_count == 0
+    {
         return None;
     }
+    // Require the wrapper's return value to actually BE the wrapped call (or a direct field
+    // projection of it) — never a newly constructed struct/list `ObjPack` that merely contains
+    // a helper call like `format!()` or `_get_builtin_permissions()`.
     let ret_id = func.return_nodes[0].0;
     let ret_wraps_call = ret_id == call_id
-        || match &func.node(ret_id).op {
-            RvsdgOp::ObjGet { base, .. } => *base == call_id,
-            RvsdgOp::ObjPack { fields } => fields.iter().any(|(_, v)| *v == call_id),
-            _ => false,
-        };
+        || matches!(
+            &func.node(ret_id).op,
+            RvsdgOp::ObjGet { base, .. } if *base == call_id
+        );
     if !ret_wraps_call {
         return None;
     }
@@ -1229,6 +1252,9 @@ pub(crate) fn detect_s4_dead_internal_helpers(
 
     let mut preliminary = Vec::new();
     for (file, ir) in &cone.files {
+        if is_test_source_path(&file.to_ascii_lowercase()) {
+            continue;
+        }
         let Some(src) = sources.get(file) else {
             continue;
         };
@@ -1361,9 +1387,22 @@ pub(crate) fn detect_s5_ceremony_compression(
             continue;
         }
         let mut name_counts = HashMap::<&str, usize>::new();
+        let mut same_file_callers = HashMap::<&str, HashSet<&str>>::new();
         for f in &ir.functions {
             *name_counts.entry(f.name.as_str()).or_insert(0) += 1;
+            for n in &f.nodes {
+                if let RvsdgOp::Call { callee, .. } = &n.op
+                    && callee != &f.name
+                {
+                    same_file_callers
+                        .entry(callee.as_str())
+                        .or_default()
+                        .insert(f.qual_name.as_str());
+                }
+            }
         }
+        // Only inline single-caller dedicated helpers in the same file (never inline a helper
+        // shared by >= 2 distinct callers like `basename_tokens` shared by `basename_literal` & `basename_regex`).
         let same_file_helpers: HashMap<&str, &RvsdgFunction> = ir
             .functions
             .iter()
@@ -1372,6 +1411,9 @@ pub(crate) fn detect_s5_ceremony_compression(
                     && name_counts.get(f.name.as_str()) == Some(&1)
                     && !f.return_nodes.is_empty()
                     && f.nodes.len() <= 160
+                    && same_file_callers
+                        .get(f.name.as_str())
+                        .is_none_or(|cs| cs.len() <= 1)
             })
             .map(|f| (f.name.as_str(), f))
             .collect();
@@ -1454,13 +1496,32 @@ pub(crate) fn detect_s5_ceremony_compression(
             let is_cross_file_chain = inlined_files.len() >= 2;
 
             // Require genuine multi-layer ceremony compression:
-            // - Same-file: inlined helper(s) unlocking deforestation (>= 2 fields) or branch collapse (>= 2)
-            // - Cross-file (>= 2 files): inlined layers unlocking actual DTO deforestation (>= 2 fields)
+            // - Cross-file (>= 2 files): inlined layers unlocking actual DTO deforestation (>= 2 fields).
+            // - Same-file: inlined dedicated helper unlocking DTO deforestation (>= 2 fields), OR
+            //   genuine constant-argument specialization (caller passes a literal Const into an
+            //   inlined wrapper and collapses >= 2 branches — not raw `return None` match arms!).
+            let passes_const_to_inlined = func.nodes.iter().any(|n| {
+                if let RvsdgOp::Call {
+                    callee,
+                    args,
+                    kwargs,
+                    ..
+                } = &n.op
+                    && cert.inlined_wrappers.contains(callee)
+                {
+                    args.iter()
+                        .chain(kwargs.iter().map(|(_, v)| v))
+                        .any(|&a| matches!(func.node(a).op, RvsdgOp::Const(_)))
+                } else {
+                    false
+                }
+            });
             let strong_witness = if is_cross_file_chain {
                 !cert.inlined_wrappers.is_empty() && cert.deforested_fields >= 2
             } else {
                 !cert.inlined_wrappers.is_empty()
-                    && (cert.deforested_fields >= 2 || cert.collapsed_branches >= 2)
+                    && (cert.deforested_fields >= 2
+                        || (cert.collapsed_branches >= 2 && passes_const_to_inlined))
             };
             let min_quotient = if is_cross_file_chain { 0.40 } else { 0.45 };
             let min_dead_cost = if is_cross_file_chain { 20 } else { 25 };
@@ -1690,8 +1751,8 @@ pub(crate) fn detect_s7_single_impl_abstractions(
                     continue;
                 };
                 let name = extract_leading_ident(rest);
-                // Skip Rust extension traits (`FooExt`), which are idiomatic orphan-rule wrappers.
-                if name.len() < 4 || name.ends_with("Ext") {
+                // Skip Rust extension traits (`FooExt`, `FooExtension`), which are idiomatic orphan-rule wrappers.
+                if name.len() < 4 || name.ends_with("Ext") || name.ends_with("Extension") {
                     continue;
                 }
                 let (end_idx, methods) = scan_brace_block_methods(&lines, idx, "rs");
@@ -2248,7 +2309,7 @@ fn is_ignored_dead_helper_name(name: &str) -> bool {
 }
 
 fn has_registration_decorator_above(lines: &[&str], start_line: usize) -> bool {
-    let lo = start_line.saturating_sub(5).max(1);
+    let lo = start_line.saturating_sub(10).max(1);
     for lno in lo..start_line {
         if let Some(raw) = lines.get(lno - 1) {
             let t = raw.trim();

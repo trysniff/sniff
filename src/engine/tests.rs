@@ -2203,6 +2203,291 @@ export async function submitOrder(id: string) {
 }
 
 #[test]
+fn structural_slop_and_bloat_precision_regressions() {
+    use super::bloat::{
+        detect_b1_control_flag_spaghetti, detect_b2_mixed_concerns, detect_b3_wheel_reinvention,
+    };
+    use super::slop::{
+        SlopKind, analyze_cross_file_slop, detect_s4_dead_internal_helpers,
+        detect_s5_ceremony_compression, detect_s7_single_impl_abstractions,
+    };
+    use std::collections::{BTreeMap, HashMap, HashSet};
+
+    // 1. S1 must NOT flag struct constructors (`Self { ..., description: format!(...) }`)
+    //    or list spread combiners (`[*_get_builtin_permissions(opts), *opts.permissions]`).
+    let rs_ctor = r#"
+struct Deprecation {
+    id: &'static str,
+    version: &'static str,
+    description: String,
+}
+impl Deprecation {
+    fn attribute(version: &'static str, old: &str, new: &str) -> Self {
+        Self {
+            id: "old_attribute",
+            version,
+            description: format!("{} -> {}", old, new),
+        }
+    }
+    fn build(v: &'static str, a: &str, b: &str) -> Self {
+        Self::attribute(v, a, b)
+    }
+}
+"#;
+    let py_spread = r#"
+def _get_builtin_permissions(opts):
+    return [opts.default_a, opts.default_b]
+
+def _get_all_permissions(opts):
+    return [*_get_builtin_permissions(opts), *opts.permissions]
+
+def create_permissions(opts):
+    return _get_all_permissions(opts)
+"#;
+    for (fname, src) in [("item.rs", rs_ctor), ("perms.py", py_spread)] {
+        let ir = lower_source_file(fname, src).unwrap();
+        let mut files = BTreeMap::new();
+        let mut sums = HashMap::new();
+        for f in &ir.functions {
+            sums.insert(
+                (fname.to_string(), f.qual_name.clone(), f.start_line),
+                FunctionSummary::from_rvsdg(f),
+            );
+        }
+        files.insert(fname.to_string(), ir);
+        let cone = LocalConeIndex {
+            repo_root: std::path::PathBuf::from("."),
+            files_indexed: 1,
+            files,
+            summaries: sums,
+            call_edges: Vec::new(),
+            elapsed_ms: 0,
+        };
+        let s1_hits: Vec<_> = analyze_cross_file_slop(&cone)
+            .into_iter()
+            .filter(|c| c.kind == SlopKind::PassThroughWrapper)
+            .collect();
+        assert!(
+            s1_hits.is_empty(),
+            "constructor / list combiner in `{fname}` must not fire S1: {s1_hits:?}"
+        );
+    }
+
+    // 2. S4 must skip Rust `*_tests.rs` files, and S7 must skip `*Extension` Rust traits.
+    let rs_test_and_ext = r#"
+fn helper_in_test_file(x: usize) -> usize {
+    let a = x + 1;
+    let b = a * 2;
+    let c = b + 3;
+    let d = c * 4;
+    let e = d + 5;
+    let f = e * 6;
+    f + 7
+}
+trait DeclarationsIteratorExtension {
+    fn first_decl(&self) -> usize;
+    fn second_decl(&self) -> usize;
+}
+struct DeclarationsIterator;
+impl DeclarationsIteratorExtension for DeclarationsIterator {
+    fn first_decl(&self) -> usize { 1 }
+    fn second_decl(&self) -> usize { 2 }
+}
+"#;
+    let t_ir = lower_source_file("crates/foo/windows_emulation_tests.rs", rs_test_and_ext).unwrap();
+    let mut t_files = BTreeMap::new();
+    let mut t_sums = HashMap::new();
+    let mut t_srcs = HashMap::new();
+    for f in &t_ir.functions {
+        t_sums.insert(
+            (
+                "crates/foo/windows_emulation_tests.rs".to_string(),
+                f.qual_name.clone(),
+                f.start_line,
+            ),
+            FunctionSummary::from_rvsdg(f),
+        );
+    }
+    t_files.insert("crates/foo/windows_emulation_tests.rs".to_string(), t_ir);
+    t_srcs.insert(
+        "crates/foo/windows_emulation_tests.rs".to_string(),
+        rs_test_and_ext.to_string(),
+    );
+    t_srcs.insert(
+        "crates/foo/reachability.rs".to_string(),
+        rs_test_and_ext.to_string(),
+    );
+    let t_cone = LocalConeIndex {
+        repo_root: std::path::PathBuf::from("__nonexistent_test_root__"),
+        files_indexed: 1,
+        files: t_files,
+        summaries: t_sums,
+        call_edges: Vec::new(),
+        elapsed_ms: 0,
+    };
+    assert!(
+        detect_s4_dead_internal_helpers(&t_cone, &t_srcs).is_empty(),
+        "S4 must skip `*_tests.rs` files"
+    );
+    assert!(
+        detect_s7_single_impl_abstractions(&t_cone, &t_srcs).is_empty(),
+        "S7 must skip Rust `*Extension` traits"
+    );
+
+    // 3. S5 must NOT inline a 2-caller shared helper (`basename_tokens`) whose match arms return None.
+    let rs_glob = r#"
+struct Glob { ci: bool, tokens: Vec<u8> }
+impl Glob {
+    fn basename_tokens(&self) -> Option<&[u8]> {
+        if self.tokens.is_empty() { return None; }
+        for t in &self.tokens {
+            match *t {
+                1 => return None,
+                2 => return None,
+                3 => return None,
+                4 => return None,
+                5 => return None,
+                _ => {}
+            }
+        }
+        Some(&self.tokens)
+    }
+    fn basename_literal(&self) -> Option<String> {
+        if self.ci { return None; }
+        let toks = self.basename_tokens()?;
+        let mut s = String::new();
+        for t in toks { s.push(*t as char); }
+        Some(s)
+    }
+    fn basename_regex(&self) -> Option<String> {
+        let toks = self.basename_tokens()?;
+        Some(format!("{:?}", toks))
+    }
+}
+"#;
+    let g_ir = lower_source_file("glob.rs", rs_glob).unwrap();
+    let mut g_files = BTreeMap::new();
+    let mut g_sums = HashMap::new();
+    for f in &g_ir.functions {
+        g_sums.insert(
+            ("glob.rs".to_string(), f.qual_name.clone(), f.start_line),
+            FunctionSummary::from_rvsdg(f),
+        );
+    }
+    g_files.insert("glob.rs".to_string(), g_ir);
+    let g_cone = LocalConeIndex {
+        repo_root: std::path::PathBuf::from("."),
+        files_indexed: 1,
+        files: g_files,
+        summaries: g_sums,
+        call_edges: Vec::new(),
+        elapsed_ms: 0,
+    };
+    assert!(
+        detect_s5_ceremony_compression(&g_cone, &HashSet::new()).is_empty(),
+        "shared 2-caller helper with return-None match arms must not fire S5"
+    );
+
+    // 4. B1 must count ONE boolean variable mutated across 2 `if`s as 1 flag (not 2!).
+    let rs_single_flag = r#"
+fn format_error(has_sub: bool, has_arg: bool, has_val: bool, out: &mut String) {
+    let mut suggested = false;
+    let p1 = 1;
+    let p2 = p1 + 2;
+    let p3 = p2 + 3;
+    let p4 = p3 + 4;
+    let p5 = p4 + 5;
+    if has_sub {
+        out.push_str("\n");
+        if !suggested {
+            out.push_str("\n");
+            suggested = true;
+        }
+        emit_a(out, p5);
+    }
+    let q1 = p5 + 1;
+    let q2 = q1 + 2;
+    let q3 = q2 + 3;
+    let q4 = q3 + 4;
+    let q5 = q4 + 5;
+    if has_arg {
+        out.push_str("\n");
+        if !suggested {
+            out.push_str("\n");
+            suggested = true;
+        }
+        emit_b(out, q5);
+    }
+    let r1 = q5 + 1;
+    let r2 = r1 + 2;
+    let r3 = r2 + 3;
+    let r4 = r3 + 4;
+    let r5 = r4 + 5;
+    if has_val {
+        out.push_str("\n");
+        if !suggested {
+            out.push_str("\n");
+            suggested = true;
+        }
+        emit_c(out, r5);
+    }
+    let s1 = r5 + 1;
+    let s2 = s1 + 2;
+    let s3 = s2 + 3;
+    let s4 = s3 + 4;
+    if suggested {
+        emit_done(out, s4);
+    }
+}
+"#;
+    let sf_ir = lower_source_file("format.rs", rs_single_flag).unwrap();
+    assert!(
+        detect_b1_control_flag_spaghetti("format.rs", &sf_ir.functions[0]).is_none(),
+        "a single boolean flag (`suggested`) updated in multiple `if`s must NOT fire B1"
+    );
+
+    // 5. B2 must NOT split a cohesive builder whose components all flow into the same `return [...]`.
+    let mut py_cover = String::from("def _cover(styles, record, run_name):\n");
+    for (var, tag) in [("header", "a"), ("meta_table", "b"), ("confidential", "c")] {
+        py_cover.push_str(&format!(
+            "    {var}_p1 = make_cell(record, '{tag}1')\n    {var}_p2 = make_cell(record, '{tag}2')\n    {var}_p3 = make_cell(record, '{tag}3')\n    {var}_p4 = make_cell(record, '{tag}4')\n    {var}_p5 = make_cell(record, '{tag}5')\n    {var} = build_table({var}_p1, {var}_p2, {var}_p3, {var}_p4, {var}_p5)\n    {var}.apply_style(styles, '{tag}', run_name)\n    {var}_pad1 = 1\n    {var}_pad2 = 2\n    {var}_pad3 = 3\n    {var}_pad4 = 4\n    {var}_pad5 = 5\n    {var}_pad6 = 6\n    {var}_pad7 = 7\n    {var}_pad8 = 8\n    {var}_pad9 = 9\n    {var}_pad10 = 10\n    {var}_pad11 = 11\n    {var}_pad12 = 12\n    {var}_pad13 = 13\n    {var}_pad14 = 14\n    {var}_pad15 = 15\n"
+        ));
+    }
+    py_cover.push_str("    return [header, meta_table, confidential]\n");
+    let cov_ir = lower_source_file("report_pdf.py", &py_cover).unwrap();
+    assert!(
+        detect_b2_mixed_concerns("report_pdf.py", &cov_ir.functions[0]).is_none(),
+        "cohesive builder whose clusters all feed the same `return [...]` must NOT fire B2"
+    );
+
+    // 6. B3 keeps BOTH tiers for the LLM oracle, ranking Tier 1 (`parseCsv`) above Tier 2 (`solveBezier`).
+    let make_pure_loop = |name: &str| {
+        let mut s = format!(
+            "function {name}(input: string): string[] {{\n  const out: string[] = [];\n  let acc = '';\n  for (let i = 0; i < input.length; i++) {{\n    const ch = input.slice(i, i + 1);\n    if (ch === ',') {{\n      out.push(acc.trim());\n      acc = '';\n    }} else {{\n      acc = acc + ch;\n    }}\n  }}\n"
+        );
+        for k in 0..25 {
+            s.push_str(&format!("  const p{k} = acc.length + {k};\n"));
+        }
+        s.push_str("  if (acc.length > 0) { out.push(acc.trim()); }\n  return out;\n}\n");
+        s
+    };
+    let b3_t1_src = make_pure_loop("parseCsv");
+    let b3_t2_src = make_pure_loop("solveAnalyticalJacobian");
+    let b3_t1_ir = lower_source_file("csv.ts", &b3_t1_src).unwrap();
+    let b3_t2_ir = lower_source_file("math.ts", &b3_t2_src).unwrap();
+    let c1 = detect_b3_wheel_reinvention("csv.ts", &b3_t1_ir.functions[0], &HashSet::new())
+        .expect("Tier 1 B3 candidate `parseCsv` must fire");
+    let c2 = detect_b3_wheel_reinvention("math.ts", &b3_t2_ir.functions[0], &HashSet::new())
+        .expect("Tier 2 B3 candidate must remain available for online LLM judgement");
+    assert!(
+        c1.score > c2.score
+            && c1.proof_fact.contains("stdlib-utility candidate")
+            && c2.proof_fact.contains("broad pure-compute heuristic"),
+        "Tier 1 B3 must outrank Tier 2 B3: c1={c1:?}, c2={c2:?}"
+    );
+}
+
+#[test]
 fn procedural_bloat_suite_b1_b2_b3_and_r7_r9_separates_bloat_from_cohesive_code() {
     use super::bloat::{
         detect_b1_control_flag_spaghetti, detect_b2_mixed_concerns, detect_b3_wheel_reinvention,

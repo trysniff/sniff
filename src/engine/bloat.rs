@@ -208,24 +208,66 @@ pub(crate) fn detect_b1_control_flag_spaghetti(
         }
     }
 
-    // Collect distinct control-flag definitions (separated by distinct definition lines).
-    let mut flag_lines = BTreeSet::<usize>::new();
-    let mut max_span = 0usize;
+    // Collect distinct boolean-flag `Gamma` chains so ONE boolean variable mutated across
+    // multiple `if` statements (`Gamma2(c2, true, Gamma1(c1, true, false))`) is counted as 1 flag,
+    // never 2!
+    let mut bool_gamma_ids: Vec<NodeId> = Vec::new();
+    let mut bool_gamma_set: HashSet<NodeId> = HashSet::new();
     for n in &func.nodes {
-        let RvsdgOp::Gamma {
+        if let RvsdgOp::Gamma {
             then_val, else_val, ..
         } = &n.op
-        else {
-            continue;
-        };
-        if non_control_escape.contains(&n.id) {
+            && is_pure_bool_expr(func, *then_val, 4)
+            && is_pure_bool_expr(func, *else_val, 4)
+        {
+            bool_gamma_ids.push(n.id);
+            bool_gamma_set.insert(n.id);
+        }
+    }
+    // Union-Find over pure-bool Gammas connected via `then_val` / `else_val` (same SSA variable).
+    let mut uf: HashMap<NodeId, NodeId> = bool_gamma_ids.iter().map(|&id| (id, id)).collect();
+    fn uf_find(uf: &mut HashMap<NodeId, NodeId>, mut x: NodeId) -> NodeId {
+        while let Some(&p) = uf.get(&x) {
+            if p == x {
+                break;
+            }
+            x = p;
+        }
+        x
+    }
+    for &gid in &bool_gamma_ids {
+        if let RvsdgOp::Gamma {
+            then_val, else_val, ..
+        } = &func.node(gid).op
+        {
+            for &child in &[*then_val, *else_val] {
+                if bool_gamma_set.contains(&child) {
+                    let ra = uf_find(&mut uf, gid);
+                    let rb = uf_find(&mut uf, child);
+                    if ra != rb {
+                        uf.insert(ra, rb);
+                    }
+                }
+            }
+        }
+    }
+    // If ANY node in a variable's Gamma chain escapes to non-control output, the variable escapes.
+    let mut escaping_roots: HashSet<NodeId> = HashSet::new();
+    for &gid in &bool_gamma_ids {
+        if non_control_escape.contains(&gid) {
+            escaping_roots.insert(uf_find(&mut uf, gid));
+        }
+    }
+
+    // Group qualifying flag chains by distinct root variable.
+    let mut root_earliest_line: HashMap<NodeId, usize> = HashMap::new();
+    let mut max_span = 0usize;
+    for &gid in &bool_gamma_ids {
+        let root = uf_find(&mut uf, gid);
+        if escaping_roots.contains(&root) {
             continue;
         }
-        let is_pure_bool_flag =
-            is_pure_bool_expr(func, *then_val, 4) && is_pure_bool_expr(func, *else_val, 4);
-        if !is_pure_bool_flag {
-            continue;
-        }
+        let n = func.node(gid);
         // Check that this flag controls a branch at least 3 lines after its definition
         // (either directly or via `Unary(Not)` / `Binary(And|Or)`).
         let mut distant_use = 0usize;
@@ -248,12 +290,17 @@ pub(crate) fn detect_b1_control_flag_spaghetti(
             }
         }
         if distant_use >= 3 {
-            flag_lines.insert(n.line);
+            root_earliest_line
+                .entry(root)
+                .and_modify(|l| *l = (*l).min(n.line))
+                .or_insert(n.line);
             max_span = max_span.max(distant_use);
         }
     }
+    let flag_lines: BTreeSet<usize> = root_earliest_line.values().copied().collect();
+    let distinct_flag_count = root_earliest_line.len();
 
-    if flag_lines.len() >= 3 || (flag_lines.len() >= 2 && loc >= 45 && max_span >= 12) {
+    if distinct_flag_count >= 3 || (distinct_flag_count >= 2 && loc >= 45 && max_span >= 12) {
         let line_list: Vec<String> = flag_lines.iter().take(6).map(|l| l.to_string()).collect();
         let first_flag_line = flag_lines.iter().next().copied();
         let last_flag_line = flag_lines.iter().next_back().copied();
@@ -270,7 +317,7 @@ pub(crate) fn detect_b1_control_flag_spaghetti(
             proof_fact: format!(
                 "`{}` ({loc} LOC) maintains {} non-escaping boolean control-flow flags (merged at lines {}, max live span {} lines) that never reach outputs and only steer later branches",
                 func.qual_name,
-                flag_lines.len(),
+                distinct_flag_count,
                 line_list.join(", "),
                 max_span
             ),
@@ -278,10 +325,10 @@ pub(crate) fn detect_b1_control_flag_spaghetti(
                 "`{}` ({file}:{}, {loc} LOC) uses {} local non-escaping boolean control flags (lines {}) to steer later branches instead of direct early returns or structured control flow. Is this tangled flag-spaghetti bloat worth simplifying, or is the state machine genuinely necessary (e.g. a parser/lexer)?",
                 func.qual_name,
                 func.start_line,
-                flag_lines.len(),
+                distinct_flag_count,
                 line_list.join(", ")
             ),
-            score: 0.82 + (flag_lines.len().min(6) as f64 * 0.02),
+            score: 0.82 + (distinct_flag_count.min(6) as f64 * 0.02),
         });
     }
     None
@@ -392,8 +439,33 @@ pub(crate) fn detect_b2_mixed_concerns(
         return None;
     }
 
-    // Union-Find over slices: merge two slices if they share ANY non-param data node OR overlap
-    // significantly in source lines (interleaved logic).
+    // Collect all nodes that feed into the function's return value(s) so cohesive builders that
+    // assemble multiple local pieces into a single returned list/object (e.g. `[header, meta, footer]`)
+    // are recognized as ONE concern instead of 3 disjoint clusters.
+    let mut return_slice = HashSet::<NodeId>::new();
+    let mut rqueue = VecDeque::new();
+    for &(ret_id, _, _) in &func.return_nodes {
+        rqueue.push_back(ret_id);
+    }
+    while let Some(cur) = rqueue.pop_front() {
+        if !return_slice.insert(cur) {
+            continue;
+        }
+        let node = func.node(cur);
+        if matches!(
+            node.op,
+            RvsdgOp::EffectToken | RvsdgOp::Param { .. } | RvsdgOp::Const(_)
+        ) {
+            continue;
+        }
+        for dep in data_operands(&node.op) {
+            rqueue.push_back(dep);
+        }
+    }
+
+    // Union-Find over slices: merge two slices if they share ANY non-param data node, overlap in
+    // source lines, call the exact same sink callee (e.g. `add_symbol`, `any_rule_enabled`), or
+    // both feed into the function's final returned object/collection.
     let m = slices.len();
     let mut parent: Vec<usize> = (0..m).collect();
     fn find(p: &mut [usize], mut x: usize) -> usize {
@@ -403,18 +475,24 @@ pub(crate) fn detect_b2_mixed_concerns(
         }
         x
     }
+    let slice_feeds_return: Vec<bool> = slices
+        .iter()
+        .map(|s| s.data_nodes.iter().any(|nid| return_slice.contains(nid)))
+        .collect();
     for i in 0..m {
         for j in (i + 1)..m {
             let shares_data = slices[i]
                 .data_nodes
                 .iter()
                 .any(|nid| slices[j].data_nodes.contains(nid));
+            let same_sink_callee = slices[i].callee == slices[j].callee;
+            let both_feed_return = slice_feeds_return[i] && slice_feeds_return[j];
             let lo_i = *slices[i].lines.iter().next().unwrap_or(&0);
             let hi_i = *slices[i].lines.iter().next_back().unwrap_or(&0);
             let lo_j = *slices[j].lines.iter().next().unwrap_or(&0);
             let hi_j = *slices[j].lines.iter().next_back().unwrap_or(&0);
             let spans_overlap = lo_i <= hi_j && lo_j <= hi_i;
-            if shares_data || spans_overlap {
+            if shares_data || spans_overlap || same_sink_callee || both_feed_return {
                 let ri = find(&mut parent, i);
                 let rj = find(&mut parent, j);
                 if ri != rj {
@@ -543,6 +621,17 @@ pub(crate) fn detect_b3_wheel_reinvention(
         return None;
     }
 
+    // Two-tier prioritization for the binary oracle:
+    // - Tier 1 (score 0.84): pure loop helper matching a known stdlib/utility pattern (e.g. `parseCsv`, `deepClone`).
+    // - Tier 2 (score 0.62): broader pure-compute helper kept for online LLM judgement (never steals
+    //   an oracle slot from Tier 1, and held back in `--offline` unless `--include-open` is passed).
+    let is_tier1_stdlib_signal = is_stdlib_utility_candidate_name(&func.name);
+    let (score, tier_note) = if is_tier1_stdlib_signal {
+        (0.84, "stdlib-utility candidate")
+    } else {
+        (0.62, "broad pure-compute heuristic")
+    };
+
     Some(StructuralSlopCandidate {
         kind: SlopKind::WheelReinvention,
         primary_file: file.to_string(),
@@ -554,15 +643,67 @@ pub(crate) fn detect_b3_wheel_reinvention(
         secondary_line: None,
         secondary_end_line: None,
         proof_fact: format!(
-            "Self-contained pure-compute helper `{}` ({loc} LOC, {op_count} RVSDG ops, loop-based, 0 repo/IO calls) uses only primitive language operations",
+            "Self-contained pure-compute helper `{}` ({loc} LOC, {op_count} RVSDG ops, loop-based, 0 repo/IO calls, {tier_note}) uses only primitive language operations",
             func.qual_name
         ),
         binary_question: format!(
             "`{}` ({file}:{}, {loc} LOC) is a self-contained pure helper using only language primitives. Does it reinvent a standard library function (name the exact drop-in stdlib/built-in replacement in `actionable_fix`), or is it custom domain/format/protocol logic that genuinely needs custom code?",
             func.qual_name, func.start_line
         ),
-        score: 0.76,
+        score,
     })
+}
+
+fn is_stdlib_utility_candidate_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    let keywords = [
+        "csv",
+        "tsv",
+        "jwt",
+        "uuid",
+        "base64",
+        "hex",
+        "url",
+        "query",
+        "cookie",
+        "semver",
+        "slug",
+        "camel",
+        "snake",
+        "kebab",
+        "debounce",
+        "throttle",
+        "deepclone",
+        "deep_clone",
+        "deepmerge",
+        "deep_merge",
+        "flatten",
+        "escape",
+        "unescape",
+        "encode",
+        "decode",
+        "parse_",
+        "parse",
+        "formatdate",
+        "format_date",
+        "formatduration",
+        "format_duration",
+        "spliteditor",
+        "split_args",
+        "splitargs",
+        "shlex",
+        "glob",
+        "levenshtein",
+        "crc",
+        "checksum",
+        "lru",
+        "binary_search",
+        "binarysearch",
+        "cidr",
+        "ipv4",
+        "ipv6",
+    ];
+    keywords.iter().any(|k| lower.contains(k))
 }
 
 fn data_operands(op: &RvsdgOp) -> Vec<NodeId> {
