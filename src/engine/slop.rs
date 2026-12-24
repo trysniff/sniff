@@ -25,6 +25,9 @@ pub(crate) enum SlopKind {
     DeadInternalHelper,
     CeremonyCompression,
     DeadDefensiveBranch,
+    ControlFlagSpaghetti,
+    MixedConcerns,
+    WheelReinvention,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

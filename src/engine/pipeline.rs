@@ -348,8 +348,16 @@ pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
             }
             for func in &ir.functions {
                 for cand in detect_s6_dead_defensive_branches(func, ir, Some(&ctx.cone)) {
+                    already_flagged
+                        .insert((cand.primary_file.clone(), cand.primary_function.clone()));
                     slop_candidates.push(cand);
                 }
+            }
+        }
+        // B1/B2/B3: Single-function procedural bloat suite (`bloat.rs`)
+        for cand in super::bloat::detect_procedural_bloat(&ctx.cone, &already_flagged) {
+            if is_in_scope(&cand.primary_file) {
+                slop_candidates.push(cand);
             }
         }
     }
@@ -853,6 +861,9 @@ fn slop_kind_label(kind: SlopKind) -> &'static str {
         SlopKind::DeadInternalHelper => "s4-dead-internal-helper",
         SlopKind::CeremonyCompression => "s5-ceremony-compression",
         SlopKind::DeadDefensiveBranch => "s6-dead-defensive-branch",
+        SlopKind::ControlFlagSpaghetti => "b1-control-flag-spaghetti",
+        SlopKind::MixedConcerns => "b2-mixed-concerns",
+        SlopKind::WheelReinvention => "b3-wheel-reinvention",
     }
 }
 
@@ -881,7 +892,10 @@ fn select_balanced_slop(
     candidates: Vec<StructuralSlopCandidate>,
     limit: usize,
 ) -> Vec<StructuralSlopCandidate> {
-    let mut by_kind: [Vec<StructuralSlopCandidate>; 6] = [
+    let mut by_kind: [Vec<StructuralSlopCandidate>; 9] = [
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
         Vec::new(),
         Vec::new(),
         Vec::new(),
@@ -897,6 +911,9 @@ fn select_balanced_slop(
             SlopKind::DeadInternalHelper => 3,
             SlopKind::CeremonyCompression => 4,
             SlopKind::DeadDefensiveBranch => 5,
+            SlopKind::ControlFlagSpaghetti => 6,
+            SlopKind::MixedConcerns => 7,
+            SlopKind::WheelReinvention => 8,
         };
         by_kind[idx].push(c);
     }

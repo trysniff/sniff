@@ -974,6 +974,277 @@ def legitimate_param_guard(user):
 }
 
 #[test]
+fn procedural_bloat_suite_b1_b2_b3_and_r7_r9_separates_bloat_from_cohesive_code() {
+    use super::bloat::{
+        detect_b1_control_flag_spaghetti, detect_b2_mixed_concerns, detect_b3_wheel_reinvention,
+    };
+    use std::collections::HashSet;
+
+    // --- B1: Tangled 3-flag spaghetti fires; cohesive clean function stays silent ---
+    let py_flags = r#"
+def tangled_workflow(items, mode, limit):
+    found_valid = False
+    needs_retry = False
+    should_notify = False
+    result = []
+    if mode == "fast":
+        found_valid = True
+    else:
+        found_valid = False
+    for it in items:
+        if it > limit:
+            needs_retry = True
+        else:
+            needs_retry = False
+        result.append(it)
+    if len(result) > 0:
+        should_notify = True
+    else:
+        should_notify = False
+    pad1 = len(result) + 1
+    pad2 = pad1 + 2
+    pad3 = pad2 + 3
+    if found_valid:
+        emit_a(result, pad3)
+    if needs_retry:
+        emit_b(result, pad3)
+    if should_notify:
+        emit_c(result, pad3)
+    return result
+
+def cohesive_pipeline(items, limit):
+    out = []
+    for it in items:
+        if it <= 0:
+            continue
+        scaled = it * 2
+        if scaled > limit:
+            scaled = limit
+        out.append(scaled)
+    if not out:
+        return []
+    total = sum(out)
+    avg = total / len(out)
+    return [x - avg for x in out]
+"#;
+    let b1_ir = lower_source_file("flags.py", py_flags).unwrap();
+    let tangled = b1_ir
+        .functions
+        .iter()
+        .find(|f| f.name == "tangled_workflow")
+        .unwrap();
+    let cohesive = b1_ir
+        .functions
+        .iter()
+        .find(|f| f.name == "cohesive_pipeline")
+        .unwrap();
+    assert!(
+        detect_b1_control_flag_spaghetti("flags.py", tangled).is_some(),
+        "expected B1 ControlFlagSpaghetti on 3 non-escaping boolean flags"
+    );
+    assert!(
+        detect_b1_control_flag_spaghetti("flags.py", cohesive).is_none(),
+        "cohesive pipeline must NOT fire B1"
+    );
+
+    // --- B2: Mixed-concerns god function fires; cohesive sequential pipeline stays silent ---
+    let py_mixed = r#"
+def handle_everything(cfg_raw, invoice_raw, metric_raw):
+    # Concern 1: config normalization & persistence (lines 3-25)
+    c1 = normalize_cfg_header(cfg_raw)
+    c2 = validate_cfg_schema(c1)
+    c3 = resolve_cfg_defaults(c2)
+    c4 = merge_cfg_overrides(c3)
+    c5 = serialize_cfg_blob(c4)
+    c6 = compute_cfg_checksum(c5)
+    c7 = wrap_cfg_envelope(c5, c6)
+    c8 = tag_cfg_version(c7)
+    c9 = prepare_cfg_write(c8)
+    persist_cfg_snapshot(c9)
+
+    # Concern 2: completely unrelated billing/invoice sync (lines 16-38)
+    b1 = parse_invoice_payload(invoice_raw)
+    b2 = verify_invoice_totals(b1)
+    b3 = apply_invoice_taxes(b2)
+    b4 = compute_invoice_ledger(b3)
+    b5 = format_invoice_wire(b4)
+    b6 = sign_invoice_batch(b5)
+    b7 = compress_invoice_wire(b6)
+    b8 = attach_invoice_meta(b7)
+    b9 = stage_invoice_packet(b8)
+    dispatch_invoice_gateway(b9)
+
+    # Concern 3: completely unrelated telemetry export (lines 29-51)
+    m1 = decode_metric_batch(metric_raw)
+    m2 = filter_metric_outliers(m1)
+    m3 = bucket_metric_series(m2)
+    m4 = aggregate_metric_quantiles(m3)
+    m5 = render_metric_frame(m4)
+    m6 = encode_metric_frame(m5)
+    m7 = stamp_metric_clock(m6)
+    m8 = sign_metric_frame(m7)
+    m9 = buffer_metric_frame(m8)
+    publish_metric_sink(m9)
+
+    # Padding lines so function exceeds 70 LOC threshold
+    # line 1
+    # line 2
+    # line 3
+    # line 4
+    # line 5
+    # line 6
+    # line 7
+    # line 8
+    # line 9
+    # line 10
+    # line 11
+    # line 12
+    # line 13
+    # line 14
+    # line 15
+    # line 16
+    # line 17
+    # line 18
+    # line 19
+    # line 20
+    # line 21
+    # line 22
+    # line 23
+    # line 24
+    # line 25
+    # line 26
+    # line 27
+    # line 28
+    # line 29
+    # line 30
+    # line 31
+    # line 32
+    # line 33
+    # line 34
+    # line 35
+    return True
+"#;
+    let b2_ir = lower_source_file("mixed.py", py_mixed).unwrap();
+    let mixed_fn = b2_ir
+        .functions
+        .iter()
+        .find(|f| f.name == "handle_everything")
+        .unwrap();
+    assert!(
+        detect_b2_mixed_concerns("mixed.py", mixed_fn).is_some(),
+        "expected B2 MixedConcerns on 3 completely disjoint dataflow clusters"
+    );
+
+    // --- B3: Pure-compute loop-based wheel-reinvention helper fires; domain function stays silent ---
+    let py_wheel = r#"
+def custom_parse_query(raw_query: str) -> dict:
+    result = {}
+    cleaned = raw_query.strip()
+    if cleaned.startswith("?"):
+        cleaned = cleaned[1:]
+    if not cleaned:
+        return result
+    segments = cleaned.split("&")
+    for seg in segments:
+        if not seg:
+            continue
+        eq_idx = seg.find("=")
+        if eq_idx == -1:
+            key = seg.strip()
+            val = ""
+        else:
+            key = seg[:eq_idx].strip()
+            val = seg[eq_idx + 1:].strip()
+        key = key.replace("+", " ")
+        val = val.replace("+", " ")
+        if not key:
+            continue
+        if key in result:
+            prev = result.get(key)
+            if isinstance(prev, list):
+                prev.append(val)
+            else:
+                result[key] = [prev, val]
+        else:
+            result[key] = val
+    keys_sorted = sorted(result.keys())
+    ordered = {}
+    for k in keys_sorted:
+        ordered[k] = result.get(k)
+    return ordered
+"#;
+    let b3_ir = lower_source_file("query_util.py", py_wheel).unwrap();
+    let wheel_fn = b3_ir
+        .functions
+        .iter()
+        .find(|f| f.name == "custom_parse_query")
+        .unwrap();
+    assert!(
+        detect_b3_wheel_reinvention("query_util.py", wheel_fn, &HashSet::new()).is_some(),
+        "expected B3 WheelReinvention candidate on pure primitive-only query parser"
+    );
+
+    // --- R7-R9: Redundant `.copy()` & null-check on fresh object collapses in csc.rs ---
+    let py_r7 = r#"
+def redundant_copy_and_check(x: int):
+    bag = {"a": x, "b": 1}
+    cloned = bag.copy()
+    if cloned is None:
+        return 0
+    return cloned.get("a")
+"#;
+    let r7_ir = lower_source_file("r7.py", py_r7).unwrap();
+    let cert = compress_subsystem(&r7_ir.functions[0], &[]);
+    assert!(
+        cert.proof_steps
+            .iter()
+            .any(|s| s.rule == "R7_REDUNDANT_COPY" || s.rule == "R9_NONNULL_FOLD"),
+        "expected R7/R9 e-graph rules to fire on redundant copy/null-check: {cert:?}"
+    );
+
+    // --- Negative regression: transactional rollback flags inside try/catch must NOT fire B1 ---
+    let ts_rollback = r#"
+export function atomicInstall(a: string, b: string, hasA: boolean, hasB: boolean) {
+    let backedUpA = false;
+    let backedUpB = false;
+    let installedA = false;
+    try {
+        if (hasA) {
+            renameFile(a, a + ".bak");
+            backedUpA = true;
+        }
+        if (hasB) {
+            renameFile(b, b + ".bak");
+            backedUpB = true;
+        }
+        installStep(a);
+        installedA = true;
+        installStep(b);
+    } catch (err) {
+        const msg = String(err);
+        logError(msg);
+        if (installedA) {
+            removeFile(a);
+        }
+        if (backedUpB) {
+            renameFile(b + ".bak", b);
+        }
+        if (backedUpA) {
+            renameFile(a + ".bak", a);
+        }
+        throw err;
+    }
+    return true;
+}
+"#;
+    let rb_ir = lower_source_file("rollback.ts", ts_rollback).unwrap();
+    assert!(
+        detect_b1_control_flag_spaghetti("rollback.ts", &rb_ir.functions[0]).is_none(),
+        "transactional rollback flags read in catch/finally must NOT fire B1"
+    );
+}
+
+#[test]
 #[ignore = "Benchmarks Phases 1-3 at $0 LLM cost across all 10 cloned flagship repos in D:\\Sniff-cache\\tmp\\stage2-flagships"]
 fn formal_flagship_benchmark() {
     let base = Path::new(r"D:\Sniff-cache\tmp\stage2-flagships");

@@ -521,8 +521,81 @@ pub(crate) fn compress_subsystem(
                                 }
                             }
                         }
+                        // R8: Dominating negated guard `Gamma(c, A, Gamma(c, B, D)) => Gamma(c, A, D)`
+                        if let Some(e_cls) = eg.classes.get(&e_root.0) {
+                            for en in &e_cls.nodes {
+                                if let ENode::Gamma {
+                                    cond: ic,
+                                    else_val: inner_e,
+                                    else_effect: inner_ee,
+                                    ..
+                                } = en
+                                    && eg.find_ro(*ic) == c_root
+                                {
+                                    new_nodes.push((
+                                        EClassId(cid),
+                                        ENode::Gamma {
+                                            cond: c_root,
+                                            then_val: t_root,
+                                            else_val: *inner_e,
+                                            then_effect: te_root,
+                                            else_effect: *inner_ee,
+                                        },
+                                        "R8_DOMINATING_ELSE_GUARD",
+                                        "eliminated redundant inner else-branch implied by outer guard"
+                                            .to_string(),
+                                    ));
+                                }
+                            }
+                        }
                     }
-                    // R3/R6: Unary simplifications
+                    // R7: Redundant copy/clone deforestation on freshly constructed ObjPack
+                    ENode::Call {
+                        callee,
+                        receiver: Some(recv),
+                        args,
+                        ..
+                    } if matches!(callee.as_str(), "copy" | "clone" | "slice" | "to_vec")
+                        && args.is_empty() =>
+                    {
+                        let r_root = eg.find_ro(*recv);
+                        if let Some(r_cls) = eg.classes.get(&r_root.0)
+                            && r_cls.nodes.iter().any(|n| matches!(n, ENode::ObjPack(_)))
+                        {
+                            unions.push((
+                                EClassId(cid),
+                                r_root,
+                                Some((
+                                    "R7_REDUNDANT_COPY",
+                                    format!("eliminated redundant `.{callee}()` on fresh object/collection"),
+                                )),
+                            ));
+                        }
+                    }
+                    // R3/R6/R9: Unary simplifications
+                    ENode::Unary(UnOp::IsNull | UnOp::IsNotNull, arg) => {
+                        let is_null_op = matches!(node, ENode::Unary(UnOp::IsNull, _));
+                        let a_root = eg.find_ro(*arg);
+                        if let Some(a_cls) = eg.classes.get(&a_root.0) {
+                            let definitely_nonnull = a_cls.nodes.iter().any(|an| {
+                                matches!(an, ENode::ObjPack(_))
+                                    || matches!(
+                                        an,
+                                        ENode::Const(c)
+                                            if *c != ConstVal::Null && *c != ConstVal::Unknown
+                                    )
+                            });
+                            if definitely_nonnull {
+                                new_nodes.push((
+                                    EClassId(cid),
+                                    ENode::Const(ConstVal::Bool(!is_null_op)),
+                                    "R9_NONNULL_FOLD",
+                                    "folded redundant nullability check on fresh non-null value"
+                                        .to_string(),
+                                ));
+                            }
+                        }
+                    }
                     ENode::Unary(UnOp::Not, arg) => {
                         let a_root = eg.find_ro(*arg);
                         if let Some(a_cls) = eg.classes.get(&a_root.0) {
@@ -571,12 +644,31 @@ pub(crate) fn compress_subsystem(
                         }
                         if matches!(op, BinOp::NullCoalesce)
                             && let Some(l_cls) = eg.classes.get(&l_root.0)
-                            && l_cls
+                        {
+                            if l_cls
                                 .nodes
                                 .iter()
                                 .any(|n| matches!(n, ENode::Const(ConstVal::Null)))
-                        {
-                            unions.push((EClassId(cid), r_root, None));
+                            {
+                                unions.push((EClassId(cid), r_root, None));
+                            } else if l_cls.nodes.iter().any(|n| {
+                                matches!(n, ENode::ObjPack(_))
+                                    || matches!(
+                                        n,
+                                        ENode::Const(c)
+                                            if *c != ConstVal::Null && *c != ConstVal::Unknown
+                                    )
+                            }) {
+                                unions.push((
+                                    EClassId(cid),
+                                    l_root,
+                                    Some((
+                                        "R9_DEAD_COALESCE",
+                                        "eliminated dead null-coalesce on non-null value"
+                                            .to_string(),
+                                    )),
+                                ));
+                            }
                         }
                         if matches!(op, BinOp::Add | BinOp::Sub)
                             && let Some(r_cls) = eg.classes.get(&r_root.0)

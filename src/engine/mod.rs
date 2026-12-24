@@ -9,6 +9,7 @@
 #![allow(dead_code)]
 
 pub(crate) mod aar;
+pub(crate) mod bloat;
 pub(crate) mod csc;
 pub(crate) mod lower_python;
 pub(crate) mod lower_rust;

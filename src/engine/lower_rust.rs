@@ -32,6 +32,13 @@ pub(crate) fn lower_rust_file(file_path: &str, source: &str) -> Option<FileIr> {
 fn lower_rust_item(file_path: &str, item: &Item, owner: Option<&str>, ir: &mut FileIr) {
     match item {
         Item::Fn(f) => {
+            let is_test_fn = f.attrs.iter().any(|a| {
+                a.path().is_ident("test")
+                    || a.path().segments.last().is_some_and(|s| s.ident == "test")
+            });
+            if is_test_fn {
+                return;
+            }
             let name = f.sig.ident.to_string();
             let is_pub = !matches!(f.vis, syn::Visibility::Inherited);
             if is_pub {
