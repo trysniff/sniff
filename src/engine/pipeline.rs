@@ -1,8 +1,8 @@
 //! Production scan pipeline for the Mini-RVSDG contract & structural slop engine.
 
 use super::aar::{
-    AssumptionSource, ResolutionVerdict, ResolvedAssumption, mine_may_belief_outliers,
-    mine_unawaited_async_calls, resolve_function_assumptions,
+    AssumptionSource, ResolutionVerdict, ResolvedAssumption, detect_s6_dead_defensive_branches,
+    mine_may_belief_outliers, mine_unawaited_async_calls, resolve_function_assumptions,
 };
 use super::lower_source_file;
 use super::oracle::{
@@ -15,7 +15,8 @@ use super::report::{
 };
 use super::slop::{
     DriftedCloneCandidate, SlopKind, StructuralSlopCandidate, analyze_cross_file_slop,
-    detect_drifted_clone_guards, is_generated_source,
+    detect_drifted_clone_guards, detect_s4_dead_internal_helpers, detect_s5_ceremony_compression,
+    is_generated_source,
 };
 use super::summaries::{FunctionSummary, LocalConeIndex};
 use clap::ValueEnum;
@@ -315,14 +316,40 @@ pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
         }
     }
 
-    // --- Half 2: Cross-File Structural Slop ---
+    // --- Half 2: Cross-File & Repo-Wide Structural Slop (S1–S6) ---
     let mut slop_candidates: Vec<StructuralSlopCandidate> = Vec::new();
     if matches!(opts.check, CheckMode::All | CheckMode::Slop) {
+        let mut already_flagged = HashSet::<(String, String)>::new();
         for cand in analyze_cross_file_slop(&ctx.cone) {
             let primary_match = is_in_scope(&cand.primary_file);
             let secondary_match = cand.secondary_file.as_deref().is_some_and(is_in_scope);
             if primary_match || secondary_match {
+                already_flagged.insert((cand.primary_file.clone(), cand.primary_function.clone()));
                 slop_candidates.push(cand);
+            }
+        }
+        // S4: Dead / unreferenced internal helpers
+        for cand in detect_s4_dead_internal_helpers(&ctx.cone, &ctx.sources) {
+            if is_in_scope(&cand.primary_file) {
+                already_flagged.insert((cand.primary_file.clone(), cand.primary_function.clone()));
+                slop_candidates.push(cand);
+            }
+        }
+        // S5: Constructive e-graph multi-layer ceremony compression (`csc.rs`)
+        for cand in detect_s5_ceremony_compression(&ctx.cone, &already_flagged) {
+            if is_in_scope(&cand.primary_file) {
+                slop_candidates.push(cand);
+            }
+        }
+        // S6: Dead defensive fallback branches (`aar.rs`)
+        for ir in ctx.cone.files.values() {
+            if !is_in_scope(&ir.file_path) {
+                continue;
+            }
+            for func in &ir.functions {
+                for cand in detect_s6_dead_defensive_branches(func, ir, Some(&ctx.cone)) {
+                    slop_candidates.push(cand);
+                }
             }
         }
     }
@@ -823,6 +850,9 @@ fn slop_kind_label(kind: SlopKind) -> &'static str {
         SlopKind::PassThroughWrapper => "s1-passthrough-wrapper",
         SlopKind::ConstantPlumbedParam => "s2-constant-plumbed-param",
         SlopKind::SemanticClonePair => "s3-semantic-clone",
+        SlopKind::DeadInternalHelper => "s4-dead-internal-helper",
+        SlopKind::CeremonyCompression => "s5-ceremony-compression",
+        SlopKind::DeadDefensiveBranch => "s6-dead-defensive-branch",
     }
 }
 
@@ -851,12 +881,22 @@ fn select_balanced_slop(
     candidates: Vec<StructuralSlopCandidate>,
     limit: usize,
 ) -> Vec<StructuralSlopCandidate> {
-    let mut by_kind: [Vec<StructuralSlopCandidate>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+    let mut by_kind: [Vec<StructuralSlopCandidate>; 6] = [
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+    ];
     for c in candidates {
         let idx = match c.kind {
             SlopKind::PassThroughWrapper => 0,
             SlopKind::ConstantPlumbedParam => 1,
             SlopKind::SemanticClonePair => 2,
+            SlopKind::DeadInternalHelper => 3,
+            SlopKind::CeremonyCompression => 4,
+            SlopKind::DeadDefensiveBranch => 5,
         };
         by_kind[idx].push(c);
     }

@@ -22,6 +22,9 @@ pub(crate) enum SlopKind {
     PassThroughWrapper,
     ConstantPlumbedParam,
     SemanticClonePair,
+    DeadInternalHelper,
+    CeremonyCompression,
+    DeadDefensiveBranch,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1141,4 +1144,317 @@ fn is_sync_async_mirror_pair(file_a: &str, qual_a: &str, file_b: &str, qual_b: &
     // Zod v3 vs v4 parallel legacy/next major-version directories!
     let strip_ver = |f: &str| f.replace("/v3/", "/vX/").replace("/v4/", "/vX/");
     strip_ver(file_a) == strip_ver(file_b) && file_a != file_b
+}
+
+/// S4: Detect unreferenced internal/private top-level helpers (`>= 8` LOC) whose identifier
+/// appears nowhere else across the repository's production (or test) source files outside
+/// its own definition body, excluding decorated functions and entrypoints.
+pub(crate) fn detect_s4_dead_internal_helpers(
+    cone: &LocalConeIndex,
+    sources: &HashMap<String, String>,
+) -> Vec<StructuralSlopCandidate> {
+    // 1. Build a fast whole-word identifier -> set of files index across all production sources.
+    let mut ident_files: HashMap<String, Vec<&str>> = HashMap::new();
+    for (file, src) in sources {
+        let mut seen_in_file = HashSet::<&str>::new();
+        for tok in extract_ident_tokens(src) {
+            if tok.len() >= 5 && seen_in_file.insert(tok) {
+                ident_files
+                    .entry(tok.to_string())
+                    .or_default()
+                    .push(file.as_str());
+            }
+        }
+    }
+
+    let mut preliminary = Vec::new();
+    for (file, ir) in &cone.files {
+        let Some(src) = sources.get(file) else {
+            continue;
+        };
+        let lines: Vec<&str> = src.lines().collect();
+        for func in &ir.functions {
+            if func.is_exported || func.qual_name.contains('.') {
+                continue;
+            }
+            let loc = func.end_line.saturating_sub(func.start_line) + 1;
+            if loc < 8 || func.name.len() < 5 || is_ignored_dead_helper_name(&func.name) {
+                continue;
+            }
+            if has_registration_decorator_above(&lines, func.start_line) {
+                continue;
+            }
+            // Check if referenced in ANY other production file.
+            if let Some(files_with_tok) = ident_files.get(func.name.as_str())
+                && files_with_tok.iter().any(|&f| f != file.as_str())
+            {
+                continue;
+            }
+            // Check if referenced ANYWHERE in the same file outside `[start_line..=end_line]`.
+            let referenced_outside_body = lines.iter().enumerate().any(|(idx, line_txt)| {
+                let lno = idx + 1;
+                if lno >= func.start_line && lno <= func.end_line {
+                    return false;
+                }
+                extract_ident_tokens(line_txt).any(|t| t == func.name.as_str())
+            });
+            if referenced_outside_body {
+                continue;
+            }
+            preliminary.push((file.as_str(), func, loc));
+        }
+    }
+
+    if preliminary.is_empty() {
+        return Vec::new();
+    }
+
+    // 2. Check whether any surviving candidate is referenced in non-indexed repo files (e.g. tests/).
+    let needed_names: HashSet<&str> = preliminary
+        .iter()
+        .map(|(_, f, _)| f.name.as_str())
+        .collect();
+    let referenced_in_other_repo_files =
+        find_idents_in_non_indexed_files(&cone.repo_root, sources, &needed_names);
+
+    let mut results = Vec::new();
+    for (file, func, loc) in preliminary {
+        if referenced_in_other_repo_files.contains(func.name.as_str()) {
+            continue;
+        }
+        results.push(StructuralSlopCandidate {
+            kind: SlopKind::DeadInternalHelper,
+            primary_file: file.to_string(),
+            primary_function: func.qual_name.clone(),
+            primary_line: func.start_line,
+            primary_end_line: func.end_line,
+            secondary_file: None,
+            secondary_function: None,
+            secondary_line: None,
+            secondary_end_line: None,
+            proof_fact: format!(
+                "Internal helper `{}` ({loc} LOC) in `{file}` has 0 references anywhere in the repository outside its own body",
+                func.qual_name
+            ),
+            binary_question: format!(
+                "Non-exported function `{}` ({file}:{}-{}, {loc} LOC) appears to have zero callers or references across the entire repository. Is it dead leftover code safe to delete, or is it invoked dynamically/implicitly (e.g. framework hook, reflection, export)?",
+                func.qual_name, func.start_line, func.end_line
+            ),
+            score: 0.90 + (loc.min(60) as f64 / 600.0),
+        });
+    }
+    results
+}
+
+/// S5: Wire `csc.rs` constructive e-graph compression for high-ceremony local clusters
+/// (`inlined_wrappers`, `deforested_fields`, `collapsed_branches`).
+pub(crate) fn detect_s5_ceremony_compression(
+    cone: &LocalConeIndex,
+    already_flagged: &HashSet<(String, String)>,
+) -> Vec<StructuralSlopCandidate> {
+    let mut results = Vec::new();
+    for (file, ir) in &cone.files {
+        // JSX element return trees in `.tsx`/`.jsx` are lowered opaquely; skip UI component files
+        // so React components never report spurious 100% e-graph collapses.
+        let lower_file = file.to_ascii_lowercase();
+        if lower_file.ends_with(".tsx") || lower_file.ends_with(".jsx") {
+            continue;
+        }
+        let mut name_counts = HashMap::<&str, usize>::new();
+        for f in &ir.functions {
+            *name_counts.entry(f.name.as_str()).or_insert(0) += 1;
+        }
+        let internal_helpers: Vec<&RvsdgFunction> = ir
+            .functions
+            .iter()
+            .filter(|f| !f.is_exported && name_counts.get(f.name.as_str()) == Some(&1))
+            .collect();
+
+        for func in &ir.functions {
+            let loc = func.end_line.saturating_sub(func.start_line) + 1;
+            if loc < 6 || already_flagged.contains(&(file.clone(), func.qual_name.clone())) {
+                continue;
+            }
+            let callees: Vec<&RvsdgFunction> = internal_helpers
+                .iter()
+                .copied()
+                .filter(|h| {
+                    h.name != func.name
+                        && func.nodes.iter().any(
+                            |n| matches!(&n.op, RvsdgOp::Call { callee, .. } if callee == &h.name),
+                        )
+                })
+                .collect();
+            let cert = super::csc::compress_subsystem(func, &callees);
+            let strong_witness = !cert.inlined_wrappers.is_empty()
+                && (cert.deforested_fields >= 2 || cert.inlined_wrappers.len() >= 2);
+            if cert.original_cost >= 40
+                && cert.minimal_cost > 0
+                && cert.dead_computation_cost >= 25
+                && cert.slop_quotient >= 0.45
+                && strong_witness
+            {
+                let first_helper = cert.inlined_wrappers.first().and_then(|hname| {
+                    callees
+                        .iter()
+                        .copied()
+                        .find(|h| &h.name == hname)
+                        .map(|h| (h.qual_name.clone(), h.start_line, h.end_line))
+                });
+                let (sec_file, sec_fn, sec_line, sec_end) = match first_helper {
+                    Some((hq, hs, he)) => (Some(file.clone()), Some(hq), Some(hs), Some(he)),
+                    None => (None, None, None, None),
+                };
+                results.push(StructuralSlopCandidate {
+                    kind: SlopKind::CeremonyCompression,
+                    primary_file: file.clone(),
+                    primary_function: func.qual_name.clone(),
+                    primary_line: func.start_line,
+                    primary_end_line: func.end_line,
+                    secondary_file: sec_file,
+                    secondary_function: sec_fn,
+                    secondary_line: sec_line,
+                    secondary_end_line: sec_end,
+                    proof_fact: format!(
+                        "Constructive e-graph compression shrinks `{}` by {:.0}% (cost {} -> {}): inlined_wrappers={:?}, deforested_fields={}, collapsed_branches={}, dead_params={:?}",
+                        func.qual_name,
+                        cert.slop_quotient * 100.0,
+                        cert.original_cost,
+                        cert.minimal_cost,
+                        cert.inlined_wrappers,
+                        cert.deforested_fields,
+                        cert.collapsed_branches,
+                        cert.dead_params
+                    ),
+                    binary_question: format!(
+                        "Static e-graph compression indicates `{}` ({file}:{}) has {:.0}% reducible ceremony (inlined helpers {:?}, {} deforested intermediate fields, {} redundant branches). Is this genuine unnecessary indirection/ceremony worth simplifying, or intentional readable decomposition?",
+                        func.qual_name,
+                        func.start_line,
+                        cert.slop_quotient * 100.0,
+                        cert.inlined_wrappers,
+                        cert.deforested_fields,
+                        cert.collapsed_branches
+                    ),
+                    score: cert.slop_quotient,
+                });
+            }
+        }
+    }
+    results
+}
+
+fn extract_ident_tokens(src: &str) -> impl Iterator<Item = &str> {
+    src.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .filter(|tok| {
+            !tok.is_empty()
+                && tok
+                    .as_bytes()
+                    .first()
+                    .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
+        })
+}
+
+fn is_ignored_dead_helper_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "main"
+            | "setup"
+            | "teardown"
+            | "handler"
+            | "default"
+            | "register"
+            | "configure"
+            | "bootstrap"
+            | "entrypoint"
+    ) || name.starts_with("__")
+        || lower.starts_with("test_")
+        || name.starts_with('<')
+}
+
+fn has_registration_decorator_above(lines: &[&str], start_line: usize) -> bool {
+    let lo = start_line.saturating_sub(5).max(1);
+    for lno in lo..start_line {
+        if let Some(raw) = lines.get(lno - 1) {
+            let t = raw.trim();
+            if t.starts_with('@') {
+                return true;
+            }
+            if t.starts_with("#[")
+                && !t.starts_with("#[allow")
+                && !t.starts_with("#[inline")
+                && !t.starts_with("#[doc")
+                && !t.starts_with("#[must_use")
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn find_idents_in_non_indexed_files(
+    repo_root: &std::path::Path,
+    indexed_sources: &HashMap<String, String>,
+    targets: &HashSet<&str>,
+) -> HashSet<String> {
+    let mut found = HashSet::new();
+    if targets.is_empty() || !repo_root.is_dir() {
+        return found;
+    }
+    let walker = ignore::WalkBuilder::new(repo_root)
+        .hidden(true)
+        .git_ignore(true)
+        .build();
+    for entry in walker.flatten() {
+        if found.len() == targets.len() {
+            break;
+        }
+        if !entry.file_type().is_some_and(|ft| ft.is_file()) {
+            continue;
+        }
+        let p = entry.path();
+        let Some(ext) = p.extension().and_then(|e| e.to_str()) else {
+            continue;
+        };
+        if !matches!(
+            ext.to_ascii_lowercase().as_str(),
+            "py" | "pyi"
+                | "ts"
+                | "tsx"
+                | "mts"
+                | "js"
+                | "jsx"
+                | "mjs"
+                | "cjs"
+                | "rs"
+                | "toml"
+                | "json"
+                | "yaml"
+                | "yml"
+        ) {
+            continue;
+        }
+        let Ok(rel_os) = p.strip_prefix(repo_root) else {
+            continue;
+        };
+        let rel = rel_os.to_string_lossy().replace('\\', "/");
+        if indexed_sources.contains_key(&rel) {
+            continue;
+        }
+        if let Ok(meta) = entry.metadata()
+            && meta.len() > 512_000
+        {
+            continue;
+        }
+        let Ok(src) = std::fs::read_to_string(p) else {
+            continue;
+        };
+        for tok in extract_ident_tokens(&src) {
+            if targets.contains(tok) {
+                found.insert(tok.to_string());
+            }
+        }
+    }
+    found
 }

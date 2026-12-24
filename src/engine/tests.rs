@@ -807,6 +807,173 @@ def cleanup_socket(sock):
 }
 
 #[test]
+fn slop_detectors_s4_dead_helpers_s5_ceremony_s6_dead_defensive_branches() {
+    use super::aar::detect_s6_dead_defensive_branches;
+    use super::slop::{SlopKind, detect_s4_dead_internal_helpers, detect_s5_ceremony_compression};
+    use std::collections::{BTreeMap, HashMap, HashSet};
+
+    // --- S4: Dead unreferenced internal helper (while callback & decorated helpers stay safe!) ---
+    let py_dead = r#"
+def _leftover_unused_serializer(payload: dict) -> str:
+    parts = []
+    for k, v in payload.items():
+        if v is None:
+            continue
+        parts.append(f"{k}={v}")
+    joined = "&".join(parts)
+    return joined.strip()
+
+def _used_via_callback(item: int) -> int:
+    doubled = item * 2
+    adjusted = doubled + 1
+    clamped = max(0, adjusted)
+    if clamped > 100:
+        return 100
+    return clamped
+
+@register_route("/health")
+def _decorated_route_handler(req):
+    status = req.get("status", "ok")
+    if status == "ok":
+        return {"ok": True}
+    return {"ok": False}
+
+def process_items(items):
+    return list(map(_used_via_callback, items))
+"#;
+    let dead_ir = lower_source_file("mod_a.py", py_dead).unwrap();
+    let mut files = BTreeMap::new();
+    let mut sums = HashMap::new();
+    let mut sources = HashMap::new();
+    for f in &dead_ir.functions {
+        sums.insert(
+            (dead_ir.file_path.clone(), f.qual_name.clone(), f.start_line),
+            FunctionSummary::from_rvsdg(f),
+        );
+    }
+    sources.insert("mod_a.py".to_string(), py_dead.to_string());
+    files.insert("mod_a.py".to_string(), dead_ir);
+    let s4_cone = LocalConeIndex {
+        repo_root: std::path::PathBuf::from("__nonexistent_test_root__"),
+        files_indexed: files.len(),
+        files,
+        summaries: sums,
+        call_edges: Vec::new(),
+        elapsed_ms: 0,
+    };
+    let s4_hits = detect_s4_dead_internal_helpers(&s4_cone, &sources);
+    assert!(
+        s4_hits.iter().any(|c| {
+            c.kind == SlopKind::DeadInternalHelper
+                && c.primary_function == "_leftover_unused_serializer"
+        }),
+        "expected S4 dead helper hit for _leftover_unused_serializer: {s4_hits:?}"
+    );
+    assert!(
+        !s4_hits.iter().any(|c| matches!(
+            c.primary_function.as_str(),
+            "_used_via_callback" | "_decorated_route_handler" | "process_items"
+        )),
+        "callback, decorated, and exported functions must not fire S4: {s4_hits:?}"
+    );
+
+    // --- S5: Multi-layer ceremony compression wired from csc.rs ---
+    let py_ceremony = r#"
+def process_order(order_id: str, amount: int, unused_flag: bool):
+    bag = _pack_request(order_id, amount, unused_flag)
+    validated = _echo_bag(bag)
+    oid = validated.get("order_id")
+    amt = validated.get("amount")
+    mode = validated.get("mode")
+    if mode == "v2":
+        total = amt + 0
+    else:
+        total = amt + 0
+    return send_payment(oid, total)
+
+def _pack_request(order_id, amount, unused_flag):
+    return {"order_id": order_id, "amount": amount, "mode": "v2", "unused": unused_flag}
+
+def _echo_bag(bag):
+    return {
+        "order_id": bag.get("order_id"),
+        "amount": bag.get("amount"),
+        "mode": bag.get("mode"),
+    }
+"#;
+    let c_ir = lower_source_file("ceremony.py", py_ceremony).unwrap();
+    let mut c_files = BTreeMap::new();
+    let mut c_sums = HashMap::new();
+    for f in &c_ir.functions {
+        c_sums.insert(
+            (c_ir.file_path.clone(), f.qual_name.clone(), f.start_line),
+            FunctionSummary::from_rvsdg(f),
+        );
+    }
+    c_files.insert("ceremony.py".to_string(), c_ir);
+    let s5_cone = LocalConeIndex {
+        repo_root: std::path::PathBuf::from("."),
+        files_indexed: 1,
+        files: c_files,
+        summaries: c_sums,
+        call_edges: Vec::new(),
+        elapsed_ms: 0,
+    };
+    let s5_hits = detect_s5_ceremony_compression(&s5_cone, &HashSet::new());
+    assert!(
+        s5_hits.iter().any(|c| {
+            c.kind == SlopKind::CeremonyCompression && c.primary_function == "process_order"
+        }),
+        "expected S5 ceremony compression hit for process_order: {s5_hits:?}"
+    );
+
+    // --- S6: Dead defensive fallback branch on already-proven non-null value ---
+    let py_dead_guard = r#"
+def redundant_fallback(user):
+    if user is None:
+        return "anonymous"
+    name = user.name
+    if user is None:
+        fallback = "guest"
+        tag = fallback.upper()
+        log_missing(tag)
+        return tag
+    return name
+
+def legitimate_param_guard(user):
+    if user is None:
+        fallback = "guest"
+        tag = fallback.upper()
+        log_missing(tag)
+        return tag
+    return user.name
+"#;
+    let s6_ir = lower_source_file("guards.py", py_dead_guard).unwrap();
+    let red_fn = s6_ir
+        .functions
+        .iter()
+        .find(|f| f.name == "redundant_fallback")
+        .unwrap();
+    let leg_fn = s6_ir
+        .functions
+        .iter()
+        .find(|f| f.name == "legitimate_param_guard")
+        .unwrap();
+    let red_hits = detect_s6_dead_defensive_branches(red_fn, &s6_ir, None);
+    let leg_hits = detect_s6_dead_defensive_branches(leg_fn, &s6_ir, None);
+    assert!(
+        red_hits
+            .iter()
+            .any(|c| c.kind == SlopKind::DeadDefensiveBranch),
+        "expected S6 dead defensive branch on duplicate null check: {red_hits:?}"
+    );
+    assert!(
+        leg_hits.is_empty(),
+        "legitimate first null check on parameter must NOT fire S6: {leg_hits:?}"
+    );
+}
+
+#[test]
 #[ignore = "Benchmarks Phases 1-3 at $0 LLM cost across all 10 cloned flagship repos in D:\\Sniff-cache\\tmp\\stage2-flagships"]
 fn formal_flagship_benchmark() {
     let base = Path::new(r"D:\Sniff-cache\tmp\stage2-flagships");
@@ -1987,6 +2154,7 @@ fn formal_cross_file_slop_truth_test() {
                 SlopKind::PassThroughWrapper => r_s1.push(q),
                 SlopKind::ConstantPlumbedParam => r_s2.push(q),
                 SlopKind::SemanticClonePair => r_s3.push(q),
+                _ => {}
             }
         }
         total_s1 += r_s1.len();
@@ -2422,6 +2590,7 @@ fn formal_multi_repo_live_audit() {
                 SlopKind::PassThroughWrapper => 0,
                 SlopKind::ConstantPlumbedParam => 1,
                 SlopKind::SemanticClonePair => 2,
+                _ => 2,
             };
             by_kind[idx].push(oracle::SlopOracleQuery {
                 repo: label.clone(),

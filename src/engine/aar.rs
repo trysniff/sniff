@@ -950,6 +950,147 @@ pub(crate) fn mine_unawaited_async_calls(cone: &LocalConeIndex) -> Vec<ResolvedA
     findings
 }
 
+/// S6: Detect dead defensive fallback branches (`>= 3` lines) whose condition checks nullability
+/// of an SSA value already positively proven non-null (fresh literal/object or dominating guard)
+/// or positively proven null (`Const(Null)`).
+pub(crate) fn detect_s6_dead_defensive_branches(
+    func: &RvsdgFunction,
+    file_ir: &FileIr,
+    cone: Option<&LocalConeIndex>,
+) -> Vec<super::slop::StructuralSlopCandidate> {
+    let callee_outcomes = build_scoped_callee_outcomes(file_ir, cone);
+    let mut results = Vec::new();
+    let mut seen_lines = HashSet::<usize>::new();
+
+    // Map `(cond_node_id, negated) -> set of distinct lines strictly inside that branch`.
+    let mut branch_lines: HashMap<(NodeId, bool), BTreeSet<usize>> = HashMap::new();
+    for n in &func.nodes {
+        for pc in &n.path_conds {
+            if n.line != func.node(pc.cond).line {
+                branch_lines
+                    .entry((pc.cond, pc.negated))
+                    .or_default()
+                    .insert(n.line);
+            }
+        }
+    }
+    for &(_, ref pcs, rline) in &func.return_nodes {
+        for pc in pcs {
+            if rline != func.node(pc.cond).line {
+                branch_lines
+                    .entry((pc.cond, pc.negated))
+                    .or_default()
+                    .insert(rline);
+            }
+        }
+    }
+    for &(_, ref pcs, tline) in &func.throw_nodes {
+        for pc in pcs {
+            if tline != func.node(pc.cond).line {
+                branch_lines
+                    .entry((pc.cond, pc.negated))
+                    .or_default()
+                    .insert(tline);
+            }
+        }
+    }
+
+    for cond_node in &func.nodes {
+        let (is_null_op, target) = match &cond_node.op {
+            RvsdgOp::Unary {
+                op: UnOp::IsNull,
+                arg,
+            } => (true, *arg),
+            RvsdgOp::Unary {
+                op: UnOp::IsNotNull,
+                arg,
+            } => (false, *arg),
+            _ => continue,
+        };
+
+        let target_node = func.node(target);
+        // In JS/TS, `=== null` and `!== undefined` both lower to `IsNull`/`IsNotNull`, so only
+        // treat an earlier dominating guard as redundant if it has matching polarity or is in Python.
+        let dominated_same_check = if matches!(func.language.as_str(), "typescript" | "javascript")
+        {
+            cond_node.path_conds.iter().any(|pc| {
+                matches!(
+                    (&func.node(pc.cond).op, pc.negated, is_null_op),
+                    (RvsdgOp::Unary { op: UnOp::IsNull, arg }, true, true)
+                        | (RvsdgOp::Unary { op: UnOp::IsNotNull, arg }, false, false)
+                        if *arg == target
+                )
+            })
+        } else {
+            path_conds_guard_nonnull(func, &cond_node.path_conds, target, &callee_outcomes)
+        };
+        let proven_nonnull_reason = match &target_node.op {
+            RvsdgOp::ObjPack { .. } => Some(format!(
+                "freshly constructed object/collection at line {}",
+                target_node.line
+            )),
+            RvsdgOp::Const(c) if *c != ConstVal::Null && *c != ConstVal::Unknown => Some(format!(
+                "non-null constant literal at line {}",
+                target_node.line
+            )),
+            _ if dominated_same_check => {
+                Some("already guarded non-null by an earlier dominating condition".to_string())
+            }
+            _ => None,
+        };
+
+        let Some(reason) = proven_nonnull_reason else {
+            continue;
+        };
+
+        // For `IsNull`, the dead branch is `(cond, negated=false)`; for `IsNotNull`, `(cond, negated=true)`.
+        let dead_negated = !is_null_op;
+        let Some(lines_set) = branch_lines.get(&(cond_node.id, dead_negated)) else {
+            continue;
+        };
+        if lines_set.len() < 3 || !seen_lines.insert(cond_node.line) {
+            continue;
+        }
+        let first_dead = *lines_set.iter().next().unwrap_or(&cond_node.line);
+        let last_dead = *lines_set.iter().next_back().unwrap_or(&cond_node.line);
+        let dead_span = last_dead.saturating_sub(first_dead) + 1;
+        if dead_span < 3 {
+            continue;
+        }
+        let check_desc = if is_null_op {
+            "null/None check"
+        } else {
+            "non-null check's else branch"
+        };
+        results.push(super::slop::StructuralSlopCandidate {
+            kind: super::slop::SlopKind::DeadDefensiveBranch,
+            primary_file: func.file_path.clone(),
+            primary_function: func.qual_name.clone(),
+            primary_line: func.start_line,
+            primary_end_line: func.end_line,
+            secondary_file: None,
+            secondary_function: None,
+            secondary_line: Some(cond_node.line),
+            secondary_end_line: Some(last_dead),
+            proof_fact: format!(
+                "Redundant {check_desc} at line {} guards a dead fallback ({} lines, lines {first_dead}-{last_dead}): checked value is already {reason}",
+                cond_node.line,
+                lines_set.len()
+            ),
+            binary_question: format!(
+                "At line {} in `{}` ({}:{}), a {check_desc} guards a {}-line branch (lines {first_dead}-{last_dead}), but static SSA analysis indicates the checked value is already {reason}. Is this a dead defensive fallback branch worth removing, or can the value actually be null/undefined here?",
+                cond_node.line,
+                func.qual_name,
+                func.file_path,
+                func.start_line,
+                lines_set.len()
+            ),
+            score: 0.85,
+        });
+    }
+    results
+}
+
 fn collect_value_consumers(func: &RvsdgFunction) -> HashSet<NodeId> {
     let mut used = HashSet::new();
     for &id in &func.awaited_nodes {
