@@ -25,6 +25,7 @@ pub(crate) enum SlopKind {
     DeadInternalHelper,
     CeremonyCompression,
     DeadDefensiveBranch,
+    SingleImplAbstraction,
     ControlFlagSpaghetti,
     MixedConcerns,
     WheelReinvention,
@@ -191,8 +192,8 @@ fn detect_s1_pass_through_wrappers(
     referenced_as_value: &HashSet<&str>,
 ) -> Vec<StructuralSlopCandidate> {
     let mut results = Vec::new();
-    // Pre-identify every trivial pass-through function `B -> C`.
-    let mut pass_through_target: HashMap<&str, (&str, &RvsdgFunction, String, usize)> =
+    // Pre-identify every trivial pass-through or field-repacking delegate `B -> C`.
+    let mut pass_through_target: HashMap<&str, (&str, &RvsdgFunction, String, usize, usize)> =
         HashMap::new();
 
     for (&name, defs) in funcs_by_name {
@@ -203,12 +204,19 @@ fn detect_s1_pass_through_wrappers(
         if is_ignored_wrapper_name(&func.name) {
             continue;
         }
-        if let Some((target_callee, forwarded_params)) = extract_pass_through_target(func) {
-            pass_through_target.insert(name, (file, func, target_callee, forwarded_params));
+        if let Some((target_callee, forwarded_params, repacked_ops)) =
+            extract_pass_through_target(func)
+        {
+            pass_through_target.insert(
+                name,
+                (file, func, target_callee, forwarded_params, repacked_ops),
+            );
         }
     }
 
-    for (&b_name, &(b_file, b_func, ref c_name, forwarded_params)) in &pass_through_target {
+    for (&b_name, &(b_file, b_func, ref c_name, forwarded_params, repacked_ops)) in
+        &pass_through_target
+    {
         let Some(callers) = calls_by_callee.get(b_name) else {
             continue;
         };
@@ -220,13 +228,14 @@ fn detect_s1_pass_through_wrappers(
             .map(|c| (c.caller_file, c.caller_qual))
             .collect();
 
-        // Case 1a: Multi-hop chain `B -> C -> D` where BOTH `B` and `C` are trivial pass-throughs!
+        // Case 1a: Multi-hop chain `B -> C -> D` where BOTH `B` and `C` are trivial pass-throughs
+        // or pure field-repacking delegates (catches cross-file `service -> adapter -> repo` chains).
         let is_chain = pass_through_target.contains_key(c_name.as_str());
-        // Case 1b: Single-caller internal pass-through forwarding >= 3 parameters (classic AI over-decomposition).
+        // Case 1b: Single-caller internal pass-through forwarding >= 3 parameters (or repacking >= 2 fields).
         let is_single_caller_internal = !b_func.is_exported
             && distinct_callers.len() == 1
             && callers.len() == 1
-            && forwarded_params >= 3;
+            && (forwarded_params >= 3 || repacked_ops >= 2);
 
         if !is_chain && !is_single_caller_internal {
             continue;
@@ -234,7 +243,7 @@ fn detect_s1_pass_through_wrappers(
 
         let first_caller = &callers[0];
         let (sec_file, sec_fn, sec_line, sec_end) = if is_chain
-            && let Some(&(c_file, c_func, _, _)) = pass_through_target.get(c_name.as_str())
+            && let Some(&(c_file, c_func, _, _, _)) = pass_through_target.get(c_name.as_str())
         {
             (
                 Some(c_file.to_string()),
@@ -253,33 +262,43 @@ fn detect_s1_pass_through_wrappers(
 
         let (proof_fact, binary_question, score) = if is_chain {
             let d_name = &pass_through_target[c_name.as_str()].2;
+            let repack_note = if repacked_ops > 0 {
+                format!(" (repacking {repacked_ops} field op(s))")
+            } else {
+                String::new()
+            };
             (
                 format!(
-                    "Multi-hop pass-through chain `{}` -> `{c_name}` -> `{d_name}`: `{}` adds zero branching, looping, or transformation (forwards {forwarded_params} param(s), {} caller(s))",
+                    "Multi-hop pass-through chain `{}` -> `{c_name}` -> `{d_name}`: `{}` adds zero branching, looping, or transformation{repack_note} (forwards {forwarded_params} param(s), {} caller(s))",
                     b_func.qual_name,
                     b_func.qual_name,
                     distinct_callers.len()
                 ),
                 format!(
-                    "Function `{}` in `{b_file}:{}` is part of a pass-through chain `{}` -> `{c_name}` -> `{d_name}` with zero branching or transformation. Is this indirection an intentional public/compatibility seam, or unnecessary wrapper slop?",
+                    "Function `{}` in `{b_file}:{}` is part of a pass-through chain `{}` -> `{c_name}` -> `{d_name}` with zero branching or transformation{repack_note}. Is this indirection an intentional public/compatibility seam, or unnecessary wrapper slop?",
                     b_func.qual_name, b_func.start_line, b_func.qual_name
                 ),
-                0.85 + (forwarded_params as f64 * 0.02).min(0.14),
+                0.85 + ((forwarded_params + repacked_ops) as f64 * 0.02).min(0.14),
             )
         } else {
+            let repack_note = if repacked_ops >= 2 {
+                format!(" (repacking {repacked_ops} field ops)")
+            } else {
+                String::new()
+            };
             (
                 format!(
-                    "Single-caller internal wrapper `{}` forwards {forwarded_params} params straight to `{c_name}()` with zero branching, looping, or error handling (sole caller: `{}` at {}:{})",
+                    "Single-caller internal wrapper `{}` forwards {forwarded_params} param(s){repack_note} straight to `{c_name}()` with zero branching, looping, or error handling (sole caller: `{}` at {}:{})",
                     b_func.qual_name,
                     first_caller.caller_qual,
                     first_caller.caller_file,
                     first_caller.line
                 ),
                 format!(
-                    "Internal function `{}` in `{b_file}:{}` has only 1 caller (`{}`) and forwards {forwarded_params} parameters directly to `{c_name}()` with zero logic. Is it a meaningful readability/mock seam or unnecessary single-caller wrapper slop?",
+                    "Internal function `{}` in `{b_file}:{}` has only 1 caller (`{}`) and forwards {forwarded_params} parameter(s){repack_note} directly to `{c_name}()` with zero logic. Is it a meaningful readability/mock seam or unnecessary single-caller wrapper slop?",
                     b_func.qual_name, b_func.start_line, first_caller.caller_qual
                 ),
-                0.70 + (forwarded_params as f64 * 0.03).min(0.20),
+                0.70 + ((forwarded_params + repacked_ops) as f64 * 0.03).min(0.20),
             )
         };
 
@@ -301,8 +320,8 @@ fn detect_s1_pass_through_wrappers(
     results
 }
 
-fn extract_pass_through_target(func: &RvsdgFunction) -> Option<(String, usize)> {
-    // Must be small (<= 20 LOC), zero branches, zero loops, zero throws, single return.
+fn extract_pass_through_target(func: &RvsdgFunction) -> Option<(String, usize, usize)> {
+    // Must be small (<= 22 LOC), zero branches, zero loops, zero throws, single return.
     let loc = func.end_line.saturating_sub(func.start_line) + 1;
     if loc > 22 || !func.throw_nodes.is_empty() || func.return_nodes.len() != 1 {
         return None;
@@ -322,12 +341,19 @@ fn extract_pass_through_target(func: &RvsdgFunction) -> Option<(String, usize)> 
     }
 
     let mut calls = Vec::new();
+    let mut repacked_ops = 0usize;
     for n in &func.nodes {
         match &n.op {
             RvsdgOp::Gamma { .. } | RvsdgOp::Theta { .. } | RvsdgOp::Effect { .. } => {
                 return None;
             }
             RvsdgOp::Binary { .. } | RvsdgOp::Unary { .. } => return None,
+            RvsdgOp::ObjPack { fields } => {
+                repacked_ops += fields.len().max(1);
+            }
+            RvsdgOp::ObjGet { .. } => {
+                repacked_ops += 1;
+            }
             RvsdgOp::Call {
                 callee,
                 args,
@@ -347,10 +373,16 @@ fn extract_pass_through_target(func: &RvsdgFunction) -> Option<(String, usize)> 
         return None;
     }
     let ret_id = func.return_nodes[0].0;
-    if ret_id != call_id {
+    let ret_wraps_call = ret_id == call_id
+        || match &func.node(ret_id).op {
+            RvsdgOp::ObjGet { base, .. } => *base == call_id,
+            RvsdgOp::ObjPack { fields } => fields.iter().any(|(_, v)| *v == call_id),
+            _ => false,
+        };
+    if !ret_wraps_call {
         return None;
     }
-    Some((callee, non_self_params.len()))
+    Some((callee, non_self_params.len(), repacked_ops))
 }
 
 fn is_ignored_wrapper_name(name: &str) -> bool {
@@ -1274,12 +1306,52 @@ pub(crate) fn detect_s4_dead_internal_helpers(
     results
 }
 
-/// S5: Wire `csc.rs` constructive e-graph compression for high-ceremony local clusters
-/// (`inlined_wrappers`, `deforested_fields`, `collapsed_branches`).
+/// S5: Wire `csc.rs` constructive e-graph compression across BOTH same-file helpers AND
+/// dedicated cross-file abstraction layers (`controller -> service -> adapter -> repo`, depth <= 4),
+/// proving multi-file DTO deforestation (`ObjPack -> ObjGet`) and redundant ceremony collapse.
 pub(crate) fn detect_s5_ceremony_compression(
     cone: &LocalConeIndex,
     already_flagged: &HashSet<(String, String)>,
 ) -> Vec<StructuralSlopCandidate> {
+    // 1. Index uniquely-defined small/medium repo helpers and how many files call each callee.
+    let mut repo_name_counts = HashMap::<(&str, &str), usize>::new();
+    let mut caller_files_by_callee = HashMap::<(&str, &str), HashSet<&str>>::new();
+    for (file, ir) in &cone.files {
+        for f in &ir.functions {
+            *repo_name_counts
+                .entry((f.language.as_str(), f.name.as_str()))
+                .or_insert(0) += 1;
+            for n in &f.nodes {
+                if let RvsdgOp::Call { callee, .. } = &n.op {
+                    caller_files_by_callee
+                        .entry((f.language.as_str(), callee.as_str()))
+                        .or_default()
+                        .insert(file.as_str());
+                }
+            }
+        }
+    }
+
+    let mut unique_cross_file_helpers = HashMap::<(&str, &str), (&str, &RvsdgFunction)>::new();
+    for (file, ir) in &cone.files {
+        for f in &ir.functions {
+            let key = (f.language.as_str(), f.name.as_str());
+            let loc = f.end_line.saturating_sub(f.start_line) + 1;
+            if repo_name_counts.get(&key) == Some(&1)
+                && f.name.len() >= 4
+                && !is_ignored_wrapper_name(&f.name)
+                && !f.return_nodes.is_empty()
+                && f.nodes.len() <= 160
+                && loc <= 80
+                && caller_files_by_callee
+                    .get(&key)
+                    .is_some_and(|fs| fs.len() <= 2)
+            {
+                unique_cross_file_helpers.insert(key, (file.as_str(), f));
+            }
+        }
+    }
+
     let mut results = Vec::new();
     for (file, ir) in &cone.files {
         // JSX element return trees in `.tsx`/`.jsx` are lowered opaquely; skip UI component files
@@ -1292,49 +1364,139 @@ pub(crate) fn detect_s5_ceremony_compression(
         for f in &ir.functions {
             *name_counts.entry(f.name.as_str()).or_insert(0) += 1;
         }
-        let internal_helpers: Vec<&RvsdgFunction> = ir
+        let same_file_helpers: HashMap<&str, &RvsdgFunction> = ir
             .functions
             .iter()
-            .filter(|f| !f.is_exported && name_counts.get(f.name.as_str()) == Some(&1))
+            .filter(|f| {
+                !f.is_exported
+                    && name_counts.get(f.name.as_str()) == Some(&1)
+                    && !f.return_nodes.is_empty()
+                    && f.nodes.len() <= 160
+            })
+            .map(|f| (f.name.as_str(), f))
             .collect();
+        let root_pkg = monorepo_package_id(file);
 
         for func in &ir.functions {
             let loc = func.end_line.saturating_sub(func.start_line) + 1;
-            if loc < 6 || already_flagged.contains(&(file.clone(), func.qual_name.clone())) {
+            if loc < 6
+                || func.nodes.len() > 260
+                || already_flagged.contains(&(file.clone(), func.qual_name.clone()))
+            {
                 continue;
             }
-            let callees: Vec<&RvsdgFunction> = internal_helpers
+            // BFS up to depth 4 (max 6 callees) gathering same-file + dedicated cross-file layers.
+            let mut callees: Vec<&RvsdgFunction> = Vec::new();
+            let mut seen_names = HashSet::<&str>::new();
+            seen_names.insert(func.name.as_str());
+            let mut frontier: Vec<(&RvsdgFunction, usize)> = vec![(func, 0)];
+            while let Some((cur, depth)) = frontier.pop() {
+                if depth >= 4 || callees.len() >= 6 {
+                    break;
+                }
+                for n in &cur.nodes {
+                    if callees.len() >= 6 {
+                        break;
+                    }
+                    let RvsdgOp::Call { callee, .. } = &n.op else {
+                        continue;
+                    };
+                    if seen_names.contains(callee.as_str()) {
+                        continue;
+                    }
+                    let resolved = same_file_helpers.get(callee.as_str()).copied().or_else(|| {
+                        unique_cross_file_helpers
+                            .get(&(func.language.as_str(), callee.as_str()))
+                            .and_then(|&(hfile, hfn)| {
+                                (monorepo_package_id(hfile) == root_pkg).then_some(hfn)
+                            })
+                    });
+                    if let Some(h) = resolved {
+                        seen_names.insert(h.name.as_str());
+                        callees.push(h);
+                        frontier.push((h, depth + 1));
+                    }
+                }
+            }
+            if callees.is_empty() {
+                continue;
+            }
+            // Fast prefilter: only invoke e-graph saturation when either the root or an inlined
+            // callee actually packs/unpacks intermediate objects (`ObjPack`) or has a same-file
+            // branch to fold — skips pure math/string utilities (`isWideCodePoint`, `scan_left`)
+            // for both 5-10x speed and near-zero false positives.
+            let has_ceremony_signal = func
+                .nodes
                 .iter()
-                .copied()
-                .filter(|h| {
-                    h.name != func.name
-                        && func.nodes.iter().any(
-                            |n| matches!(&n.op, RvsdgOp::Call { callee, .. } if callee == &h.name),
-                        )
-                })
-                .collect();
+                .any(|n| matches!(n.op, RvsdgOp::ObjPack { .. }))
+                || callees.iter().any(|h| {
+                    h.nodes
+                        .iter()
+                        .any(|n| matches!(n.op, RvsdgOp::ObjPack { .. }))
+                        || (h.file_path == *file
+                            && h.nodes
+                                .iter()
+                                .any(|n| matches!(n.op, RvsdgOp::Gamma { .. })))
+                });
+            if !has_ceremony_signal {
+                continue;
+            }
+
             let cert = super::csc::compress_subsystem(func, &callees);
-            // Require genuine multi-layer ceremony compression: inlined helper(s) unlocking
-            // deforestation (`>= 2` fields) or redundant branch collapse (`>= 2` branches),
-            // rather than merely inlining normal modular helpers or echoing S2 dead params!
-            let strong_witness = !cert.inlined_wrappers.is_empty()
-                && (cert.deforested_fields >= 2 || cert.collapsed_branches >= 2);
-            if cert.original_cost >= 40
-                && cert.minimal_cost > 0
-                && cert.dead_computation_cost >= 25
-                && cert.slop_quotient >= 0.45
-                && strong_witness
-            {
-                let first_helper = cert.inlined_wrappers.first().and_then(|hname| {
+            let inlined_files: BTreeSet<&str> = std::iter::once(file.as_str())
+                .chain(cert.inlined_wrappers.iter().filter_map(|w| {
                     callees
                         .iter()
-                        .copied()
-                        .find(|h| &h.name == hname)
-                        .map(|h| (h.qual_name.clone(), h.start_line, h.end_line))
-                });
+                        .find(|h| &h.name == w)
+                        .map(|h| h.file_path.as_str())
+                }))
+                .collect();
+            let is_cross_file_chain = inlined_files.len() >= 2;
+
+            // Require genuine multi-layer ceremony compression:
+            // - Same-file: inlined helper(s) unlocking deforestation (>= 2 fields) or branch collapse (>= 2)
+            // - Cross-file (>= 2 files): inlined layers unlocking actual DTO deforestation (>= 2 fields)
+            let strong_witness = if is_cross_file_chain {
+                !cert.inlined_wrappers.is_empty() && cert.deforested_fields >= 2
+            } else {
+                !cert.inlined_wrappers.is_empty()
+                    && (cert.deforested_fields >= 2 || cert.collapsed_branches >= 2)
+            };
+            let min_quotient = if is_cross_file_chain { 0.40 } else { 0.45 };
+            let min_dead_cost = if is_cross_file_chain { 20 } else { 25 };
+
+            if cert.original_cost >= 40
+                && cert.minimal_cost > 0
+                && cert.dead_computation_cost >= min_dead_cost
+                && cert.slop_quotient >= min_quotient
+                && strong_witness
+            {
+                let first_helper = cert
+                    .inlined_wrappers
+                    .iter()
+                    .filter_map(|hname| callees.iter().copied().find(|h| &h.name == hname))
+                    .find(|h| h.file_path != *file)
+                    .or_else(|| {
+                        cert.inlined_wrappers
+                            .first()
+                            .and_then(|hname| callees.iter().copied().find(|h| &h.name == hname))
+                    });
                 let (sec_file, sec_fn, sec_line, sec_end) = match first_helper {
-                    Some((hq, hs, he)) => (Some(file.clone()), Some(hq), Some(hs), Some(he)),
+                    Some(h) => (
+                        Some(h.file_path.clone()),
+                        Some(h.qual_name.clone()),
+                        Some(h.start_line),
+                        Some(h.end_line),
+                    ),
                     None => (None, None, None, None),
+                };
+                let scope_prefix = if is_cross_file_chain {
+                    format!(
+                        "Cross-file e-graph compression across {} files shrinks",
+                        inlined_files.len()
+                    )
+                } else {
+                    "Constructive e-graph compression shrinks".to_string()
                 };
                 results.push(StructuralSlopCandidate {
                     kind: SlopKind::CeremonyCompression,
@@ -1347,7 +1509,7 @@ pub(crate) fn detect_s5_ceremony_compression(
                     secondary_line: sec_line,
                     secondary_end_line: sec_end,
                     proof_fact: format!(
-                        "Constructive e-graph compression shrinks `{}` by {:.0}% (cost {} -> {}): inlined_wrappers={:?}, deforested_fields={}, collapsed_branches={}, dead_params={:?}",
+                        "{scope_prefix} `{}` by {:.0}% (cost {} -> {}): inlined_wrappers={:?}, deforested_fields={}, collapsed_branches={}, dead_params={:?}",
                         func.qual_name,
                         cert.slop_quotient * 100.0,
                         cert.original_cost,
@@ -1358,20 +1520,471 @@ pub(crate) fn detect_s5_ceremony_compression(
                         cert.dead_params
                     ),
                     binary_question: format!(
-                        "Static e-graph compression indicates `{}` ({file}:{}) has {:.0}% reducible ceremony (inlined helpers {:?}, {} deforested intermediate fields, {} redundant branches). Is this genuine unnecessary indirection/ceremony worth simplifying, or intentional readable decomposition?",
+                        "Static e-graph compression indicates `{}` ({file}:{}) has {:.0}% reducible ceremony across {} file(s) (inlined layers {:?}, {} deforested intermediate DTO fields, {} redundant branches). Is this genuine unnecessary multi-layer indirection/ceremony worth collapsing, or intentional readable decomposition?",
                         func.qual_name,
                         func.start_line,
                         cert.slop_quotient * 100.0,
+                        inlined_files.len(),
                         cert.inlined_wrappers,
                         cert.deforested_fields,
                         cert.collapsed_branches
                     ),
-                    score: cert.slop_quotient,
+                    score: cert.slop_quotient + if is_cross_file_chain { 0.10 } else { 0.0 },
                 });
             }
         }
     }
     results
+}
+
+/// S7: Detect single-implementation behavioral abstractions (`interface`, `abstract class`,
+/// Python `ABC`/`Protocol`, or internal Rust `trait` with `>= 2` methods) that have literally
+/// ONE concrete implementation across the entire repository (including tests/mocks) and are not
+/// re-exported as public package SDK contracts.
+pub(crate) fn detect_s7_single_impl_abstractions(
+    cone: &LocalConeIndex,
+    sources: &HashMap<String, String>,
+) -> Vec<StructuralSlopCandidate> {
+    #[derive(Clone)]
+    struct AbsDecl {
+        file: String,
+        lang: &'static str,
+        kind_label: &'static str,
+        name: String,
+        start_line: usize,
+        end_line: usize,
+        method_count: usize,
+    }
+
+    // Collect symbols mentioned in public barrel/package entrypoint files (`index.ts`, `__init__.py`).
+    let mut barrel_exports = HashSet::<String>::new();
+    for (file, src) in sources {
+        let lower = file.to_ascii_lowercase();
+        let is_barrel = lower.ends_with("/index.ts")
+            || lower == "index.ts"
+            || lower.ends_with("/mod.ts")
+            || lower == "mod.ts"
+            || lower.ends_with("/__init__.py")
+            || lower == "__init__.py";
+        if is_barrel {
+            for tok in extract_ident_tokens(src) {
+                if tok.len() >= 4 {
+                    barrel_exports.insert(tok.to_string());
+                }
+            }
+        }
+    }
+
+    let mut decls = Vec::<AbsDecl>::new();
+    for (file, src) in sources {
+        let lower = file.to_ascii_lowercase();
+        if lower.ends_with(".d.ts")
+            || lower.ends_with("/index.ts")
+            || lower == "index.ts"
+            || lower.ends_with("/__init__.py")
+            || lower == "__init__.py"
+        {
+            continue;
+        }
+        let lines: Vec<&str> = src.lines().collect();
+        if lower.ends_with(".ts")
+            || lower.ends_with(".tsx")
+            || lower.ends_with(".mts")
+            || lower.ends_with(".cts")
+        {
+            for (idx, line) in lines.iter().enumerate() {
+                let t = line.trim();
+                let (kind_label, rest) = if let Some(r) = t
+                    .strip_prefix("export interface ")
+                    .or_else(|| t.strip_prefix("interface "))
+                {
+                    ("interface", r)
+                } else if let Some(r) = t
+                    .strip_prefix("export abstract class ")
+                    .or_else(|| t.strip_prefix("abstract class "))
+                {
+                    ("abstract class", r)
+                } else {
+                    continue;
+                };
+                let name = extract_leading_ident(rest);
+                if name.len() < 4 || is_data_interface_name(name) || barrel_exports.contains(name) {
+                    continue;
+                }
+                let (end_idx, methods) = scan_brace_block_methods(&lines, idx, "ts");
+                if methods >= 2 {
+                    decls.push(AbsDecl {
+                        file: file.clone(),
+                        lang: "ts",
+                        kind_label,
+                        name: name.to_string(),
+                        start_line: idx + 1,
+                        end_line: end_idx + 1,
+                        method_count: methods,
+                    });
+                }
+            }
+        } else if lower.ends_with(".py") {
+            for (idx, line) in lines.iter().enumerate() {
+                let indent = line.len() - line.trim_start().len();
+                let t = line.trim();
+                let Some(rest) = t.strip_prefix("class ") else {
+                    continue;
+                };
+                let Some((name_raw, bases_raw)) = rest.split_once('(') else {
+                    continue;
+                };
+                let name = name_raw.trim();
+                let bases = bases_raw.split(')').next().unwrap_or("");
+                let is_abc = bases
+                    .split(',')
+                    .map(|b| b.trim().rsplit('.').next().unwrap_or(""))
+                    .any(|b| matches!(b, "ABC" | "Protocol"));
+                if !is_abc || name.len() < 4 || barrel_exports.contains(name) {
+                    continue;
+                }
+                let (end_idx, methods) = scan_py_class_methods(&lines, idx, indent);
+                if methods >= 2 {
+                    decls.push(AbsDecl {
+                        file: file.clone(),
+                        lang: "py",
+                        kind_label: if bases.contains("Protocol") {
+                            "Protocol"
+                        } else {
+                            "ABC"
+                        },
+                        name: name.to_string(),
+                        start_line: idx + 1,
+                        end_line: end_idx + 1,
+                        method_count: methods,
+                    });
+                }
+            }
+        } else if lower.ends_with(".rs") {
+            for (idx, line) in lines.iter().enumerate() {
+                let t = line.trim();
+                // Only internal Rust traits (`trait Foo` or `pub(crate) trait Foo`); skip public `pub trait`.
+                let rest = if let Some(r) = t.strip_prefix("trait ") {
+                    r
+                } else if let Some(r) = t.strip_prefix("pub(crate) trait ") {
+                    r
+                } else if let Some(r) = t.strip_prefix("pub(super) trait ") {
+                    r
+                } else {
+                    continue;
+                };
+                let name = extract_leading_ident(rest);
+                // Skip Rust extension traits (`FooExt`), which are idiomatic orphan-rule wrappers.
+                if name.len() < 4 || name.ends_with("Ext") {
+                    continue;
+                }
+                let (end_idx, methods) = scan_brace_block_methods(&lines, idx, "rs");
+                if methods >= 2 {
+                    decls.push(AbsDecl {
+                        file: file.clone(),
+                        lang: "rs",
+                        kind_label: "internal trait",
+                        name: name.to_string(),
+                        start_line: idx + 1,
+                        end_line: end_idx + 1,
+                        method_count: methods,
+                    });
+                }
+            }
+        }
+    }
+
+    if decls.is_empty() {
+        return Vec::new();
+    }
+
+    // Collect locally defined Rust structs/enums so we skip idiomatic extension traits
+    // implemented on foreign/stdlib types (`impl FilterAttrs for [Attribute]`, `impl Foo for Vec`).
+    let mut local_rust_types = HashSet::<String>::new();
+    for (file, src) in sources {
+        if !file.to_ascii_lowercase().ends_with(".rs") {
+            continue;
+        }
+        for line in src.lines() {
+            let t = line.trim();
+            let rest = t
+                .strip_prefix("pub(crate) struct ")
+                .or_else(|| t.strip_prefix("pub(super) struct "))
+                .or_else(|| t.strip_prefix("pub struct "))
+                .or_else(|| t.strip_prefix("struct "))
+                .or_else(|| t.strip_prefix("pub(crate) enum "))
+                .or_else(|| t.strip_prefix("pub(super) enum "))
+                .or_else(|| t.strip_prefix("pub enum "))
+                .or_else(|| t.strip_prefix("enum "));
+            if let Some(r) = rest {
+                let id = extract_leading_ident(r);
+                if !id.is_empty() {
+                    local_rust_types.insert(id.to_string());
+                }
+            }
+        }
+    }
+
+    // Build fast concrete-implementation index across all indexed production sources.
+    let target_names: HashSet<&str> = decls.iter().map(|d| d.name.as_str()).collect();
+    let mut impls_by_name: HashMap<&str, Vec<(&str, String, usize)>> = HashMap::new();
+    for (file, src) in sources {
+        let lower = file.to_ascii_lowercase();
+        let lang = if lower.ends_with(".py") {
+            "py"
+        } else if lower.ends_with(".rs") {
+            "rs"
+        } else {
+            "ts"
+        };
+        collect_concrete_impls(src, file.as_str(), lang, &target_names, &mut impls_by_name);
+    }
+
+    let mut preliminary = Vec::new();
+    for d in &decls {
+        let Some(impls) = impls_by_name.get(d.name.as_str()) else {
+            continue;
+        };
+        if impls.len() != 1 {
+            continue;
+        }
+        let (impl_file, ref impl_name, impl_line) = impls[0];
+        if d.lang == "rs" {
+            let target_ty = impl_name.rsplit(" for ").next().unwrap_or("").trim();
+            if !local_rust_types.contains(target_ty) {
+                continue;
+            }
+        }
+        preliminary.push((
+            d.clone(),
+            impl_file.to_string(),
+            impl_name.clone(),
+            impl_line,
+        ));
+    }
+
+    if preliminary.is_empty() {
+        return Vec::new();
+    }
+
+    // Check non-indexed repo files (tests/, *.test.ts, test_*.py) so test-mocking seams are never flagged!
+    let needed: HashSet<&str> = preliminary
+        .iter()
+        .map(|(d, _, _, _)| d.name.as_str())
+        .collect();
+    let mut test_impls: HashSet<String> = HashSet::new();
+    if cone.repo_root.is_dir() {
+        for entry in ignore::WalkBuilder::new(&cone.repo_root).build().flatten() {
+            let p = entry.path();
+            if !p.is_file() {
+                continue;
+            }
+            let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("");
+            if !matches!(ext, "py" | "ts" | "tsx" | "js" | "jsx" | "rs") {
+                continue;
+            }
+            let Ok(rel_p) = p.strip_prefix(&cone.repo_root) else {
+                continue;
+            };
+            let rel = rel_p.to_string_lossy().replace('\\', "/");
+            if sources.contains_key(&rel) {
+                continue;
+            }
+            let Ok(content) = std::fs::read_to_string(p) else {
+                continue;
+            };
+            let lang = match ext {
+                "py" => "py",
+                "rs" => "rs",
+                _ => "ts",
+            };
+            let mut found = HashMap::new();
+            collect_concrete_impls(&content, &rel, lang, &needed, &mut found);
+            for k in found.into_keys() {
+                test_impls.insert(k.to_string());
+            }
+        }
+    }
+
+    let mut results = Vec::new();
+    let mut seen = HashSet::<(String, String)>::new();
+    for (d, impl_file, impl_name, impl_line) in preliminary {
+        if test_impls.contains(&d.name) || !seen.insert((d.file.clone(), d.name.clone())) {
+            continue;
+        }
+        let loc = d.end_line.saturating_sub(d.start_line) + 1;
+        results.push(StructuralSlopCandidate {
+            kind: SlopKind::SingleImplAbstraction,
+            primary_file: d.file.clone(),
+            primary_function: d.name.clone(),
+            primary_line: d.start_line,
+            primary_end_line: d.end_line,
+            secondary_file: Some(impl_file.clone()),
+            secondary_function: Some(impl_name.clone()),
+            secondary_line: Some(impl_line),
+            secondary_end_line: Some(impl_line + 12),
+            proof_fact: format!(
+                "{} `{}` ({loc} LOC, {} methods) in `{}` has literally 1 concrete implementation (`{impl_name}` in `{impl_file}:{impl_line}`) and 0 test/mock implementations across the repository",
+                d.kind_label, d.name, d.method_count, d.file
+            ),
+            binary_question: format!(
+                "Behavioral {} `{}` ({}:{}-{}, {} methods) has only ONE concrete implementation (`{impl_name}` at `{impl_file}:{impl_line}`) and no test mocks anywhere in the repository. Is this unnecessary single-implementation abstraction ceremony worth inlining, or an intentional extension boundary?",
+                d.kind_label, d.name, d.file, d.start_line, d.end_line, d.method_count
+            ),
+            score: 0.80 + (d.method_count.min(6) as f64 * 0.02),
+        });
+    }
+    results
+}
+
+fn extract_leading_ident(s: &str) -> &str {
+    let trimmed = s.trim_start();
+    let end = trimmed
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$'))
+        .unwrap_or(trimmed.len());
+    &trimmed[..end]
+}
+
+fn is_data_interface_name(name: &str) -> bool {
+    let suffixes = [
+        "Props", "State", "Config", "Options", "Params", "Payload", "Event", "Response", "Request",
+        "Dto", "DTO", "Model", "Schema", "Entry", "Item", "Record", "Row", "Meta", "Context",
+        "Result", "Args", "Input", "Output", "Info", "Data", "Spec", "Settings",
+    ];
+    suffixes.iter().any(|s| name.ends_with(s))
+}
+
+fn scan_brace_block_methods(lines: &[&str], start_idx: usize, lang: &str) -> (usize, usize) {
+    let mut depth: i32 = 0;
+    let mut opened = false;
+    let mut methods = 0usize;
+    let mut end_idx = start_idx;
+    for (idx, line) in lines.iter().enumerate().skip(start_idx).take(140) {
+        let t = line.trim();
+        for ch in t.chars() {
+            if ch == '{' {
+                depth += 1;
+                opened = true;
+            } else if ch == '}' {
+                depth -= 1;
+            }
+        }
+        if idx > start_idx && depth == 1 && !t.starts_with("//") && !t.starts_with('*') {
+            if lang == "rs" {
+                if t.starts_with("fn ") || t.starts_with("async fn ") {
+                    methods += 1;
+                }
+            } else if t.contains('(')
+                && !t.starts_with("if ")
+                && !t.starts_with("for ")
+                && !t.starts_with("while ")
+                && !t.starts_with("return ")
+                && !t.starts_with("constructor(")
+                && (t.contains("):") || t.contains("): ") || t.contains(") {") || t.contains(");"))
+            {
+                methods += 1;
+            }
+        }
+        end_idx = idx;
+        if opened && depth <= 0 {
+            break;
+        }
+    }
+    (end_idx, methods)
+}
+
+fn scan_py_class_methods(lines: &[&str], start_idx: usize, class_indent: usize) -> (usize, usize) {
+    let mut methods = 0usize;
+    let mut end_idx = start_idx;
+    for (idx, line) in lines.iter().enumerate().skip(start_idx + 1).take(180) {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        let ind = line.len() - line.trim_start().len();
+        if ind <= class_indent {
+            break;
+        }
+        end_idx = idx;
+        if (t.starts_with("def ") || t.starts_with("async def ")) && !t.starts_with("def __init__")
+        {
+            methods += 1;
+        }
+    }
+    (end_idx, methods)
+}
+
+fn collect_concrete_impls<'a>(
+    src: &str,
+    file: &'a str,
+    lang: &str,
+    target_names: &HashSet<&'a str>,
+    out: &mut HashMap<&'a str, Vec<(&'a str, String, usize)>>,
+) {
+    for (idx, line) in src.lines().enumerate() {
+        let t = line.trim();
+        match lang {
+            "ts" => {
+                if !t.contains("class ") || (!t.contains("implements ") && !t.contains("extends "))
+                {
+                    continue;
+                }
+                let cls_name = t
+                    .split_once("class ")
+                    .map(|(_, r)| extract_leading_ident(r))
+                    .unwrap_or("class");
+                let after = t
+                    .split_once("implements ")
+                    .map(|(_, r)| r)
+                    .or_else(|| t.split_once("extends ").map(|(_, r)| r))
+                    .unwrap_or("");
+                let header = after.split('{').next().unwrap_or(after);
+                for tok in extract_ident_tokens(header) {
+                    if let Some(&key) = target_names.get(tok) {
+                        out.entry(key)
+                            .or_default()
+                            .push((file, cls_name.to_string(), idx + 1));
+                    }
+                }
+            }
+            "py" => {
+                let Some(rest) = t.strip_prefix("class ") else {
+                    continue;
+                };
+                let Some((cls_raw, bases_raw)) = rest.split_once('(') else {
+                    continue;
+                };
+                let cls_name = cls_raw.trim();
+                let bases = bases_raw.split(')').next().unwrap_or("");
+                for tok in extract_ident_tokens(bases) {
+                    if let Some(&key) = target_names.get(tok) {
+                        out.entry(key)
+                            .or_default()
+                            .push((file, cls_name.to_string(), idx + 1));
+                    }
+                }
+            }
+            "rs" => {
+                if !t.starts_with("impl") || !t.contains(" for ") {
+                    continue;
+                }
+                let Some((lhs, rhs)) = t.split_once(" for ") else {
+                    continue;
+                };
+                let target_type = extract_leading_ident(rhs);
+                for tok in extract_ident_tokens(lhs) {
+                    if let Some(&key) = target_names.get(tok) {
+                        out.entry(key).or_default().push((
+                            file,
+                            format!("impl {key} for {target_type}"),
+                            idx + 1,
+                        ));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 fn extract_ident_tokens(src: &str) -> impl Iterator<Item = &str> {

@@ -966,7 +966,7 @@ fn lower_fn_into_egraph(
                     }
                     was_inlined_call = true;
                     inlined_helper_costs
-                        .entry(helper.qual_name.clone())
+                        .entry(format!("{}::{}", helper.file_path, helper.qual_name))
                         .or_insert_with(|| function_raw_cost(helper));
                     let mut helper_map_ids = Vec::new();
                     let mut helper_eff_ids = Vec::new();

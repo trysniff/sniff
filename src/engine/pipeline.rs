@@ -17,7 +17,7 @@ use super::report::{
 use super::slop::{
     DriftedCloneCandidate, SlopKind, StructuralSlopCandidate, analyze_cross_file_slop,
     detect_drifted_clone_guards, detect_s4_dead_internal_helpers, detect_s5_ceremony_compression,
-    is_generated_source,
+    detect_s7_single_impl_abstractions, is_generated_source,
 };
 use super::summaries::{FunctionSummary, LocalConeIndex};
 use clap::ValueEnum;
@@ -338,9 +338,18 @@ pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
                 slop_candidates.push(cand);
             }
         }
-        // S5: Constructive e-graph multi-layer ceremony compression (`csc.rs`)
+        // S5: Constructive e-graph multi-layer ceremony compression (`csc.rs`, same-file & cross-file)
         for cand in detect_s5_ceremony_compression(&ctx.cone, &already_flagged) {
             if is_in_scope(&cand.primary_file) {
+                already_flagged.insert((cand.primary_file.clone(), cand.primary_function.clone()));
+                slop_candidates.push(cand);
+            }
+        }
+        // S7: Single-implementation behavioral abstractions (interfaces, ABCs, Protocols, internal traits)
+        for cand in detect_s7_single_impl_abstractions(&ctx.cone, &ctx.sources) {
+            let primary_match = is_in_scope(&cand.primary_file);
+            let secondary_match = cand.secondary_file.as_deref().is_some_and(is_in_scope);
+            if primary_match || secondary_match {
                 slop_candidates.push(cand);
             }
         }
@@ -865,6 +874,7 @@ fn slop_kind_label(kind: SlopKind) -> &'static str {
         SlopKind::DeadInternalHelper => "s4-dead-internal-helper",
         SlopKind::CeremonyCompression => "s5-ceremony-compression",
         SlopKind::DeadDefensiveBranch => "s6-dead-defensive-branch",
+        SlopKind::SingleImplAbstraction => "s7-single-impl-abstraction",
         SlopKind::ControlFlagSpaghetti => "b1-control-flag-spaghetti",
         SlopKind::MixedConcerns => "b2-mixed-concerns",
         SlopKind::WheelReinvention => "b3-wheel-reinvention",
@@ -896,7 +906,8 @@ fn select_balanced_slop(
     candidates: Vec<StructuralSlopCandidate>,
     limit: usize,
 ) -> Vec<StructuralSlopCandidate> {
-    let mut by_kind: [Vec<StructuralSlopCandidate>; 9] = [
+    let mut by_kind: [Vec<StructuralSlopCandidate>; 10] = [
+        Vec::new(),
         Vec::new(),
         Vec::new(),
         Vec::new(),
@@ -915,9 +926,10 @@ fn select_balanced_slop(
             SlopKind::DeadInternalHelper => 3,
             SlopKind::CeremonyCompression => 4,
             SlopKind::DeadDefensiveBranch => 5,
-            SlopKind::ControlFlagSpaghetti => 6,
-            SlopKind::MixedConcerns => 7,
-            SlopKind::WheelReinvention => 8,
+            SlopKind::SingleImplAbstraction => 6,
+            SlopKind::ControlFlagSpaghetti => 7,
+            SlopKind::MixedConcerns => 8,
+            SlopKind::WheelReinvention => 9,
         };
         by_kind[idx].push(c);
     }

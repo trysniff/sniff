@@ -974,6 +974,190 @@ def legitimate_param_guard(user):
 }
 
 #[test]
+fn cross_file_architectural_slop_s5_s1_repack_and_s7_single_impl() {
+    use super::slop::{
+        SlopKind, analyze_cross_file_slop, detect_s5_ceremony_compression,
+        detect_s7_single_impl_abstractions,
+    };
+    use super::summaries::{FunctionSummary, LocalConeIndex};
+    use std::collections::{BTreeMap, HashMap, HashSet};
+
+    // --- 1. Cross-file S5 + S1 repacking across 4 files (controller -> service -> adapter -> repo) ---
+    let controller_ts = r#"
+export function handleCreateOrder(userId: string, orgId: string, mode: string) {
+    const reqDto = { userId, orgId, mode };
+    const svcResult = executeOrderService(reqDto);
+    const outId = svcResult.orderId;
+    const outStatus = svcResult.status;
+    return sendHttpJson(outId, outStatus);
+}
+"#;
+    let service_ts = r#"
+export function executeOrderService(dto: any) {
+    const adapterPayload = {
+        uid: dto.userId,
+        oid: dto.orgId,
+        kind: dto.mode,
+    };
+    return runOrderAdapter(adapterPayload);
+}
+"#;
+    let adapter_ts = r#"
+export function runOrderAdapter(payload: any) {
+    const record = {
+        u: payload.uid,
+        o: payload.oid,
+        k: payload.kind,
+    };
+    return persistOrderRecord(record);
+}
+"#;
+    let repo_ts = r#"
+export function persistOrderRecord(rec: any) {
+    const row = dbInsert(rec.u, rec.o, rec.k);
+    return { orderId: row, status: "ok" };
+}
+"#;
+
+    let mut files = BTreeMap::new();
+    let mut sums = HashMap::new();
+    let mut srcs = HashMap::new();
+    for (p, s) in [
+        ("src/controller.ts", controller_ts),
+        ("src/service.ts", service_ts),
+        ("src/adapter.ts", adapter_ts),
+        ("src/repo.ts", repo_ts),
+    ] {
+        let ir = lower_source_file(p, s).unwrap();
+        for f in &ir.functions {
+            sums.insert(
+                (p.to_string(), f.qual_name.clone(), f.start_line),
+                FunctionSummary::from_rvsdg(f),
+            );
+        }
+        files.insert(p.to_string(), ir);
+        srcs.insert(p.to_string(), s.to_string());
+    }
+    let cone = LocalConeIndex {
+        repo_root: std::path::PathBuf::from("__nonexistent_test_root__"),
+        files_indexed: files.len(),
+        files,
+        summaries: sums,
+        call_edges: Vec::new(),
+        elapsed_ms: 0,
+    };
+
+    let s5_hits = detect_s5_ceremony_compression(&cone, &HashSet::new());
+    assert!(
+        s5_hits.iter().any(|c| {
+            c.kind == SlopKind::CeremonyCompression
+                && c.primary_function == "handleCreateOrder"
+                && c.proof_fact.contains("Cross-file e-graph compression")
+        }),
+        "expected cross-file S5 ceremony collapse for 4-layer DTO repacking chain: {s5_hits:?}"
+    );
+
+    let s1_hits: Vec<_> = analyze_cross_file_slop(&cone)
+        .into_iter()
+        .filter(|c| c.kind == SlopKind::PassThroughWrapper)
+        .collect();
+    assert!(
+        s1_hits
+            .iter()
+            .any(|c| c.primary_function == "executeOrderService"),
+        "expected S1 multi-hop repacking chain hit for executeOrderService -> runOrderAdapter: {s1_hits:?}"
+    );
+
+    // --- 2. S7 Single-Impl Behavioral Abstractions (TS, Python, Rust) ---
+    let ts_ifaces = r#"
+export interface OrderStorePort {
+    saveOrder(id: string): Promise<void>;
+    loadOrder(id: string): Promise<string>;
+}
+
+export interface UserProps {
+    id: string;
+    name: string;
+}
+
+export interface CacheBackend {
+    get(key: string): string;
+    set(key: string, val: string): void;
+}
+"#;
+    let ts_impls = r#"
+export class SqlOrderStore implements OrderStorePort {
+    async saveOrder(id: string) {}
+    async loadOrder(id: string) { return id; }
+}
+export class RedisCache implements CacheBackend {
+    get(k: string) { return k; }
+    set(k: string, v: string) {}
+}
+export class MemoryCache implements CacheBackend {
+    get(k: string) { return k; }
+    set(k: string, v: string) {}
+}
+"#;
+    let py_abc = r#"
+from abc import ABC, abstractmethod
+
+class BasePaymentGateway(ABC):
+    @abstractmethod
+    def charge(self, amount: int) -> bool: ...
+    @abstractmethod
+    def refund(self, tx_id: str) -> bool: ...
+
+class StripePaymentGateway(BasePaymentGateway):
+    def charge(self, amount: int) -> bool:
+        return True
+    def refund(self, tx_id: str) -> bool:
+        return True
+"#;
+    let rs_traits = r#"
+pub(crate) trait InternalStorageAdapter {
+    fn read_blob(&self, id: &str) -> Vec<u8>;
+    fn write_blob(&self, id: &str, data: &[u8]);
+}
+pub trait PublicExtensionTrait {
+    fn hook_a(&self);
+    fn hook_b(&self);
+}
+struct LocalDiskAdapter;
+impl InternalStorageAdapter for LocalDiskAdapter {
+    fn read_blob(&self, _id: &str) -> Vec<u8> { Vec::new() }
+    fn write_blob(&self, _id: &str, _data: &[u8]) {}
+}
+impl PublicExtensionTrait for LocalDiskAdapter {
+    fn hook_a(&self) {}
+    fn hook_b(&self) {}
+}
+"#;
+    let mut s7_srcs = HashMap::new();
+    s7_srcs.insert("src/ports.ts".to_string(), ts_ifaces.to_string());
+    s7_srcs.insert("src/impls.ts".to_string(), ts_impls.to_string());
+    s7_srcs.insert("py/gateway.py".to_string(), py_abc.to_string());
+    s7_srcs.insert("rs/storage.rs".to_string(), rs_traits.to_string());
+    let s7_hits = detect_s7_single_impl_abstractions(&cone, &s7_srcs);
+    let hit_names: HashSet<&str> = s7_hits
+        .iter()
+        .map(|c| c.primary_function.as_str())
+        .collect();
+    assert!(
+        hit_names.contains("OrderStorePort")
+            && hit_names.contains("BasePaymentGateway")
+            && hit_names.contains("InternalStorageAdapter"),
+        "expected S7 hits for single-impl TS interface, Python ABC, and internal Rust trait: {s7_hits:?}"
+    );
+    assert!(
+        !hit_names.contains("UserProps")
+            && !hit_names.contains("CacheBackend")
+            && !hit_names.contains("PublicExtensionTrait"),
+        "data interface, multi-impl interface, and public Rust trait must NOT fire S7: {s7_hits:?}"
+    );
+}
+
+#[test]
 fn stress_test_precision_regressions_all_eight_classes() {
     use super::aar::{
         AssumptionSource, ResolutionVerdict, mine_unawaited_async_calls,
