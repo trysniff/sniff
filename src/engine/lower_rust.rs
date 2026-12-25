@@ -969,7 +969,23 @@ impl RustLowerCtx<'_> {
                 self.func
                     .push_node(RvsdgOp::ObjPack { fields }, line, &self.path_conds)
             }
-            Expr::Reference(er) => self.lower_expr(&er.expr, env),
+            Expr::Reference(er) => {
+                if er.mutability.is_some()
+                    && let Some(name) = expr_ident(&er.expr)
+                    && env.contains_key(&name)
+                {
+                    // A `&mut x` borrow may mutate `x` inside the callee (e.g. `*last_method = Some(t)`),
+                    // so widen `x` instead of passing a stale pre-borrow constant literal.
+                    let widened = self.func.push_node(
+                        RvsdgOp::Unknown(format!("mut_borrow:{name}")),
+                        line,
+                        &self.path_conds,
+                    );
+                    env.insert(name, widened);
+                    return widened;
+                }
+                self.lower_expr(&er.expr, env)
+            }
             Expr::Paren(ep) => self.lower_expr(&ep.expr, env),
             Expr::Try(et) => self.lower_expr(&et.expr, env),
             Expr::Await(ea) => self.lower_expr(&ea.base, env),

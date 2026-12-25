@@ -3104,6 +3104,191 @@ class SQLCompiler:
 }
 
 #[test]
+fn audit_down_51repo_precision_regressions() {
+    use super::aar::{detect_s6_dead_defensive_branches, resolve_function_assumptions};
+    use super::slop::{SlopKind, analyze_cross_file_slop};
+    use std::collections::{BTreeMap, HashMap};
+
+    // 1. JS/TS: `substring(0, -1)` clamps to 0; `includes(obj.field)` guards `indexOf(obj.field)`;
+    //    `node.name.includes('.')` guards `node.name.indexOf('.')`; template literal with `'/'`;
+    //    `Date.toISOString().indexOf('T')`; `for (let open = ...; open !== -1; ...)`; `instanceof` guard.
+    let ts_safe = r#"
+function getPkgMgr(specifier: string): string {
+    return specifier.substring(0, specifier.lastIndexOf("/"));
+}
+function cyclic(path: string[], curr: { table: string }) {
+    if (path.includes(curr.table)) {
+        const idx = path.indexOf(curr.table);
+        return path.slice(0, idx);
+    }
+    return path;
+}
+function comp(node: { name: string }): string {
+    return node.name.includes(".") ? node.name.slice(0, node.name.indexOf(".")) : node.name;
+}
+function realpathParent(resolved: string, component: string): string {
+    const candidate = `${resolved}/${component}`;
+    return candidate.slice(0, candidate.lastIndexOf("/"));
+}
+function dateText(date: Date): string {
+    const iso = date.toISOString();
+    return iso.slice(0, iso.indexOf("T"));
+}
+function scanBrackets(key: string): string[] {
+    const out: string[] = [];
+    for (let open = key.indexOf("["); open !== -1; open = key.indexOf("[", open + 1)) {
+        out.push(key.slice(0, open));
+    }
+    return out;
+}
+function checkProvider(parameter?: { value: () => unknown }): unknown {
+    const expression = parameter?.value();
+    return expression instanceof String ? expression.valueOf() : undefined;
+}
+"#;
+    let ts_ir = lower_source_file("ts_safe.ts", ts_safe).unwrap();
+    for f in &ts_ir.functions {
+        let sats: Vec<_> = resolve_function_assumptions(f, &ts_ir, None)
+            .into_iter()
+            .filter(|r| matches!(r.verdict, ResolutionVerdict::ProvenViolated { .. }))
+            .collect();
+        assert!(
+            sats.is_empty(),
+            "TS `{}` must have 0 SAT violations: {sats:?}",
+            f.qual_name
+        );
+    }
+
+    // 2. JS/TS S6: `if (arg === undefined) return; if (arg === null) throw;` must NOT fire S6.
+    let ts_s6 = r#"
+function normalizeArg(arg: string | null | undefined): string | undefined {
+    if (arg === undefined) {
+        return undefined;
+    }
+    if (arg === null) {
+        const msg = "cannot be null";
+        const code = "ERR_NULL";
+        throw new Error(`${code}: ${msg}`);
+    }
+    return arg;
+}
+"#;
+    let ts_s6_ir = lower_source_file("norm.ts", ts_s6).unwrap();
+    let s6_hits = detect_s6_dead_defensive_branches(&ts_s6_ir.functions[0], &ts_s6_ir, None);
+    assert!(
+        s6_hits.is_empty(),
+        "JS/TS `arg === undefined` must NOT mark `arg === null` dead in S6: {s6_hits:?}"
+    );
+
+    // 3. Python: `end_index = -1; for ...: end_index = s.rfind(...); if end_index != -1: s[:end_index]`,
+    //    `None.__class__`, `webbrowser.open(url)`, `self.pool.open()`, and `self._mutex.acquire()` + `finally: self._mutex.release()`.
+    let py_safe = r#"
+import webbrowser
+
+def parse_fenced(text, start_index, ends):
+    end_index = -1
+    if start_index != -1:
+        for e in ends:
+            end_index = text.rfind(e, start_index)
+            if end_index != -1:
+                break
+    if start_index != -1 and end_index != -1 and start_index < end_index:
+        return text[start_index:end_index]
+    return ""
+
+def logout_class(request):
+    user = getattr(request, "user", None)
+    if not getattr(user, "is_authenticated", True):
+        user = None
+    return user.__class__
+
+def open_browser(url):
+    webbrowser.open(url)
+
+class PoolHolder:
+    def get_conn(self):
+        self.pool.open()
+        return self.pool.getconn()
+
+    def manage(self):
+        if not self._mutex.acquire(False):
+            return
+        try:
+            self.work()
+        finally:
+            self._mutex.release()
+"#;
+    let py_ir = lower_source_file("py_safe.py", py_safe).unwrap();
+    for f in &py_ir.functions {
+        let non_unsat: Vec<_> = resolve_function_assumptions(f, &py_ir, None)
+            .into_iter()
+            .filter(|r| !matches!(r.verdict, ResolutionVerdict::ProvenImpossible))
+            .collect();
+        assert!(
+            non_unsat.is_empty(),
+            "Python `{}` must be UNSAT: {non_unsat:?}",
+            f.qual_name
+        );
+    }
+
+    // 4. Python `async def _silent(coro): await coro` + Rust `&mut last_method` must NOT fire S2.
+    let py_await = r#"
+async def _silent(coro):
+    try:
+        await coro
+    except Exception:
+        pass
+
+async def caller():
+    await _silent(a())
+    await _silent(b())
+    await _silent(c())
+"#;
+    let rs_mut = r#"
+fn check_method(val: i32, last_method: &mut Option<i32>) {
+    if let Some(prev) = last_method {
+        if *prev == val { return; }
+    }
+    *last_method = Some(val);
+}
+pub fn run() {
+    let mut last_method = None;
+    check_method(1, &mut last_method);
+    check_method(2, &mut last_method);
+    check_method(3, &mut last_method);
+}
+"#;
+    for (fname, src) in [("silent.py", py_await), ("mut_ref.rs", rs_mut)] {
+        let ir = lower_source_file(fname, src).unwrap();
+        let mut files = BTreeMap::new();
+        let mut sums = HashMap::new();
+        for f in &ir.functions {
+            sums.insert(
+                (fname.to_string(), f.qual_name.clone(), f.start_line),
+                FunctionSummary::from_rvsdg(f),
+            );
+        }
+        files.insert(fname.to_string(), ir);
+        let cone = LocalConeIndex {
+            repo_root: std::path::PathBuf::from("."),
+            files_indexed: 1,
+            files,
+            summaries: sums,
+            call_edges: Vec::new(),
+            elapsed_ms: 0,
+        };
+        let s2_hits: Vec<_> = analyze_cross_file_slop(&cone)
+            .into_iter()
+            .filter(|c| c.kind == SlopKind::ConstantPlumbedParam)
+            .collect();
+        assert!(
+            s2_hits.is_empty(),
+            "`{fname}` must NOT fire S2 on awaited param / &mut borrow: {s2_hits:?}"
+        );
+    }
+}
+
+#[test]
 fn procedural_bloat_suite_b1_b2_b3_and_r7_r9_separates_bloat_from_cohesive_code() {
     use super::bloat::{
         detect_b1_control_flag_spaghetti, detect_b2_mixed_concerns, detect_b3_wheel_reinvention,

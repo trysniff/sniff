@@ -1290,7 +1290,25 @@ impl PyLowerCtx<'_> {
             Expr::Attribute(a) => {
                 let base = self.lower_expr(&a.value, env);
                 let target_name = py_expr_ident(&a.value);
-                if target_name.as_deref() != Some("self") && target_name.as_deref() != Some("cls") {
+                // Universal `object` dunder attributes (`None.__class__`, `__str__`, `__repr__`,
+                // `__hash__`, etc.) exist on `NoneType` and never raise `AttributeError`.
+                let is_universal_obj_attr = matches!(
+                    a.attr.as_str(),
+                    "__class__"
+                        | "__str__"
+                        | "__repr__"
+                        | "__eq__"
+                        | "__ne__"
+                        | "__hash__"
+                        | "__bool__"
+                        | "__dir__"
+                        | "__sizeof__"
+                        | "__format__"
+                );
+                if target_name.as_deref() != Some("self")
+                    && target_name.as_deref() != Some("cls")
+                    && !is_universal_obj_attr
+                {
                     self.func.safety_checks.push(SafetyCheck {
                         sink: SinkKind::DerefNonNull,
                         target: base,
@@ -1488,13 +1506,14 @@ impl PyLowerCtx<'_> {
                 }
                 // Track unmanaged resource/lock acquisition outside `with`/`async with`:
                 // e.g. `lock.acquire()` or `conn = sqlite3.connect(...)` or `f = open(...)`.
-                // Exclude in-memory PIL/Pillow `Image.open(...)` or `BytesIO` wrappers.
+                // Exclude in-memory PIL/Pillow `Image.open(...)`, `xarray.open(...)`,
+                // and `webbrowser.open(url)` (launches a browser tab, returns `bool`, not a handle).
                 let is_in_memory_image_open = callee == "open"
                     && matches!(
                         c.func.as_ref(),
                         Expr::Attribute(a) if matches!(
                             py_expr_ident(&a.value).as_deref(),
-                            Some("Image" | "PIL" | "xr" | "xarray")
+                            Some("Image" | "_Image" | "PIL" | "xr" | "xarray" | "webbrowser")
                         )
                     );
                 if !self.in_with_context

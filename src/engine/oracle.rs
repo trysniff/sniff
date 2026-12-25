@@ -263,7 +263,7 @@ Step 1 (`fact_verified`): Inspect the provided code directly. Is the static prem
 - If the code contradicts the premise (e.g. a guard, default argument, optional chain, `try/except`, or `contextlib.suppress` is visible), set `fact_verified: false` and `can_violate: false`.
 
 Step 2 (`can_violate`): If `fact_verified` is true, judge neutrally whether a concrete, realistic runtime call or external input can reach `>>>` and cause an unhandled crash, resource leak, or silent wrong behavior.
-- Set `can_violate: false` if `>>>` itself handles null/undefined safely (via optional chaining `?.`, `typeof` check, short-circuit `&&`, `||`/`??` fallback, or `try/catch`) OR if an earlier guard, assertion, constructor/framework invariant, or intentional contract prevents a real bug.
+- Set `can_violate: false` if `>>>` itself handles null/undefined safely (via optional chaining `?.`, `typeof` check, short-circuit `&&`, `||`/`??` fallback, or `try/catch`) OR if an earlier guard, assertion, constructor/framework invariant, or intentional contract prevents a real bug — including when the function's own docstring or adjacent comment explicitly documents the panic/precondition contract (e.g. 'will panic if None; must be paired with is_empty') and no violating caller is shown.
 - Set `can_violate: true` ONLY when you can name a concrete reachable trigger that actually crashes, leaks, or produces wrong behavior at `>>>`.
 
 Respond ONLY with valid JSON:

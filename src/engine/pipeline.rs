@@ -1404,7 +1404,9 @@ fn should_skip_path(rel: &str, extra_ignores: &HashSet<String>) -> bool {
                 | "test"
                 | "testing"
                 | "__tests__"
+                | "__testfixtures__"
                 | "bench"
+                | "benches"
                 | "benchmarks"
                 | "examples"
                 | "scripts"
@@ -1418,6 +1420,10 @@ fn should_skip_path(rel: &str, extra_ignores: &HashSet<String>) -> bool {
             || s.ends_with("_benchmarks")
             || s.ends_with("-benchmark")
             || s.ends_with("-benchmarks")
+            || s.ends_with("-bench")
+            || s.ends_with("_bench")
+            || s.ends_with("-testkit")
+            || s.ends_with("_testkit")
             || s.ends_with("-e2e")
             || s.ends_with("_e2e")
             || extra_ignores.contains(s)
@@ -1428,6 +1434,8 @@ fn should_skip_path(rel: &str, extra_ignores: &HashSet<String>) -> bool {
         || lower.contains(".stories.")
         || lower.contains(".min.")
         || lower.ends_with(".d.ts")
+        || lower.ends_with("/generated.rs")
+        || lower == "generated.rs"
         || lower.ends_with("_tests.rs")
         || lower.ends_with("_test.rs")
         || lower.ends_with("/tests.rs")

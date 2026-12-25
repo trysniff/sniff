@@ -942,6 +942,7 @@ pub(crate) fn mine_may_belief_outliers(cone: &LocalConeIndex) -> Vec<ResolvedAss
                 | "take"
                 | "unwrap"
                 | "expect"
+                | "and_then"
                 | "clone"
                 | "default"
                 | "from"
@@ -1468,18 +1469,12 @@ pub(crate) fn detect_s6_dead_defensive_branches_cached(
         };
 
         let target_node = func.node(target);
-        // In JS/TS, `=== null` and `!== undefined` both lower to `IsNull`/`IsNotNull`, so only
-        // treat an earlier dominating guard as redundant if it has matching polarity or is in Python.
+        // In JS/TS, `=== undefined` and `=== null` both lower to `UnOp::IsNull`, so a dominating
+        // `IsNull` check (e.g. `if (arg === undefined) return;`) does NOT prove a subsequent
+        // `if (arg === null)` branch dead. Only flag fresh non-null literals/objects in JS/TS.
         let dominated_same_check = if matches!(func.language.as_str(), "typescript" | "javascript")
         {
-            cond_node.path_conds.iter().any(|pc| {
-                matches!(
-                    (&func.node(pc.cond).op, pc.negated, is_null_op),
-                    (RvsdgOp::Unary { op: UnOp::IsNull, arg }, true, true)
-                        | (RvsdgOp::Unary { op: UnOp::IsNotNull, arg }, false, false)
-                        if *arg == target
-                )
-            })
+            false
         } else {
             path_conds_guard_nonnull(func, &cond_node.path_conds, target, callee_outcomes)
         };
@@ -1883,6 +1878,7 @@ fn resource_is_safely_managed(
     let mut tracked_ids: HashSet<NodeId> = HashSet::new();
     tracked_ids.insert(res_node);
     let mut is_void_signal_connect = false;
+    let mut is_persistent_attr_open = false;
     for n in &func.nodes {
         if n.line == acquire_line
             && let RvsdgOp::Call {
@@ -1904,9 +1900,22 @@ fn resource_is_safely_managed(
             if callee == "connect" && receiver.is_some() && !node_has_value_use(func, n.id) {
                 is_void_signal_connect = true;
             }
+            // Opening a long-lived pool/client attribute on `self`/`this` (`self.pool.open()`)
+            // with no return value used transfers lifecycle to the owning object, not this method.
+            if callee == "open"
+                && !node_has_value_use(func, n.id)
+                && let Some(recv) = receiver
+                && let RvsdgOp::ObjGet { base, .. } = &func.node(*recv).op
+                && matches!(
+                    &func.node(*base).op,
+                    RvsdgOp::Param { name, .. } if name == "self" || name == "cls"
+                )
+            {
+                is_persistent_attr_open = true;
+            }
         }
     }
-    if is_void_signal_connect {
+    if is_void_signal_connect || is_persistent_attr_open {
         return true;
     }
     // Propagate through up to 2 hops of Gamma merges (e.g. `if opened: try: content = self.open(...)`
@@ -1950,11 +1959,17 @@ fn resource_is_safely_managed(
         }
     }
     let fname_l = func.name.to_ascii_lowercase();
-    if (fname_l.starts_with("get_connection")
+    if matches!(
+        fname_l.as_str(),
+        "acquire" | "_acquire" | "try_acquire" | "open" | "_open" | "connect" | "_connect"
+    ) || ((fname_l.starts_with("get_connection")
         || fname_l.starts_with("create_connection")
         || fname_l.starts_with("acquire_")
-        || fname_l.starts_with("open_"))
-        && !func.return_nodes.is_empty()
+        || fname_l.starts_with("open_")
+        || fname_l.ends_with("_acquire")
+        || fname_l.ends_with("_connection")
+        || fname_l.ends_with("_open"))
+        && !func.return_nodes.is_empty())
     {
         return true;
     }
@@ -1984,6 +1999,10 @@ fn resource_is_safely_managed(
 
     // 2. Check if `.close()` / `.release()` / `.disconnect()` / `.end()` / `.destroy()` is called
     //    inside a `finally_body` block!
+    let tracked_keys: HashSet<ValueStructKey> = tracked_ids
+        .iter()
+        .map(|&id| value_struct_key(func, id))
+        .collect();
     let is_cleanup_call = |n: &super::RvsdgNode| -> bool {
         if let RvsdgOp::Call {
             callee,
@@ -1999,9 +2018,11 @@ fn resource_is_safely_managed(
             if !cleanup_name {
                 return false;
             }
-            if receiver.is_some_and(|r| tracked_ids.contains(&r))
-                || args.iter().any(|a| tracked_ids.contains(a))
-            {
+            if receiver.is_some_and(|r| {
+                tracked_ids.contains(&r) || tracked_keys.contains(&value_struct_key(func, r))
+            }) || args.iter().any(|a| {
+                tracked_ids.contains(a) || tracked_keys.contains(&value_struct_key(func, *a))
+            }) {
                 return true;
             }
             // Also match receiver by variable name if lock/resource was re-looked up (`lock.release()`).
@@ -2089,8 +2110,31 @@ fn build_scoped_callee_outcomes(
     callee_outcomes
 }
 
-fn build_search_calls_by_recv(func: &RvsdgFunction) -> HashMap<NodeId, Vec<NodeId>> {
-    let mut map: HashMap<NodeId, Vec<NodeId>> = HashMap::new();
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum ValueStructKey {
+    Node(NodeId),
+    Field(Box<ValueStructKey>, String),
+    Const(ConstVal),
+}
+
+fn value_struct_key(func: &RvsdgFunction, id: NodeId) -> ValueStructKey {
+    fn build(func: &RvsdgFunction, id: NodeId, depth: u8) -> ValueStructKey {
+        if depth >= 4 || id.0 >= func.nodes.len() {
+            return ValueStructKey::Node(id);
+        }
+        match &func.node(id).op {
+            RvsdgOp::ObjGet { base, field, .. } => {
+                ValueStructKey::Field(Box::new(build(func, *base, depth + 1)), field.clone())
+            }
+            RvsdgOp::Const(c) => ValueStructKey::Const(c.clone()),
+            _ => ValueStructKey::Node(id),
+        }
+    }
+    build(func, id, 0)
+}
+
+fn build_search_calls_by_recv(func: &RvsdgFunction) -> HashMap<ValueStructKey, Vec<NodeId>> {
+    let mut map: HashMap<ValueStructKey, Vec<NodeId>> = HashMap::new();
     for n in &func.nodes {
         if let RvsdgOp::Call {
             callee,
@@ -2102,7 +2146,9 @@ fn build_search_calls_by_recv(func: &RvsdgFunction) -> HashMap<NodeId, Vec<NodeI
                 "indexOf" | "lastIndexOf" | "find" | "rfind"
             )
         {
-            map.entry(*sr).or_default().push(n.id);
+            map.entry(value_struct_key(func, *sr))
+                .or_default()
+                .push(n.id);
         }
     }
     map
@@ -2111,7 +2157,7 @@ fn build_search_calls_by_recv(func: &RvsdgFunction) -> HashMap<NodeId, Vec<NodeI
 fn compute_base_facts(
     func: &RvsdgFunction,
     callee_outcomes: &HashMap<String, Vec<OutcomeFact>>,
-    search_by_recv: &HashMap<NodeId, Vec<NodeId>>,
+    search_by_recv: &HashMap<ValueStructKey, Vec<NodeId>>,
 ) -> Vec<ValueFact> {
     let mut facts: Vec<ValueFact> = Vec::with_capacity(func.nodes.len());
 
@@ -2262,7 +2308,10 @@ fn compute_base_facts(
                 f
             }
             RvsdgOp::Call {
-                callee, receiver, ..
+                callee,
+                receiver,
+                args,
+                ..
             } => {
                 let is_neg1_search = if func.language == "python" {
                     matches!(callee.as_str(), "find" | "rfind")
@@ -2275,10 +2324,33 @@ fn compute_base_facts(
                     false
                 };
                 if is_neg1_search {
+                    // Check if the searched literal is guaranteed present in the receiver:
+                    // (a) template literal receiver (`${resolved}/${component}`) containing the needle,
+                    // (b) `Date.prototype.toISOString()` guaranteed to contain `'T'` and `'-'`.
+                    let needle_str = args.first().and_then(|&a| match &func.node(a).op {
+                        RvsdgOp::Const(ConstVal::Str(s)) if !s.is_empty() => Some(s.as_str()),
+                        _ => None,
+                    });
+                    let guaranteed_present =
+                        needle_str.is_some_and(|needle| match receiver.map(|r| &func.node(r).op) {
+                            Some(RvsdgOp::ObjPack { fields }) => fields.iter().any(|(k, v)| {
+                                k.starts_with("quasi_")
+                                    && matches!(
+                                        &func.node(*v).op,
+                                        RvsdgOp::Const(ConstVal::Str(q)) if q.contains(needle)
+                                    )
+                            }),
+                            Some(RvsdgOp::Call {
+                                callee: rcallee, ..
+                            }) if rcallee == "toISOString" => {
+                                matches!(needle, "T" | "-")
+                            }
+                            _ => false,
+                        });
                     ValueFact {
                         nullability: NullState::MustBeNonNull,
                         interval: IntInterval {
-                            lo: Some(-1),
+                            lo: Some(if guaranteed_present { 0 } else { -1 }),
                             hi: None,
                         },
                         nonzero: false,
@@ -2288,9 +2360,8 @@ fn compute_base_facts(
                         proven_in_maps: BTreeSet::new(),
                         from_unmodeled_boundary: false,
                         boundary_origin: None,
-                        concrete_witness_origin: Some(format!(
-                            "`{callee}()` returns -1 when not found"
-                        )),
+                        concrete_witness_origin: (!guaranteed_present)
+                            .then(|| format!("`{callee}()` returns -1 when not found")),
                     }
                 } else if receiver.is_none()
                     && let Some(outcomes) = callee_outcomes.get(callee.as_str())
@@ -2335,10 +2406,29 @@ fn compute_base_facts(
                     f
                 }
             }
-            RvsdgOp::Effect { .. } | RvsdgOp::Theta { .. } => {
+            RvsdgOp::Effect { .. } => {
                 let mut f = ValueFact::unknown(None, true);
                 f.nullability = NullState::MustBeNonNull;
                 f
+            }
+            RvsdgOp::Theta {
+                init_val, body_val, ..
+            } => {
+                // Join loop init and body facts so e.g. `end_index = -1; for ...: end_index = s.rfind(...)`
+                // retains `lo = Some(-1)` and can subsequently be refined by `if end_index != -1:`!
+                if init_val.0 < facts.len() && body_val.0 < facts.len() {
+                    let mut joined = facts[init_val.0].join(&facts[body_val.0]);
+                    // Loop body may execute 0..N times with arbitrary mutations, so clear exact
+                    // upper-bound / empty-collection / constant-tag precision.
+                    joined.interval.hi = None;
+                    joined.is_empty_collection = false;
+                    joined.str_tags = None;
+                    joined
+                } else {
+                    let mut f = ValueFact::unknown(None, true);
+                    f.nullability = NullState::MustBeNonNull;
+                    f
+                }
             }
             RvsdgOp::Gamma {
                 cond,
@@ -2436,7 +2526,7 @@ fn refine_env_for_path<'a>(
     base: &'a [ValueFact],
     path_conds: &[PathCond],
     callee_outcomes: &HashMap<String, Vec<OutcomeFact>>,
-    search_by_recv: &HashMap<NodeId, Vec<NodeId>>,
+    search_by_recv: &HashMap<ValueStructKey, Vec<NodeId>>,
 ) -> (RefinedFacts<'a>, bool) {
     let mut env = RefinedFacts::new(base);
     let mut unsat = false;
@@ -2505,7 +2595,7 @@ fn apply_cond(
     env: &mut RefinedFacts<'_>,
     unsat: &mut bool,
     callee_outcomes: &HashMap<String, Vec<OutcomeFact>>,
-    search_by_recv: &HashMap<NodeId, Vec<NodeId>>,
+    search_by_recv: &HashMap<ValueStructKey, Vec<NodeId>>,
 ) {
     if cond.0 >= env.len() {
         return;
@@ -2742,9 +2832,10 @@ fn apply_cond(
                 callee.as_str(),
                 "includes" | "contains" | "startsWith" | "startswith" | "endsWith" | "endswith"
             ) && let Some(guard_recv) = receiver
-                && let Some(search_ids) = search_by_recv.get(guard_recv)
+                && let Some(search_ids) = search_by_recv.get(&value_struct_key(func, *guard_recv))
             {
                 let guard_arg0 = args.first().copied();
+                let guard_arg0_key = guard_arg0.map(|a| value_struct_key(func, a));
                 let mut guard_lits: Vec<&str> = Vec::new();
                 if let Some(a0) = guard_arg0 {
                     match &func.node(a0).op {
@@ -2772,10 +2863,21 @@ fn apply_cond(
                         let literal_contains_needle = search_str.is_some_and(|needle| {
                             !needle.is_empty() && guard_lits.iter().any(|g| g.contains(needle))
                         });
-                        let same_needle =
-                            sargs.first().copied() == guard_arg0 || literal_contains_needle;
+                        let same_needle = sargs.first().copied() == guard_arg0
+                            || (guard_arg0_key.is_some()
+                                && sargs.first().map(|&a| value_struct_key(func, a))
+                                    == guard_arg0_key)
+                            || literal_contains_needle;
                         if same_needle && env.get(sid.0).interval.lo == Some(-1) {
-                            env.get_mut(sid.0).interval.lo = Some(0);
+                            let sf = env.get_mut(sid.0);
+                            sf.interval.lo = Some(0);
+                            if sf
+                                .concrete_witness_origin
+                                .as_deref()
+                                .is_some_and(|s| s.contains("-1"))
+                            {
+                                sf.concrete_witness_origin = None;
+                            }
                         }
                     }
                 }
@@ -2794,6 +2896,7 @@ fn apply_cond(
             if matches!(
                 callee.as_str(),
                 "isinstance"
+                    | "instanceof"
                     | "isPlainObject"
                     | "isArray"
                     | "isObject"
@@ -2959,6 +3062,7 @@ fn cond_guards_target_nonnull(
             let builtin_guard = matches!(
                 callee.as_str(),
                 "isinstance"
+                    | "instanceof"
                     | "isPlainObject"
                     | "isArray"
                     | "isObject"
@@ -3320,7 +3424,13 @@ fn refine_int_cmp(fact: &mut ValueFact, op: BinOp, k: i64, unsat: &mut bool) {
             if k == 0 {
                 fact.nonzero = true;
             }
-            if k == -1 && fact.interval.lo == Some(-1) {
+            if k == -1
+                && (fact.interval.lo == Some(-1)
+                    || fact
+                        .concrete_witness_origin
+                        .as_deref()
+                        .is_some_and(|s| s.contains("-1")))
+            {
                 fact.interval.lo = Some(0);
             }
         }

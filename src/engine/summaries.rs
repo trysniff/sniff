@@ -111,6 +111,9 @@ pub(crate) fn compute_live_nodes(func: &RvsdgFunction) -> Vec<bool> {
             mark(pc.cond, &mut live, &mut worklist);
         }
     }
+    for &aw in &func.awaited_nodes {
+        mark(aw, &mut live, &mut worklist);
+    }
     mark(func.final_effect, &mut live, &mut worklist);
     for node in &func.nodes {
         match &node.op {

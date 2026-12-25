@@ -838,6 +838,12 @@ impl TsLowerCtx<'_> {
                 let eff_in = self.effect;
                 let before_env = env.clone();
                 let saved_pcs = self.path_conds.len();
+                if f.test.is_some() {
+                    self.path_conds.push(PathCond {
+                        cond,
+                        negated: false,
+                    });
+                }
                 self.lower_stmt(&f.body, env);
                 self.path_conds.truncate(saved_pcs);
                 let eff_out = self.effect;
@@ -1340,6 +1346,19 @@ impl TsLowerCtx<'_> {
                     BinaryOperator::GreaterThan => BinOp::Gt,
                     BinaryOperator::GreaterEqualThan => BinOp::Ge,
                     BinaryOperator::In => BinOp::In,
+                    BinaryOperator::Instanceof => {
+                        return self.func.push_node(
+                            RvsdgOp::Call {
+                                callee: "instanceof".to_string(),
+                                receiver: None,
+                                args: vec![lhs, rhs],
+                                kwargs: Vec::new(),
+                                effect_in: self.effect,
+                            },
+                            line,
+                            &self.path_conds,
+                        );
+                    }
                     _ => BinOp::Add,
                 };
                 // Note: JS/TS division by zero evaluates to ±Infinity/NaN (used intentionally in
@@ -1945,12 +1964,16 @@ impl TsLowerCtx<'_> {
                 other => other.as_expression().map(|e| self.lower_expr(e, env)),
             })
             .collect();
+        // Note: JS/TS `String.prototype.substring(start, end)` clamps negative indices to `0`
+        // (ECMAScript §22.1.3.25) and never slices from the end like `slice(0, -1)`.
         if (callee == "slice" || callee == "substring")
             && let Some(recv) = receiver
         {
             let start = args.first().copied();
             let end = args.get(1).copied();
-            if let Some(end_id) = end {
+            if callee == "slice"
+                && let Some(end_id) = end
+            {
                 self.func.safety_checks.push(SafetyCheck {
                     sink: SinkKind::IndexNonNeg,
                     target: end_id,
