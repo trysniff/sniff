@@ -979,7 +979,7 @@ fn compare_twin_guards(
                     sim * 100.0,
                     unguarded.func.qual_name,
                 ),
-                score: sim + 0.15,
+                score: sim + 0.35,
             });
         }
     }
@@ -1071,7 +1071,7 @@ fn compare_twin_guards(
                     unguarded.func.qual_name,
                     sink_line
                 ),
-                score: sim + 0.12,
+                score: sim + 0.25,
             });
         }
     }

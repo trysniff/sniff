@@ -406,6 +406,60 @@ export function unguardedParser(raw: string, fallback: string) {
     let rjson: serde_json::Value = serde_json::from_slice(&rejected.stdout).unwrap();
     assert_eq!(rjson["stats"]["oracle_rejected"], 1);
     assert!(rjson["findings"].as_array().unwrap().is_empty());
+
+    // 5. Two-tier `-1` sentinel-to-slice: deterministic in `--offline`, oracle-routed online!
+    let stmp = TempDir::with_prefix("sniff-sentinel-tier-").unwrap();
+    std::fs::write(
+        stmp.path().join("slice.ts"),
+        r#"
+export function parseDataUrl(dataUrl: string): string {
+    const idx = dataUrl.indexOf(",");
+    return dataUrl.slice(0, idx);
+}
+export function caller() {
+    return parseDataUrl("data:text/plain,hello");
+}
+"#,
+    )
+    .unwrap();
+    let off_out = run_sniff(
+        stmp.path(),
+        &["--skip-dotenv", "--offline", "--format", "json", "."],
+        &[],
+    );
+    assert_eq!(off_out.status.code(), Some(1));
+    let off_json: serde_json::Value = serde_json::from_slice(&off_out.stdout).unwrap();
+    assert_eq!(off_json["stats"]["sat_proven"], 1);
+    assert_eq!(off_json["findings"][0]["verification"], "deterministic");
+    assert_eq!(off_json["findings"][0]["kind"], "sat-sentinel-violation");
+
+    // Online: routed to oracle; if oracle rejects (format-guaranteed), exits 0 cleanly!
+    let (srej_url, srej_hits) = spawn_mock_oracle(vec![
+        r#"{"fact_verified": true, "can_violate": false, "confidence": "high", "concrete_trigger": "", "reason": "Caller always passes comma-delimited DataURL."}"#.to_string(),
+    ]);
+    let on_rej = run_sniff(
+        stmp.path(),
+        &[
+            "--skip-dotenv",
+            "--check",
+            "contracts",
+            "--max-queries",
+            "1",
+            "--format",
+            "json",
+            ".",
+        ],
+        &[
+            ("SNIFF_API_KEY", "test-key"),
+            ("SNIFF_ENDPOINT", &srej_url),
+            ("SNIFF_MODEL", "mock-model"),
+        ],
+    );
+    assert_eq!(on_rej.status.code(), Some(0));
+    assert_eq!(srej_hits.load(Ordering::SeqCst), 1);
+    let on_rej_json: serde_json::Value = serde_json::from_slice(&on_rej.stdout).unwrap();
+    assert_eq!(on_rej_json["stats"]["sat_proven"], 0);
+    assert_eq!(on_rej_json["stats"]["oracle_rejected"], 1);
 }
 
 #[test]

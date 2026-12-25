@@ -120,6 +120,7 @@ pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
 
     let mut unsat_killed = 0usize;
     let mut sat_findings: Vec<ResolvedAssumption> = Vec::new();
+    let mut sentinel_queries: Vec<OracleQuery> = Vec::new();
     let mut drifted_queries: Vec<(OracleQuery, DriftedCloneCandidate)> = Vec::new();
     let mut async_queries: Vec<OracleQuery> = Vec::new();
     let mut a3_queries: Vec<OracleQuery> = Vec::new();
@@ -128,6 +129,11 @@ pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
     let mut open_queries: Vec<OracleQuery> = Vec::new();
 
     let aar_cache = RepoAarCache::build(&ctx.cone);
+    let caller_index = if !opts.offline {
+        Some(build_caller_snippet_index(&ctx.cone))
+    } else {
+        None
+    };
 
     // --- Half 1: Broken Contracts ---
     if matches!(opts.check, CheckMode::All | CheckMode::Contracts) {
@@ -273,8 +279,58 @@ pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
                 for r in resolve_function_assumptions_cached(func, ir, &file_outcomes, &aar_cache) {
                     match &r.verdict {
                         ResolutionVerdict::ProvenImpossible => unsat_killed += 1,
-                        ResolutionVerdict::ProvenViolated { .. } => {
-                            sat_findings.push(r);
+                        ResolutionVerdict::ProvenViolated { witness } => {
+                            // Two-tier `-1` sentinel-to-slice resolution:
+                            // - `--offline`: emit deterministically as Critical SAT (full offline recall).
+                            // - Online mode: route through the binary oracle at top priority with
+                            //   in-repo caller snippets so format/type invariants (`DataURL`, prior
+                            //   regex checks) are distinguished from real slice-truncation bugs.
+                            if !opts.offline
+                                && r.predicate.contains("not -1 sentinel")
+                                && seen_bug.insert((
+                                    r.file_path.clone(),
+                                    r.function.clone(),
+                                    format!("sentinel_slice:{}", r.line),
+                                ))
+                            {
+                                let src = ctx
+                                    .sources
+                                    .get(&r.file_path)
+                                    .map(String::as_str)
+                                    .unwrap_or("");
+                                let mut extra = String::new();
+                                if let Some(cidx) = &caller_index {
+                                    extra.push_str(&format_caller_context(
+                                        cidx,
+                                        &ctx.sources,
+                                        func,
+                                        None,
+                                    ));
+                                }
+                                let premise = format!(
+                                    "{witness}. In JS/Python, slicing with `-1` as the end index silently drops the last element/character rather than raising an error. Can a realistic runtime input reach line {} without the searched delimiter/item (vs. being guaranteed present by an upstream check, regex, or type invariant)?",
+                                    r.line
+                                );
+                                let routed = ResolvedAssumption {
+                                    verdict: ResolutionVerdict::AbductivelyOpen {
+                                        minimal_premise: premise,
+                                        boundary_symbol: format!("sentinel_slice:{}", r.line),
+                                    },
+                                    ..r
+                                };
+                                if let Some(q) = make_query(
+                                    &repo_label,
+                                    routed,
+                                    src,
+                                    func.start_line,
+                                    func.end_line,
+                                    extra,
+                                ) {
+                                    sentinel_queries.push(q);
+                                }
+                            } else {
+                                sat_findings.push(r);
+                            }
                         }
                         ResolutionVerdict::AbductivelyOpen {
                             boundary_symbol, ..
@@ -292,7 +348,7 @@ pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
                                     .get(&r.file_path)
                                     .map(String::as_str)
                                     .unwrap_or("");
-                                let extra = lookup_extra_context(
+                                let mut extra = lookup_extra_context(
                                     &ctx,
                                     &r.file_path,
                                     &r.function,
@@ -301,6 +357,20 @@ pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
                                 let is_leak = boundary_symbol.starts_with("resource:");
                                 let is_mut_swallow =
                                     boundary_symbol.starts_with("mutation_swallow:");
+                                if !is_leak
+                                    && !is_mut_swallow
+                                    && let Some(cidx) = &caller_index
+                                {
+                                    let caller_ctx = format_caller_context(
+                                        cidx,
+                                        &ctx.sources,
+                                        func,
+                                        Some(boundary_symbol.as_str()),
+                                    );
+                                    if !caller_ctx.is_empty() {
+                                        extra.push_str(&caller_ctx);
+                                    }
+                                }
                                 if let Some(q) = make_query(
                                     &repo_label,
                                     r,
@@ -420,6 +490,7 @@ pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
             })
             .collect()
     };
+    sentinel_queries = filter_bug_vec(sentinel_queries, &mut suppressed_count);
     async_queries = filter_bug_vec(async_queries, &mut suppressed_count);
     drifted_queries.retain(|(q, _)| {
         if is_suppressed(
@@ -668,6 +739,7 @@ pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
         let drifted_only: Vec<OracleQuery> = drifted_queries.into_iter().map(|(q, _)| q).collect();
         let all_bug_q = select_balanced_bugs(
             [
+                sentinel_queries,
                 async_queries,
                 drifted_only,
                 swallow_queries,
@@ -982,7 +1054,9 @@ fn estimate_usd(prompt_tokens: usize, completion_tokens: usize) -> f64 {
 }
 
 fn contract_kind(q: &OracleQuery) -> String {
-    if q.boundary_symbol.starts_with("drifted_") {
+    if q.boundary_symbol.starts_with("sentinel_slice:") {
+        "sat-sentinel-violation".to_string()
+    } else if q.boundary_symbol.starts_with("drifted_") {
         "d1-drifted-clone-missing-guard".to_string()
     } else if q.boundary_symbol.starts_with("unawaited_async:") {
         "d2-unawaited-async".to_string()
@@ -1040,13 +1114,20 @@ fn allocate_query_budgets(
     }
 }
 
-fn select_balanced_bugs(buckets: [Vec<OracleQuery>; 6], limit: usize) -> Vec<OracleQuery> {
-    // Buckets: [0: D2 async, 1: D1 drifted, 2: D3 swallow, 3: A3 outlier, 4: ResourceLeak, 5: OPEN].
-    // Give high-signal bug classes (`D2`, `D1`, `A3`, `ResourceLeak`) priority weight over
-    // noisier `D3`/`OPEN` probes so drifted clones and outliers are not starved.
-    const SCHEDULE: [usize; 8] = [0, 1, 3, 4, 1, 3, 2, 5];
+fn select_balanced_bugs(buckets: [Vec<OracleQuery>; 7], limit: usize) -> Vec<OracleQuery> {
+    // Buckets:
+    //   0: SentinelSlice (-1 -> slice, online two-tier)
+    //   1: D2 async
+    //   2: D1 drifted
+    //   3: D3 swallow
+    //   4: A3 outlier
+    //   5: ResourceLeak
+    //   6: OPEN
+    // Prioritize `-1` sentinel slices and high-signal bug classes (`D2`, `D1`, `A3`, `ResourceLeak`)
+    // ahead of noisier `D3`/`OPEN` probes so real bugs are never starved.
+    const SCHEDULE: [usize; 9] = [0, 1, 2, 4, 5, 2, 4, 3, 6];
     let mut out = Vec::new();
-    let mut iters: [std::vec::IntoIter<OracleQuery>; 6] = buckets.map(IntoIterator::into_iter);
+    let mut iters: [std::vec::IntoIter<OracleQuery>; 7] = buckets.map(IntoIterator::into_iter);
     while out.len() < limit {
         let mut added = false;
         for &idx in &SCHEDULE {
@@ -1544,6 +1625,204 @@ fn git_changed_files(repo_root: &Path, base_rev: &str) -> Result<HashSet<String>
         }
     }
     Ok(changed)
+}
+
+#[derive(Debug, Clone)]
+struct CallerSnippetEntry {
+    file: String,
+    line: usize,
+    has_receiver: bool,
+    arg_count: usize,
+    null_arg_positions: Vec<usize>,
+    kwarg_nulls: Vec<(String, bool)>,
+}
+
+fn build_caller_snippet_index(cone: &LocalConeIndex) -> HashMap<String, Vec<CallerSnippetEntry>> {
+    let mut map: HashMap<String, Vec<CallerSnippetEntry>> = HashMap::new();
+    for (rel, ir) in &cone.files {
+        for func in &ir.functions {
+            for node in &func.nodes {
+                let super::RvsdgOp::Call {
+                    callee,
+                    receiver,
+                    args,
+                    kwargs,
+                    ..
+                } = &node.op
+                else {
+                    continue;
+                };
+                if callee.len() < 3 || callee.starts_with('<') {
+                    continue;
+                }
+                let null_arg_positions: Vec<usize> = args
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, &aid)| {
+                        matches!(
+                            func.node(aid).op,
+                            super::RvsdgOp::Const(super::ConstVal::Null)
+                        )
+                        .then_some(i)
+                    })
+                    .collect();
+                let kwarg_nulls: Vec<(String, bool)> = kwargs
+                    .iter()
+                    .map(|(k, vid)| {
+                        (
+                            k.clone(),
+                            matches!(
+                                func.node(*vid).op,
+                                super::RvsdgOp::Const(super::ConstVal::Null)
+                            ),
+                        )
+                    })
+                    .collect();
+                map.entry(callee.clone())
+                    .or_default()
+                    .push(CallerSnippetEntry {
+                        file: rel.clone(),
+                        line: node.line,
+                        has_receiver: receiver.is_some(),
+                        arg_count: args.len(),
+                        null_arg_positions,
+                        kwarg_nulls,
+                    });
+            }
+        }
+    }
+    map
+}
+
+fn format_caller_context(
+    caller_index: &HashMap<String, Vec<CallerSnippetEntry>>,
+    sources: &HashMap<String, String>,
+    func: &super::RvsdgFunction,
+    boundary_param: Option<&str>,
+) -> String {
+    // Resolve the call target name: constructors (`__init__` / `constructor`) are called by class name.
+    let (lookup_name, expect_receiver) = if matches!(func.name.as_str(), "__init__" | "constructor")
+    {
+        let Some((cls, _)) = func.qual_name.rsplit_once('.') else {
+            return String::new();
+        };
+        (cls, false)
+    } else {
+        let has_self = func.params.first().is_some_and(|&pid| {
+            matches!(
+                &func.node(pid).op,
+                super::RvsdgOp::Param { name, .. } if name == "self" || name == "cls"
+            )
+        });
+        (func.name.as_str(), has_self)
+    };
+    let Some(all_callers) = caller_index.get(lookup_name) else {
+        return String::new();
+    };
+    let matching: Vec<&CallerSnippetEntry> = all_callers
+        .iter()
+        .filter(|c| !expect_receiver || c.has_receiver)
+        .filter(|c| {
+            !(c.file == func.file_path && c.line >= func.start_line && c.line <= func.end_line)
+        })
+        .collect();
+    if matching.is_empty() {
+        return String::new();
+    }
+
+    // If `boundary_param` matches one of `func`'s formal parameters, identify callers that
+    // explicitly pass `None`/`null` or omit a defaulted parameter so they surface first!
+    let has_self = func.params.first().is_some_and(|&pid| {
+        matches!(
+            &func.node(pid).op,
+            super::RvsdgOp::Param { name, .. } if name == "self" || name == "cls"
+        )
+    });
+    let param_info: Option<(usize, &str, bool)> = boundary_param.and_then(|bp| {
+        func.params.iter().enumerate().find_map(|(idx, &pid)| {
+            if let super::RvsdgOp::Param {
+                name, has_default, ..
+            } = &func.node(pid).op
+                && name == bp
+            {
+                let pos_idx = if has_self { idx.saturating_sub(1) } else { idx };
+                Some((pos_idx, name.as_str(), *has_default))
+            } else {
+                None
+            }
+        })
+    });
+
+    let mut ranked: Vec<(bool, &CallerSnippetEntry)> = matching
+        .iter()
+        .map(|&c| {
+            let passes_null_or_omits = match param_info {
+                Some((pos_idx, pname, has_default)) => {
+                    if let Some((_, is_null)) = c.kwarg_nulls.iter().find(|(k, _)| k == pname) {
+                        *is_null
+                    } else if pos_idx < c.arg_count {
+                        c.null_arg_positions.contains(&pos_idx)
+                    } else {
+                        has_default
+                    }
+                }
+                None => false,
+            };
+            (passes_null_or_omits, c)
+        })
+        .collect();
+
+    let null_or_omitted_count = ranked.iter().filter(|(flag, _)| *flag).count();
+    ranked.sort_by(|(a_null, a), (b_null, b)| {
+        b_null
+            .cmp(a_null)
+            .then_with(|| a.file.cmp(&b.file))
+            .then_with(|| a.line.cmp(&b.line))
+    });
+
+    let mut out = match param_info {
+        Some((_, pname, _)) => format!(
+            "In-repo callers of `{}` ({} found; {} pass None/null or omit `{pname}`):\n",
+            func.qual_name,
+            matching.len(),
+            null_or_omitted_count
+        ),
+        None => format!(
+            "In-repo callers of `{}` ({} found):\n",
+            func.qual_name,
+            matching.len()
+        ),
+    };
+    let mut emitted = 0usize;
+    let mut seen_loc = HashSet::new();
+    for (_, c) in ranked {
+        if emitted >= 3 {
+            break;
+        }
+        if !seen_loc.insert((c.file.as_str(), c.line)) {
+            continue;
+        }
+        if let Some(src) = sources.get(&c.file)
+            && let Some(line_txt) = src.lines().nth(c.line.saturating_sub(1))
+        {
+            let trimmed = line_txt.trim();
+            let clipped = if trimmed.len() > 140 {
+                let mut end = 140;
+                while end > 0 && !trimmed.is_char_boundary(end) {
+                    end -= 1;
+                }
+                format!("{}...", &trimmed[..end])
+            } else {
+                trimmed.to_string()
+            };
+            out.push_str(&format!("  {}:{} | {clipped}\n", c.file, c.line));
+            emitted += 1;
+        }
+    }
+    if emitted == 0 {
+        return String::new();
+    }
+    out
 }
 
 fn resolve_best_callee_def<'a>(
