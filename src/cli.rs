@@ -40,6 +40,13 @@ pub struct CliArgs {
 
     #[arg(
         long,
+        value_name = "REV",
+        help = "report only findings newly introduced or grown (new duplicated copies) since this git revision; stays silent otherwise"
+    )]
+    pub since: Option<String>,
+
+    #[arg(
+        long,
         value_name = "PATH",
         help = "scope reported findings to files matching this path (repeatable; still indexes the full repository)"
     )]
@@ -125,6 +132,9 @@ pub fn run(args: CliArgs) -> Result<i32, Box<dyn std::error::Error>> {
     if args.command.is_some() && (args.diff.is_some() || !args.only.is_empty()) {
         return Err("--diff and --only are only valid for a scan".into());
     }
+    if args.command.is_some() && args.since.is_some() {
+        return Err("--since is only valid for a scan".into());
+    }
     if args.command.is_some() && args.budget_usd.is_some() {
         return Err("--budget-usd is only valid for a scan".into());
     }
@@ -138,6 +148,7 @@ pub fn run(args: CliArgs) -> Result<i32, Box<dyn std::error::Error>> {
             let opts = ScanOptions {
                 target_path: PathBuf::from(&args.path),
                 diff: args.diff,
+                since: args.since,
                 only: args.only,
                 check: args.check,
                 offline: args.offline,
@@ -245,5 +256,15 @@ mod tests {
         assert!(args.include_open);
         assert_eq!(args.baseline.as_deref(), Some(Path::new("base.json")));
         assert_eq!(args.write_baseline.as_deref(), Some(Path::new("next.json")));
+    }
+
+    #[test]
+    fn parses_since_delta_flag() {
+        let args =
+            CliArgs::try_parse_from(["sniff", "--since", "HEAD~15", "--check", "slop", "repo"])
+                .expect("since args");
+        assert_eq!(args.since.as_deref(), Some("HEAD~15"));
+        assert_eq!(args.check, CheckMode::Slop);
+        assert_eq!(args.path, "repo");
     }
 }

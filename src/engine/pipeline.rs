@@ -18,7 +18,7 @@ use super::slop::{
     DriftedCloneCandidate, SlopKind, StructuralSlopCandidate, analyze_cross_file_slop,
     detect_drifted_clone_guards, detect_s4_dead_internal_helpers, detect_s5_ceremony_compression,
     detect_s7_single_impl_abstractions, detect_s8_duplicated_knowledge,
-    detect_s9_scattered_helpers, is_generated_source,
+    detect_s9_scattered_helpers, find_cluster_site_in_cone, is_generated_source,
 };
 use super::summaries::{FunctionSummary, LocalConeIndex};
 use clap::ValueEnum;
@@ -37,6 +37,7 @@ pub enum CheckMode {
 pub struct ScanOptions {
     pub target_path: PathBuf,
     pub diff: Option<String>,
+    pub since: Option<String>,
     pub only: Vec<String>,
     pub check: CheckMode,
     pub offline: bool,
@@ -55,6 +56,7 @@ impl Default for ScanOptions {
         Self {
             target_path: PathBuf::from("."),
             diff: None,
+            since: None,
             only: Vec::new(),
             check: CheckMode::All,
             offline: false,
@@ -106,11 +108,36 @@ pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
     let explicit_targets = collect_explicit_targets(&repo_root, &only_list);
     let ctx = index_repository(&repo_root, &config.ignore, &explicit_targets)?;
 
-    let scoped_files = resolve_scope(&repo_root, &ctx.cone, opts.diff.as_deref(), &only_list)?;
+    let effective_diff = opts.diff.as_deref().or(opts.since.as_deref());
+    let scoped_files = resolve_scope(&repo_root, &ctx.cone, effective_diff, &only_list)?;
     let files_in_scope = match &scoped_files {
         Some(set) => set.len(),
         None => ctx.cone.files_indexed,
     };
+
+    // Fast path for `--since <rev>`: if zero files changed (and no untracked files exist),
+    // stay completely silent without running any base diff or oracle calls.
+    if let Some(since_rev) = opts.since.as_deref()
+        && let Some(ref set) = scoped_files
+        && set.is_empty()
+        && git_diff_name_status(&repo_root, since_rev)?.is_empty()
+    {
+        return Ok(ScanReport {
+            schema_version: 1,
+            tool_version: env!("CARGO_PKG_VERSION").to_string(),
+            target: opts.target_path.to_string_lossy().replace('\\', "/"),
+            scope: build_scope_description(opts.diff.as_deref(), opts.since.as_deref(), &only_list),
+            stats: ScanStats {
+                files_indexed: ctx.cone.files_indexed,
+                files_in_scope: 0,
+                functions_indexed: ctx.functions_indexed,
+                offline: opts.offline,
+                elapsed_ms: started.elapsed().as_millis(),
+                ..ScanStats::default()
+            },
+            findings: Vec::new(),
+        });
+    }
 
     let is_in_scope = |rel: &str| -> bool {
         match &scoped_files {
@@ -399,74 +426,134 @@ pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
     // --- Half 2: Cross-File & Repo-Wide Structural Slop (S1–S6) ---
     let mut slop_candidates: Vec<StructuralSlopCandidate> = Vec::new();
     if matches!(opts.check, CheckMode::All | CheckMode::Slop) {
-        let mut already_flagged = HashSet::<(String, String)>::new();
-        for cand in analyze_cross_file_slop(&ctx.cone) {
-            let primary_match = is_in_scope(&cand.primary_file);
-            let secondary_match = cand.secondary_file.as_deref().is_some_and(is_in_scope);
-            if primary_match || secondary_match {
-                already_flagged.insert((cand.primary_file.clone(), cand.primary_function.clone()));
-                slop_candidates.push(cand);
-            }
-        }
-        // S4: Dead / unreferenced internal helpers
-        for cand in detect_s4_dead_internal_helpers(&ctx.cone, &ctx.sources) {
-            if is_in_scope(&cand.primary_file) {
-                already_flagged.insert((cand.primary_file.clone(), cand.primary_function.clone()));
-                slop_candidates.push(cand);
-            }
-        }
-        // S5: Constructive e-graph multi-layer ceremony compression (`csc.rs`, same-file & cross-file)
-        for cand in detect_s5_ceremony_compression(&ctx.cone, &already_flagged) {
-            if is_in_scope(&cand.primary_file) {
-                already_flagged.insert((cand.primary_file.clone(), cand.primary_function.clone()));
-                slop_candidates.push(cand);
-            }
-        }
-        // S7: Single-implementation behavioral abstractions (interfaces, ABCs, Protocols, internal traits)
-        for cand in detect_s7_single_impl_abstractions(&ctx.cone, &ctx.sources) {
-            let primary_match = is_in_scope(&cand.primary_file);
-            let secondary_match = cand.secondary_file.as_deref().is_some_and(is_in_scope);
-            if primary_match || secondary_match {
-                slop_candidates.push(cand);
-            }
-        }
-        // S6: Dead defensive fallback branches (`aar.rs`)
-        for ir in ctx.cone.files.values() {
-            if !is_in_scope(&ir.file_path) {
-                continue;
-            }
-            let file_outcomes = aar_cache.file_callee_outcomes(ir, &ctx.cone);
-            for func in &ir.functions {
-                for cand in detect_s6_dead_defensive_branches_cached(func, &file_outcomes) {
-                    already_flagged
-                        .insert((cand.primary_file.clone(), cand.primary_function.clone()));
-                    slop_candidates.push(cand);
+        slop_candidates = collect_slop_candidates_scoped(&ctx, &aar_cache, &is_in_scope);
+    }
+
+    // --- True delta filtering for `--since <rev>` (NEW findings + GREW multi-file clusters) ---
+    if let Some(since_rev) = opts.since.as_deref() {
+        let base_ctx = build_base_repo_context(
+            &repo_root,
+            since_rev,
+            &ctx,
+            &config.ignore,
+            &explicit_targets,
+        )?;
+        let base_aar_cache = RepoAarCache::build(&base_ctx.cone);
+
+        if matches!(opts.check, CheckMode::All | CheckMode::Slop) && !slop_candidates.is_empty() {
+            let base_all_slop =
+                collect_slop_candidates_scoped(&base_ctx, &base_aar_cache, &|_| true);
+            let mut base_slop_files: HashMap<String, HashSet<String>> = HashMap::new();
+            for bc in base_all_slop {
+                let key = bc.canonical_delta_key();
+                let entry = base_slop_files.entry(key).or_default();
+                if bc.related_files.is_empty() {
+                    entry.insert(bc.primary_file);
+                    if let Some(sf) = bc.secondary_file {
+                        entry.insert(sf);
+                    }
+                } else {
+                    for rf in bc.related_files {
+                        entry.insert(rf);
+                    }
                 }
             }
-        }
-        // S8: Duplicated domain knowledge (value sets, regexes, structural schemas)
-        for cand in detect_s8_duplicated_knowledge(&ctx.cone) {
-            let primary_match = is_in_scope(&cand.primary_file);
-            let secondary_match = cand.secondary_file.as_deref().is_some_and(is_in_scope);
-            let related_match = cand.related_files.iter().any(|f| is_in_scope(f));
-            if primary_match || secondary_match || related_match {
-                slop_candidates.push(cand);
+
+            let mut delta_slop = Vec::new();
+            for mut cand in slop_candidates {
+                let key = cand.canonical_delta_key();
+                match base_slop_files.get(&key) {
+                    None => {
+                        cand.proof_fact = format!("[New since {since_rev}] {}", cand.proof_fact);
+                        delta_slop.push(cand);
+                    }
+                    Some(base_files)
+                        if matches!(
+                            cand.kind,
+                            SlopKind::DuplicatedKnowledge | SlopKind::ScatteredHelper
+                        ) && cand.related_files.len() > base_files.len() =>
+                    {
+                        let mut added: Vec<String> = cand
+                            .related_files
+                            .iter()
+                            .filter(|f| !base_files.contains(*f))
+                            .cloned()
+                            .collect();
+                        added.sort();
+                        if !added.is_empty() {
+                            // Point `primary_*` directly at the newly added file copy when possible.
+                            let sec_file = cand.secondary_file.as_deref().unwrap_or("");
+                            if let Some(new_prim) = added
+                                .iter()
+                                .find(|f| f.as_str() != sec_file)
+                                .or_else(|| added.first())
+                                && let Some((sym, lno, end_lno)) =
+                                    find_cluster_site_in_cone(&ctx.cone, &cand, new_prim)
+                            {
+                                cand.primary_file = new_prim.clone();
+                                cand.primary_function = sym;
+                                cand.primary_line = lno;
+                                cand.primary_end_line = end_lno;
+                            }
+                            let added_preview = if added.len() > 3 {
+                                format!("+{}, +{} more", added[..3].join(", +"), added.len() - 3)
+                            } else {
+                                format!("+{}", added.join(", +"))
+                            };
+                            cand.proof_fact = format!(
+                                "[Grew {} -> {} files since {since_rev}: {added_preview}] {}",
+                                base_files.len(),
+                                cand.related_files.len(),
+                                cand.proof_fact
+                            );
+                            delta_slop.push(cand);
+                        }
+                    }
+                    Some(_) => {
+                        // Pre-existing unchanged finding -> stay silent.
+                    }
+                }
             }
+            slop_candidates = delta_slop;
         }
-        // S9: Scattered short utility helpers (3+ files, body-similarity gated, divergence-aware)
-        for cand in detect_s9_scattered_helpers(&ctx.cone) {
-            let primary_match = is_in_scope(&cand.primary_file);
-            let secondary_match = cand.secondary_file.as_deref().is_some_and(is_in_scope);
-            let related_match = cand.related_files.iter().any(|f| is_in_scope(f));
-            if primary_match || secondary_match || related_match {
-                slop_candidates.push(cand);
-            }
-        }
-        // B1/B2/B3: Single-function procedural bloat suite (`bloat.rs`)
-        for cand in super::bloat::detect_procedural_bloat(&ctx.cone, &already_flagged) {
-            if is_in_scope(&cand.primary_file) {
-                slop_candidates.push(cand);
-            }
+
+        if matches!(opts.check, CheckMode::All | CheckMode::Contracts)
+            && (!sat_findings.is_empty()
+                || !sentinel_queries.is_empty()
+                || !drifted_queries.is_empty()
+                || !async_queries.is_empty()
+                || !a3_queries.is_empty()
+                || !swallow_queries.is_empty()
+                || !leak_queries.is_empty()
+                || !open_queries.is_empty())
+        {
+            let base_contract_keys =
+                collect_base_contract_keys(&base_ctx, &base_aar_cache, &is_in_scope);
+            sat_findings.retain(|a| {
+                !base_contract_keys.contains(&(
+                    a.file_path.clone(),
+                    a.function.clone(),
+                    a.predicate.clone(),
+                ))
+            });
+            let retain_new_bug = |q: &OracleQuery| -> bool {
+                !base_contract_keys.contains(&(
+                    q.assumption.file_path.clone(),
+                    q.assumption.function.clone(),
+                    q.boundary_symbol.clone(),
+                )) && !base_contract_keys.contains(&(
+                    q.assumption.file_path.clone(),
+                    q.assumption.function.clone(),
+                    q.assumption.predicate.clone(),
+                ))
+            };
+            sentinel_queries.retain(retain_new_bug);
+            drifted_queries.retain(|(q, _)| retain_new_bug(q));
+            async_queries.retain(retain_new_bug);
+            a3_queries.retain(retain_new_bug);
+            swallow_queries.retain(retain_new_bug);
+            leak_queries.retain(retain_new_bug);
+            open_queries.retain(retain_new_bug);
         }
     }
 
@@ -942,7 +1029,8 @@ pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
     }
 
     stats.elapsed_ms = started.elapsed().as_millis();
-    let scope_desc = build_scope_description(opts.diff.as_deref(), &only_list);
+    let scope_desc =
+        build_scope_description(opts.diff.as_deref(), opts.since.as_deref(), &only_list);
 
     Ok(ScanReport {
         schema_version: 1,
@@ -1925,8 +2013,15 @@ fn lookup_extra_context(ctx: &RepoContext, rel_file: &str, func_qual: &str, sym:
     out
 }
 
-fn build_scope_description(diff: Option<&str>, only: &[String]) -> Option<String> {
+fn build_scope_description(
+    diff: Option<&str>,
+    since: Option<&str>,
+    only: &[String],
+) -> Option<String> {
     let mut parts = Vec::new();
+    if let Some(rev) = since {
+        parts.push(format!("`--since {rev}` (new & grown only)"));
+    }
     if let Some(rev) = diff {
         parts.push(format!("`--diff {rev}`"));
     }
@@ -1938,6 +2033,384 @@ fn build_scope_description(diff: Option<&str>, only: &[String]) -> Option<String
     } else {
         Some(parts.join(" + "))
     }
+}
+
+fn collect_slop_candidates_scoped(
+    ctx: &RepoContext,
+    aar_cache: &RepoAarCache,
+    is_in_scope: &dyn Fn(&str) -> bool,
+) -> Vec<StructuralSlopCandidate> {
+    let mut slop_candidates = Vec::new();
+    let mut already_flagged = HashSet::<(String, String)>::new();
+    for cand in analyze_cross_file_slop(&ctx.cone) {
+        let primary_match = is_in_scope(&cand.primary_file);
+        let secondary_match = cand.secondary_file.as_deref().is_some_and(is_in_scope);
+        if primary_match || secondary_match {
+            already_flagged.insert((cand.primary_file.clone(), cand.primary_function.clone()));
+            slop_candidates.push(cand);
+        }
+    }
+    for cand in detect_s4_dead_internal_helpers(&ctx.cone, &ctx.sources) {
+        if is_in_scope(&cand.primary_file) {
+            already_flagged.insert((cand.primary_file.clone(), cand.primary_function.clone()));
+            slop_candidates.push(cand);
+        }
+    }
+    for cand in detect_s5_ceremony_compression(&ctx.cone, &already_flagged) {
+        if is_in_scope(&cand.primary_file) {
+            already_flagged.insert((cand.primary_file.clone(), cand.primary_function.clone()));
+            slop_candidates.push(cand);
+        }
+    }
+    for cand in detect_s7_single_impl_abstractions(&ctx.cone, &ctx.sources) {
+        let primary_match = is_in_scope(&cand.primary_file);
+        let secondary_match = cand.secondary_file.as_deref().is_some_and(is_in_scope);
+        if primary_match || secondary_match {
+            slop_candidates.push(cand);
+        }
+    }
+    for ir in ctx.cone.files.values() {
+        if !is_in_scope(&ir.file_path) {
+            continue;
+        }
+        let file_outcomes = aar_cache.file_callee_outcomes(ir, &ctx.cone);
+        for func in &ir.functions {
+            for cand in detect_s6_dead_defensive_branches_cached(func, &file_outcomes) {
+                already_flagged.insert((cand.primary_file.clone(), cand.primary_function.clone()));
+                slop_candidates.push(cand);
+            }
+        }
+    }
+    for cand in detect_s8_duplicated_knowledge(&ctx.cone) {
+        let primary_match = is_in_scope(&cand.primary_file);
+        let secondary_match = cand.secondary_file.as_deref().is_some_and(is_in_scope);
+        let related_match = cand.related_files.iter().any(|f| is_in_scope(f));
+        if primary_match || secondary_match || related_match {
+            slop_candidates.push(cand);
+        }
+    }
+    for cand in detect_s9_scattered_helpers(&ctx.cone) {
+        let primary_match = is_in_scope(&cand.primary_file);
+        let secondary_match = cand.secondary_file.as_deref().is_some_and(is_in_scope);
+        let related_match = cand.related_files.iter().any(|f| is_in_scope(f));
+        if primary_match || secondary_match || related_match {
+            slop_candidates.push(cand);
+        }
+    }
+    for cand in super::bloat::detect_procedural_bloat(&ctx.cone, &already_flagged) {
+        if is_in_scope(&cand.primary_file) {
+            slop_candidates.push(cand);
+        }
+    }
+    slop_candidates
+}
+
+fn collect_base_contract_keys(
+    base_ctx: &RepoContext,
+    base_aar_cache: &RepoAarCache,
+    is_in_scope: &dyn Fn(&str) -> bool,
+) -> HashSet<(String, String, String)> {
+    let mut keys = HashSet::new();
+    for dc in detect_drifted_clone_guards(&base_ctx.cone) {
+        if is_in_scope(&dc.unguarded_file) || is_in_scope(&dc.guarded_file) {
+            keys.insert((dc.unguarded_file, dc.unguarded_function, dc.boundary_symbol));
+        }
+    }
+    for a in mine_unawaited_async_calls(&base_ctx.cone) {
+        if is_in_scope(&a.file_path) {
+            keys.insert((a.file_path.clone(), a.function.clone(), a.predicate.clone()));
+            if let ResolutionVerdict::AbductivelyOpen {
+                boundary_symbol, ..
+            } = a.verdict
+            {
+                keys.insert((a.file_path, a.function, boundary_symbol));
+            }
+        }
+    }
+    for a in mine_may_belief_outliers(&base_ctx.cone) {
+        if is_in_scope(&a.file_path) {
+            keys.insert((a.file_path.clone(), a.function.clone(), a.predicate.clone()));
+            if let ResolutionVerdict::AbductivelyOpen {
+                boundary_symbol, ..
+            } = a.verdict
+            {
+                keys.insert((a.file_path, a.function, boundary_symbol));
+            }
+        }
+    }
+    for ir in base_ctx.cone.files.values() {
+        if !is_in_scope(&ir.file_path) {
+            continue;
+        }
+        let file_outcomes = base_aar_cache.file_callee_outcomes(ir, &base_ctx.cone);
+        for func in &ir.functions {
+            for a in resolve_function_assumptions_cached(func, ir, &file_outcomes, base_aar_cache) {
+                match a.verdict {
+                    ResolutionVerdict::ProvenViolated { .. } => {
+                        keys.insert((a.file_path, a.function, a.predicate));
+                    }
+                    ResolutionVerdict::AbductivelyOpen {
+                        boundary_symbol, ..
+                    } => {
+                        keys.insert((a.file_path.clone(), a.function.clone(), a.predicate));
+                        keys.insert((a.file_path, a.function, boundary_symbol));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    keys
+}
+
+enum GitStatusEntry {
+    Added(String),
+    Deleted(String),
+    Modified(String),
+    Renamed { old: String, new: String },
+}
+
+fn git_diff_name_status(repo_root: &Path, base_rev: &str) -> Result<Vec<GitStatusEntry>, String> {
+    let diff = std::process::Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args(["diff", "--name-status", "-z", base_rev])
+        .output()
+        .map_err(|err| format!("failed to run git diff --name-status `{base_rev}`: {err}"))?;
+    if !diff.status.success() {
+        return Err(format!(
+            "git diff --name-status `{base_rev}` failed: {}",
+            String::from_utf8_lossy(&diff.stderr).trim()
+        ));
+    }
+    let parts: Vec<String> = diff
+        .stdout
+        .split(|&b| b == 0)
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            String::from_utf8_lossy(s)
+                .replace('\\', "/")
+                .trim_start_matches("./")
+                .to_string()
+        })
+        .collect();
+
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < parts.len() {
+        let code = parts[i].as_str();
+        if (code.starts_with('R') || code.starts_with('C')) && i + 2 < parts.len() {
+            let old = parts[i + 1].clone();
+            let new = parts[i + 2].clone();
+            if code.starts_with('R') {
+                out.push(GitStatusEntry::Renamed { old, new });
+            } else {
+                out.push(GitStatusEntry::Added(new));
+            }
+            i += 3;
+        } else if i + 1 < parts.len() {
+            let path = parts[i + 1].clone();
+            match code.as_bytes().first().copied() {
+                Some(b'A') => out.push(GitStatusEntry::Added(path)),
+                Some(b'D') => out.push(GitStatusEntry::Deleted(path)),
+                _ => out.push(GitStatusEntry::Modified(path)),
+            }
+            i += 2;
+        } else {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+fn git_batch_read_at_rev(
+    repo_root: &Path,
+    base_rev: &str,
+    paths: &[String],
+) -> HashMap<String, String> {
+    use std::io::Write as _;
+    let mut out = HashMap::new();
+    if paths.is_empty() {
+        return out;
+    }
+    let Ok(mut child) = std::process::Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args(["cat-file", "--batch"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    else {
+        return out;
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        for p in paths {
+            let _ = writeln!(stdin, "{base_rev}:{p}");
+        }
+    }
+    let Ok(output) = child.wait_with_output() else {
+        return out;
+    };
+    let bytes = &output.stdout;
+    let mut pos = 0usize;
+    for path in paths {
+        let Some(nl_rel) = bytes[pos..].iter().position(|&b| b == b'\n') else {
+            break;
+        };
+        let header = String::from_utf8_lossy(&bytes[pos..pos + nl_rel]);
+        pos += nl_rel + 1;
+        let mut hparts = header.split_whitespace();
+        let _sha = hparts.next();
+        let kind = hparts.next().unwrap_or("");
+        if kind == "blob"
+            && let Some(size) = hparts.next().and_then(|s| s.parse::<usize>().ok())
+            && pos + size <= bytes.len()
+        {
+            let slice = &bytes[pos..pos + size];
+            pos = (pos + size + 1).min(bytes.len());
+            if size <= 512_000 && !slice[..slice.len().min(2048)].contains(&0) {
+                out.insert(path.clone(), String::from_utf8_lossy(slice).into_owned());
+            }
+        }
+    }
+    out
+}
+
+/// Build an exact full-repository `RepoContext` at `base_rev` purely in memory by reusing
+/// `head_ctx`'s lowered `FileIr` for all unchanged files and reading only modified/deleted
+/// files from `git cat-file --batch` (zero worktree checkout).
+fn build_base_repo_context(
+    repo_root: &Path,
+    base_rev: &str,
+    head_ctx: &RepoContext,
+    extra_ignores: &[String],
+    explicit_targets: &HashSet<String>,
+) -> Result<RepoContext, String> {
+    let t0 = std::time::Instant::now();
+    let extra_ignore_set: HashSet<String> = extra_ignores
+        .iter()
+        .map(|s| s.trim_matches('/').to_ascii_lowercase())
+        .collect();
+
+    let entries = git_diff_name_status(repo_root, base_rev)?;
+    let mut remove_from_base: HashSet<String> = HashSet::new();
+    let mut fetch_at_base: Vec<String> = Vec::new();
+
+    for e in entries {
+        match e {
+            GitStatusEntry::Added(p) => {
+                remove_from_base.insert(p);
+            }
+            GitStatusEntry::Deleted(p) => {
+                fetch_at_base.push(p);
+            }
+            GitStatusEntry::Modified(p) => {
+                remove_from_base.insert(p.clone());
+                fetch_at_base.push(p);
+            }
+            GitStatusEntry::Renamed { old, new } => {
+                remove_from_base.insert(new);
+                fetch_at_base.push(old);
+            }
+        }
+    }
+
+    // Also remove untracked working-tree files that did not exist at `base_rev`.
+    if let Ok(untracked) = std::process::Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args(["ls-files", "--others", "--exclude-standard"])
+        .output()
+        && untracked.status.success()
+    {
+        for line in String::from_utf8_lossy(&untracked.stdout)
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+        {
+            remove_from_base.insert(line.replace('\\', "/").trim_start_matches("./").to_string());
+        }
+    }
+
+    // Filter base-fetch paths to supported, non-skipped source files.
+    fetch_at_base.sort();
+    fetch_at_base.dedup();
+    let eligible_fetch: Vec<String> = fetch_at_base
+        .into_iter()
+        .filter(|rel| {
+            let ext = Path::new(rel)
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|s| s.to_ascii_lowercase());
+            let supported = matches!(
+                ext.as_deref(),
+                Some("py" | "pyi" | "ts" | "tsx" | "mts" | "js" | "jsx" | "mjs" | "cjs" | "rs")
+            );
+            supported
+                && (explicit_targets.contains(rel) || !should_skip_path(rel, &extra_ignore_set))
+        })
+        .collect();
+
+    let fetched_blobs = git_batch_read_at_rev(repo_root, base_rev, &eligible_fetch);
+
+    // Clone unchanged files/sources/summaries from `head_ctx`, excluding removed/modified paths.
+    let mut files_map = BTreeMap::new();
+    let mut sources = HashMap::new();
+    let mut summaries = HashMap::new();
+    let mut functions_indexed = 0usize;
+
+    for (rel, ir) in &head_ctx.cone.files {
+        if remove_from_base.contains(rel) {
+            continue;
+        }
+        functions_indexed += ir.functions.len();
+        files_map.insert(rel.clone(), ir.clone());
+        if let Some(src) = head_ctx.sources.get(rel) {
+            sources.insert(rel.clone(), src.clone());
+        }
+    }
+    for (k, v) in &head_ctx.cone.summaries {
+        if !remove_from_base.contains(&k.0) {
+            summaries.insert(k.clone(), v.clone());
+        }
+    }
+
+    // Lower only the modified/deleted files from `base_rev`.
+    for (rel, src) in fetched_blobs {
+        if src.lines().any(|l| l.len() > 2000) || is_generated_source(&src) {
+            continue;
+        }
+        if let Some(ir) = lower_source_file(&rel, &src) {
+            for f in &ir.functions {
+                functions_indexed += 1;
+                summaries.insert(
+                    (ir.file_path.clone(), f.qual_name.clone(), f.start_line),
+                    FunctionSummary::from_rvsdg(f),
+                );
+            }
+            sources.insert(rel.clone(), src);
+            files_map.insert(rel, ir);
+        }
+    }
+
+    let cone = LocalConeIndex {
+        repo_root: repo_root.to_path_buf(),
+        files_indexed: files_map.len(),
+        files: files_map,
+        summaries,
+        call_edges: Vec::new(),
+        elapsed_ms: t0.elapsed().as_millis(),
+    };
+
+    Ok(RepoContext {
+        cone,
+        sources,
+        func_spans: HashMap::new(),
+        class_ctors: HashMap::new(),
+        callee_defs: HashMap::new(),
+        functions_indexed,
+    })
 }
 
 fn resolve_report_path(

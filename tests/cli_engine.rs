@@ -569,3 +569,163 @@ def new_regression(text: str) -> str:
     assert_eq!(findings.len(), 1);
     assert_eq!(findings[0]["function"], "new_regression");
 }
+
+#[test]
+fn since_mode_reports_only_new_and_grown_findings_and_stays_silent_otherwise() {
+    let tmp = TempDir::with_prefix("sniff-engine-since-").unwrap();
+    let write = |rel: &str, content: &str| {
+        let full = tmp.path().join(rel);
+        if let Some(p) = full.parent() {
+            std::fs::create_dir_all(p).unwrap();
+        }
+        std::fs::write(full, content).unwrap();
+    };
+
+    // Base commit: pre-existing S8 value-set (2 files) + pre-existing S9 `isRecord` (3 files)
+    write(
+        "src/lib/guards.ts",
+        r#"
+export const PLAN_TIERS = ["enterprise", "founder", "hobby", "team"];
+export const INVOICE_RE = /^[A-Z]{2}-\d{6}$/;
+export function isRecord(v: unknown): boolean {
+    return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+"#,
+    );
+    write(
+        "src/a.ts",
+        r#"
+const TIERS = ["enterprise", "founder", "hobby", "team"];
+function isRecord(v: unknown): boolean {
+    return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+export function useA(x: unknown) {
+    return TIERS.length + (isRecord(x) ? 1 : 0);
+}
+"#,
+    );
+    write(
+        "src/b.ts",
+        r#"
+function isRecord(v: unknown): boolean {
+    return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+export function useB(x: unknown) {
+    return isRecord(x);
+}
+"#,
+    );
+    init_git(tmp.path());
+
+    // 1. Touch an unrelated line in a pre-existing file -> `--since HEAD` must stay SILENT (exit 0).
+    write(
+        "src/a.ts",
+        r#"
+// harmless comment edit
+const TIERS = ["enterprise", "founder", "hobby", "team"];
+function isRecord(v: unknown): boolean {
+    return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+export function useA(x: unknown) {
+    return TIERS.length + (isRecord(x) ? 1 : 0);
+}
+"#,
+    );
+    let silent = run_sniff(
+        tmp.path(),
+        &[
+            "--skip-dotenv",
+            "--offline",
+            "--check",
+            "slop",
+            "--since",
+            "HEAD",
+            "--format",
+            "json",
+            ".",
+        ],
+        &[],
+    );
+    assert_eq!(
+        silent.status.code(),
+        Some(0),
+        "expected silent exit 0 on unchanged pre-existing slop, stderr: {}",
+        String::from_utf8_lossy(&silent.stderr)
+    );
+    let sjson: serde_json::Value = serde_json::from_slice(&silent.stdout).unwrap();
+    assert!(
+        sjson["findings"].as_array().unwrap().is_empty(),
+        "pre-existing findings must be silent under --since: {sjson}"
+    );
+
+    // 2. Grow `isRecord` from 3 -> 4 files AND introduce a brand-new duplicated regex in `src/c.ts`.
+    write(
+        "src/c.ts",
+        r#"
+const LOCAL_INV = /^[A-Z]{2}-\d{6}$/;
+function isRecord(v: unknown): boolean {
+    return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+export function useC(s: string, x: unknown) {
+    return LOCAL_INV.test(s) && isRecord(x);
+}
+"#,
+    );
+    let delta = run_sniff(
+        tmp.path(),
+        &[
+            "--skip-dotenv",
+            "--offline",
+            "--check",
+            "slop",
+            "--since",
+            "HEAD",
+            "--format",
+            "json",
+            ".",
+        ],
+        &[],
+    );
+    assert_eq!(
+        delta.status.code(),
+        Some(1),
+        "expected exit 1 on new + grown findings, stderr: {}",
+        String::from_utf8_lossy(&delta.stderr)
+    );
+    let djson: serde_json::Value = serde_json::from_slice(&delta.stdout).unwrap();
+    let findings = djson["findings"].as_array().unwrap();
+    assert!(
+        findings.iter().any(|f| {
+            f["kind"] == "s9-scattered-helper"
+                && f["file"] == "src/c.ts"
+                && f["proof_fact"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("[Grew 3 -> 4 files since HEAD: +src/c.ts]")
+        }),
+        "expected grown S9 finding pointing to newly added src/c.ts: {findings:?}"
+    );
+    assert!(
+        findings.iter().any(|f| {
+            f["kind"] == "s8-duplicated-knowledge"
+                && f["proof_fact"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("[New since HEAD]")
+                && f["proof_fact"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("[A-Z]{2}-\\d{6}")
+        }),
+        "expected brand-new S8 regex finding: {findings:?}"
+    );
+    assert!(
+        !findings.iter().any(|f| {
+            f["proof_fact"]
+                .as_str()
+                .unwrap_or("")
+                .contains("enterprise")
+        }),
+        "pre-existing unchanged PLAN_TIERS value set must NOT be re-reported: {findings:?}"
+    );
+}

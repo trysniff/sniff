@@ -6067,4 +6067,46 @@ const ALLOWED_TIERS: [&str; 4] = ["enterprise", "founder", "hobby", "team"];
         rs_s8.iter().any(|c| c.proof_fact.contains("enterprise")),
         "S8 must detect duplicated Rust string value set: {rs_s8:?}"
     );
+
+    // 4. S4 deprecation suppression: deprecated compatibility shims must not be flagged as dead,
+    // while genuinely dead internal helpers still trigger S4.
+    let s4_src = r#"
+def _legacy_quote(etag: str, weak: bool = False) -> str:
+    """Quote an ETag value.
+
+    .. deprecated:: 3.2
+        Will be removed in 4.0. Use ETag.to_header instead.
+    """
+    prefix = "W/" if weak else ""
+    cleaned = etag.strip('"')
+    return f'{prefix}"{cleaned}"'
+
+def _forgotten_helper(value: str, target: str, pos: int) -> int:
+    """Dead leftover helper with zero callers."""
+    cleaned = value.strip()
+    if not cleaned:
+        return 0
+    try:
+        idx = cleaned.index(target, pos)
+        return idx
+    except ValueError:
+        return len(cleaned)
+"#;
+    let mut s4_cone = build_cone(&[("src/http.py", s4_src)]);
+    s4_cone.repo_root = std::path::PathBuf::from("__nonexistent_s4_test_root__");
+    let mut s4_sources = std::collections::HashMap::new();
+    s4_sources.insert("src/http.py".to_string(), s4_src.to_string());
+    let s4_hits = super::slop::detect_s4_dead_internal_helpers(&s4_cone, &s4_sources);
+    assert!(
+        !s4_hits
+            .iter()
+            .any(|c| c.primary_function == "_legacy_quote"),
+        "S4 must ignore explicitly deprecated compatibility shims: {s4_hits:?}"
+    );
+    assert!(
+        s4_hits
+            .iter()
+            .any(|c| c.primary_function == "_forgotten_helper"),
+        "S4 must still flag genuinely dead internal helpers: {s4_hits:?}"
+    );
 }

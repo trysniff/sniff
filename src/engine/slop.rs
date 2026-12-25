@@ -46,9 +46,40 @@ pub(crate) struct StructuralSlopCandidate {
     pub(crate) secondary_end_line: Option<usize>,
     #[serde(default)]
     pub(crate) related_files: Vec<String>,
+    #[serde(default)]
+    pub(crate) cluster_key: Option<String>,
     pub(crate) proof_fact: String,
     pub(crate) binary_question: String,
     pub(crate) score: f64,
+}
+
+impl StructuralSlopCandidate {
+    /// Deterministic, line-shift-invariant identity used by `--since <rev>` to separate
+    /// newly introduced findings and grown clusters from pre-existing ones.
+    pub(crate) fn canonical_delta_key(&self) -> String {
+        if let Some(key) = &self.cluster_key {
+            return key.clone();
+        }
+        match self.kind {
+            SlopKind::SemanticClonePair => {
+                let a = format!("{}::{}", self.primary_file, self.primary_function);
+                let b = format!(
+                    "{}::{}",
+                    self.secondary_file.as_deref().unwrap_or(""),
+                    self.secondary_function.as_deref().unwrap_or("")
+                );
+                if a <= b {
+                    format!("s3:{a}|{b}")
+                } else {
+                    format!("s3:{b}|{a}")
+                }
+            }
+            _ => format!(
+                "{:?}:{}::{}",
+                self.kind, self.primary_file, self.primary_function
+            ),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -323,6 +354,7 @@ fn detect_s1_pass_through_wrappers(
             secondary_line: sec_line,
             secondary_end_line: sec_end,
             related_files: Vec::new(),
+            cluster_key: None,
             proof_fact,
             binary_question,
             score,
@@ -553,6 +585,7 @@ fn detect_s2_constant_plumbed_params(
                     secondary_line: Some(sample_caller.line),
                     secondary_end_line: Some(sample_caller.line + 4),
                     related_files: Vec::new(),
+                    cluster_key: None,
                     proof_fact: format!(
                         "Parameter `{pname}` of internal `{}` ({} call sites) has zero semantic path to any return, throw, or side effect",
                         func.qual_name,
@@ -612,6 +645,7 @@ fn detect_s2_constant_plumbed_params(
                         secondary_line: Some(sample_caller.line),
                         secondary_end_line: Some(sample_caller.line + 4),
                         related_files: Vec::new(),
+                        cluster_key: None,
                         proof_fact: format!(
                             "Internal `{}` is called at {} site(s) across {} file(s), and parameter `{pname}` is {val_desc} at 100% of call sites{}",
                             func.qual_name,
@@ -1195,6 +1229,7 @@ fn detect_s3_semantic_clone_pairs(
                     secondary_line: Some(fb.func.start_line),
                     secondary_end_line: Some(fb.func.end_line),
                     related_files: Vec::new(),
+                    cluster_key: None,
                     proof_fact: format!(
                         "{} RVSDG semantic clone ({:.0}% structural/dataflow overlap): `{}` ({} LOC) vs `{}` ({} LOC){cross_package_note}",
                         if cross_file { "Cross-file" } else { "Same-file" },
@@ -1344,7 +1379,9 @@ pub(crate) fn detect_s4_dead_internal_helpers(
             if loc < 8 || func.name.len() < 5 || is_ignored_dead_helper_name(&func.name) {
                 continue;
             }
-            if has_registration_decorator_above(&lines, func.start_line) {
+            if has_registration_decorator_above(&lines, func.start_line)
+                || has_deprecation_marker(&lines, func.start_line, func.end_line)
+            {
                 continue;
             }
             // Check if referenced in ANY other production file.
@@ -1396,6 +1433,7 @@ pub(crate) fn detect_s4_dead_internal_helpers(
             secondary_line: None,
             secondary_end_line: None,
             related_files: Vec::new(),
+            cluster_key: None,
             proof_fact: format!(
                 "Internal helper `{}` ({loc} LOC) in `{file}` has 0 references anywhere in the repository outside its own body",
                 func.qual_name
@@ -1651,6 +1689,7 @@ pub(crate) fn detect_s5_ceremony_compression(
                     secondary_line: sec_line,
                     secondary_end_line: sec_end,
                     related_files: Vec::new(),
+                    cluster_key: None,
                     proof_fact: format!(
                         "{scope_prefix} `{}` by {:.0}% (cost {} -> {}): inlined_wrappers={:?}, deforested_fields={}, collapsed_branches={}, dead_params={:?}",
                         func.qual_name,
@@ -1994,6 +2033,7 @@ pub(crate) fn detect_s7_single_impl_abstractions(
             secondary_line: Some(impl_line),
             secondary_end_line: Some(impl_line + 12),
             related_files: Vec::new(),
+            cluster_key: None,
             proof_fact: format!(
                 "{} `{}` ({loc} LOC, {} methods) in `{}` has literally 1 concrete implementation (`{impl_name}` in `{impl_file}:{impl_line}`) and 0 test/mock implementations across the repository",
                 d.kind_label, d.name, d.method_count, d.file
@@ -2922,7 +2962,7 @@ pub(crate) fn detect_s8_duplicated_knowledge(
     }
 
     // 8A: Duplicated Value Sets
-    for ((_, vals), by_file) in valset_map {
+    for ((lf, vals), by_file) in valset_map {
         if by_file.len() < 2 {
             continue;
         }
@@ -2949,6 +2989,7 @@ pub(crate) fn detect_s8_duplicated_knowledge(
         } else {
             ""
         };
+        let cluster_key = format!("s8:valset:{lf}:{}", vals.join("|"));
 
         results.push(StructuralSlopCandidate {
             kind: SlopKind::DuplicatedKnowledge,
@@ -2961,6 +3002,7 @@ pub(crate) fn detect_s8_duplicated_knowledge(
             secondary_line: Some(sec_line),
             secondary_end_line: Some(sec_end),
             related_files: files.iter().map(|f| (*f).to_string()).collect(),
+            cluster_key: Some(cluster_key),
             proof_fact: format!(
                 "Duplicated value set ({} files{cross_pkg}): {vals_str} declared across {}",
                 files.len(),
@@ -2975,7 +3017,7 @@ pub(crate) fn detect_s8_duplicated_knowledge(
     }
 
     // 8B: Duplicated Regexes
-    for ((_, pat), by_file) in regex_map {
+    for ((lf, pat), by_file) in regex_map {
         if by_file.len() < 2 {
             continue;
         }
@@ -3000,6 +3042,7 @@ pub(crate) fn detect_s8_duplicated_knowledge(
         } else {
             ""
         };
+        let cluster_key = format!("s8:regex:{lf}:{pat}");
 
         results.push(StructuralSlopCandidate {
             kind: SlopKind::DuplicatedKnowledge,
@@ -3012,6 +3055,7 @@ pub(crate) fn detect_s8_duplicated_knowledge(
             secondary_line: Some(sec_line),
             secondary_end_line: Some(sec_end),
             related_files: files.iter().map(|f| (*f).to_string()).collect(),
+            cluster_key: Some(cluster_key),
             proof_fact: format!(
                 "Duplicated regex ({} files{cross_pkg}): `/{pat_short}/` declared across {}",
                 files.len(),
@@ -3026,7 +3070,7 @@ pub(crate) fn detect_s8_duplicated_knowledge(
     }
 
     // 8C: Duplicated Structural Type Schemas
-    for ((_, fields), by_file) in schema_map {
+    for ((lf, fields), by_file) in schema_map {
         if by_file.len() < 2 {
             continue;
         }
@@ -3059,6 +3103,7 @@ pub(crate) fn detect_s8_duplicated_knowledge(
         } else {
             ""
         };
+        let cluster_key = format!("s8:schema:{lf}:{}", fields.join("|"));
 
         results.push(StructuralSlopCandidate {
             kind: SlopKind::DuplicatedKnowledge,
@@ -3071,6 +3116,7 @@ pub(crate) fn detect_s8_duplicated_knowledge(
             secondary_line: Some(sec_line),
             secondary_end_line: Some(sec_end),
             related_files: files.iter().map(|f| (*f).to_string()).collect(),
+            cluster_key: Some(cluster_key),
             proof_fact: format!(
                 "Duplicated schema ({} files, {} identical fields{cross_pkg}): `{names_str}` with fields {fields_str} across {}",
                 files.len(),
@@ -3348,7 +3394,7 @@ pub(crate) fn detect_s9_scattered_helpers(cone: &LocalConeIndex) -> Vec<Structur
     }
 
     let mut results = Vec::new();
-    for ((_, _norm), by_file) in groups {
+    for ((lf, norm), by_file) in groups {
         if by_file.len() < 3 {
             continue;
         }
@@ -3497,6 +3543,7 @@ pub(crate) fn detect_s9_scattered_helpers(cone: &LocalConeIndex) -> Vec<Structur
             secondary_line: Some(canon_fn.start_line),
             secondary_end_line: Some(canon_fn.end_line),
             related_files: files.iter().map(|f| (*f).to_string()).collect(),
+            cluster_key: Some(format!("s9:helper:{lf}:{norm}")),
             proof_fact: format!(
                 "Scattered helper `{}` duplicated across {} files{cross_pkg} ({}). Canonical candidate: `{canon_file}:{}` (`{}`). Other copies: {}",
                 canon_fn.name,
@@ -3521,4 +3568,76 @@ pub(crate) fn detect_s9_scattered_helpers(cone: &LocalConeIndex) -> Vec<Structur
     }
 
     results
+}
+
+/// Detect explicit deprecation markers in leading comments/attributes (e.g. `@deprecated`,
+/// `#[deprecated]`, `// deprecated`) or in the opening body/docstring (e.g. Python `.. deprecated::`,
+/// `DeprecationWarning`) so intentionally retained compatibility shims are not flagged by `S4`.
+fn has_deprecation_marker(lines: &[&str], start_line: usize, end_line: usize) -> bool {
+    let before_lo = start_line.saturating_sub(5);
+    let before_hi = start_line.saturating_sub(1).min(lines.len());
+    for line in &lines[before_lo..before_hi] {
+        let lower = line.to_ascii_lowercase();
+        if lower.contains("@deprecated")
+            || lower.contains("#[deprecated")
+            || ((lower.contains("//") || lower.contains('#') || lower.contains('*'))
+                && lower.contains("deprecated"))
+        {
+            return true;
+        }
+    }
+    let body_lo = start_line.saturating_sub(1).min(lines.len());
+    let body_hi = (start_line + 12).min(end_line).min(lines.len());
+    for line in &lines[body_lo..body_hi] {
+        let lower = line.to_ascii_lowercase();
+        if lower.contains(".. deprecated::")
+            || lower.contains("deprecationwarning")
+            || lower.contains("@deprecated")
+            || (lower.contains("deprecated") && lower.contains("removed in"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Look up the exact `(symbol, start_line, end_line)` for `target_file` inside a multi-file
+/// `S8` or `S9` cluster so `--since <rev>` can point `primary_*` directly at a newly added copy.
+pub(crate) fn find_cluster_site_in_cone(
+    cone: &LocalConeIndex,
+    cand: &StructuralSlopCandidate,
+    target_file: &str,
+) -> Option<(String, usize, usize)> {
+    let ir = cone.files.get(target_file)?;
+    let key = cand.cluster_key.as_deref()?;
+    if let Some(rest) = key.strip_prefix("s9:helper:") {
+        let (_, norm) = rest.split_once(':')?;
+        let f = ir
+            .functions
+            .iter()
+            .find(|f| f.qual_name == f.name && normalize_helper_name(&f.name) == norm)?;
+        return Some((f.qual_name.clone(), f.start_line, f.end_line));
+    }
+    if let Some(rest) = key.strip_prefix("s8:valset:") {
+        let (_, joined) = rest.split_once(':')?;
+        let vs = ir
+            .value_sets
+            .iter()
+            .find(|v| v.values.join("|") == joined)?;
+        return Some((format!("value_set:{}", vs.owner), vs.line, vs.end_line));
+    }
+    if let Some(rest) = key.strip_prefix("s8:regex:") {
+        let (_, pat) = rest.split_once(':')?;
+        let rx = ir.regex_literals.iter().find(|r| r.pattern == pat)?;
+        return Some((format!("regex:{}", rx.owner), rx.line, rx.end_line));
+    }
+    if let Some(rest) = key.strip_prefix("s8:schema:") {
+        let (_, joined) = rest.split_once(':')?;
+        let sc = ir
+            .type_schemas
+            .iter()
+            .find(|s| s.fields.join("|") == joined)?;
+        return Some((sc.name.clone(), sc.line, sc.end_line));
+    }
+    None
 }
