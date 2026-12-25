@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""GitHub Action wrapper around `sniff --since`.
+"""Stateless GitHub Action wrapper around `sniff --since`.
 
-Resolves the baseline commit, runs `sniff --since <rev> --format json`, renders a
-concise Markdown digest for newly introduced or grown findings, and posts/updates a
-PR comment or digest issue ONLY when findings exist (staying silent when clean).
+Resolves the baseline commit from git/GitHub event state (PR base SHA, previous
+release tag, or an explicit `since` SHA/tag), runs `sniff --since <rev> --format json`,
+writes a concise Markdown digest to the workflow Job Summary, and on pull_request
+events posts/updates a single PR comment ONLY when findings exist.
 """
 
 from __future__ import annotations
@@ -12,7 +13,6 @@ import json
 import os
 import subprocess
 import sys
-import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -39,14 +39,17 @@ def resolve_since_rev(
     explicit_since: str,
     event_name: str,
     event_payload: dict[str, Any],
-    lookback_days: int = 7,
-    lookback_commits: int = 15,
+    github_ref: str = "",
 ) -> tuple[str | None, str]:
-    """Return `(base_sha, human_label)` or `(None, reason)` if no baseline exists."""
-    head_sha = _git(repo, ["rev-parse", "HEAD"])
+    """Return `(base_sha, human_label)` or `(None, skip_reason)`.
+
+    Raises `ValueError` when no baseline was supplied on manual/unsupported events
+    or when a pull request base commit is unavailable in the local checkout.
+    """
     if explicit_since.strip():
-        resolved = _git(repo, ["rev-parse", "--verify", explicit_since.strip()])
-        return resolved, explicit_since.strip()
+        rev = explicit_since.strip()
+        resolved = _git(repo, ["rev-parse", "--verify", f"{rev}^{{commit}}"])
+        return resolved, rev
 
     if event_name in ("pull_request", "pull_request_target"):
         pr = event_payload.get("pull_request") or {}
@@ -56,27 +59,26 @@ def resolve_since_rev(
         for cand in [base_sha, f"origin/{base_ref}" if base_ref else ""]:
             if not cand:
                 continue
-            verified = _git(repo, ["rev-parse", "--verify", "--quiet", cand], check=False)
+            verified = _git(repo, ["rev-parse", "--verify", "--quiet", f"{cand}^{{commit}}"], check=False)
             if verified:
                 return verified, base_ref or verified[:7]
-
-    # Scheduled / workflow_dispatch / push: pick the last commit older than lookback_days.
-    if lookback_days > 0:
-        timed = _git(
-            repo,
-            ["rev-list", "-n", "1", f"--before={lookback_days} days ago", "HEAD"],
-            check=False,
+        raise ValueError(
+            "Unable to resolve pull_request base commit in git history "
+            "(ensure actions/checkout uses fetch-depth: 0)."
         )
-        if timed and timed != head_sha:
-            return timed, f"{lookback_days}d ago ({timed[:7]})"
 
-    # Fallback: HEAD~N (clamped to the earliest available commit in shallow clones).
-    first_parent = _git(repo, ["rev-list", "--first-parent", f"-n{lookback_commits + 1}", "HEAD"], check=False).splitlines()
-    if len(first_parent) >= 2:
-        fallback = first_parent[-1]
-        return fallback, f"HEAD~{len(first_parent) - 1} ({fallback[:7]})"
+    ref = github_ref or str(event_payload.get("ref") or "")
+    if ref.startswith("refs/tags/"):
+        prev_tag = _git(repo, ["describe", "--tags", "--abbrev=0", "HEAD^"], check=False)
+        if not prev_tag:
+            return None, "no previous git tag found before HEAD"
+        resolved = _git(repo, ["rev-parse", "--verify", f"{prev_tag}^{{commit}}"])
+        return resolved, prev_tag
 
-    return None, "single-commit checkout (set fetch-depth: 0 or sufficient depth)"
+    raise ValueError(
+        "Missing required 'since' input: pass a baseline commit SHA or tag when "
+        "running outside pull_request or tag push events."
+    )
 
 
 def count_commits_between(repo: Path, base_sha: str, head_sha: str) -> int:
@@ -111,7 +113,7 @@ def render_digest_markdown(
     commit_count: int,
     repo_slug: str = "",
 ) -> str:
-    """Render a compact, scannable Markdown digest for PR comments and weekly issues."""
+    """Render a compact, scannable Markdown digest for PR comments and Job Summaries."""
     findings: list[dict[str, Any]] = report.get("findings") or []
     stats: dict[str, Any] = report.get("stats") or {}
     short_since = since_sha[:7]
@@ -161,7 +163,10 @@ def render_digest_markdown(
         file_path = str(f.get("file", ""))
         line = int(f.get("line", 1))
         func = str(f.get("function", ""))
-        lines.append(f"<details><summary><strong>{fid} [{tier}]</strong> <code>{kind}</code> — <code>{file_path}:{line}</code> (<code>{func}</code>)</summary>")
+        lines.append(
+            f"<details><summary><strong>{fid} [{tier}]</strong> <code>{kind}</code> — "
+            f"<code>{file_path}:{line}</code> (<code>{func}</code>)</summary>"
+        )
         lines.append("")
         lines.append(f"- **Observation:** {f.get('proof_fact', '')}")
         if f.get("secondary_file"):
@@ -201,6 +206,15 @@ class GitHubApiClient:
             return json.loads(raw) if raw else None
 
 
+def _is_actions_bot_comment(comment: dict[str, Any]) -> bool:
+    if DIGEST_MARKER not in (comment.get("body") or ""):
+        return False
+    user = comment.get("user")
+    if not isinstance(user, dict):
+        return False
+    return user.get("login") == "github-actions[bot]" or user.get("type") == "Bot"
+
+
 def deliver_report(
     *,
     api: GitHubApiClient | None,
@@ -208,88 +222,48 @@ def deliver_report(
     event_name: str,
     event_payload: dict[str, Any],
     report_mode: str,
-    issue_title_prefix: str,
     findings_count: int,
     markdown: str,
-    since_label: str,
 ) -> str:
-    """Post or update PR comment / digest issue only when findings exist (silent when clean)."""
+    """Post or update a PR comment only when findings exist (silent when clean)."""
     mode = report_mode.strip().lower()
     if mode == "auto":
-        if event_name in ("pull_request", "pull_request_target"):
-            mode = "pr-comment"
-        elif event_name in ("schedule", "workflow_dispatch", "push"):
-            mode = "issue"
-        else:
-            mode = "summary-only"
+        mode = "pr-comment" if event_name in ("pull_request", "pull_request_target") else "summary-only"
 
-    if mode == "summary-only" or api is None or not repo_slug:
+    if mode != "pr-comment" or api is None or not repo_slug:
         return "summary-only"
 
-    if mode == "pr-comment":
-        pr_number = (event_payload.get("pull_request") or {}).get("number")
-        if not pr_number:
-            return "no-pr-number"
-        comments = api.request("GET", f"/repos/{repo_slug}/issues/{pr_number}/comments?per_page=100") or []
-        existing = next(
-            (c for c in comments if DIGEST_MARKER in (c.get("body") or "")),
-            None,
-        )
-        if findings_count == 0:
-            if existing is not None:
-                api.request(
-                    "PATCH",
-                    f"/repos/{repo_slug}/issues/comments/{existing['id']}",
-                    {"body": markdown},
-                )
-                return "pr-comment-resolved"
-            return "silent"
+    pr_number = (event_payload.get("pull_request") or {}).get("number")
+    if not pr_number:
+        return "no-pr-number"
+
+    comments = api.request("GET", f"/repos/{repo_slug}/issues/{pr_number}/comments?per_page=100") or []
+    existing = next((c for c in comments if _is_actions_bot_comment(c)), None)
+
+    if findings_count == 0:
         if existing is not None:
             api.request(
                 "PATCH",
                 f"/repos/{repo_slug}/issues/comments/{existing['id']}",
                 {"body": markdown},
             )
-            return "pr-comment-updated"
+            return "pr-comment-resolved"
+        return "silent"
+
+    if existing is not None:
         api.request(
-            "POST",
-            f"/repos/{repo_slug}/issues/{pr_number}/comments",
+            "PATCH",
+            f"/repos/{repo_slug}/issues/comments/{existing['id']}",
             {"body": markdown},
         )
-        return "pr-comment-created"
+        return "pr-comment-updated"
 
-    if mode == "issue":
-        if findings_count == 0:
-            return "silent"
-        issues = api.request("GET", f"/repos/{repo_slug}/issues?state=open&per_page=50") or []
-        existing_issue = next(
-            (
-                iss
-                for iss in issues
-                if "pull_request" not in iss
-                and (
-                    str(iss.get("title") or "").startswith(issue_title_prefix)
-                    or DIGEST_MARKER in (iss.get("body") or "")
-                )
-            ),
-            None,
-        )
-        title = f"{issue_title_prefix}: {findings_count} new/grown finding(s) since {since_label}"
-        if existing_issue is not None:
-            api.request(
-                "PATCH",
-                f"/repos/{repo_slug}/issues/{existing_issue['number']}",
-                {"title": title, "body": markdown},
-            )
-            return "issue-updated"
-        api.request(
-            "POST",
-            f"/repos/{repo_slug}/issues",
-            {"title": title, "body": markdown},
-        )
-        return "issue-created"
-
-    return "summary-only"
+    api.request(
+        "POST",
+        f"/repos/{repo_slug}/issues/{pr_number}/comments",
+        {"body": markdown},
+    )
+    return "pr-comment-created"
 
 
 def _write_output(key: str, value: str) -> None:
@@ -312,17 +286,15 @@ def main() -> int:
     target_path = (workspace / target_rel).resolve()
     binary = os.environ.get("SNIFF_ACTION_BINARY", "sniff").strip()
     explicit_since = os.environ.get("SNIFF_ACTION_SINCE", "")
-    lookback_days = int(os.environ.get("SNIFF_ACTION_LOOKBACK_DAYS", "7") or "7")
-    lookback_commits = int(os.environ.get("SNIFF_ACTION_LOOKBACK_COMMITS", "15") or "15")
     check_mode = os.environ.get("SNIFF_ACTION_CHECK", "slop").strip() or "slop"
     offline_in = os.environ.get("SNIFF_ACTION_OFFLINE", "false").strip().lower() == "true"
     api_key = os.environ.get("SNIFF_API_KEY", "").strip()
     max_queries = os.environ.get("SNIFF_ACTION_MAX_QUERIES", "24").strip() or "24"
     budget_usd = os.environ.get("SNIFF_ACTION_BUDGET_USD", "0.10").strip()
     report_mode = os.environ.get("SNIFF_ACTION_REPORT_MODE", "auto").strip() or "auto"
-    issue_prefix = os.environ.get("SNIFF_ACTION_ISSUE_PREFIX", "[sniff] Slop digest").strip()
     fail_on_findings = os.environ.get("SNIFF_ACTION_FAIL_ON_FINDINGS", "false").strip().lower() == "true"
     event_name = os.environ.get("GITHUB_EVENT_NAME", "")
+    github_ref = os.environ.get("GITHUB_REF", "")
     repo_slug = os.environ.get("GITHUB_REPOSITORY", "")
     github_token = os.environ.get("GITHUB_TOKEN", "").strip()
     api_base = os.environ.get("GITHUB_API_URL", "https://api.github.com")
@@ -333,14 +305,18 @@ def main() -> int:
         event_payload = json.loads(Path(event_path).read_text(encoding="utf-8"))
 
     head_sha = _git(workspace, ["rev-parse", "HEAD"])
-    since_sha, since_label = resolve_since_rev(
-        workspace,
-        explicit_since,
-        event_name,
-        event_payload,
-        lookback_days=lookback_days,
-        lookback_commits=lookback_commits,
-    )
+    try:
+        since_sha, since_label = resolve_since_rev(
+            workspace,
+            explicit_since,
+            event_name,
+            event_payload,
+            github_ref=github_ref,
+        )
+    except (ValueError, RuntimeError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+
     if not since_sha or since_sha == head_sha:
         msg = f"Sniff sweep skipped: {since_label} (no baseline commit difference).\n"
         print(msg, file=sys.stderr)
@@ -410,10 +386,8 @@ def main() -> int:
         event_name=event_name,
         event_payload=event_payload,
         report_mode=report_mode,
-        issue_title_prefix=issue_prefix,
         findings_count=findings_count,
         markdown=markdown,
-        since_label=since_label,
     )
     print(
         f"Sniff sweep complete: findings={findings_count} since={since_sha[:7]} delivery={delivery}",

@@ -1,19 +1,15 @@
-name: Weekly Sniff Sweep
+name: Sniff Delta Sweep
 
 on:
-  schedule:
-    # Mondays at 09:00 UTC
-    - cron: "0 9 * * 1"
   workflow_dispatch:
     inputs:
       since:
-        description: Optional baseline git revision (default: 7 days ago)
-        required: false
-        default: ""
+        description: Baseline git commit SHA or tag to compare from (e.g. v0.4.0)
+        required: true
+        type: string
 
 permissions:
   contents: read
-  issues: write
 
 concurrency:
   group: sniff-sweep-${{ github.ref }}
@@ -31,13 +27,12 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
 
-      - name: Run weekly Sniff --since sweep
+      - name: Run Sniff --since sweep
         uses: ./
         with:
           since: ${{ inputs.since }}
-          lookback_days: "7"
           check: slop
           api_key: ${{ secrets.SNIFF_API_KEY }}
           budget_usd: "0.05"
-          report_mode: issue
+          report_mode: summary-only
           fail_on_findings: "false"

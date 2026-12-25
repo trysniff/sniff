@@ -1,8 +1,8 @@
 name: Sniff Slop & Drift Sweep
 description: >-
   Run Sniff in --since delta mode to surface only newly introduced or grown
-  cross-file slop since a baseline commit, weekly window, or PR base — staying
-  silent when clean.
+  cross-file slop since a PR base commit, previous release tag, or explicit git
+  revision — staying silent when clean.
 
 inputs:
   path:
@@ -11,23 +11,12 @@ inputs:
     default: "."
   since:
     description: >-
-      Baseline git revision for delta comparison (e.g. v1.4.0, HEAD~15, or a
-      commit SHA). When omitted, auto-resolves to the PR base SHA on
-      pull_request events or the commit from lookback_days ago on scheduled runs.
+      Baseline git revision for delta comparison (commit SHA or tag, e.g.
+      v0.4.0). Required for manual workflow_dispatch runs; automatically
+      resolved to the PR base SHA on pull_request events or the previous git tag
+      on tag push events.
     required: false
     default: ""
-  lookback_days:
-    description: >-
-      Lookback window in days when auto-resolving --since on scheduled or
-      workflow_dispatch runs.
-    required: false
-    default: "7"
-  lookback_commits:
-    description: >-
-      Fallback commit count when no commit older than lookback_days exists in
-      the checked-out history.
-    required: false
-    default: "15"
   check:
     description: "Checks to run: slop, contracts, or all"
     required: false
@@ -60,15 +49,10 @@ inputs:
     default: "0.10"
   report_mode:
     description: >-
-      Where to post non-empty digests: auto (PR comment on pull_request,
-      updatable issue on schedule/workflow_dispatch), pr-comment, issue, or
-      summary-only.
+      Where to deliver non-empty digests: auto (PR comment on pull_request,
+      workflow Job Summary otherwise), pr-comment, or summary-only.
     required: false
     default: "auto"
-  issue_title_prefix:
-    description: Title prefix used to find and update an open digest issue
-    required: false
-    default: "[sniff] Slop digest"
   fail_on_findings:
     description: Exit non-zero when new or grown findings are reported
     required: false
@@ -78,7 +62,7 @@ inputs:
     required: false
     default: ""
   github_token:
-    description: GitHub token with pull-requests:write or issues:write permission
+    description: GitHub token with pull-requests:write permission (for pr-comment mode)
     required: false
     default: ${{ github.token }}
 
@@ -99,6 +83,20 @@ outputs:
 runs:
   using: composite
   steps:
+    - name: Validate baseline input
+      shell: bash
+      env:
+        SNIFF_ACTION_SINCE: ${{ inputs.since }}
+      run: |
+        set -euo pipefail
+        if [ -z "${SNIFF_ACTION_SINCE// /}" ] \
+          && [ "${GITHUB_EVENT_NAME:-}" != "pull_request" ] \
+          && [ "${GITHUB_EVENT_NAME:-}" != "pull_request_target" ] \
+          && [[ "${GITHUB_REF:-}" != refs/tags/* ]]; then
+          echo "::error::Missing required 'since' input (pass a baseline commit SHA or tag when running outside pull_request or tag push events)."
+          exit 1
+        fi
+
     - name: Resolve Sniff cache key
       id: bin-cache-key
       if: inputs.binary_path == ''
@@ -136,15 +134,13 @@ runs:
         fi
         cp "${GITHUB_ACTION_PATH}/target/release/${exe}" "${{ steps.bin-cache-key.outputs.bin_path }}"
 
-    - name: Run Sniff --since sweep and post digest
+    - name: Run Sniff --since sweep and publish digest
       id: sweep
       shell: bash
       env:
         SNIFF_ACTION_BINARY: ${{ inputs.binary_path != '' && inputs.binary_path || steps.bin-cache-key.outputs.bin_path }}
         SNIFF_ACTION_PATH: ${{ inputs.path }}
         SNIFF_ACTION_SINCE: ${{ inputs.since }}
-        SNIFF_ACTION_LOOKBACK_DAYS: ${{ inputs.lookback_days }}
-        SNIFF_ACTION_LOOKBACK_COMMITS: ${{ inputs.lookback_commits }}
         SNIFF_ACTION_CHECK: ${{ inputs.check }}
         SNIFF_ACTION_OFFLINE: ${{ inputs.offline }}
         SNIFF_API_KEY: ${{ inputs.api_key }}
@@ -153,7 +149,6 @@ runs:
         SNIFF_ACTION_MAX_QUERIES: ${{ inputs.max_queries }}
         SNIFF_ACTION_BUDGET_USD: ${{ inputs.budget_usd }}
         SNIFF_ACTION_REPORT_MODE: ${{ inputs.report_mode }}
-        SNIFF_ACTION_ISSUE_PREFIX: ${{ inputs.issue_title_prefix }}
         SNIFF_ACTION_FAIL_ON_FINDINGS: ${{ inputs.fail_on_findings }}
         GITHUB_TOKEN: ${{ inputs.github_token }}
       run: |
