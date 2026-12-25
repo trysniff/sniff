@@ -113,13 +113,22 @@ pub(crate) fn is_generated_source(src: &str) -> bool {
     false
 }
 
-fn monorepo_package_id(rel_path: &str) -> Option<&str> {
+pub(crate) fn monorepo_package_id(rel_path: &str) -> Option<&str> {
     let mut parts = rel_path.split('/');
     let first = parts.next()?;
     if matches!(first, "libs" | "packages" | "crates" | "apps" | "adapters") {
         return parts.next();
     }
+    if first == "sdk"
+        && let Some("packages") = parts.next()
+    {
+        return parts.next();
+    }
     None
+}
+
+pub(crate) fn same_monorepo_package(a: &str, b: &str) -> bool {
+    monorepo_package_id(a) == monorepo_package_id(b)
 }
 
 /// Run all 3 cross-file structural slop proofs (`S1`, `S2`, `S3`) across a `LocalConeIndex`.
@@ -2971,7 +2980,23 @@ pub(crate) fn detect_s8_duplicated_knowledge(
             continue;
         }
         let canon_idx = pick_shared_file_index(&files);
-        let prim_idx = if canon_idx == 0 { 1 } else { 0 };
+        let prim_idx = files
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != canon_idx)
+            .min_by_key(|(_, f)| {
+                (
+                    if same_monorepo_package(f, files[canon_idx]) {
+                        0usize
+                    } else {
+                        1usize
+                    },
+                    f.len(),
+                    **f,
+                )
+            })
+            .map(|(i, _)| i)
+            .unwrap_or(if canon_idx == 0 { 1 } else { 0 });
         let prim_file = files[prim_idx];
         let sec_file = files[canon_idx];
         let &(prim_owner, prim_line, prim_end) = &by_file[prim_file];
@@ -2983,8 +3008,7 @@ pub(crate) fn detect_s8_duplicated_knowledge(
         } else {
             format!("[{}]", preview_vals.join(", "))
         };
-        let pkgs: HashSet<Option<&str>> = files.iter().map(|f| monorepo_package_id(f)).collect();
-        let cross_pkg = if pkgs.len() > 1 {
+        let cross_pkg = if !same_monorepo_package(prim_file, sec_file) {
             " (cross-package)"
         } else {
             ""
@@ -3026,7 +3050,23 @@ pub(crate) fn detect_s8_duplicated_knowledge(
             continue;
         }
         let canon_idx = pick_shared_file_index(&files);
-        let prim_idx = if canon_idx == 0 { 1 } else { 0 };
+        let prim_idx = files
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != canon_idx)
+            .min_by_key(|(_, f)| {
+                (
+                    if same_monorepo_package(f, files[canon_idx]) {
+                        0usize
+                    } else {
+                        1usize
+                    },
+                    f.len(),
+                    **f,
+                )
+            })
+            .map(|(i, _)| i)
+            .unwrap_or(if canon_idx == 0 { 1 } else { 0 });
         let prim_file = files[prim_idx];
         let sec_file = files[canon_idx];
         let &(prim_owner, prim_line, prim_end) = &by_file[prim_file];
@@ -3036,8 +3076,7 @@ pub(crate) fn detect_s8_duplicated_knowledge(
         } else {
             pat.to_string()
         };
-        let pkgs: HashSet<Option<&str>> = files.iter().map(|f| monorepo_package_id(f)).collect();
-        let cross_pkg = if pkgs.len() > 1 {
+        let cross_pkg = if !same_monorepo_package(prim_file, sec_file) {
             " (cross-package)"
         } else {
             ""
@@ -3079,7 +3118,23 @@ pub(crate) fn detect_s8_duplicated_knowledge(
             continue;
         }
         let canon_idx = pick_shared_file_index(&files);
-        let prim_idx = if canon_idx == 0 { 1 } else { 0 };
+        let prim_idx = files
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != canon_idx)
+            .min_by_key(|(_, f)| {
+                (
+                    if same_monorepo_package(f, files[canon_idx]) {
+                        0usize
+                    } else {
+                        1usize
+                    },
+                    f.len(),
+                    **f,
+                )
+            })
+            .map(|(i, _)| i)
+            .unwrap_or(if canon_idx == 0 { 1 } else { 0 });
         let prim_file = files[prim_idx];
         let sec_file = files[canon_idx];
         let &(prim_name, prim_line, prim_end) = &by_file[prim_file];
@@ -3097,8 +3152,7 @@ pub(crate) fn detect_s8_duplicated_knowledge(
         } else {
             format!("[{}]", fpreview.join(", "))
         };
-        let pkgs: HashSet<Option<&str>> = files.iter().map(|f| monorepo_package_id(f)).collect();
-        let cross_pkg = if pkgs.len() > 1 {
+        let cross_pkg = if !same_monorepo_package(prim_file, sec_file) {
             " (cross-package)"
         } else {
             ""
@@ -3267,6 +3321,10 @@ fn build_short_helper_bag(func: &RvsdgFunction) -> BTreeMap<String, usize> {
     let mut bag = BTreeMap::<String, usize>::new();
     for n in &func.nodes {
         match &n.op {
+            RvsdgOp::Param { name, .. } if name.len() >= 3 && name != "self" && name != "cls" => {
+                *bag.entry(format!("param:{}", name.to_ascii_lowercase()))
+                    .or_insert(0) += 1;
+            }
             RvsdgOp::Call { callee, .. } => {
                 *bag.entry(format!("call:{callee}")).or_insert(0) += 3;
             }
@@ -3403,26 +3461,35 @@ pub(crate) fn detect_s9_scattered_helpers(cone: &LocalConeIndex) -> Vec<Structur
             .map(|(f, func)| (f, func, build_short_helper_bag(func)))
             .collect();
 
-        // Body-similarity gate: select the largest cohesive subset around a medoid where every
-        // member has weighted Jaccard >= 0.30 against the medoid. This kills unrelated functions
-        // that merely happen to share a name (e.g. `install()` in unrelated subsystems).
+        // Body-similarity gate: build connected components over pairs with weighted Jaccard
+        // >= 0.15 and select the largest component of size >= 3. This keeps divergent copies of
+        // the same utility together (e.g. 3-line vs 7-line `isPlainObject`, or `.find` vs `.some`
+        // `hasFormatOfType`) while still rejecting zero-overlap unrelated same-name collisions.
+        let n_entries = entries.len();
+        let mut visited = vec![false; n_entries];
         let mut best_cluster: Vec<usize> = Vec::new();
-        for seed in 0..entries.len() {
-            if entries[seed].2.is_empty() {
+        for start in 0..n_entries {
+            if visited[start] || entries[start].2.is_empty() {
                 continue;
             }
-            let mut members = vec![seed];
-            for other in 0..entries.len() {
-                if other == seed || entries[other].2.is_empty() {
-                    continue;
-                }
-                let sim = bag_weighted_jaccard(&entries[seed].2, &entries[other].2);
-                if sim >= 0.30 {
-                    members.push(other);
+            let mut comp = Vec::new();
+            let mut queue = std::collections::VecDeque::new();
+            visited[start] = true;
+            queue.push_back(start);
+            while let Some(u) = queue.pop_front() {
+                comp.push(u);
+                for v in 0..n_entries {
+                    if visited[v] || entries[v].2.is_empty() {
+                        continue;
+                    }
+                    if bag_weighted_jaccard(&entries[u].2, &entries[v].2) >= 0.15 {
+                        visited[v] = true;
+                        queue.push_back(v);
+                    }
                 }
             }
-            if members.len() > best_cluster.len() {
-                best_cluster = members;
+            if comp.len() > best_cluster.len() {
+                best_cluster = comp;
             }
         }
         if best_cluster.len() < 3 {
@@ -3467,16 +3534,22 @@ pub(crate) fn detect_s9_scattered_helpers(cone: &LocalConeIndex) -> Vec<Structur
         let canon_throws = !canon_fn.throw_nodes.is_empty();
         let canon_arity = canon_fn.params.len();
 
-        // Pick the most divergent non-canonical copy as primary (so the oracle & user immediately see drift!).
+        // Pick the most divergent non-canonical copy as primary, preferring a copy in the same
+        // monorepo package as canonical when one exists so the oracle sees a direct same-package merge.
         let prim_pos = cluster
             .iter()
             .enumerate()
             .filter(|(i, _)| *i != canon_pos)
-            .max_by_key(|(_, (_, func))| {
+            .max_by_key(|(_, (rel, func))| {
+                let same_pkg = usize::from(same_monorepo_package(rel, canon_file));
                 let throw_diff = usize::from(func.throw_nodes.is_empty() == canon_throws);
                 let async_diff = usize::from(func.is_async != canon_fn.is_async);
                 let arity_diff = usize::from(func.params.len() != canon_arity);
-                (throw_diff * 4 + async_diff * 2 + arity_diff, func.loc())
+                (
+                    same_pkg,
+                    throw_diff * 4 + async_diff * 2 + arity_diff,
+                    func.loc(),
+                )
             })
             .map(|(i, _)| i)
             .unwrap_or(if canon_pos == 0 { 1 } else { 0 });
@@ -3524,8 +3597,7 @@ pub(crate) fn detect_s9_scattered_helpers(cone: &LocalConeIndex) -> Vec<Structur
             || (async_cnt > 0 && async_cnt < cluster.len())
             || arities.len() > 1;
 
-        let pkgs: HashSet<Option<&str>> = files.iter().map(|f| monorepo_package_id(f)).collect();
-        let cross_pkg = if pkgs.len() > 1 {
+        let cross_pkg = if !same_monorepo_package(prim_file, canon_file) {
             " (cross-package)"
         } else {
             ""

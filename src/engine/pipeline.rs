@@ -19,6 +19,7 @@ use super::slop::{
     detect_drifted_clone_guards, detect_s4_dead_internal_helpers, detect_s5_ceremony_compression,
     detect_s7_single_impl_abstractions, detect_s8_duplicated_knowledge,
     detect_s9_scattered_helpers, find_cluster_site_in_cone, is_generated_source,
+    same_monorepo_package,
 };
 use super::summaries::{FunctionSummary, LocalConeIndex};
 use clap::ValueEnum;
@@ -481,11 +482,13 @@ pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
                             .collect();
                         added.sort();
                         if !added.is_empty() {
-                            // Point `primary_*` directly at the newly added file copy when possible.
-                            let sec_file = cand.secondary_file.as_deref().unwrap_or("");
+                            // Point `primary_*` directly at the newly added file copy when possible,
+                            // and prefer a `secondary_*` copy in the SAME monorepo package so the
+                            // oracle never rejects an intra-package duplicate as cross-package.
+                            let sec_file = cand.secondary_file.clone().unwrap_or_default();
                             if let Some(new_prim) = added
                                 .iter()
-                                .find(|f| f.as_str() != sec_file)
+                                .find(|f| f.as_str() != sec_file.as_str())
                                 .or_else(|| added.first())
                                 && let Some((sym, lno, end_lno)) =
                                     find_cluster_site_in_cone(&ctx.cone, &cand, new_prim)
@@ -494,6 +497,40 @@ pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
                                 cand.primary_function = sym;
                                 cand.primary_line = lno;
                                 cand.primary_end_line = end_lno;
+                            }
+                            if !same_monorepo_package(
+                                &cand.primary_file,
+                                cand.secondary_file.as_deref().unwrap_or(""),
+                            ) {
+                                // Look for another copy in the same monorepo package as `primary_file`.
+                                if let Some(same_pkg_peer) = cand
+                                    .related_files
+                                    .iter()
+                                    .filter(|f| {
+                                        f.as_str() != cand.primary_file.as_str()
+                                            && same_monorepo_package(f, &cand.primary_file)
+                                    })
+                                    .min_by_key(|f| {
+                                        let lower = f.to_ascii_lowercase();
+                                        let shared = lower.contains("/util")
+                                            || lower.contains("/shared")
+                                            || lower.contains("/common")
+                                            || lower.contains("/core")
+                                            || lower.contains("/lib/");
+                                        (if shared { 0usize } else { 1usize }, f.len(), f.as_str())
+                                    })
+                                    && let Some((ssym, slno, send_lno)) =
+                                        find_cluster_site_in_cone(&ctx.cone, &cand, same_pkg_peer)
+                                {
+                                    cand.secondary_file = Some(same_pkg_peer.clone());
+                                    cand.secondary_function = Some(ssym);
+                                    cand.secondary_line = Some(slno);
+                                    cand.secondary_end_line = Some(send_lno);
+                                    cand.proof_fact =
+                                        cand.proof_fact.replace(" (cross-package)", "");
+                                }
+                            } else {
+                                cand.proof_fact = cand.proof_fact.replace(" (cross-package)", "");
                             }
                             let added_preview = if added.len() > 3 {
                                 format!("+{}, +{} more", added[..3].join(", +"), added.len() - 3)

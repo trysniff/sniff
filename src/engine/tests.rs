@@ -6109,4 +6109,80 @@ def _forgotten_helper(value: str, target: str, pos: int) -> int:
             .any(|c| c.primary_function == "_forgotten_helper"),
         "S4 must still flag genuinely dead internal helpers: {s4_hits:?}"
     );
+
+    // 5. S9 divergent-copy connected-component grouping + same-package canonical pairing:
+    let div_cone = build_cone(&[
+        (
+            "apps/api/src/lib/format-utils.ts",
+            r#"
+export function hasFormatOfType(formats: any[] | undefined, type: string) {
+    if (!formats) {
+        return undefined;
+    }
+    return formats.find((f) => f.type === type);
+}
+"#,
+        ),
+        (
+            "apps/api/src/service/request.ts",
+            r#"
+export function hasFormatOfType(formats: readonly any[] | undefined, type: string) {
+    if (!formats) return undefined;
+    return formats.find((format) => format.type === type);
+}
+"#,
+        ),
+        (
+            "apps/api/src/services/monitoring/store.ts",
+            r#"
+function hasFormatOfType(formats: unknown, type: string): boolean {
+    return (
+        Array.isArray(formats) &&
+        formats.some((format) => formatType(format) === type)
+    );
+}
+"#,
+        ),
+        (
+            "apps/api/src/services/monitoring/diff.ts",
+            r#"
+function isPlainObject(value: unknown): boolean {
+    return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+"#,
+        ),
+        (
+            "apps/api/src/services/logging/redact.ts",
+            r#"
+function isPlainObject(value: unknown): boolean {
+    return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+"#,
+        ),
+        (
+            "apps/api/src/service/hooks.ts",
+            r#"
+function isPlainObject(value: unknown): boolean {
+    if (typeof value !== "object" || value === null || Array.isArray(value)) {
+        return false;
+    }
+    const proto = Object.getPrototypeOf(value);
+    return proto === Object.prototype || proto === null;
+}
+"#,
+        ),
+    ]);
+    let div_s9 = detect_s9_scattered_helpers(&div_cone);
+    assert!(
+        div_s9
+            .iter()
+            .any(|c| c.proof_fact.contains("hasFormatOfType") && c.related_files.len() == 3),
+        "S9 must keep divergent 3rd copy of `hasFormatOfType` in the cluster: {div_s9:?}"
+    );
+    assert!(
+        div_s9
+            .iter()
+            .any(|c| c.proof_fact.contains("isPlainObject") && c.related_files.len() == 3),
+        "S9 must keep 7-line prototype-checking `isPlainObject` grouped with 3-line copies: {div_s9:?}"
+    );
 }

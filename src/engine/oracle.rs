@@ -305,43 +305,17 @@ Respond ONLY with valid JSON:
         body["thinking"] = serde_json::json!({ "type": "disabled" });
     }
 
-    let resp = client
-        .post(&cfg.endpoint)
-        .bearer_auth(&cfg.api_key)
-        .json(&body)
-        .send();
-
-    let resp = match resp {
-        Ok(r) => r,
-        Err(e) => {
-            return OracleOutcome {
-                query,
-                verdict: Err(format!("HTTP error: {e}")),
-                prompt_tokens: 0,
-                completion_tokens: 0,
-            };
-        }
-    };
-    let status = resp.status();
-    let text = match resp.text() {
+    let text = match post_oracle_json_with_retry(client, cfg, &body) {
         Ok(t) => t,
         Err(e) => {
             return OracleOutcome {
                 query,
-                verdict: Err(format!("body read error: {e}")),
+                verdict: Err(e),
                 prompt_tokens: 0,
                 completion_tokens: 0,
             };
         }
     };
-    if !status.is_success() {
-        return OracleOutcome {
-            query,
-            verdict: Err(format!("HTTP {status}: {}", &text[..text.len().min(200)])),
-            prompt_tokens: 0,
-            completion_tokens: 0,
-        };
-    }
 
     let parsed: serde_json::Value = match serde_json::from_str(&text) {
         Ok(v) => v,
@@ -592,42 +566,17 @@ Respond ONLY with valid JSON:
         body["thinking"] = serde_json::json!({ "type": "disabled" });
     }
 
-    let resp = match client
-        .post(&cfg.endpoint)
-        .bearer_auth(&cfg.api_key)
-        .json(&body)
-        .send()
-    {
-        Ok(r) => r,
-        Err(e) => {
-            return SlopOracleOutcome {
-                query,
-                verdict: Err(format!("HTTP error: {e}")),
-                prompt_tokens: 0,
-                completion_tokens: 0,
-            };
-        }
-    };
-    let status = resp.status();
-    let text = match resp.text() {
+    let text = match post_oracle_json_with_retry(client, cfg, &body) {
         Ok(t) => t,
         Err(e) => {
             return SlopOracleOutcome {
                 query,
-                verdict: Err(format!("body read error: {e}")),
+                verdict: Err(e),
                 prompt_tokens: 0,
                 completion_tokens: 0,
             };
         }
     };
-    if !status.is_success() {
-        return SlopOracleOutcome {
-            query,
-            verdict: Err(format!("HTTP {status}: {}", &text[..text.len().min(200)])),
-            prompt_tokens: 0,
-            completion_tokens: 0,
-        };
-    }
 
     let parsed: serde_json::Value = match serde_json::from_str(&text) {
         Ok(v) => v,
@@ -660,4 +609,48 @@ Respond ONLY with valid JSON:
         prompt_tokens,
         completion_tokens,
     }
+}
+
+/// Post a JSON payload to the oracle endpoint with one automatic retry on transient transport
+/// errors or 429/5xx HTTP statuses so isolated network blips do not silently drop findings.
+fn post_oracle_json_with_retry(
+    client: &reqwest::blocking::Client,
+    cfg: &OracleConfig,
+    body: &serde_json::Value,
+) -> Result<String, String> {
+    let mut last_err = String::new();
+    for attempt in 0..2 {
+        if attempt > 0 {
+            std::thread::sleep(Duration::from_millis(750));
+        }
+        let resp = match client
+            .post(&cfg.endpoint)
+            .bearer_auth(&cfg.api_key)
+            .json(body)
+            .send()
+        {
+            Ok(r) => r,
+            Err(e) => {
+                last_err = format!("HTTP error: {e}");
+                continue;
+            }
+        };
+        let status = resp.status();
+        let text = match resp.text() {
+            Ok(t) => t,
+            Err(e) => {
+                last_err = format!("body read error: {e}");
+                continue;
+            }
+        };
+        if status.is_success() {
+            return Ok(text);
+        }
+        last_err = format!("HTTP {status}: {}", &text[..text.len().min(200)]);
+        if status.as_u16() == 429 || status.is_server_error() {
+            continue;
+        }
+        return Err(last_err);
+    }
+    Err(last_err)
 }
