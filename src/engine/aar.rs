@@ -764,16 +764,32 @@ fn resolve_function_assumptions_with_context(
     }
 
     // A2: Engler Must-Belief Contradiction — UNGUARDED deref of `x` dominates a later `if x is None` / `if x is not None`!
-    // Exclude null-checks that are part of a `while` loop (`Theta.cond`), since loop headers are
-    // re-evaluated on subsequent iterations after loop-body reassignments (`while cur is not None: cur = cur.parent`).
-    let mut theta_cond_nodes: HashSet<NodeId> = HashSet::new();
+    // Exclude null-checks that are part of a `while` loop (`Theta.cond`) or synthetic
+    // optional-chaining calls (`Gamma(IsNotNull(recv), call, null)`), since neither represents
+    // an explicit contradictory `if (x == null)` branch after an unconditional deref.
+    let mut excluded_a2_conds: HashSet<NodeId> = HashSet::new();
     for n in &func.nodes {
-        if let RvsdgOp::Theta { cond, .. } = &n.op {
-            collect_cond_subnodes(func, *cond, &mut theta_cond_nodes, 0);
+        match &n.op {
+            RvsdgOp::Theta { cond, .. } => {
+                collect_cond_subnodes(func, *cond, &mut excluded_a2_conds, 0);
+            }
+            RvsdgOp::Gamma { cond, else_val, .. }
+                if matches!(func.node(*else_val).op, RvsdgOp::Const(ConstVal::Null))
+                    && matches!(
+                        func.node(*cond).op,
+                        RvsdgOp::Unary {
+                            op: UnOp::IsNotNull,
+                            ..
+                        }
+                    ) =>
+            {
+                excluded_a2_conds.insert(*cond);
+            }
+            _ => {}
         }
     }
     for node in &func.nodes {
-        if theta_cond_nodes.contains(&node.id) {
+        if excluded_a2_conds.contains(&node.id) {
             continue;
         }
         let checked_target = match &node.op {

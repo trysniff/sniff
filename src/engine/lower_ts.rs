@@ -1921,9 +1921,7 @@ impl TsLowerCtx<'_> {
                 );
                 let safe =
                     optional_chain || s.optional || is_promise_combinator || explicit_nonnull;
-                if (optional_chain || s.optional)
-                    && !matches!(s.object, Expression::ThisExpression(_))
-                {
+                if s.optional && !matches!(s.object, Expression::ThisExpression(_)) {
                     is_optional_receiver_call = true;
                 }
                 if !safe && !matches!(s.object, Expression::ThisExpression(_)) {

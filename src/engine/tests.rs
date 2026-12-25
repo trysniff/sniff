@@ -2911,6 +2911,13 @@ function resolveSlack(user?: string, teamId?: string): string | undefined {
 function formatMention(options?: { isDirectMention?: boolean }): boolean {
     return options?.isDirectMention === undefined ? false : options.isDirectMention;
 }
+
+function optionalMethodCallAfterDeref(input: { commands: string; getSessionId?: () => string; logger?: { log: () => void } }) {
+    const c = input.commands;
+    const s = input.getSessionId?.();
+    input?.logger?.log();
+    return c + (s ?? "");
+}
 "#;
     let ts_opt_ir = lower_source_file("opt_chain.ts", ts_opt).unwrap();
     for f in &ts_opt_ir.functions {

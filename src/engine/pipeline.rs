@@ -1425,6 +1425,7 @@ fn should_skip_path(rel: &str, extra_ignores: &HashSet<String>) -> bool {
     dir_skip
         || lower.contains(".test.")
         || lower.contains(".spec.")
+        || lower.contains(".stories.")
         || lower.contains(".min.")
         || lower.ends_with(".d.ts")
         || lower.ends_with("_tests.rs")
