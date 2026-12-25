@@ -498,38 +498,58 @@ pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
                                 cand.primary_line = lno;
                                 cand.primary_end_line = end_lno;
                             }
-                            if !same_monorepo_package(
-                                &cand.primary_file,
-                                cand.secondary_file.as_deref().unwrap_or(""),
-                            ) {
-                                // Look for another copy in the same monorepo package as `primary_file`.
-                                if let Some(same_pkg_peer) = cand
-                                    .related_files
-                                    .iter()
-                                    .filter(|f| {
-                                        f.as_str() != cand.primary_file.as_str()
-                                            && same_monorepo_package(f, &cand.primary_file)
-                                    })
-                                    .min_by_key(|f| {
-                                        let lower = f.to_ascii_lowercase();
-                                        let shared = lower.contains("/util")
-                                            || lower.contains("/shared")
-                                            || lower.contains("/common")
-                                            || lower.contains("/core")
-                                            || lower.contains("/lib/");
-                                        (if shared { 0usize } else { 1usize }, f.len(), f.as_str())
-                                    })
-                                    && let Some((ssym, slno, send_lno)) =
-                                        find_cluster_site_in_cone(&ctx.cone, &cand, same_pkg_peer)
+                            let is_self_paired =
+                                cand.secondary_file.as_deref() == Some(cand.primary_file.as_str());
+                            if is_self_paired
+                                || !same_monorepo_package(
+                                    &cand.primary_file,
+                                    cand.secondary_file.as_deref().unwrap_or(""),
+                                )
+                            {
+                                // Prefer another copy in the same monorepo package as `primary_file`;
+                                // if self-paired (added file happened to be the initial canonical peer),
+                                // fall back to any other distinct file in `related_files`.
+                                let pick_peer = |require_same_pkg: bool| {
+                                    cand.related_files
+                                        .iter()
+                                        .filter(|f| {
+                                            f.as_str() != cand.primary_file.as_str()
+                                                && (!require_same_pkg
+                                                    || same_monorepo_package(f, &cand.primary_file))
+                                        })
+                                        .min_by_key(|f| {
+                                            let lower = f.to_ascii_lowercase();
+                                            let shared = lower.contains("/util")
+                                                || lower.contains("/shared")
+                                                || lower.contains("/common")
+                                                || lower.contains("/core")
+                                                || lower.contains("/lib/");
+                                            (
+                                                if shared { 0usize } else { 1usize },
+                                                f.len(),
+                                                f.as_str(),
+                                            )
+                                        })
+                                };
+                                if let Some(peer) = pick_peer(true).or_else(|| {
+                                    if is_self_paired {
+                                        pick_peer(false)
+                                    } else {
+                                        None
+                                    }
+                                }) && let Some((ssym, slno, send_lno)) =
+                                    find_cluster_site_in_cone(&ctx.cone, &cand, peer)
                                 {
-                                    cand.secondary_file = Some(same_pkg_peer.clone());
+                                    cand.secondary_file = Some(peer.clone());
                                     cand.secondary_function = Some(ssym);
                                     cand.secondary_line = Some(slno);
                                     cand.secondary_end_line = Some(send_lno);
-                                    cand.proof_fact =
-                                        cand.proof_fact.replace(" (cross-package)", "");
                                 }
-                            } else {
+                            }
+                            if same_monorepo_package(
+                                &cand.primary_file,
+                                cand.secondary_file.as_deref().unwrap_or(""),
+                            ) {
                                 cand.proof_fact = cand.proof_fact.replace(" (cross-package)", "");
                             }
                             let added_preview = if added.len() > 3 {
@@ -661,6 +681,12 @@ pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
             true
         }
     });
+
+    // Roll up multiple S8 duplicated-knowledge hits on the exact same participating file-set
+    // into a single finding (avoiding per-regex spam on cloned file pairs and saving oracle queries),
+    // while recording the 2-file sites so S8 hits strictly inside an emitted S3 clone pair can be
+    // suppressed cleanly after verification.
+    let (mut slop_candidates, s8_two_file_sites) = rollup_s8_by_file_set(slop_candidates);
 
     // --- Build findings (Deterministic SAT + Online Oracle or Offline Candidates) ---
     let mut findings: Vec<Finding> = Vec::new();
@@ -1051,6 +1077,9 @@ pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
             }
         }
     }
+
+    // Drop 2-file S8 findings whose sites are strictly subsumed inside an emitted S3 clone pair.
+    suppress_s8_subsumed_by_s3(&mut findings, &s8_two_file_sites, &ctx.func_spans);
 
     // Deterministic sort: Critical -> High -> Medium -> Low, then Contracts before Slop, then file:line
     findings.sort_by(|a, b| {
@@ -2509,4 +2538,174 @@ fn strip_windows_verbatim(path: PathBuf) -> PathBuf {
         }
     }
     path
+}
+
+type S8SitePair = (String, usize, String, usize);
+type S8TwoFileSiteMap = HashMap<(String, usize, String), Vec<S8SitePair>>;
+
+/// Collapse multiple `S8` (`DuplicatedKnowledge`) candidates that share the exact same
+/// participating file-set into one rolled-up candidate so cloned file pairs do not emit one
+/// separate alert per duplicated regex/value-set/schema. Also returns a map of all site pairs
+/// for 2-file `S8` findings (keyed by `(primary_file, primary_line, primary_function)`) so
+/// `suppress_s8_subsumed_by_s3` can drop `S8` hits strictly inside an emitted `S3` clone pair.
+pub(crate) fn rollup_s8_by_file_set(
+    candidates: Vec<StructuralSlopCandidate>,
+) -> (Vec<StructuralSlopCandidate>, S8TwoFileSiteMap) {
+    let mut non_s8 = Vec::new();
+    let mut s8_groups: BTreeMap<Vec<String>, Vec<StructuralSlopCandidate>> = BTreeMap::new();
+
+    for c in candidates {
+        if c.kind != SlopKind::DuplicatedKnowledge {
+            non_s8.push(c);
+            continue;
+        }
+        let mut files: Vec<String> = if !c.related_files.is_empty() {
+            c.related_files.clone()
+        } else {
+            let mut v = vec![c.primary_file.clone()];
+            if let Some(sf) = &c.secondary_file {
+                v.push(sf.clone());
+            }
+            v
+        };
+        files.sort();
+        files.dedup();
+        if files.len() < 2 {
+            non_s8.push(c);
+            continue;
+        }
+        s8_groups.entry(files).or_default().push(c);
+    }
+
+    let mut s8_two_file_sites: S8TwoFileSiteMap = HashMap::new();
+    for (file_set, mut group) in s8_groups {
+        group.sort_by(|a, b| {
+            b.score
+                .partial_cmp(&a.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.primary_file.cmp(&b.primary_file))
+                .then_with(|| a.primary_line.cmp(&b.primary_line))
+                .then_with(|| a.primary_function.cmp(&b.primary_function))
+        });
+
+        let mut sites: Vec<S8SitePair> = Vec::new();
+        if file_set.len() == 2 {
+            for item in &group {
+                if let (Some(sf), Some(sl)) = (&item.secondary_file, item.secondary_line) {
+                    sites.push((item.primary_file.clone(), item.primary_line, sf.clone(), sl));
+                }
+            }
+        }
+
+        let mut lead = group.remove(0);
+        if !group.is_empty() {
+            let mut extra_labels: Vec<String> = Vec::new();
+            for ex in &group {
+                let lbl = format!(
+                    "`{}` ({}:{})",
+                    ex.primary_function, ex.primary_file, ex.primary_line
+                );
+                if !extra_labels.contains(&lbl) {
+                    extra_labels.push(lbl);
+                }
+            }
+            let preview = if extra_labels.len() > 4 {
+                format!(
+                    "{}, +{} more",
+                    extra_labels[..4].join(", "),
+                    extra_labels.len() - 4
+                )
+            } else {
+                extra_labels.join(", ")
+            };
+            lead.proof_fact = format!(
+                "{} (+{} more duplicated knowledge item(s) across the same {} files: {})",
+                lead.proof_fact,
+                group.len(),
+                file_set.len(),
+                preview
+            );
+            lead.binary_question = format!(
+                "{} Note: {} additional duplicated pattern(s)/literal(s)/schema(s) also occur across these exact same {} files ({}).",
+                lead.binary_question,
+                group.len(),
+                file_set.len(),
+                preview
+            );
+            lead.score = (lead.score + 0.02 * (group.len().min(5) as f64)).min(0.99);
+        }
+
+        if file_set.len() == 2 && !sites.is_empty() {
+            s8_two_file_sites.insert(
+                (
+                    lead.primary_file.clone(),
+                    lead.primary_line,
+                    lead.primary_function.clone(),
+                ),
+                sites,
+            );
+        }
+        non_s8.push(lead);
+    }
+
+    (non_s8, s8_two_file_sites)
+}
+
+/// Remove emitted 2-file `s8-duplicated-knowledge` findings whose every recorded site pair
+/// lies strictly inside the primary/secondary function spans of an emitted `s3-semantic-clone`
+/// finding (in either file order). Multi-file `S8` findings (`>= 3` files) or `S8` findings with
+/// any site outside an `S3` clone are never suppressed.
+pub(crate) fn suppress_s8_subsumed_by_s3(
+    findings: &mut Vec<Finding>,
+    s8_two_file_sites: &S8TwoFileSiteMap,
+    func_spans: &HashMap<(String, String), (usize, usize)>,
+) {
+    let s3_pairs: Vec<(String, usize, usize, String, usize, usize)> = findings
+        .iter()
+        .filter(|f| f.kind == "s3-semantic-clone")
+        .filter_map(|f| {
+            let sf = f.secondary_file.as_ref()?;
+            let sfn = f.secondary_function.as_ref()?;
+            let (s_start, s_end) = func_spans
+                .get(&(sf.clone(), sfn.clone()))
+                .copied()
+                .or_else(|| f.secondary_line.map(|l| (l, l.saturating_add(120))))?;
+            Some((
+                f.file.clone(),
+                f.line,
+                f.end_line.max(f.line),
+                sf.clone(),
+                s_start,
+                s_end.max(s_start),
+            ))
+        })
+        .collect();
+
+    if s3_pairs.is_empty() {
+        return;
+    }
+
+    let in_span = |file: &str, line: usize, span_file: &str, start: usize, end: usize| -> bool {
+        file == span_file && line >= start && line <= end
+    };
+
+    findings.retain(|f| {
+        if f.kind != "s8-duplicated-knowledge" {
+            return true;
+        }
+        let Some(sites) = s8_two_file_sites.get(&(f.file.clone(), f.line, f.function.clone()))
+        else {
+            return true;
+        };
+        if sites.is_empty() {
+            return true;
+        }
+        let all_subsumed = sites.iter().all(|(pf, pl, sf, sl)| {
+            s3_pairs.iter().any(|(a_f, a_s, a_e, b_f, b_s, b_e)| {
+                (in_span(pf, *pl, a_f, *a_s, *a_e) && in_span(sf, *sl, b_f, *b_s, *b_e))
+                    || (in_span(pf, *pl, b_f, *b_s, *b_e) && in_span(sf, *sl, a_f, *a_s, *a_e))
+            })
+        });
+        !all_subsumed
+    });
 }

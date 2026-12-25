@@ -6186,3 +6186,156 @@ function isPlainObject(value: unknown): boolean {
         "S9 must keep 7-line prototype-checking `isPlainObject` grouped with 3-line copies: {div_s9:?}"
     );
 }
+
+#[test]
+fn s8_dedup_rolls_up_same_file_set_and_suppresses_s3_subsumed_hits() {
+    use super::pipeline::{rollup_s8_by_file_set, suppress_s8_subsumed_by_s3};
+    use super::report::{Finding, FindingCategory, FindingTier, VerificationMode};
+    use super::slop::{SlopKind, StructuralSlopCandidate};
+    use std::collections::HashMap;
+
+    let make_s8 = |pf: &str, pl: usize, sf: &str, sl: usize, name: &str, files: Vec<&str>| {
+        StructuralSlopCandidate {
+            kind: SlopKind::DuplicatedKnowledge,
+            primary_file: pf.to_string(),
+            primary_function: name.to_string(),
+            primary_line: pl,
+            primary_end_line: pl,
+            secondary_file: Some(sf.to_string()),
+            secondary_function: Some(name.to_string()),
+            secondary_line: Some(sl),
+            secondary_end_line: Some(sl),
+            related_files: files.into_iter().map(str::to_string).collect(),
+            cluster_key: Some(format!("s8:regex:ts:{name}")),
+            proof_fact: format!("Duplicated regex (2 files): `/{name}/`"),
+            binary_question: format!("Is `{name}` duplicated?"),
+            score: 0.84,
+        }
+    };
+
+    // 1. Three S8 regex hits on the exact same 2-file pair must roll up into 1 finding.
+    let cands = vec![
+        make_s8(
+            "worker/privacy.ts",
+            10,
+            "ui/sanitize.ts",
+            12,
+            "regex:URL_PATTERN",
+            vec!["ui/sanitize.ts", "worker/privacy.ts"],
+        ),
+        make_s8(
+            "worker/privacy.ts",
+            11,
+            "ui/sanitize.ts",
+            13,
+            "regex:PHONE_PATTERN",
+            vec!["ui/sanitize.ts", "worker/privacy.ts"],
+        ),
+        make_s8(
+            "worker/privacy.ts",
+            28,
+            "ui/sanitize.ts",
+            42,
+            "regex:sanitized",
+            vec!["ui/sanitize.ts", "worker/privacy.ts"],
+        ),
+        // Separate 2-file S8 hit strictly inside an S3 clone pair (opposite file order from S3).
+        make_s8(
+            "src/base.py",
+            108,
+            "src/sig.py",
+            51,
+            "regex:collect_sig",
+            vec!["src/base.py", "src/sig.py"],
+        ),
+        // 3-file S8 hit that shares 2 files with an S3 clone MUST NOT be suppressed.
+        make_s8(
+            "src/base.py",
+            110,
+            "src/sig.py",
+            53,
+            "value_set:LABELS",
+            vec!["src/base.py", "src/sig.py", "src/cli.py"],
+        ),
+    ];
+
+    let (rolled, two_file_sites) = rollup_s8_by_file_set(cands);
+    assert_eq!(
+        rolled.len(),
+        3,
+        "expected 3 S8 groups (1 rolled-up pair + 1 clone-internal pair + 1 3-file group): {rolled:?}"
+    );
+    let privacy = rolled
+        .iter()
+        .find(|c| c.primary_file == "worker/privacy.ts")
+        .expect("rolled-up privacy finding");
+    assert!(
+        privacy
+            .proof_fact
+            .contains("+2 more duplicated knowledge item(s) across the same 2 files"),
+        "expected rollup summary in proof_fact: {}",
+        privacy.proof_fact
+    );
+
+    // 2. Simulate emitted findings including an S3 clone covering src/sig.py:38-80 <-> src/base.py:99-140.
+    let mut findings: Vec<Finding> = rolled
+        .into_iter()
+        .enumerate()
+        .map(|(i, c)| Finding {
+            id: format!("SNF-{:03}", i + 1),
+            tier: FindingTier::High,
+            category: FindingCategory::Slop,
+            kind: "s8-duplicated-knowledge".to_string(),
+            verification: VerificationMode::OracleVerified,
+            confidence: "high".to_string(),
+            file: c.primary_file,
+            line: c.primary_line,
+            end_line: c.primary_end_line,
+            function: c.primary_function,
+            secondary_file: c.secondary_file,
+            secondary_line: c.secondary_line,
+            secondary_function: c.secondary_function,
+            proof_fact: c.proof_fact,
+            detail: String::new(),
+            actionable_fix: String::new(),
+        })
+        .collect();
+    findings.push(Finding {
+        id: "SNF-099".to_string(),
+        tier: FindingTier::High,
+        category: FindingCategory::Slop,
+        kind: "s3-semantic-clone".to_string(),
+        verification: VerificationMode::OracleVerified,
+        confidence: "high".to_string(),
+        file: "src/sig.py".to_string(),
+        line: 38,
+        end_line: 80,
+        function: "collect_sig_block".to_string(),
+        secondary_file: Some("src/base.py".to_string()),
+        secondary_line: Some(99),
+        secondary_function: Some("collect_sig_source".to_string()),
+        proof_fact: "Clone".to_string(),
+        detail: String::new(),
+        actionable_fix: String::new(),
+    });
+
+    let mut func_spans = HashMap::new();
+    func_spans.insert(
+        ("src/base.py".to_string(), "collect_sig_source".to_string()),
+        (99, 140),
+    );
+    suppress_s8_subsumed_by_s3(&mut findings, &two_file_sites, &func_spans);
+
+    assert!(
+        !findings.iter().any(|f| f.function == "regex:collect_sig"),
+        "2-file S8 strictly inside emitted S3 clone pair must be suppressed: {findings:?}"
+    );
+    assert!(
+        findings.iter().any(|f| f.function == "value_set:LABELS"),
+        "3-file S8 must NOT be suppressed by a 2-file S3 clone: {findings:?}"
+    );
+    assert!(
+        findings.iter().any(|f| f.file == "worker/privacy.ts"),
+        "unrelated rolled-up S8 finding must be retained: {findings:?}"
+    );
+}
