@@ -929,7 +929,7 @@ impl TsLowerCtx<'_> {
 
                 let mut surviving = Vec::new();
                 if !try_exits {
-                    surviving.push((try_env, try_eff));
+                    surviving.push((try_env.clone(), try_eff));
                 }
                 if let Some(h) = &t.handler {
                     let hline = self.line_of(h.span);
@@ -943,6 +943,29 @@ impl TsLowerCtx<'_> {
                         negated: false,
                     });
                     let mut h_env = pre_env.clone();
+                    for (k, &tv) in &try_env {
+                        if pre_env.get(k) != Some(&tv) {
+                            let pv = pre_env.get(k).copied().unwrap_or_else(|| {
+                                self.func.push_node(
+                                    RvsdgOp::Const(ConstVal::Null),
+                                    hline,
+                                    &self.path_conds,
+                                )
+                            });
+                            let g = self.func.push_node(
+                                RvsdgOp::Gamma {
+                                    cond: try_guard,
+                                    then_val: tv,
+                                    else_val: pv,
+                                    then_effect: try_eff,
+                                    else_effect: pre_eff,
+                                },
+                                hline,
+                                &self.path_conds,
+                            );
+                            h_env.insert(k.clone(), g);
+                        }
+                    }
                     self.effect = pre_eff;
                     self.lower_stmts(&h.body.body, &mut h_env);
                     let h_eff = self.effect;
@@ -1531,10 +1554,15 @@ impl TsLowerCtx<'_> {
             },
             Expression::CallExpression(c) => self.lower_call(c, false, line, env),
             Expression::NewExpression(ne) => {
-                let callee = match ne.callee.without_parenthesized() {
-                    Expression::Identifier(id) => id.name.to_string(),
-                    Expression::StaticMemberExpression(s) => s.property.name.to_string(),
-                    _ => "<new>".to_string(),
+                let (callee, receiver) = match ne.callee.without_parenthesized() {
+                    Expression::Identifier(id) => {
+                        (id.name.to_string(), env.get(id.name.as_str()).copied())
+                    }
+                    Expression::StaticMemberExpression(s) => (
+                        s.property.name.to_string(),
+                        Some(self.lower_expr(&s.object, env)),
+                    ),
+                    _ => ("<new>".to_string(), None),
                 };
                 let args: Vec<NodeId> = ne
                     .arguments
@@ -1547,7 +1575,7 @@ impl TsLowerCtx<'_> {
                 let cid = self.func.push_node(
                     RvsdgOp::Call {
                         callee,
-                        receiver: None,
+                        receiver,
                         args,
                         kwargs: Vec::new(),
                         effect_in: self.effect,
@@ -1613,6 +1641,47 @@ impl TsLowerCtx<'_> {
                 }
                 self.func
                     .push_node(RvsdgOp::ObjPack { fields }, line, &self.path_conds)
+            }
+            Expression::TaggedTemplateExpression(tt) => {
+                let (callee, receiver) = match tt.tag.without_parenthesized() {
+                    Expression::Identifier(id) => {
+                        (id.name.to_string(), env.get(id.name.as_str()).copied())
+                    }
+                    Expression::StaticMemberExpression(s) => (
+                        s.property.name.to_string(),
+                        Some(self.lower_expr(&s.object, env)),
+                    ),
+                    other => ("<tag>".to_string(), Some(self.lower_expr(other, env))),
+                };
+                let mut args: Vec<NodeId> = tt
+                    .quasi
+                    .expressions
+                    .iter()
+                    .map(|e| self.lower_expr(e, env))
+                    .collect();
+                for q in &tt.quasi.quasis {
+                    let raw = q.value.raw.as_str();
+                    if !raw.is_empty() {
+                        args.push(self.func.push_node(
+                            RvsdgOp::Const(ConstVal::Str(raw.to_string())),
+                            line,
+                            &self.path_conds,
+                        ));
+                    }
+                }
+                let cid = self.func.push_node(
+                    RvsdgOp::Call {
+                        callee,
+                        receiver,
+                        args,
+                        kwargs: Vec::new(),
+                        effect_in: self.effect,
+                    },
+                    line,
+                    &self.path_conds,
+                );
+                self.effect = cid;
+                cid
             }
             Expression::TemplateLiteral(tl) => {
                 let mut fields: Vec<(String, NodeId)> = tl

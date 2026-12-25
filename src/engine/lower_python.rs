@@ -777,8 +777,9 @@ impl PyLowerCtx<'_> {
                 self.lower_stmts(&t.body, &mut try_env);
                 let try_eff = self.effect;
                 let try_term = stmts_always_terminate(&t.body);
+                let try_env_snap = try_env.clone();
                 let try_env_for_fin = if !t.finalbody.is_empty() && try_term {
-                    Some((try_env.clone(), try_eff))
+                    Some((try_env_snap.clone(), try_eff))
                 } else {
                     None
                 };
@@ -820,6 +821,29 @@ impl PyLowerCtx<'_> {
                         negated: false,
                     });
                     let mut h_env = pre_env.clone();
+                    for (k, &tv) in &try_env_snap {
+                        if pre_env.get(k) != Some(&tv) {
+                            let pv = pre_env.get(k).copied().unwrap_or_else(|| {
+                                self.func.push_node(
+                                    RvsdgOp::Const(ConstVal::Null),
+                                    hline,
+                                    &self.path_conds,
+                                )
+                            });
+                            let g = self.func.push_node(
+                                RvsdgOp::Gamma {
+                                    cond: try_guard,
+                                    then_val: tv,
+                                    else_val: pv,
+                                    then_effect: try_eff,
+                                    else_effect: pre_eff,
+                                },
+                                hline,
+                                &self.path_conds,
+                            );
+                            h_env.insert(k.clone(), g);
+                        }
+                    }
                     self.effect = pre_eff;
                     if let Some(name) = &eh.name {
                         let ex = self.func.push_node(
@@ -1421,33 +1445,49 @@ impl PyLowerCtx<'_> {
                     })
                     .collect();
                 // Dict `.get("k")` lowers directly to safe `ObjGet` for deforestation!
-                // When a non-None literal default is provided (`d.get("next", {})`), the result
-                // is guaranteed non-None (`safe_default: false`).
+                // When a default argument is provided (`d.get("next", {})` or `d.get("k", fallback)`),
+                // lower non-None defaults via `NullCoalesce` so both non-None literals and non-null
+                // local/param fallbacks propagate their exact nullability!
                 if callee == "get"
                     && let Some(recv) = receiver
                     && let Some(Expr::Constant(k)) = c.args.first()
                     && let Constant::Str(field) = &k.value
                 {
-                    let is_non_none_lit = |e: &Expr| -> bool {
-                        match e {
-                            Expr::Constant(cv) => !matches!(cv.value, Constant::None),
-                            Expr::Dict(_)
-                            | Expr::List(_)
-                            | Expr::Tuple(_)
-                            | Expr::Set(_)
-                            | Expr::JoinedStr(_) => true,
-                            _ => false,
-                        }
+                    let default_node = if args.len() >= 2 {
+                        Some(args[1])
+                    } else {
+                        kwargs
+                            .iter()
+                            .find(|(kn, _)| kn == "default")
+                            .map(|(_, v)| *v)
                     };
-                    let has_non_none_default = c.args.get(1).is_some_and(is_non_none_lit)
-                        || c.keywords.iter().any(|kw| {
-                            kw.arg.as_deref() == Some("default") && is_non_none_lit(&kw.value)
-                        });
+                    if let Some(def_id) = default_node
+                        && !matches!(self.func.node(def_id).op, RvsdgOp::Const(ConstVal::Null))
+                    {
+                        let raw_get = self.func.push_node(
+                            RvsdgOp::ObjGet {
+                                base: recv,
+                                field: field.clone(),
+                                safe_default: true,
+                            },
+                            line,
+                            &self.path_conds,
+                        );
+                        return self.func.push_node(
+                            RvsdgOp::Binary {
+                                op: BinOp::NullCoalesce,
+                                lhs: raw_get,
+                                rhs: def_id,
+                            },
+                            line,
+                            &self.path_conds,
+                        );
+                    }
                     return self.func.push_node(
                         RvsdgOp::ObjGet {
                             base: recv,
                             field: field.clone(),
-                            safe_default: !has_non_none_default,
+                            safe_default: true,
                         },
                         line,
                         &self.path_conds,

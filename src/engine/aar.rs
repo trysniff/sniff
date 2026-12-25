@@ -877,17 +877,36 @@ pub(crate) fn mine_may_belief_outliers(cone: &LocalConeIndex) -> Vec<ResolvedAss
     // (`SQLCompiler.get_converters`) and ambiguous methods across unrelated classes never mix.
     let mut def_counts: HashMap<(&str, &str, bool), usize> = HashMap::new();
     let mut method_classes: HashMap<(&str, &str), HashSet<&str>> = HashMap::new();
+    let mut guaranteed_nonnull_defs: HashSet<(&str, &str, bool)> = HashSet::new();
     for ir in cone.files.values() {
         for f in &ir.functions {
             let is_method = f.qual_name.contains('.');
-            *def_counts
-                .entry((f.language.as_str(), f.name.as_str(), is_method))
-                .or_insert(0) += 1;
+            let dkey = (f.language.as_str(), f.name.as_str(), is_method);
+            *def_counts.entry(dkey).or_insert(0) += 1;
             if let Some((cls, _)) = f.qual_name.rsplit_once('.') {
                 method_classes
                     .entry((f.language.as_str(), f.name.as_str()))
                     .or_default()
                     .insert(cls);
+            }
+            if !f.return_nodes.is_empty()
+                && f.return_nodes
+                    .iter()
+                    .all(|&(rid, _, _)| match &f.node(rid).op {
+                        RvsdgOp::Const(c) => *c != ConstVal::Null && *c != ConstVal::Unknown,
+                        RvsdgOp::ObjPack { .. } => true,
+                        RvsdgOp::Binary {
+                            op: BinOp::NullCoalesce | BinOp::Or,
+                            rhs,
+                            ..
+                        } => matches!(
+                            &f.node(*rhs).op,
+                            RvsdgOp::Const(c) if *c != ConstVal::Null && *c != ConstVal::Unknown
+                        ),
+                        _ => false,
+                    })
+            {
+                guaranteed_nonnull_defs.insert(dkey);
             }
         }
     }
@@ -989,6 +1008,14 @@ pub(crate) fn mine_may_belief_outliers(cone: &LocalConeIndex) -> Vec<ResolvedAss
                     } => {
                         checked_ids.insert(*base);
                     }
+                    RvsdgOp::Binary {
+                        op: BinOp::And | BinOp::Or | BinOp::NullCoalesce,
+                        lhs,
+                        rhs,
+                    } => {
+                        checked_ids.insert(*lhs);
+                        checked_ids.insert(*rhs);
+                    }
                     RvsdgOp::Call { .. } => {
                         call_count += 1;
                     }
@@ -1044,8 +1071,14 @@ pub(crate) fn mine_may_belief_outliers(cone: &LocalConeIndex) -> Vec<ResolvedAss
                 let call_id = node.id;
                 let key = (func.language.clone(), callee.clone(), has_receiver);
 
+                let is_guaranteed_nonnull_unique = def_cnt == 1
+                    && guaranteed_nonnull_defs.contains(&(
+                        func.language.as_str(),
+                        callee.as_str(),
+                        has_receiver,
+                    ));
                 // 1. Nullable-return belief mining (strictly repo-specific callees or unambiguous fallible APIs).
-                if is_repo_specific || is_fallible_nullable_api {
+                if (is_repo_specific || is_fallible_nullable_api) && !is_guaranteed_nonnull_unique {
                     if checked_ids.contains(&call_id) {
                         guarded_callers.entry(key.clone()).or_default().push((
                             rel.clone(),
@@ -1918,10 +1951,10 @@ fn resource_is_safely_managed(
     if is_void_signal_connect || is_persistent_attr_open {
         return true;
     }
-    // Propagate through up to 2 hops of Gamma merges (e.g. `if opened: try: content = self.open(...)`
-    // merged into outer `finally: if opened: content.close()`) and single-hop wrapper constructors
+    // Propagate through up to 4 hops of Gamma merges (`if opened: try: content = self.open(...)`),
+    // method-chaining transforms (`conn = conn.execution_options(...)`), and wrapper constructors
     // (`return File(open(...))` transferring ownership to the caller).
-    for hop in 0..2 {
+    for hop in 0..4 {
         let mut derived_ids = Vec::new();
         for n in &func.nodes {
             match &n.op {
@@ -1930,15 +1963,50 @@ fn resource_is_safely_managed(
                 } if tracked_ids.contains(then_val) || tracked_ids.contains(else_val) => {
                     derived_ids.push(n.id);
                 }
-                RvsdgOp::Call { args, .. }
-                    if hop == 0 && args.iter().any(|a| tracked_ids.contains(a)) =>
+                RvsdgOp::Call {
+                    callee,
+                    receiver,
+                    args,
+                    ..
+                } if (receiver.is_some_and(|r| tracked_ids.contains(&r))
+                    && !matches!(
+                        callee.as_str(),
+                        "read"
+                            | "write"
+                            | "readline"
+                            | "readlines"
+                            | "writelines"
+                            | "flush"
+                            | "seek"
+                            | "tell"
+                            | "json"
+                            | "text"
+                            | "fetchall"
+                            | "fetchone"
+                            | "fetchmany"
+                            | "execute"
+                            | "executemany"
+                            | "send"
+                            | "recv"
+                            | "load"
+                            | "loads"
+                            | "dump"
+                            | "dumps"
+                            | "decode"
+                            | "encode"
+                    ))
+                    || (hop == 0 && args.iter().any(|a| tracked_ids.contains(a))) =>
                 {
                     derived_ids.push(n.id);
                 }
                 _ => {}
             }
         }
+        let before_len = tracked_ids.len();
         tracked_ids.extend(derived_ids);
+        if tracked_ids.len() == before_len {
+            break;
+        }
     }
 
     // 0. Consumed by a `with`/`async with` context manager (`func.awaited_nodes`)!
@@ -2943,6 +3011,21 @@ fn apply_cond(
                 f.non_empty = true;
             }
         }
+        RvsdgOp::Call { callee, args, .. }
+            if negated
+                && matches!(
+                    callee.as_str(),
+                    "isUndefined" | "isNil" | "isNull" | "isNullOrUndefined"
+                ) =>
+        {
+            if let Some(&arg0) = args.first()
+                && arg0.0 < env.len()
+            {
+                let f = env.get_mut(arg0.0);
+                f.nullability = NullState::MustBeNonNull;
+                f.non_empty = true;
+            }
+        }
         RvsdgOp::Gamma {
             cond: gcond,
             then_val,
@@ -3080,6 +3163,12 @@ fn cond_guards_target_nonnull(
                 })
             });
             builtin_guard || summary_guard || cond == target
+        }
+        RvsdgOp::Call { callee, args, .. } if negated => {
+            matches!(
+                callee.as_str(),
+                "isUndefined" | "isNil" | "isNull" | "isNullOrUndefined"
+            ) && args.first() == Some(&target)
         }
         _ => !negated && cond == target,
     }

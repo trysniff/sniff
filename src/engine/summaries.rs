@@ -315,10 +315,10 @@ fn compute_outcome_facts(func: &RvsdgFunction) -> Vec<OutcomeFact> {
                     continue;
                 }
                 saw_truthy_return = true;
-                let expr_guards = expr_guards_node_nonnull(func, ret_id, p_node);
+                let expr_guards = expr_guards_node_nonnull(func, ret_id, false, p_node, 0);
                 let path_guards = pcs
                     .iter()
-                    .any(|pc| !pc.negated && expr_guards_node_nonnull(func, pc.cond, p_node));
+                    .any(|pc| expr_guards_node_nonnull(func, pc.cond, pc.negated, p_node, 0));
                 if !expr_guards && !path_guards {
                     all_guard_param = false;
                     break;
@@ -389,31 +389,96 @@ fn cond_guards_non_neg(
     }
 }
 
-fn expr_guards_node_nonnull(func: &RvsdgFunction, expr: NodeId, target: NodeId) -> bool {
+fn expr_guards_node_nonnull(
+    func: &RvsdgFunction,
+    expr: NodeId,
+    negated: bool,
+    target: NodeId,
+    depth: u8,
+) -> bool {
+    if depth > 4 || expr.0 >= func.nodes.len() {
+        return false;
+    }
+    if !negated && expr == target {
+        return true;
+    }
     match &func.node(expr).op {
+        super::RvsdgOp::Unary {
+            op: super::UnOp::Not,
+            arg,
+        } => expr_guards_node_nonnull(func, *arg, !negated, target, depth + 1),
+        super::RvsdgOp::Unary {
+            op: super::UnOp::IsNull,
+            arg,
+        } => negated && *arg == target,
         super::RvsdgOp::Unary {
             op: super::UnOp::IsNotNull,
             arg,
-        } => *arg == target,
+        } => !negated && *arg == target,
         super::RvsdgOp::Call { callee, args, .. } => {
-            matches!(
-                callee.as_str(),
-                "isinstance"
-                    | "isArray"
-                    | "isPlainObject"
-                    | "isObject"
-                    | "isString"
-                    | "hasattr"
-                    | "callable"
-            ) && args.first() == Some(&target)
+            if !negated {
+                matches!(
+                    callee.as_str(),
+                    "isinstance"
+                        | "instanceof"
+                        | "isArray"
+                        | "isPlainObject"
+                        | "isObject"
+                        | "isString"
+                        | "hasattr"
+                        | "callable"
+                ) && args.first() == Some(&target)
+            } else {
+                matches!(
+                    callee.as_str(),
+                    "isUndefined" | "isNil" | "isNull" | "isNullOrUndefined"
+                ) && args.first() == Some(&target)
+            }
         }
         super::RvsdgOp::Binary {
             op: BinOp::And,
             lhs,
             rhs,
+        } if !negated => {
+            expr_guards_node_nonnull(func, *lhs, false, target, depth + 1)
+                || expr_guards_node_nonnull(func, *rhs, false, target, depth + 1)
+        }
+        super::RvsdgOp::Binary {
+            op: BinOp::Or,
+            lhs,
+            rhs,
+        } if negated => {
+            expr_guards_node_nonnull(func, *lhs, true, target, depth + 1)
+                || expr_guards_node_nonnull(func, *rhs, true, target, depth + 1)
+        }
+        super::RvsdgOp::Binary {
+            op: BinOp::Eq | BinOp::Ne,
+            lhs,
+            rhs,
         } => {
-            expr_guards_node_nonnull(func, *lhs, target)
-                || expr_guards_node_nonnull(func, *rhs, target)
+            let eff_eq = (matches!(
+                &func.node(expr).op,
+                super::RvsdgOp::Binary { op: BinOp::Eq, .. }
+            )) ^ negated;
+            let is_typeof_target = |side: NodeId, other: NodeId| -> bool {
+                matches!(
+                    &func.node(side).op,
+                    super::RvsdgOp::Unary {
+                        op: super::UnOp::Truthy,
+                        arg,
+                    } if *arg == target
+                ) && matches!(
+                    &func.node(other).op,
+                    super::RvsdgOp::Const(ConstVal::Str(tag))
+                        if (eff_eq
+                            && matches!(
+                                tag.as_str(),
+                                "string" | "number" | "boolean" | "function" | "symbol" | "bigint"
+                            ))
+                            || (!eff_eq && tag.as_str() == "undefined")
+                )
+            };
+            is_typeof_target(*lhs, *rhs) || is_typeof_target(*rhs, *lhs)
         }
         _ => false,
     }

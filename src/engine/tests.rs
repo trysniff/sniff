@@ -3289,6 +3289,227 @@ pub fn run() {
 }
 
 #[test]
+fn audit_up_6repo_precision_regressions() {
+    use super::aar::{mine_may_belief_outliers, resolve_function_assumptions};
+    use super::slop::{SlopKind, analyze_cross_file_slop};
+    use std::collections::{BTreeMap, HashMap};
+
+    // 1. JS/TS `new ErrorClass(...)` + tagged template literal `fns.raw\`...${value}...\``
+    //    must mark `ErrorClass` and `value` live in S2.
+    let ts_s2 = r#"
+function createHttpError(ErrorClass: new (msg: string) => Error, msg: string) {
+    return new ErrorClass(msg);
+}
+function insensitivePattern(fns: any, value: string) {
+    return fns.raw`LOWER(${value})`;
+}
+export function useBoth(fns: any) {
+    createHttpError(Error, "a");
+    createHttpError(TypeError, "b");
+    createHttpError(RangeError, "c");
+    insensitivePattern(fns, "x");
+    insensitivePattern(fns, "y");
+    insensitivePattern(fns, "z");
+}
+"#;
+    let ts_s2_ir = lower_source_file("ts_up_s2.ts", ts_s2).unwrap();
+    let mut ts_files = BTreeMap::new();
+    let mut ts_sums = HashMap::new();
+    for f in &ts_s2_ir.functions {
+        ts_sums.insert(
+            ("ts_up_s2.ts".to_string(), f.qual_name.clone(), f.start_line),
+            FunctionSummary::from_rvsdg(f),
+        );
+    }
+    ts_files.insert("ts_up_s2.ts".to_string(), ts_s2_ir);
+    let ts_cone = LocalConeIndex {
+        repo_root: std::path::PathBuf::from("."),
+        files_indexed: 1,
+        files: ts_files,
+        summaries: ts_sums,
+        call_edges: Vec::new(),
+        elapsed_ms: 0,
+    };
+    let ts_s2_hits: Vec<_> = analyze_cross_file_slop(&ts_cone)
+        .into_iter()
+        .filter(|c| c.kind == SlopKind::ConstantPlumbedParam)
+        .collect();
+    assert!(
+        ts_s2_hits.is_empty(),
+        "`new ErrorClass()` and tagged template `fns.raw` must NOT fire S2: {ts_s2_hits:?}"
+    );
+
+    // 2. Python `r = None; try: r = fetch(); r.raise_for_status() except Exception as e: _raise_err(e, r)`
+    //    must NOT claim `r` is always constant `Null` in S2.
+    let py_try_s2 = r#"
+def _raise_err(exc, r=None):
+    if r is not None:
+        return r.status
+    raise exc
+
+def c1():
+    r = None
+    try:
+        r = fetch()
+        r.raise_for_status()
+    except Exception as exc:
+        _raise_err(exc, r)
+
+def c2():
+    _raise_err(ValueError("a"), None)
+def c3():
+    _raise_err(ValueError("b"), None)
+"#;
+    let py_try_ir = lower_source_file("try_s2.py", py_try_s2).unwrap();
+    let mut py_files = BTreeMap::new();
+    let mut py_sums = HashMap::new();
+    for f in &py_try_ir.functions {
+        py_sums.insert(
+            ("try_s2.py".to_string(), f.qual_name.clone(), f.start_line),
+            FunctionSummary::from_rvsdg(f),
+        );
+    }
+    py_files.insert("try_s2.py".to_string(), py_try_ir);
+    let py_cone = LocalConeIndex {
+        repo_root: std::path::PathBuf::from("."),
+        files_indexed: 1,
+        files: py_files,
+        summaries: py_sums,
+        call_edges: Vec::new(),
+        elapsed_ms: 0,
+    };
+    let py_s2_hits: Vec<_> = analyze_cross_file_slop(&py_cone)
+        .into_iter()
+        .filter(|c| c.kind == SlopKind::ConstantPlumbedParam)
+        .collect();
+    assert!(
+        py_s2_hits.is_empty(),
+        "Python `except` receiving try-assigned `r` must NOT fire S2 constant Null: {py_s2_hits:?}"
+    );
+
+    // 3. JS/TS user type-guard predicates (`isParameterDecoratorOptions(x)`, `!isUndefined(x)`)
+    //    must prove deref UNSAT.
+    let ts_guard = r#"
+function isParameterDecoratorOptions(value?: { pipes?: string[] }): boolean {
+    return value !== null && value !== undefined && typeof value === "object";
+}
+function useDecorators(prefixOrOptions?: { path: string }, property?: { pipes: string[] }) {
+    if (isUndefined(prefixOrOptions)) {
+        return "";
+    }
+    const a = prefixOrOptions.path;
+    const isOptions = isParameterDecoratorOptions(property);
+    if (isOptions) {
+        return a + property.pipes.join(",");
+    }
+    return a;
+}
+"#;
+    let ts_g_ir = lower_source_file("guards.ts", ts_guard).unwrap();
+    let use_dec = ts_g_ir
+        .functions
+        .iter()
+        .find(|f| f.name == "useDecorators")
+        .unwrap();
+    let g_open: Vec<_> = resolve_function_assumptions(use_dec, &ts_g_ir, None)
+        .into_iter()
+        .filter(|r| !matches!(r.verdict, ResolutionVerdict::ProvenImpossible))
+        .collect();
+    assert!(
+        g_open.is_empty(),
+        "`!isUndefined(x)` and user type-guard `isParameterDecoratorOptions(x)` must be UNSAT: {g_open:?}"
+    );
+
+    // 4. Python `annotations.get("proxy_owner", _entity)` with non-null local fallback must be UNSAT,
+    //    AND `return open(path).read()` must STILL fire ResourceLeak (no regression!).
+    let py_get_and_leak = r#"
+def init_entity(annotations, _entity):
+    proxy_owner = annotations.get("proxy_owner", _entity)
+    return proxy_owner.name
+
+def leaky_read(path):
+    return open(path).read()
+"#;
+    let py_gl_ir = lower_source_file("gl.py", py_get_and_leak).unwrap();
+    let init_fn = py_gl_ir
+        .functions
+        .iter()
+        .find(|f| f.name == "init_entity")
+        .unwrap();
+    let init_non_unsat: Vec<_> = resolve_function_assumptions(init_fn, &py_gl_ir, None)
+        .into_iter()
+        .filter(|r| !matches!(r.verdict, ResolutionVerdict::ProvenImpossible))
+        .collect();
+    assert!(
+        init_non_unsat.is_empty(),
+        "dict.get('k', non_null_param) must be UNSAT: {init_non_unsat:?}"
+    );
+    let leak_fn = py_gl_ir
+        .functions
+        .iter()
+        .find(|f| f.name == "leaky_read")
+        .unwrap();
+    let leak_open: Vec<_> = resolve_function_assumptions(leak_fn, &py_gl_ir, None)
+        .into_iter()
+        .filter(|r| !matches!(r.verdict, ResolutionVerdict::ProvenImpossible))
+        .collect();
+    assert!(
+        !leak_open.is_empty(),
+        "`return open(path).read()` must STILL surface ResourceLeak: {leak_open:?}"
+    );
+
+    // 5. A3: `if user and not user.archived_at:` counts as guarding `user`, and non-null `attr()`
+    //    returning `x ?? ''` must NOT fire A3 nullable outlier.
+    let py_and_a3 = r#"
+def get_user_by_email(email):
+    return lookup(email)
+def g1(e):
+    u = get_user_by_email(e)
+    if u is not None: return u.id
+def g2(e):
+    u = get_user_by_email(e)
+    if u is not None: return u.name
+def g3(e):
+    u = get_user_by_email(e)
+    if u and not u.archived_at:
+        return u.email
+"#;
+    let ts_nonnull_a3 = r#"
+function attr(el: any, name: string): string {
+    return el?.getAttribute(name) ?? "";
+}
+export function c1(el: any) { const a = attr(el, "x"); if (a) return a.trim(); }
+export function c2(el: any) { const a = attr(el, "y"); if (a) return a.trim(); }
+export function c3(el: any) { return attr(el, "z").replace("a", "b"); }
+"#;
+    for (fname, src) in [("and_a3.py", py_and_a3), ("nonnull_a3.ts", ts_nonnull_a3)] {
+        let ir = lower_source_file(fname, src).unwrap();
+        let mut files = BTreeMap::new();
+        let mut sums = HashMap::new();
+        for f in &ir.functions {
+            sums.insert(
+                (fname.to_string(), f.qual_name.clone(), f.start_line),
+                FunctionSummary::from_rvsdg(f),
+            );
+        }
+        files.insert(fname.to_string(), ir);
+        let cone = LocalConeIndex {
+            repo_root: std::path::PathBuf::from("."),
+            files_indexed: 1,
+            files,
+            summaries: sums,
+            call_edges: Vec::new(),
+            elapsed_ms: 0,
+        };
+        let hits = mine_may_belief_outliers(&cone);
+        assert!(
+            hits.is_empty(),
+            "`{fname}` must NOT fire A3 outlier: {hits:?}"
+        );
+    }
+}
+
+#[test]
 fn procedural_bloat_suite_b1_b2_b3_and_r7_r9_separates_bloat_from_cohesive_code() {
     use super::bloat::{
         detect_b1_control_flag_spaghetti, detect_b2_mixed_concerns, detect_b3_wheel_reinvention,

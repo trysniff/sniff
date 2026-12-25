@@ -1409,6 +1409,8 @@ fn should_skip_path(rel: &str, extra_ignores: &HashSet<String>) -> bool {
                 | "benches"
                 | "benchmarks"
                 | "examples"
+                | "sample"
+                | "samples"
                 | "scripts"
                 | "website"
                 | "types"
