@@ -1,0 +1,43 @@
+name: Weekly Sniff Sweep
+
+on:
+  schedule:
+    # Mondays at 09:00 UTC
+    - cron: "0 9 * * 1"
+  workflow_dispatch:
+    inputs:
+      since:
+        description: Optional baseline git revision (default: 7 days ago)
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: sniff-sweep-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  sweep:
+    name: sniff-since-sweep
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Run weekly Sniff --since sweep
+        uses: ./
+        with:
+          since: ${{ inputs.since }}
+          lookback_days: "7"
+          check: slop
+          api_key: ${{ secrets.SNIFF_API_KEY }}
+          budget_usd: "0.05"
+          report_mode: issue
+          fail_on_findings: "false"

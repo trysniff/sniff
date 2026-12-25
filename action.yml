@@ -1,0 +1,161 @@
+name: Sniff Slop & Drift Sweep
+description: >-
+  Run Sniff in --since delta mode to surface only newly introduced or grown
+  cross-file slop since a baseline commit, weekly window, or PR base — staying
+  silent when clean.
+
+inputs:
+  path:
+    description: Repository subdirectory to scan
+    required: false
+    default: "."
+  since:
+    description: >-
+      Baseline git revision for delta comparison (e.g. v1.4.0, HEAD~15, or a
+      commit SHA). When omitted, auto-resolves to the PR base SHA on
+      pull_request events or the commit from lookback_days ago on scheduled runs.
+    required: false
+    default: ""
+  lookback_days:
+    description: >-
+      Lookback window in days when auto-resolving --since on scheduled or
+      workflow_dispatch runs.
+    required: false
+    default: "7"
+  lookback_commits:
+    description: >-
+      Fallback commit count when no commit older than lookback_days exists in
+      the checked-out history.
+    required: false
+    default: "15"
+  check:
+    description: "Checks to run: slop, contracts, or all"
+    required: false
+    default: "slop"
+  offline:
+    description: >-
+      Run $0 deterministic static analysis without contacting an LLM oracle
+      (true or false). Automatically falls back to true when no api_key is set.
+    required: false
+    default: "false"
+  api_key:
+    description: API key for the binary oracle (e.g. DeepSeek or OpenAI-compatible)
+    required: false
+    default: ""
+  endpoint:
+    description: Optional OpenAI-compatible chat completions base URL
+    required: false
+    default: ""
+  model:
+    description: Optional model name override for the binary oracle
+    required: false
+    default: ""
+  max_queries:
+    description: Maximum number of binary oracle queries per sweep
+    required: false
+    default: "24"
+  budget_usd:
+    description: Stop admitting additional oracle queries above this USD cap
+    required: false
+    default: "0.10"
+  report_mode:
+    description: >-
+      Where to post non-empty digests: auto (PR comment on pull_request,
+      updatable issue on schedule/workflow_dispatch), pr-comment, issue, or
+      summary-only.
+    required: false
+    default: "auto"
+  issue_title_prefix:
+    description: Title prefix used to find and update an open digest issue
+    required: false
+    default: "[sniff] Slop digest"
+  fail_on_findings:
+    description: Exit non-zero when new or grown findings are reported
+    required: false
+    default: "false"
+  binary_path:
+    description: Optional path to a prebuilt sniff binary (skips building from source)
+    required: false
+    default: ""
+  github_token:
+    description: GitHub token with pull-requests:write or issues:write permission
+    required: false
+    default: ${{ github.token }}
+
+outputs:
+  findings_count:
+    description: Number of verified new/grown findings reported
+    value: ${{ steps.sweep.outputs.findings_count }}
+  since_rev:
+    description: Resolved baseline git SHA used for --since
+    value: ${{ steps.sweep.outputs.since_rev }}
+  report_path:
+    description: Path to the JSON report produced by sniff
+    value: ${{ steps.sweep.outputs.report_path }}
+  status:
+    description: "Sweep outcome: clean, findings, or skipped"
+    value: ${{ steps.sweep.outputs.status }}
+
+runs:
+  using: composite
+  steps:
+    - name: Resolve Sniff cache key
+      id: bin-cache-key
+      if: inputs.binary_path == ''
+      shell: bash
+      run: |
+        set -euo pipefail
+        lock_hash="$(python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest()[:12])' "${GITHUB_ACTION_PATH}/Cargo.lock")"
+        src_hash="$(git -C "${GITHUB_ACTION_PATH}" rev-parse --short HEAD 2>/dev/null || echo "local")"
+        exe="sniff"
+        if [ "${RUNNER_OS}" = "Windows" ]; then
+          exe="sniff.exe"
+        fi
+        echo "key=sniff-bin-${RUNNER_OS}-${RUNNER_ARCH}-${src_hash}-${lock_hash}" >> "$GITHUB_OUTPUT"
+        echo "bin_dir=${RUNNER_TEMP}/sniff-bin" >> "$GITHUB_OUTPUT"
+        echo "bin_path=${RUNNER_TEMP}/sniff-bin/${exe}" >> "$GITHUB_OUTPUT"
+
+    - name: Restore cached Sniff binary
+      id: restore-bin
+      if: inputs.binary_path == ''
+      uses: actions/cache@v4
+      with:
+        path: ${{ steps.bin-cache-key.outputs.bin_dir }}
+        key: ${{ steps.bin-cache-key.outputs.key }}
+
+    - name: Build Sniff binary on cache miss
+      if: inputs.binary_path == '' && steps.restore-bin.outputs.cache-hit != 'true'
+      shell: bash
+      run: |
+        set -euo pipefail
+        mkdir -p "${{ steps.bin-cache-key.outputs.bin_dir }}"
+        cargo build --release --locked --manifest-path "${GITHUB_ACTION_PATH}/Cargo.toml" --bin sniff
+        exe="sniff"
+        if [ "${RUNNER_OS}" = "Windows" ]; then
+          exe="sniff.exe"
+        fi
+        cp "${GITHUB_ACTION_PATH}/target/release/${exe}" "${{ steps.bin-cache-key.outputs.bin_path }}"
+
+    - name: Run Sniff --since sweep and post digest
+      id: sweep
+      shell: bash
+      env:
+        SNIFF_ACTION_BINARY: ${{ inputs.binary_path != '' && inputs.binary_path || steps.bin-cache-key.outputs.bin_path }}
+        SNIFF_ACTION_PATH: ${{ inputs.path }}
+        SNIFF_ACTION_SINCE: ${{ inputs.since }}
+        SNIFF_ACTION_LOOKBACK_DAYS: ${{ inputs.lookback_days }}
+        SNIFF_ACTION_LOOKBACK_COMMITS: ${{ inputs.lookback_commits }}
+        SNIFF_ACTION_CHECK: ${{ inputs.check }}
+        SNIFF_ACTION_OFFLINE: ${{ inputs.offline }}
+        SNIFF_API_KEY: ${{ inputs.api_key }}
+        SNIFF_ENDPOINT: ${{ inputs.endpoint }}
+        SNIFF_MODEL: ${{ inputs.model }}
+        SNIFF_ACTION_MAX_QUERIES: ${{ inputs.max_queries }}
+        SNIFF_ACTION_BUDGET_USD: ${{ inputs.budget_usd }}
+        SNIFF_ACTION_REPORT_MODE: ${{ inputs.report_mode }}
+        SNIFF_ACTION_ISSUE_PREFIX: ${{ inputs.issue_title_prefix }}
+        SNIFF_ACTION_FAIL_ON_FINDINGS: ${{ inputs.fail_on_findings }}
+        GITHUB_TOKEN: ${{ inputs.github_token }}
+      run: |
+        set -euo pipefail
+        python3 "${GITHUB_ACTION_PATH}/tools/action/run_digest.py"
