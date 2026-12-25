@@ -29,6 +29,8 @@ pub(crate) enum SlopKind {
     ControlFlagSpaghetti,
     MixedConcerns,
     WheelReinvention,
+    DuplicatedKnowledge,
+    ScatteredHelper,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -42,6 +44,8 @@ pub(crate) struct StructuralSlopCandidate {
     pub(crate) secondary_function: Option<String>,
     pub(crate) secondary_line: Option<usize>,
     pub(crate) secondary_end_line: Option<usize>,
+    #[serde(default)]
+    pub(crate) related_files: Vec<String>,
     pub(crate) proof_fact: String,
     pub(crate) binary_question: String,
     pub(crate) score: f64,
@@ -318,6 +322,7 @@ fn detect_s1_pass_through_wrappers(
             secondary_function: sec_fn,
             secondary_line: sec_line,
             secondary_end_line: sec_end,
+            related_files: Vec::new(),
             proof_fact,
             binary_question,
             score,
@@ -547,6 +552,7 @@ fn detect_s2_constant_plumbed_params(
                     secondary_function: Some(sample_caller.caller_qual.to_string()),
                     secondary_line: Some(sample_caller.line),
                     secondary_end_line: Some(sample_caller.line + 4),
+                    related_files: Vec::new(),
                     proof_fact: format!(
                         "Parameter `{pname}` of internal `{}` ({} call sites) has zero semantic path to any return, throw, or side effect",
                         func.qual_name,
@@ -605,6 +611,7 @@ fn detect_s2_constant_plumbed_params(
                         secondary_function: Some(sample_caller.caller_qual.to_string()),
                         secondary_line: Some(sample_caller.line),
                         secondary_end_line: Some(sample_caller.line + 4),
+                        related_files: Vec::new(),
                         proof_fact: format!(
                             "Internal `{}` is called at {} site(s) across {} file(s), and parameter `{pname}` is {val_desc} at 100% of call sites{}",
                             func.qual_name,
@@ -1187,6 +1194,7 @@ fn detect_s3_semantic_clone_pairs(
                     secondary_function: Some(fb.func.qual_name.clone()),
                     secondary_line: Some(fb.func.start_line),
                     secondary_end_line: Some(fb.func.end_line),
+                    related_files: Vec::new(),
                     proof_fact: format!(
                         "{} RVSDG semantic clone ({:.0}% structural/dataflow overlap): `{}` ({} LOC) vs `{}` ({} LOC){cross_package_note}",
                         if cross_file { "Cross-file" } else { "Same-file" },
@@ -1387,6 +1395,7 @@ pub(crate) fn detect_s4_dead_internal_helpers(
             secondary_function: None,
             secondary_line: None,
             secondary_end_line: None,
+            related_files: Vec::new(),
             proof_fact: format!(
                 "Internal helper `{}` ({loc} LOC) in `{file}` has 0 references anywhere in the repository outside its own body",
                 func.qual_name
@@ -1641,6 +1650,7 @@ pub(crate) fn detect_s5_ceremony_compression(
                     secondary_function: sec_fn,
                     secondary_line: sec_line,
                     secondary_end_line: sec_end,
+                    related_files: Vec::new(),
                     proof_fact: format!(
                         "{scope_prefix} `{}` by {:.0}% (cost {} -> {}): inlined_wrappers={:?}, deforested_fields={}, collapsed_branches={}, dead_params={:?}",
                         func.qual_name,
@@ -1983,6 +1993,7 @@ pub(crate) fn detect_s7_single_impl_abstractions(
             secondary_function: Some(impl_name.clone()),
             secondary_line: Some(impl_line),
             secondary_end_line: Some(impl_line + 12),
+            related_files: Vec::new(),
             proof_fact: format!(
                 "{} `{}` ({loc} LOC, {} methods) in `{}` has literally 1 concrete implementation (`{impl_name}` in `{impl_file}:{impl_line}`) and 0 test/mock implementations across the repository",
                 d.kind_label, d.name, d.method_count, d.file
@@ -2499,4 +2510,1015 @@ fn find_idents_in_non_indexed_files(
         }
     }
     found
+}
+
+// ============================================================================
+// S8: Duplicated Knowledge (Value Sets, Regexes, Type Schemas)
+// S9: Scattered Short Helpers (3+ files, body-similarity gated, divergence-aware)
+// ============================================================================
+
+fn lang_family(lang: &str) -> &'static str {
+    match lang {
+        "typescript" | "javascript" => "js",
+        "python" => "py",
+        "rust" => "rs",
+        _ => "other",
+    }
+}
+
+fn is_version_snapshot_path(rel: &str) -> bool {
+    rel.split('/').any(|seg| {
+        let lower = seg.to_ascii_lowercase();
+        let trimmed = lower.trim_start_matches('_');
+        if let Some(rest) = trimmed.strip_prefix('v') {
+            // e.g. `_v2025_11_25`, `v2024_01`, `v2025-06-18`
+            rest.len() >= 6
+                && rest.starts_with("20")
+                && rest.chars().take(4).all(|c| c.is_ascii_digit())
+                && rest[4..].starts_with(['_', '-'])
+        } else {
+            false
+        }
+    })
+}
+
+fn is_sdk_package_path(rel: &str) -> bool {
+    rel.split('/').any(|seg| {
+        let lower = seg.to_ascii_lowercase();
+        lower.ends_with("-sdk")
+            || lower.ends_with("_sdk")
+            || lower.starts_with("sdk-")
+            || lower.starts_with("sdk_")
+            || lower == "native"
+    })
+}
+
+fn strip_api_version_segment(rel: &str) -> String {
+    rel.split('/')
+        .map(|seg| {
+            let lower = seg.to_ascii_lowercase();
+            if lower.len() >= 2
+                && lower.starts_with('v')
+                && lower[1..].chars().all(|c| c.is_ascii_digit())
+            {
+                "<v>"
+            } else {
+                seg
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn is_sibling_api_version_cluster(files: &[&str]) -> bool {
+    if files.len() < 2 {
+        return false;
+    }
+    let normalized: HashSet<String> = files.iter().map(|f| strip_api_version_segment(f)).collect();
+    normalized.len() == 1
+}
+
+fn is_cross_sdk_mirror_cluster(files: &[&str]) -> bool {
+    if files.len() < 2 {
+        return false;
+    }
+    // If any file is in a dedicated `*-sdk` / `native` package and all files live in
+    // distinct top-level packages, treat it as an intentional SDK/API boundary mirror.
+    let any_sdk = files.iter().any(|f| is_sdk_package_path(f));
+    if !any_sdk {
+        return false;
+    }
+    let pkgs: HashSet<Option<&str>> = files.iter().map(|f| monorepo_package_id(f)).collect();
+    pkgs.len() == files.len()
+}
+
+fn is_generic_value_literal(s: &str) -> bool {
+    matches!(
+        s.to_ascii_lowercase().as_str(),
+        "get"
+            | "post"
+            | "put"
+            | "patch"
+            | "delete"
+            | "head"
+            | "options"
+            | "connect"
+            | "trace"
+            | "true"
+            | "false"
+            | "null"
+            | "none"
+            | "undefined"
+            | "nan"
+            | "string"
+            | "number"
+            | "boolean"
+            | "object"
+            | "array"
+            | "integer"
+            | "float"
+            | "bytes"
+            | "any"
+            | "unknown"
+            | "void"
+            | "never"
+            | "utf-8"
+            | "utf8"
+            | "ascii"
+            | "base64"
+            | "hex"
+            | "json"
+            | "text"
+            | "html"
+            | "xml"
+            | "csv"
+            | "id"
+            | "name"
+            | "type"
+            | "data"
+            | "error"
+            | "status"
+            | "message"
+            | "value"
+            | "key"
+            | "keys"
+            | "index"
+            | "default"
+            | "info"
+            | "warn"
+            | "warning"
+            | "debug"
+            | "fatal"
+            | "critical"
+            | "asc"
+            | "desc"
+            | "left"
+            | "right"
+            | "top"
+            | "bottom"
+            | "center"
+            | "start"
+            | "end"
+            | "xs"
+            | "sm"
+            | "md"
+            | "lg"
+            | "xl"
+            | "2xl"
+            | "small"
+            | "medium"
+            | "large"
+            | "http"
+            | "https"
+            | "ws"
+            | "wss"
+            | "localhost"
+            | "127.0.0.1"
+            | "0.0.0.0"
+            | "dev"
+            | "development"
+            | "prod"
+            | "production"
+            | "test"
+            | "testing"
+            | "staging"
+            | "local"
+            | "darwin"
+            | "linux"
+            | "win32"
+            | "windows"
+            | "macos"
+            | "android"
+            | "ios"
+            | "read"
+            | "write"
+            | "create"
+            | "update"
+            | "remove"
+            | "list"
+            | "all"
+            | "auto"
+            | "manual"
+            | "open"
+            | "closed"
+            | "pending"
+            | "active"
+            | "inactive"
+            | "enabled"
+            | "disabled"
+            | "success"
+            | "failed"
+            | "failure"
+            | "ok"
+            | "cancel"
+            | "cancelled"
+            | "canceled"
+            | "user"
+            | "assistant"
+            | "system"
+            | "tool"
+            | "function"
+            | "developer"
+    )
+}
+
+fn is_meaningful_value_set(vals: &[String]) -> bool {
+    if !(3..=25).contains(&vals.len()) {
+        return false;
+    }
+    let non_generic = vals
+        .iter()
+        .filter(|v| v.len() >= 2 && !is_generic_value_literal(v))
+        .count();
+    if non_generic < 3 {
+        return false;
+    }
+    // Skip file-extension lists (`.ts`, `.tsx`, `.js`) and CLI flag lists (`--foo`, `--bar`).
+    if vals.iter().all(|v| v.starts_with('.') && v.len() <= 7) {
+        return false;
+    }
+    if vals.iter().all(|v| v.starts_with("--")) {
+        return false;
+    }
+    // Skip prose / long sentences / multi-line strings.
+    if vals
+        .iter()
+        .any(|v| v.len() > 48 || v.contains('\n') || (v.contains(' ') && v.len() > 26))
+    {
+        return false;
+    }
+    true
+}
+
+fn is_meaningful_regex(pat: &str) -> bool {
+    if !(10..=140).contains(&pat.len()) {
+        return false;
+    }
+    if pat.starts_with('*') || pat.starts_with(' ') || pat.starts_with('/') || pat.contains("://") {
+        return false;
+    }
+    // Require at least 2 regex structural features (character classes, groups, escapes, anchors, quantifiers).
+    let bytes = pat.as_bytes();
+    let mut meta = 0usize;
+    let mut has_group_or_class = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' if i + 1 < bytes.len() => {
+                if matches!(
+                    bytes[i + 1],
+                    b'd' | b'D' | b'w' | b'W' | b's' | b'S' | b'b' | b'B' | b'u' | b'x' | b'p'
+                ) {
+                    meta += 1;
+                }
+                i += 2;
+                continue;
+            }
+            b'[' | b'(' | b'|' => {
+                meta += 1;
+                has_group_or_class = true;
+            }
+            b'+' | b'*' | b'?' | b'^' | b'$' | b'{' => {
+                meta += 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if meta < 2 {
+        return false;
+    }
+    if pat.len() <= 14 && !has_group_or_class {
+        return false;
+    }
+    true
+}
+
+fn is_generic_schema_field(f: &str) -> bool {
+    matches!(
+        f.to_ascii_lowercase().as_str(),
+        "id" | "name"
+            | "type"
+            | "kind"
+            | "status"
+            | "state"
+            | "data"
+            | "error"
+            | "message"
+            | "value"
+            | "description"
+            | "title"
+            | "label"
+            | "metadata"
+            | "meta"
+            | "created_at"
+            | "updated_at"
+            | "deleted_at"
+            | "createdat"
+            | "updatedat"
+            | "deletedat"
+            | "timestamp"
+            | "version"
+            | "code"
+            | "reason"
+            | "result"
+            | "items"
+            | "total"
+            | "count"
+    )
+}
+
+fn is_meaningful_schema_fields(fields: &[String]) -> bool {
+    if fields.len() < 4 {
+        return false;
+    }
+    let domain_specific = fields
+        .iter()
+        .filter(|f| f.len() >= 2 && !is_generic_schema_field(f))
+        .count();
+    domain_specific >= 2
+}
+
+fn pick_shared_file_index(files: &[&str]) -> usize {
+    files
+        .iter()
+        .enumerate()
+        .min_by_key(|(_, rel)| {
+            let lower = rel.to_ascii_lowercase();
+            let is_shared = lower.contains("/shared/")
+                || lower.contains("/common/")
+                || lower.contains("/core/")
+                || lower.contains("/lib/")
+                || lower.contains("/util")
+                || lower.contains("/types")
+                || lower.contains("/contracts/")
+                || lower.contains("/constants");
+            (if is_shared { 0usize } else { 1usize }, rel.len(), *rel)
+        })
+        .map(|(i, _)| i)
+        .unwrap_or(0)
+}
+
+fn format_file_preview(files: &[&str], max_show: usize) -> String {
+    let shown: Vec<&str> = files.iter().copied().take(max_show).collect();
+    if files.len() > max_show {
+        format!("{} (+{} more)", shown.join(", "), files.len() - max_show)
+    } else {
+        shown.join(", ")
+    }
+}
+
+/// S8: Detect duplicated domain knowledge across files in the same language & non-mirror boundary:
+/// - Repeated string-literal value sets / enums (`>= 3` non-generic strings across `>= 2` files)
+/// - Repeated non-trivial regex patterns (`>= 10` chars across `>= 2` files)
+/// - Repeated structural type schemas / interfaces / dataclasses / structs (`>= 4` fields across `>= 2` files)
+pub(crate) fn detect_s8_duplicated_knowledge(
+    cone: &LocalConeIndex,
+) -> Vec<StructuralSlopCandidate> {
+    let mut results = Vec::new();
+
+    type KnowledgeSiteMap<'a> = BTreeMap<&'a str, (&'a str, usize, usize)>;
+    // Keyed by (lang_family, sorted_values) -> file -> (owner, line, end_line)
+    let mut valset_map: BTreeMap<(&'static str, Vec<String>), KnowledgeSiteMap<'_>> =
+        BTreeMap::new();
+    // Keyed by (lang_family, pattern) -> file -> (owner, line, end_line)
+    let mut regex_map: BTreeMap<(&'static str, &str), KnowledgeSiteMap<'_>> = BTreeMap::new();
+    // Keyed by (lang_family, sorted_fields) -> file -> (type_name, line, end_line)
+    let mut schema_map: BTreeMap<(&'static str, Vec<String>), KnowledgeSiteMap<'_>> =
+        BTreeMap::new();
+
+    for (rel, ir) in &cone.files {
+        if is_version_snapshot_path(rel) {
+            continue;
+        }
+        let lf = lang_family(&ir.language);
+        for vs in &ir.value_sets {
+            if is_meaningful_value_set(&vs.values) {
+                valset_map
+                    .entry((lf, vs.values.clone()))
+                    .or_default()
+                    .entry(rel.as_str())
+                    .or_insert((vs.owner.as_str(), vs.line, vs.end_line));
+            }
+        }
+        for rx in &ir.regex_literals {
+            if is_meaningful_regex(&rx.pattern) {
+                regex_map
+                    .entry((lf, rx.pattern.as_str()))
+                    .or_default()
+                    .entry(rel.as_str())
+                    .or_insert((rx.owner.as_str(), rx.line, rx.end_line));
+            }
+        }
+        for sc in &ir.type_schemas {
+            if is_meaningful_schema_fields(&sc.fields) {
+                schema_map
+                    .entry((lf, sc.fields.clone()))
+                    .or_default()
+                    .entry(rel.as_str())
+                    .or_insert((sc.name.as_str(), sc.line, sc.end_line));
+            }
+        }
+    }
+
+    // 8A: Duplicated Value Sets
+    for ((_, vals), by_file) in valset_map {
+        if by_file.len() < 2 {
+            continue;
+        }
+        let files: Vec<&str> = by_file.keys().copied().collect();
+        if is_sibling_api_version_cluster(&files) || is_cross_sdk_mirror_cluster(&files) {
+            continue;
+        }
+        let canon_idx = pick_shared_file_index(&files);
+        let prim_idx = if canon_idx == 0 { 1 } else { 0 };
+        let prim_file = files[prim_idx];
+        let sec_file = files[canon_idx];
+        let &(prim_owner, prim_line, prim_end) = &by_file[prim_file];
+        let &(sec_owner, sec_line, sec_end) = &by_file[sec_file];
+
+        let preview_vals: Vec<String> = vals.iter().take(6).map(|v| format!("'{v}'")).collect();
+        let vals_str = if vals.len() > 6 {
+            format!("[{}, +{} more]", preview_vals.join(", "), vals.len() - 6)
+        } else {
+            format!("[{}]", preview_vals.join(", "))
+        };
+        let pkgs: HashSet<Option<&str>> = files.iter().map(|f| monorepo_package_id(f)).collect();
+        let cross_pkg = if pkgs.len() > 1 {
+            " (cross-package)"
+        } else {
+            ""
+        };
+
+        results.push(StructuralSlopCandidate {
+            kind: SlopKind::DuplicatedKnowledge,
+            primary_file: prim_file.to_string(),
+            primary_function: format!("value_set:{prim_owner}"),
+            primary_line: prim_line,
+            primary_end_line: prim_end,
+            secondary_file: Some(sec_file.to_string()),
+            secondary_function: Some(format!("value_set:{sec_owner}")),
+            secondary_line: Some(sec_line),
+            secondary_end_line: Some(sec_end),
+            related_files: files.iter().map(|f| (*f).to_string()).collect(),
+            proof_fact: format!(
+                "Duplicated value set ({} files{cross_pkg}): {vals_str} declared across {}",
+                files.len(),
+                format_file_preview(&files, 4)
+            ),
+            binary_question: format!(
+                "The literal value set {vals_str} is re-declared in {} separate files (including `{prim_file}:{prim_line}` and `{sec_file}:{sec_line}`). Do these copies encode the same domain contract/allowed values such that changing one would force changing the others (YES), or are they independent coincidental lists (NO)?",
+                files.len()
+            ),
+            score: 0.76 + (files.len().min(6) as f64 * 0.03),
+        });
+    }
+
+    // 8B: Duplicated Regexes
+    for ((_, pat), by_file) in regex_map {
+        if by_file.len() < 2 {
+            continue;
+        }
+        let files: Vec<&str> = by_file.keys().copied().collect();
+        if is_sibling_api_version_cluster(&files) || is_cross_sdk_mirror_cluster(&files) {
+            continue;
+        }
+        let canon_idx = pick_shared_file_index(&files);
+        let prim_idx = if canon_idx == 0 { 1 } else { 0 };
+        let prim_file = files[prim_idx];
+        let sec_file = files[canon_idx];
+        let &(prim_owner, prim_line, prim_end) = &by_file[prim_file];
+        let &(sec_owner, sec_line, sec_end) = &by_file[sec_file];
+        let pat_short = if pat.len() > 64 {
+            format!("{}...", &pat[..64])
+        } else {
+            pat.to_string()
+        };
+        let pkgs: HashSet<Option<&str>> = files.iter().map(|f| monorepo_package_id(f)).collect();
+        let cross_pkg = if pkgs.len() > 1 {
+            " (cross-package)"
+        } else {
+            ""
+        };
+
+        results.push(StructuralSlopCandidate {
+            kind: SlopKind::DuplicatedKnowledge,
+            primary_file: prim_file.to_string(),
+            primary_function: format!("regex:{prim_owner}"),
+            primary_line: prim_line,
+            primary_end_line: prim_end,
+            secondary_file: Some(sec_file.to_string()),
+            secondary_function: Some(format!("regex:{sec_owner}")),
+            secondary_line: Some(sec_line),
+            secondary_end_line: Some(sec_end),
+            related_files: files.iter().map(|f| (*f).to_string()).collect(),
+            proof_fact: format!(
+                "Duplicated regex ({} files{cross_pkg}): `/{pat_short}/` declared across {}",
+                files.len(),
+                format_file_preview(&files, 4)
+            ),
+            binary_question: format!(
+                "Regex `/{pat_short}/` is duplicated in {} separate files (including `{prim_file}:{prim_line}` and `{sec_file}:{sec_line}`). Do these copies enforce the same validation/parsing rule that should share one constant or helper (YES), or are they unrelated patterns (NO)?",
+                files.len()
+            ),
+            score: 0.78 + (files.len().min(6) as f64 * 0.03),
+        });
+    }
+
+    // 8C: Duplicated Structural Type Schemas
+    for ((_, fields), by_file) in schema_map {
+        if by_file.len() < 2 {
+            continue;
+        }
+        let files: Vec<&str> = by_file.keys().copied().collect();
+        if is_sibling_api_version_cluster(&files) || is_cross_sdk_mirror_cluster(&files) {
+            continue;
+        }
+        let canon_idx = pick_shared_file_index(&files);
+        let prim_idx = if canon_idx == 0 { 1 } else { 0 };
+        let prim_file = files[prim_idx];
+        let sec_file = files[canon_idx];
+        let &(prim_name, prim_line, prim_end) = &by_file[prim_file];
+        let &(sec_name, sec_line, sec_end) = &by_file[sec_file];
+        let distinct_names: BTreeSet<&str> = by_file.values().map(|v| v.0).collect();
+        let names_str: String = distinct_names
+            .iter()
+            .copied()
+            .take(4)
+            .collect::<Vec<_>>()
+            .join(" / ");
+        let fpreview: Vec<&str> = fields.iter().map(String::as_str).take(6).collect();
+        let fields_str = if fields.len() > 6 {
+            format!("[{}, +{} more]", fpreview.join(", "), fields.len() - 6)
+        } else {
+            format!("[{}]", fpreview.join(", "))
+        };
+        let pkgs: HashSet<Option<&str>> = files.iter().map(|f| monorepo_package_id(f)).collect();
+        let cross_pkg = if pkgs.len() > 1 {
+            " (cross-package)"
+        } else {
+            ""
+        };
+
+        results.push(StructuralSlopCandidate {
+            kind: SlopKind::DuplicatedKnowledge,
+            primary_file: prim_file.to_string(),
+            primary_function: prim_name.to_string(),
+            primary_line: prim_line,
+            primary_end_line: prim_end,
+            secondary_file: Some(sec_file.to_string()),
+            secondary_function: Some(sec_name.to_string()),
+            secondary_line: Some(sec_line),
+            secondary_end_line: Some(sec_end),
+            related_files: files.iter().map(|f| (*f).to_string()).collect(),
+            proof_fact: format!(
+                "Duplicated schema ({} files, {} identical fields{cross_pkg}): `{names_str}` with fields {fields_str} across {}",
+                files.len(),
+                fields.len(),
+                format_file_preview(&files, 4)
+            ),
+            binary_question: format!(
+                "`{prim_name}` ({prim_file}:{prim_line}) and `{sec_name}` ({sec_file}:{sec_line}) (total {} files) declare the exact same {}-field shape {fields_str}. Do they represent the same domain contract that should be unified (YES), or intentionally decoupled boundary types (NO)?",
+                files.len(),
+                fields.len()
+            ),
+            score: 0.79 + (files.len().min(6) as f64 * 0.03),
+        });
+    }
+
+    results
+}
+
+fn normalize_helper_name(name: &str) -> String {
+    name.chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+fn is_generic_scattered_helper_name(norm: &str) -> bool {
+    matches!(
+        norm,
+        "main"
+            | "init"
+            | "setup"
+            | "teardown"
+            | "render"
+            | "handler"
+            | "handle"
+            | "run"
+            | "start"
+            | "stop"
+            | "close"
+            | "reset"
+            | "clear"
+            | "clean"
+            | "cleanup"
+            | "validate"
+            | "parse"
+            | "format"
+            | "update"
+            | "create"
+            | "remove"
+            | "delete"
+            | "fetch"
+            | "load"
+            | "save"
+            | "send"
+            | "process"
+            | "execute"
+            | "build"
+            | "default"
+            | "clone"
+            | "serialize"
+            | "deserialize"
+            | "index"
+            | "isempty"
+            | "tostring"
+            | "asstr"
+            | "tojson"
+            | "fromjson"
+            | "fromdict"
+            | "todict"
+            | "convert"
+            | "transform"
+            | "filter"
+            | "reduce"
+            | "search"
+            | "match"
+            | "check"
+            | "verify"
+            | "assert"
+            | "helper"
+            | "wrapper"
+            | "factory"
+            | "register"
+            | "unregister"
+            | "subscribe"
+            | "unsubscribe"
+            | "connect"
+            | "disconnect"
+            | "write"
+            | "flush"
+            | "health"
+            | "config"
+            | "configure"
+            | "resolve"
+            | "normalize"
+            | "sanitize"
+            | "encode"
+            | "decode"
+            | "apply"
+            | "merge"
+            | "compare"
+            | "debug"
+            | "error"
+            | "trace"
+            | "print"
+            | "display"
+            | "mount"
+            | "unmount"
+            | "destroy"
+            | "dispose"
+            | "dispatch"
+            | "first"
+            | "append"
+            | "insert"
+            | "install"
+            | "uninstall"
+            | "callback"
+            | "getheaders"
+            | "getconfig"
+            | "getclient"
+            | "getlogger"
+            | "getstatus"
+            | "getvalue"
+            | "isvalid"
+            | "isready"
+            | "isenabled"
+            | "isactive"
+            | "shouldretry"
+            | "canretry"
+            | "layout"
+            | "screen"
+            | "modal"
+            | "dialog"
+            | "button"
+            | "header"
+            | "footer"
+            | "sidebar"
+            | "navbar"
+            | "panel"
+            | "input"
+            | "select"
+            | "table"
+            | "badge"
+            | "tooltip"
+    )
+}
+
+fn build_short_helper_bag(func: &RvsdgFunction) -> BTreeMap<String, usize> {
+    let mut bag = BTreeMap::<String, usize>::new();
+    for n in &func.nodes {
+        match &n.op {
+            RvsdgOp::Call { callee, .. } => {
+                *bag.entry(format!("call:{callee}")).or_insert(0) += 3;
+            }
+            RvsdgOp::ObjGet { field, .. } => {
+                *bag.entry(format!("field:{field}")).or_insert(0) += 2;
+            }
+            RvsdgOp::Binary { op, .. } => {
+                *bag.entry(format!("bin:{op:?}")).or_insert(0) += 2;
+            }
+            RvsdgOp::Unary { op, .. } => {
+                *bag.entry(format!("un:{op:?}")).or_insert(0) += 2;
+            }
+            RvsdgOp::Const(ConstVal::Str(s)) if !s.is_empty() && s.len() <= 32 => {
+                *bag.entry(format!("str:{s}")).or_insert(0) += 2;
+            }
+            RvsdgOp::Gamma { .. } => {
+                *bag.entry("gamma".to_string()).or_insert(0) += 1;
+            }
+            RvsdgOp::Theta { .. } => {
+                *bag.entry("theta".to_string()).or_insert(0) += 2;
+            }
+            RvsdgOp::Effect { kind, .. } => {
+                *bag.entry(format!("eff:{kind:?}")).or_insert(0) += 2;
+            }
+            RvsdgOp::IndexGet { .. } | RvsdgOp::Slice { .. } => {
+                *bag.entry("index".to_string()).or_insert(0) += 1;
+            }
+            _ => {}
+        }
+    }
+    bag
+}
+
+fn bag_weighted_jaccard(a: &BTreeMap<String, usize>, b: &BTreeMap<String, usize>) -> f64 {
+    if a.is_empty() && b.is_empty() {
+        return 0.0;
+    }
+    let mut inter = 0usize;
+    let mut union = 0usize;
+    for (k, &va) in a {
+        let vb = b.get(k).copied().unwrap_or(0);
+        inter += va.min(vb);
+        union += va.max(vb);
+    }
+    for (k, &vb) in b {
+        if !a.contains_key(k) {
+            union += vb;
+        }
+    }
+    if union == 0 {
+        0.0
+    } else {
+        inter as f64 / union as f64
+    }
+}
+
+fn func_returns_empty_or_false(func: &RvsdgFunction) -> bool {
+    func.return_nodes
+        .iter()
+        .any(|(nid, _, _)| match &func.node(*nid).op {
+            RvsdgOp::Const(
+                ConstVal::Null | ConstVal::Bool(false) | ConstVal::EmptyList | ConstVal::EmptyObj,
+            ) => true,
+            RvsdgOp::Const(ConstVal::Str(s)) => s.is_empty(),
+            _ => false,
+        })
+}
+
+/// S9: Detect short utility helpers (3–35 LOC) scattered across `>= 3` distinct files in the same
+/// language family, gated by RVSDG body similarity (preventing name-only collisions) and enriched
+/// with behavioral-divergence analysis and canonical-copy selection.
+pub(crate) fn detect_s9_scattered_helpers(cone: &LocalConeIndex) -> Vec<StructuralSlopCandidate> {
+    // Count repo-wide call-site fan-in per short callee name to help rank the canonical copy.
+    let mut caller_counts: HashMap<&str, usize> = HashMap::new();
+    for ir in cone.files.values() {
+        for func in &ir.functions {
+            for node in &func.nodes {
+                if let RvsdgOp::Call { callee, .. } = &node.op {
+                    *caller_counts.entry(callee.as_str()).or_insert(0) += 1;
+                }
+            }
+        }
+    }
+
+    // Group candidate top-level helpers by (lang_family, normalized_name).
+    let mut groups: BTreeMap<(&'static str, String), BTreeMap<&str, &RvsdgFunction>> =
+        BTreeMap::new();
+    for (rel, ir) in &cone.files {
+        if is_version_snapshot_path(rel) {
+            continue;
+        }
+        let lf = lang_family(&ir.language);
+        for func in &ir.functions {
+            // Top-level module helpers only (skip methods on classes/impls).
+            if func.qual_name != func.name {
+                continue;
+            }
+            // Skip PascalCase React components in JS/TS.
+            if lf == "js"
+                && func
+                    .name
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_uppercase())
+            {
+                continue;
+            }
+            if func.name.starts_with("__") || func.name.starts_with("test_") {
+                continue;
+            }
+            let loc = func.loc();
+            if !(3..=35).contains(&loc) {
+                continue;
+            }
+            let norm = normalize_helper_name(&func.name);
+            if norm.len() < 5 || is_generic_scattered_helper_name(&norm) {
+                continue;
+            }
+            groups
+                .entry((lf, norm))
+                .or_default()
+                .entry(rel.as_str())
+                .or_insert(func);
+        }
+    }
+
+    let mut results = Vec::new();
+    for ((_, _norm), by_file) in groups {
+        if by_file.len() < 3 {
+            continue;
+        }
+        let entries: Vec<(&str, &RvsdgFunction, BTreeMap<String, usize>)> = by_file
+            .into_iter()
+            .map(|(f, func)| (f, func, build_short_helper_bag(func)))
+            .collect();
+
+        // Body-similarity gate: select the largest cohesive subset around a medoid where every
+        // member has weighted Jaccard >= 0.30 against the medoid. This kills unrelated functions
+        // that merely happen to share a name (e.g. `install()` in unrelated subsystems).
+        let mut best_cluster: Vec<usize> = Vec::new();
+        for seed in 0..entries.len() {
+            if entries[seed].2.is_empty() {
+                continue;
+            }
+            let mut members = vec![seed];
+            for other in 0..entries.len() {
+                if other == seed || entries[other].2.is_empty() {
+                    continue;
+                }
+                let sim = bag_weighted_jaccard(&entries[seed].2, &entries[other].2);
+                if sim >= 0.30 {
+                    members.push(other);
+                }
+            }
+            if members.len() > best_cluster.len() {
+                best_cluster = members;
+            }
+        }
+        if best_cluster.len() < 3 {
+            continue;
+        }
+        best_cluster.sort_unstable();
+        let cluster: Vec<(&str, &RvsdgFunction)> = best_cluster
+            .iter()
+            .map(|&i| (entries[i].0, entries[i].1))
+            .collect();
+        let files: Vec<&str> = cluster.iter().map(|(f, _)| *f).collect();
+        if is_cross_sdk_mirror_cluster(&files) {
+            continue;
+        }
+
+        // Pick canonical copy: prefer shared/utils/lib/core path, then exported, then most callers, then shortest path.
+        let canon_pos = cluster
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, (rel, func))| {
+                let lower = rel.to_ascii_lowercase();
+                let is_shared = lower.contains("/util")
+                    || lower.contains("/utils")
+                    || lower.contains("/shared")
+                    || lower.contains("/common")
+                    || lower.contains("/core")
+                    || lower.contains("/lib/")
+                    || lower.contains("/helpers");
+                let callers = caller_counts.get(func.name.as_str()).copied().unwrap_or(0);
+                (
+                    if is_shared { 0usize } else { 1usize },
+                    if func.is_exported { 0usize } else { 1usize },
+                    usize::MAX.saturating_sub(callers),
+                    rel.len(),
+                    *rel,
+                )
+            })
+            .map(|(i, _)| i)
+            .unwrap_or(0);
+
+        let (canon_file, canon_fn) = cluster[canon_pos];
+        let canon_throws = !canon_fn.throw_nodes.is_empty();
+        let canon_arity = canon_fn.params.len();
+
+        // Pick the most divergent non-canonical copy as primary (so the oracle & user immediately see drift!).
+        let prim_pos = cluster
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != canon_pos)
+            .max_by_key(|(_, (_, func))| {
+                let throw_diff = usize::from(func.throw_nodes.is_empty() == canon_throws);
+                let async_diff = usize::from(func.is_async != canon_fn.is_async);
+                let arity_diff = usize::from(func.params.len() != canon_arity);
+                (throw_diff * 4 + async_diff * 2 + arity_diff, func.loc())
+            })
+            .map(|(i, _)| i)
+            .unwrap_or(if canon_pos == 0 { 1 } else { 0 });
+        let (prim_file, prim_fn) = cluster[prim_pos];
+
+        // Build concrete behavioral-divergence summary.
+        let throws_cnt = cluster
+            .iter()
+            .filter(|(_, f)| !f.throw_nodes.is_empty())
+            .count();
+        let ret_empty_cnt = cluster
+            .iter()
+            .filter(|(_, f)| func_returns_empty_or_false(f))
+            .count();
+        let async_cnt = cluster.iter().filter(|(_, f)| f.is_async).count();
+        let arities: BTreeSet<usize> = cluster.iter().map(|(_, f)| f.params.len()).collect();
+        let min_loc = cluster.iter().map(|(_, f)| f.loc()).min().unwrap_or(0);
+        let max_loc = cluster.iter().map(|(_, f)| f.loc()).max().unwrap_or(0);
+
+        let mut drift_notes: Vec<String> = Vec::new();
+        if throws_cnt > 0 && throws_cnt < cluster.len() {
+            drift_notes.push(format!(
+                "error-handling drift: {throws_cnt} throw/raise vs {} non-throwing",
+                cluster.len() - throws_cnt
+            ));
+        }
+        if ret_empty_cnt > 0 && ret_empty_cnt < cluster.len() {
+            drift_notes.push(format!(
+                "{ret_empty_cnt}/{} return empty/null/false",
+                cluster.len()
+            ));
+        }
+        if async_cnt > 0 && async_cnt < cluster.len() {
+            drift_notes.push(format!(
+                "{async_cnt} async vs {} sync",
+                cluster.len() - async_cnt
+            ));
+        }
+        if arities.len() > 1 {
+            let a_str: Vec<String> = arities.iter().map(ToString::to_string).collect();
+            drift_notes.push(format!("arity varies [{}]", a_str.join(", ")));
+        }
+        drift_notes.push(format!("LOC {min_loc}-{max_loc}"));
+        let has_behavioral_drift = (throws_cnt > 0 && throws_cnt < cluster.len())
+            || (async_cnt > 0 && async_cnt < cluster.len())
+            || arities.len() > 1;
+
+        let pkgs: HashSet<Option<&str>> = files.iter().map(|f| monorepo_package_id(f)).collect();
+        let cross_pkg = if pkgs.len() > 1 {
+            " (cross-package)"
+        } else {
+            ""
+        };
+        let other_files: Vec<&str> = files.iter().copied().filter(|f| *f != canon_file).collect();
+
+        results.push(StructuralSlopCandidate {
+            kind: SlopKind::ScatteredHelper,
+            primary_file: prim_file.to_string(),
+            primary_function: prim_fn.qual_name.clone(),
+            primary_line: prim_fn.start_line,
+            primary_end_line: prim_fn.end_line,
+            secondary_file: Some(canon_file.to_string()),
+            secondary_function: Some(canon_fn.qual_name.clone()),
+            secondary_line: Some(canon_fn.start_line),
+            secondary_end_line: Some(canon_fn.end_line),
+            related_files: files.iter().map(|f| (*f).to_string()).collect(),
+            proof_fact: format!(
+                "Scattered helper `{}` duplicated across {} files{cross_pkg} ({}). Canonical candidate: `{canon_file}:{}` (`{}`). Other copies: {}",
+                canon_fn.name,
+                cluster.len(),
+                drift_notes.join("; "),
+                canon_fn.start_line,
+                canon_fn.name,
+                format_file_preview(&other_files, 4)
+            ),
+            binary_question: format!(
+                "Helper `{}` is independently re-implemented across {} files ({}). Compare `{prim_file}:{}` against canonical candidate `{canon_file}:{}`: are these redundant copies of the same utility worth consolidating into one shared helper (YES), or intentionally distinct module-specific helpers (NO)?",
+                canon_fn.name,
+                cluster.len(),
+                drift_notes.join("; "),
+                prim_fn.start_line,
+                canon_fn.start_line
+            ),
+            score: 0.80
+                + if has_behavioral_drift { 0.08 } else { 0.0 }
+                + (cluster.len().min(8) as f64 * 0.02),
+        });
+    }
+
+    results
 }

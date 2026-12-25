@@ -17,7 +17,8 @@ use super::report::{
 use super::slop::{
     DriftedCloneCandidate, SlopKind, StructuralSlopCandidate, analyze_cross_file_slop,
     detect_drifted_clone_guards, detect_s4_dead_internal_helpers, detect_s5_ceremony_compression,
-    detect_s7_single_impl_abstractions, is_generated_source,
+    detect_s7_single_impl_abstractions, detect_s8_duplicated_knowledge,
+    detect_s9_scattered_helpers, is_generated_source,
 };
 use super::summaries::{FunctionSummary, LocalConeIndex};
 use clap::ValueEnum;
@@ -441,6 +442,24 @@ pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
                         .insert((cand.primary_file.clone(), cand.primary_function.clone()));
                     slop_candidates.push(cand);
                 }
+            }
+        }
+        // S8: Duplicated domain knowledge (value sets, regexes, structural schemas)
+        for cand in detect_s8_duplicated_knowledge(&ctx.cone) {
+            let primary_match = is_in_scope(&cand.primary_file);
+            let secondary_match = cand.secondary_file.as_deref().is_some_and(is_in_scope);
+            let related_match = cand.related_files.iter().any(|f| is_in_scope(f));
+            if primary_match || secondary_match || related_match {
+                slop_candidates.push(cand);
+            }
+        }
+        // S9: Scattered short utility helpers (3+ files, body-similarity gated, divergence-aware)
+        for cand in detect_s9_scattered_helpers(&ctx.cone) {
+            let primary_match = is_in_scope(&cand.primary_file);
+            let secondary_match = cand.secondary_file.as_deref().is_some_and(is_in_scope);
+            let related_match = cand.related_files.iter().any(|f| is_in_scope(f));
+            if primary_match || secondary_match || related_match {
+                slop_candidates.push(cand);
             }
         }
         // B1/B2/B3: Single-function procedural bloat suite (`bloat.rs`)
@@ -1087,6 +1106,8 @@ fn slop_kind_label(kind: SlopKind) -> &'static str {
         SlopKind::ControlFlagSpaghetti => "b1-control-flag-spaghetti",
         SlopKind::MixedConcerns => "b2-mixed-concerns",
         SlopKind::WheelReinvention => "b3-wheel-reinvention",
+        SlopKind::DuplicatedKnowledge => "s8-duplicated-knowledge",
+        SlopKind::ScatteredHelper => "s9-scattered-helper",
     }
 }
 
@@ -1256,30 +1277,21 @@ fn select_balanced_slop(
     candidates: Vec<StructuralSlopCandidate>,
     limit: usize,
 ) -> Vec<StructuralSlopCandidate> {
-    let mut by_kind: [Vec<StructuralSlopCandidate>; 10] = [
-        Vec::new(),
-        Vec::new(),
-        Vec::new(),
-        Vec::new(),
-        Vec::new(),
-        Vec::new(),
-        Vec::new(),
-        Vec::new(),
-        Vec::new(),
-        Vec::new(),
-    ];
+    let mut by_kind: [Vec<StructuralSlopCandidate>; 12] = std::array::from_fn(|_| Vec::new());
     for c in candidates {
         let idx = match c.kind {
-            SlopKind::PassThroughWrapper => 0,
-            SlopKind::ConstantPlumbedParam => 1,
-            SlopKind::SemanticClonePair => 2,
-            SlopKind::DeadInternalHelper => 3,
-            SlopKind::CeremonyCompression => 4,
-            SlopKind::DeadDefensiveBranch => 5,
-            SlopKind::SingleImplAbstraction => 6,
-            SlopKind::ControlFlagSpaghetti => 7,
-            SlopKind::MixedConcerns => 8,
-            SlopKind::WheelReinvention => 9,
+            SlopKind::ScatteredHelper => 0,
+            SlopKind::DuplicatedKnowledge => 1,
+            SlopKind::PassThroughWrapper => 2,
+            SlopKind::ConstantPlumbedParam => 3,
+            SlopKind::SemanticClonePair => 4,
+            SlopKind::DeadInternalHelper => 5,
+            SlopKind::CeremonyCompression => 6,
+            SlopKind::DeadDefensiveBranch => 7,
+            SlopKind::SingleImplAbstraction => 8,
+            SlopKind::ControlFlagSpaghetti => 9,
+            SlopKind::MixedConcerns => 10,
+            SlopKind::WheelReinvention => 11,
         };
         by_kind[idx].push(c);
     }
@@ -1479,6 +1491,11 @@ fn should_skip_path(rel: &str, extra_ignores: &HashSet<String>) -> bool {
                 | "__pycache__"
                 | "docs"
                 | "docs_src"
+                | "docs_site"
+                | "tutorials"
+                | "guides"
+                | "storybook"
+                | "stories"
                 | "fixtures"
                 | "__fixtures__"
                 | "tests"

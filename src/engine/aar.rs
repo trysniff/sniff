@@ -1582,6 +1582,7 @@ pub(crate) fn detect_s6_dead_defensive_branches_cached(
             secondary_function: None,
             secondary_line: Some(cond_node.line),
             secondary_end_line: Some(last_dead),
+            related_files: Vec::new(),
             proof_fact: format!(
                 "Redundant {check_desc} at line {} guards a dead fallback ({} lines, lines {first_dead}-{last_dead}): checked value is already {reason}",
                 cond_node.line,

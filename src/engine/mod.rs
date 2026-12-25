@@ -291,6 +291,33 @@ pub(crate) struct ImportBinding {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ValueSetFact {
+    /// Sorted unique string literals (3..=25 entries).
+    pub(crate) values: Vec<String>,
+    pub(crate) owner: String,
+    pub(crate) line: usize,
+    pub(crate) end_line: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct RegexLiteralFact {
+    pub(crate) pattern: String,
+    pub(crate) owner: String,
+    pub(crate) line: usize,
+    pub(crate) end_line: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct TypeSchemaFact {
+    pub(crate) name: String,
+    pub(crate) exported: bool,
+    /// Sorted unique field names (4+ fields).
+    pub(crate) fields: Vec<String>,
+    pub(crate) line: usize,
+    pub(crate) end_line: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct FileIr {
     pub(crate) file_path: String,
     pub(crate) language: String,
@@ -300,6 +327,12 @@ pub(crate) struct FileIr {
     pub(crate) const_map_keys: HashMap<String, Vec<String>>,
     /// Class name -> field names guaranteed non-null by its constructor (`__init__`/`constructor`).
     pub(crate) class_nonnull_fields: HashMap<String, Vec<String>>,
+    #[serde(default)]
+    pub(crate) value_sets: Vec<ValueSetFact>,
+    #[serde(default)]
+    pub(crate) regex_literals: Vec<RegexLiteralFact>,
+    #[serde(default)]
+    pub(crate) type_schemas: Vec<TypeSchemaFact>,
 }
 
 /// Lower a single Python or JS/TS source file into Mini-RVSDG purely in Rust.

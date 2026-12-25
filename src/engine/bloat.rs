@@ -314,6 +314,7 @@ pub(crate) fn detect_b1_control_flag_spaghetti(
             secondary_function: None,
             secondary_line: first_flag_line,
             secondary_end_line: last_flag_line,
+            related_files: Vec::new(),
             proof_fact: format!(
                 "`{}` ({loc} LOC) maintains {} non-escaping boolean control-flow flags (merged at lines {}, max live span {} lines) that never reach outputs and only steer later branches",
                 func.qual_name,
@@ -554,6 +555,7 @@ pub(crate) fn detect_b2_mixed_concerns(
             secondary_function: None,
             secondary_line: None,
             secondary_end_line: None,
+            related_files: Vec::new(),
             proof_fact: format!(
                 "`{}` ({loc} LOC) partitions into {} disjoint dataflow concern clusters with zero shared internal state: {}",
                 func.qual_name,
@@ -642,6 +644,7 @@ pub(crate) fn detect_b3_wheel_reinvention(
         secondary_function: None,
         secondary_line: None,
         secondary_end_line: None,
+        related_files: Vec::new(),
         proof_fact: format!(
             "Self-contained pure-compute helper `{}` ({loc} LOC, {op_count} RVSDG ops, loop-based, 0 repo/IO calls, {tier_note}) uses only primitive language operations",
             func.qual_name

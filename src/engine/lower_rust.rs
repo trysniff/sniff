@@ -4,11 +4,12 @@
 //! Structural Slop) to analyze Rust codebases — including dogfooding Sniff itself!
 
 use super::{
-    BinOp, ConstVal, EffectKind, FileIr, NodeId, PathCond, RvsdgFunction, RvsdgOp, SafetyCheck,
-    SinkKind, UnOp,
+    BinOp, ConstVal, EffectKind, FileIr, NodeId, PathCond, RegexLiteralFact, RvsdgFunction,
+    RvsdgOp, SafetyCheck, SinkKind, TypeSchemaFact, UnOp, ValueSetFact,
 };
 use std::collections::HashMap;
 use syn::spanned::Spanned;
+use syn::visit::Visit as SynVisit;
 use syn::{BinOp as SynBinOp, Expr, ImplItem, Item, Lit, Pat, Stmt, UnOp as SynUnOp};
 
 pub(crate) fn lower_rust_file(file_path: &str, source: &str) -> Option<FileIr> {
@@ -21,12 +22,132 @@ pub(crate) fn lower_rust_file(file_path: &str, source: &str) -> Option<FileIr> {
         functions: Vec::new(),
         const_map_keys: HashMap::new(),
         class_nonnull_fields: HashMap::new(),
+        value_sets: Vec::new(),
+        regex_literals: Vec::new(),
+        type_schemas: Vec::new(),
     };
 
     for item in &parsed.items {
         lower_rust_item(file_path, item, None, &mut ir);
     }
     Some(ir)
+}
+
+struct RustKnowledgeCollector<'a> {
+    owner_stack: Vec<String>,
+    value_sets: &'a mut Vec<ValueSetFact>,
+    regex_literals: &'a mut Vec<RegexLiteralFact>,
+    type_schemas: &'a mut Vec<TypeSchemaFact>,
+}
+
+impl RustKnowledgeCollector<'_> {
+    fn cur_owner(&self) -> String {
+        self.owner_stack
+            .last()
+            .cloned()
+            .unwrap_or_else(|| "<module>".to_string())
+    }
+}
+
+impl<'ast> SynVisit<'ast> for RustKnowledgeCollector<'_> {
+    fn visit_item_const(&mut self, node: &'ast syn::ItemConst) {
+        self.owner_stack.push(node.ident.to_string());
+        syn::visit::visit_item_const(self, node);
+        self.owner_stack.pop();
+    }
+
+    fn visit_item_static(&mut self, node: &'ast syn::ItemStatic) {
+        self.owner_stack.push(node.ident.to_string());
+        syn::visit::visit_item_static(self, node);
+        self.owner_stack.pop();
+    }
+
+    fn visit_item_fn(&mut self, node: &'ast syn::ItemFn) {
+        self.owner_stack.push(node.sig.ident.to_string());
+        syn::visit::visit_item_fn(self, node);
+        self.owner_stack.pop();
+    }
+
+    fn visit_item_struct(&mut self, node: &'ast syn::ItemStruct) {
+        if let syn::Fields::Named(named) = &node.fields {
+            let fields: std::collections::BTreeSet<String> = named
+                .named
+                .iter()
+                .filter_map(|f| f.ident.as_ref().map(|i| i.to_string()))
+                .collect();
+            if fields.len() >= 4 {
+                let line = node.span().start().line;
+                let end_line = node.span().end().line.max(line);
+                self.type_schemas.push(TypeSchemaFact {
+                    name: node.ident.to_string(),
+                    exported: matches!(node.vis, syn::Visibility::Public(_)),
+                    fields: fields.into_iter().collect(),
+                    line,
+                    end_line,
+                });
+            }
+        }
+        syn::visit::visit_item_struct(self, node);
+    }
+
+    fn visit_expr_array(&mut self, node: &'ast syn::ExprArray) {
+        if (3..=25).contains(&node.elems.len()) {
+            let mut vals = std::collections::BTreeSet::<String>::new();
+            let mut all_str = true;
+            for e in &node.elems {
+                if let Expr::Lit(el) = e
+                    && let Lit::Str(s) = &el.lit
+                {
+                    vals.insert(s.value());
+                } else {
+                    all_str = false;
+                    break;
+                }
+            }
+            if all_str && vals.len() >= 3 {
+                let line = node.span().start().line;
+                let end_line = node.span().end().line.max(line);
+                self.value_sets.push(ValueSetFact {
+                    values: vals.into_iter().collect(),
+                    owner: self.cur_owner(),
+                    line,
+                    end_line,
+                });
+            }
+        }
+        syn::visit::visit_expr_array(self, node);
+    }
+
+    fn visit_expr_call(&mut self, node: &'ast syn::ExprCall) {
+        if let Expr::Path(ep) = node.func.as_ref() {
+            let segs: Vec<String> = ep
+                .path
+                .segments
+                .iter()
+                .map(|s| s.ident.to_string())
+                .collect();
+            let is_regex_new = segs.len() >= 2
+                && matches!(
+                    segs[segs.len() - 2].as_str(),
+                    "Regex" | "RegexBuilder" | "RegexSet"
+                )
+                && segs[segs.len() - 1] == "new";
+            if is_regex_new
+                && let Some(Expr::Lit(el)) = node.args.first()
+                && let Lit::Str(s) = &el.lit
+            {
+                let line = node.span().start().line;
+                let end_line = node.span().end().line.max(line);
+                self.regex_literals.push(RegexLiteralFact {
+                    pattern: s.value(),
+                    owner: self.cur_owner(),
+                    line,
+                    end_line,
+                });
+            }
+        }
+        syn::visit::visit_expr_call(self, node);
+    }
 }
 
 fn lower_rust_item(file_path: &str, item: &Item, owner: Option<&str>, ir: &mut FileIr) {
@@ -39,6 +160,13 @@ fn lower_rust_item(file_path: &str, item: &Item, owner: Option<&str>, ir: &mut F
             if is_test_fn {
                 return;
             }
+            let mut kc = RustKnowledgeCollector {
+                owner_stack: vec!["<module>".to_string()],
+                value_sets: &mut ir.value_sets,
+                regex_literals: &mut ir.regex_literals,
+                type_schemas: &mut ir.type_schemas,
+            };
+            kc.visit_item_fn(f);
             let name = f.sig.ident.to_string();
             let is_pub = !matches!(f.vis, syn::Visibility::Inherited);
             if is_pub {
@@ -55,6 +183,13 @@ fn lower_rust_item(file_path: &str, item: &Item, owner: Option<&str>, ir: &mut F
             );
         }
         Item::Impl(imp) => {
+            let mut kc = RustKnowledgeCollector {
+                owner_stack: vec![type_short_name(&imp.self_ty)],
+                value_sets: &mut ir.value_sets,
+                regex_literals: &mut ir.regex_literals,
+                type_schemas: &mut ir.type_schemas,
+            };
+            kc.visit_item_impl(imp);
             let owner_name = type_short_name(&imp.self_ty);
             for ii in &imp.items {
                 if let ImplItem::Fn(m) = ii {
@@ -72,6 +207,41 @@ fn lower_rust_item(file_path: &str, item: &Item, owner: Option<&str>, ir: &mut F
                     );
                 }
             }
+        }
+        Item::Struct(s) => {
+            let is_cfg_test = s.attrs.iter().any(|a| {
+                a.path().is_ident("cfg")
+                    && a.meta
+                        .require_list()
+                        .is_ok_and(|l| l.tokens.to_string().contains("test"))
+            });
+            if !is_cfg_test {
+                let mut kc = RustKnowledgeCollector {
+                    owner_stack: vec!["<module>".to_string()],
+                    value_sets: &mut ir.value_sets,
+                    regex_literals: &mut ir.regex_literals,
+                    type_schemas: &mut ir.type_schemas,
+                };
+                kc.visit_item_struct(s);
+            }
+        }
+        Item::Const(c) => {
+            let mut kc = RustKnowledgeCollector {
+                owner_stack: vec!["<module>".to_string()],
+                value_sets: &mut ir.value_sets,
+                regex_literals: &mut ir.regex_literals,
+                type_schemas: &mut ir.type_schemas,
+            };
+            kc.visit_item_const(c);
+        }
+        Item::Static(st) => {
+            let mut kc = RustKnowledgeCollector {
+                owner_stack: vec!["<module>".to_string()],
+                value_sets: &mut ir.value_sets,
+                regex_literals: &mut ir.regex_literals,
+                type_schemas: &mut ir.type_schemas,
+            };
+            kc.visit_item_static(st);
         }
         Item::Mod(m) => {
             // Skip `#[cfg(test)] mod tests { ... }` so test code does not pollute production analysis.

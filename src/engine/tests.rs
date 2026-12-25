@@ -5770,3 +5770,301 @@ def unguarded_parse(raw: str):
         "negative regression: unguarded json.loads(raw) must still trigger A3-Try: {a3:?}"
     );
 }
+
+#[test]
+fn s8_and_s9_duplicated_knowledge_and_scattered_helpers() {
+    use super::slop::{SlopKind, detect_s8_duplicated_knowledge, detect_s9_scattered_helpers};
+
+    let build_cone = |files: &[(&str, &str)]| -> LocalConeIndex {
+        let mut files_map = std::collections::BTreeMap::new();
+        let mut summaries = std::collections::HashMap::new();
+        for &(path, src) in files {
+            let ir =
+                lower_source_file(path, src).unwrap_or_else(|| panic!("failed to lower {path}"));
+            for f in &ir.functions {
+                summaries.insert(
+                    (ir.file_path.clone(), f.qual_name.clone(), f.start_line),
+                    FunctionSummary::from_rvsdg(f),
+                );
+            }
+            files_map.insert(path.to_string(), ir);
+        }
+        LocalConeIndex {
+            repo_root: std::path::PathBuf::from("."),
+            files_indexed: files_map.len(),
+            files: files_map,
+            summaries,
+            call_edges: Vec::new(),
+            elapsed_ms: 0,
+        }
+    };
+
+    // 1. TypeScript: duplicated value sets, regexes, schemas, and 3x scattered helper + precision exclusions
+    let ts_cone = build_cone(&[
+        (
+            "apps/api/src/lib/format.ts",
+            r#"
+export const BUMP_LEVELS = ["MAJOR", "MINOR", "NO_BUMP", "PATCH"];
+export const TOKEN_RE = /^[A-Za-z0-9_-]{16,96}$/;
+export interface RouteOptions {
+    dbClient: string;
+    cacheStore: string;
+    authPolicy: string;
+    rateLimiter: string;
+}
+export function isRecord(value: unknown): boolean {
+    return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+export function useIt() {
+    return isRecord({});
+}
+"#,
+        ),
+        (
+            "apps/api/src/routes/health.ts",
+            r#"
+const ALLOWED_BUMPS = ["MAJOR", "MINOR", "NO_BUMP", "PATCH"];
+const RE = /^[A-Za-z0-9_-]{16,96}$/;
+interface HealthRouteOptions {
+    dbClient: string;
+    cacheStore: string;
+    authPolicy: string;
+    rateLimiter: string;
+}
+function isRecord(value: unknown): boolean {
+    return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+"#,
+        ),
+        (
+            "apps/api/src/routes/billing.ts",
+            r#"
+function isRecord(value: unknown): boolean {
+    if (value === null) {
+        throw new Error("bad input");
+    }
+    return typeof value === "object" && !Array.isArray(value);
+}
+"#,
+        ),
+        // Negative: sibling API version mirrors (v1 vs v2) must NOT trigger S8
+        (
+            "apps/api/src/v1/mirror.ts",
+            r#"
+export interface ApiSnapshot {
+    accountTier: string;
+    billingCycle: string;
+    invoiceCurrency: string;
+    taxJurisdiction: string;
+}
+"#,
+        ),
+        (
+            "apps/api/src/v2/mirror.ts",
+            r#"
+export interface ApiSnapshot {
+    accountTier: string;
+    billingCycle: string;
+    invoiceCurrency: string;
+    taxJurisdiction: string;
+}
+"#,
+        ),
+        // Negative: cross-SDK mirrors must NOT trigger S8
+        (
+            "apps/js-sdk/src/types.ts",
+            r#"
+export interface SdkClip {
+    clipOriginX: number;
+    clipOriginY: number;
+    clipBoxWidth: number;
+    clipBoxHeight: number;
+}
+"#,
+        ),
+        (
+            "apps/api/src/sdk_types.ts",
+            r#"
+export interface SdkClip {
+    clipOriginX: number;
+    clipOriginY: number;
+    clipBoxWidth: number;
+    clipBoxHeight: number;
+}
+"#,
+        ),
+    ]);
+
+    let s8 = detect_s8_duplicated_knowledge(&ts_cone);
+    let s9 = detect_s9_scattered_helpers(&ts_cone);
+
+    assert!(
+        s8.iter()
+            .any(|c| c.kind == SlopKind::DuplicatedKnowledge && c.proof_fact.contains("MAJOR")),
+        "S8 must detect duplicated TS value set: {s8:?}"
+    );
+    assert!(
+        s8.iter()
+            .any(|c| c.proof_fact.contains("[A-Za-z0-9_-]{16,96}")),
+        "S8 must detect duplicated TS regex literal: {s8:?}"
+    );
+    assert!(
+        s8.iter()
+            .any(|c| c.proof_fact.contains("HealthRouteOptions")
+                && c.proof_fact.contains("RouteOptions")),
+        "S8 must detect duplicated TS interface schema: {s8:?}"
+    );
+    assert!(
+        !s8.iter().any(|c| c.proof_fact.contains("ApiSnapshot")),
+        "S8 must suppress sibling v1/v2 API version mirrors: {s8:?}"
+    );
+    assert!(
+        !s8.iter().any(|c| c.proof_fact.contains("SdkClip")),
+        "S8 must suppress cross-SDK package mirrors: {s8:?}"
+    );
+
+    let is_rec = s9
+        .iter()
+        .find(|c| c.kind == SlopKind::ScatteredHelper && c.proof_fact.contains("isRecord"))
+        .expect("S9 must detect 3x scattered TS helper `isRecord`");
+    assert_eq!(
+        is_rec.secondary_file.as_deref(),
+        Some("apps/api/src/lib/format.ts"),
+        "S9 must pick shared `lib/` copy as canonical candidate"
+    );
+    assert!(
+        is_rec.proof_fact.contains("error-handling drift"),
+        "S9 must surface behavioral error-handling drift across copies: {}",
+        is_rec.proof_fact
+    );
+    assert_eq!(
+        is_rec.related_files.len(),
+        3,
+        "S9 must record all cluster files for --diff growth scoping"
+    );
+
+    // 2. Python: body-similarity gate rejects unrelated same-name helpers (`sync_state`) while
+    // catching genuine 3x scattered helper (`run_git`) with throwing vs non-throwing drift + Rust S8/S9.
+    let py_cone = build_cone(&[
+        (
+            "src/utils/git.py",
+            r#"
+import subprocess
+import re
+
+DIFF_HDR = re.compile(r"^diff --git a/(.+?) b/(.+)$")
+
+def run_git(args):
+    res = subprocess.run(["git"] + args, capture_output=True, text=True)
+    if res.returncode != 0:
+        raise RuntimeError(res.stderr)
+    return res.stdout.strip()
+
+def sync_state(items):
+    out = []
+    for x in items:
+        out.append(x.strip())
+    return out
+"#,
+        ),
+        (
+            "src/a.py",
+            r#"
+import subprocess
+import re
+
+HEADER_RE = re.compile(r"^diff --git a/(.+?) b/(.+)$")
+
+def _run_git(args):
+    res = subprocess.run(["git"] + args, capture_output=True, text=True)
+    if res.returncode != 0:
+        return ""
+    return res.stdout.strip()
+
+def sync_state(cfg):
+    cfg.connect()
+    cfg.flush_wal()
+    return cfg.checkpoint()
+"#,
+        ),
+        (
+            "src/b.py",
+            r#"
+import subprocess
+
+def run_git(args):
+    res = subprocess.run(["git"] + args, capture_output=True, text=True)
+    if res.returncode != 0:
+        raise RuntimeError(res.stderr)
+    return res.stdout.strip()
+
+def sync_state(a, b, c):
+    total = (a + b) * c
+    return total // 2
+"#,
+        ),
+    ]);
+
+    let py_s8 = detect_s8_duplicated_knowledge(&py_cone);
+    let py_s9 = detect_s9_scattered_helpers(&py_cone);
+    assert!(
+        py_s8.iter().any(|c| c.proof_fact.contains("diff --git")),
+        "S8 must detect duplicated Python regex: {py_s8:?}"
+    );
+    let git_hit = py_s9
+        .iter()
+        .find(|c| c.proof_fact.contains("run_git"))
+        .expect("S9 must detect 3x scattered Python `run_git` / `_run_git`");
+    assert!(
+        git_hit.proof_fact.contains("error-handling drift"),
+        "S9 must flag throwing vs non-throwing drift in `run_git`: {}",
+        git_hit.proof_fact
+    );
+    assert_eq!(
+        git_hit.secondary_file.as_deref(),
+        Some("src/utils/git.py"),
+        "S9 must pick `src/utils/git.py` as canonical copy"
+    );
+    assert!(
+        !py_s9.iter().any(|c| c.proof_fact.contains("sync_state")),
+        "S9 body-similarity gate must reject 3 unrelated functions sharing name `sync_state`: {py_s9:?}"
+    );
+
+    // 3. Rust: duplicated struct schema & duplicated string-slice value set
+    let rs_cone = build_cone(&[
+        (
+            "src/core/config.rs",
+            r#"
+pub struct BillingAccount {
+    pub tenant_slug: String,
+    pub plan_tier: String,
+    pub seat_quota: usize,
+    pub renewal_epoch: u64,
+}
+pub const TIERS: [&str; 4] = ["enterprise", "founder", "hobby", "team"];
+"#,
+        ),
+        (
+            "src/api/dto.rs",
+            r#"
+pub struct BillingAccountDto {
+    pub tenant_slug: String,
+    pub plan_tier: String,
+    pub seat_quota: usize,
+    pub renewal_epoch: u64,
+}
+const ALLOWED_TIERS: [&str; 4] = ["enterprise", "founder", "hobby", "team"];
+"#,
+        ),
+    ]);
+    let rs_s8 = detect_s8_duplicated_knowledge(&rs_cone);
+    assert!(
+        rs_s8.iter().any(|c| c.proof_fact.contains("BillingAccount")
+            && c.proof_fact.contains("BillingAccountDto")),
+        "S8 must detect duplicated Rust struct schema: {rs_s8:?}"
+    );
+    assert!(
+        rs_s8.iter().any(|c| c.proof_fact.contains("enterprise")),
+        "S8 must detect duplicated Rust string value set: {rs_s8:?}"
+    );
+}

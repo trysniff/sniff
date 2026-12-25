@@ -456,8 +456,14 @@ pub(crate) fn extract_function_excerpt(
     if lines.is_empty() {
         return String::new();
     }
-    let lo = start_line.max(1).min(lines.len());
-    let hi = end_line.max(lo).min(lines.len());
+    let mut lo = start_line.max(1).min(lines.len());
+    let mut hi = end_line.max(lo).min(lines.len());
+    // Expand tight 1-3 line declarations (e.g. regex literals or inline value sets) so the oracle
+    // sees surrounding variable/function context.
+    if hi.saturating_sub(lo) < 3 {
+        lo = lo.saturating_sub(3).max(1);
+        hi = (hi + 3).min(lines.len());
+    }
 
     // Fast path: full function verbatim when under MAX_CHARS (99.5%+ of real functions).
     let mut full = String::new();
@@ -530,11 +536,12 @@ Step 1 (`fact_verified`): Check the provided code directly. Is the static observ
 - Set `fact_verified: false` (and `is_slop: false`) if the code contradicts the static claim (e.g., a parameter claimed to be unused is actually read, mutated, or indexed into an object).
 
 Step 2 (`is_slop`): If `fact_verified` is true, judge neutrally whether refactoring/simplifying/unifying this would be a genuine maintenance win a senior engineer would approve in PR review.
-- Set `is_slop: true` when it removes genuinely dead flag/branch plumbing, copy-pasted business/persistence/config logic in the same package that risks silent drift, or pointless multi-hop wrapper ceremony with no domain value.
+- Set `is_slop: true` when it removes genuinely dead flag/branch plumbing, copy-pasted business/persistence/config logic in the same package that risks silent drift, duplicated domain value-sets/regexes/schemas where changing one copy forces changing the others, scattered re-implementations of the same utility helper across 3+ files, or pointless multi-hop wrapper ceremony with no domain value.
 - Set `is_slop: false` when there is a concrete engineering reason to keep it as-is:
   * public API / backwards-compatibility alias or framework/callback protocol signature;
-  * auto-generated SDK/schema code;
+  * auto-generated SDK/schema code or intentionally versioned API snapshots;
   * intentionally decoupled separately-published monorepo packages where unifying would force unwanted cross-package coupling;
+  * two value lists, regexes, or types that only happen to share literals/fields coincidentally and represent independent concepts;
   * deliberate hot-path performance micro-optimization (e.g. specialized inlined ASCII char-code loops in a parser/renderer);
   * a readability helper that genuinely clarifies complex logic rather than echoing a callee.
 

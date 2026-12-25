@@ -1,9 +1,11 @@
 //! Pure-Rust Python AST (`rustpython-parser`) -> Mini-RVSDG lowerer.
 
 use super::{
-    BinOp, ConstVal, EffectKind, FileIr, ImportBinding, NodeId, PathCond, RvsdgFunction, RvsdgOp,
-    SafetyCheck, SinkKind, UnOp, line_starts, offset_to_line,
+    BinOp, ConstVal, EffectKind, FileIr, ImportBinding, NodeId, PathCond, RegexLiteralFact,
+    RvsdgFunction, RvsdgOp, SafetyCheck, SinkKind, TypeSchemaFact, UnOp, ValueSetFact, line_starts,
+    offset_to_line,
 };
+use rustpython_ast::Visitor;
 use rustpython_ast::{BoolOp, CmpOp, Constant, Expr, Mod, Operator, Ranged, Stmt, UnaryOp};
 use std::collections::{HashMap, HashSet};
 
@@ -198,6 +200,22 @@ pub(crate) fn lower_python_file(file_path: &str, source: &str) -> Option<FileIr>
         }
     }
 
+    let mut value_sets = Vec::new();
+    let mut regex_literals = Vec::new();
+    let mut type_schemas = Vec::new();
+    {
+        let mut collector = PyKnowledgeCollector {
+            starts: &starts,
+            owner_stack: vec!["<module>".to_string()],
+            value_sets: &mut value_sets,
+            regex_literals: &mut regex_literals,
+            type_schemas: &mut type_schemas,
+        };
+        for stmt in module.body {
+            collector.visit_stmt(stmt);
+        }
+    }
+
     Some(FileIr {
         file_path: file_path.to_string(),
         language: "python".to_string(),
@@ -206,7 +224,162 @@ pub(crate) fn lower_python_file(file_path: &str, source: &str) -> Option<FileIr>
         functions,
         const_map_keys,
         class_nonnull_fields,
+        value_sets,
+        regex_literals,
+        type_schemas,
     })
+}
+
+struct PyKnowledgeCollector<'s> {
+    starts: &'s [usize],
+    owner_stack: Vec<String>,
+    value_sets: &'s mut Vec<ValueSetFact>,
+    regex_literals: &'s mut Vec<RegexLiteralFact>,
+    type_schemas: &'s mut Vec<TypeSchemaFact>,
+}
+
+impl PyKnowledgeCollector<'_> {
+    fn cur_owner(&self) -> String {
+        self.owner_stack
+            .last()
+            .cloned()
+            .unwrap_or_else(|| "<module>".to_string())
+    }
+
+    fn record_str_elts(&mut self, elts: &[Expr], range: rustpython_ast::text_size::TextRange) {
+        if !(3..=25).contains(&elts.len()) {
+            return;
+        }
+        let mut vals = std::collections::BTreeSet::<String>::new();
+        for e in elts {
+            if let Expr::Constant(c) = e
+                && let Constant::Str(s) = &c.value
+            {
+                vals.insert(s.clone());
+            } else {
+                return;
+            }
+        }
+        if vals.len() >= 3 {
+            let line = offset_to_line(self.starts, range.start().to_usize());
+            let end_line = offset_to_line(self.starts, range.end().to_usize()).max(line);
+            self.value_sets.push(ValueSetFact {
+                values: vals.into_iter().collect(),
+                owner: self.cur_owner(),
+                line,
+                end_line,
+            });
+        }
+    }
+}
+
+impl Visitor for PyKnowledgeCollector<'_> {
+    fn visit_stmt_assign(&mut self, node: rustpython_ast::StmtAssign) {
+        let pushed = if node.targets.len() == 1
+            && let Expr::Name(n) = &node.targets[0]
+        {
+            self.owner_stack.push(n.id.to_string());
+            true
+        } else {
+            false
+        };
+        self.generic_visit_stmt_assign(node);
+        if pushed {
+            self.owner_stack.pop();
+        }
+    }
+
+    fn visit_stmt_ann_assign(&mut self, node: rustpython_ast::StmtAnnAssign) {
+        let pushed = if let Expr::Name(n) = node.target.as_ref() {
+            self.owner_stack.push(n.id.to_string());
+            true
+        } else {
+            false
+        };
+        self.generic_visit_stmt_ann_assign(node);
+        if pushed {
+            self.owner_stack.pop();
+        }
+    }
+
+    fn visit_stmt_function_def(&mut self, node: rustpython_ast::StmtFunctionDef) {
+        self.owner_stack.push(node.name.to_string());
+        self.generic_visit_stmt_function_def(node);
+        self.owner_stack.pop();
+    }
+
+    fn visit_stmt_async_function_def(&mut self, node: rustpython_ast::StmtAsyncFunctionDef) {
+        self.owner_stack.push(node.name.to_string());
+        self.generic_visit_stmt_async_function_def(node);
+        self.owner_stack.pop();
+    }
+
+    fn visit_stmt_class_def(&mut self, node: rustpython_ast::StmtClassDef) {
+        let cname = node.name.to_string();
+        let mut fields = std::collections::BTreeSet::<String>::new();
+        for stmt in &node.body {
+            if let Stmt::AnnAssign(aa) = stmt
+                && let Expr::Name(n) = aa.target.as_ref()
+            {
+                let fn_str = n.id.as_str();
+                if !fn_str.starts_with('_') {
+                    fields.insert(fn_str.to_string());
+                }
+            }
+        }
+        if fields.len() >= 4 {
+            let line = offset_to_line(self.starts, node.range.start().to_usize());
+            let end_line = offset_to_line(self.starts, node.range.end().to_usize()).max(line);
+            self.type_schemas.push(TypeSchemaFact {
+                name: cname.clone(),
+                exported: !cname.starts_with('_'),
+                fields: fields.into_iter().collect(),
+                line,
+                end_line,
+            });
+        }
+        self.owner_stack.push(cname);
+        self.generic_visit_stmt_class_def(node);
+        self.owner_stack.pop();
+    }
+
+    fn visit_expr_list(&mut self, node: rustpython_ast::ExprList) {
+        self.record_str_elts(&node.elts, node.range);
+        self.generic_visit_expr_list(node);
+    }
+
+    fn visit_expr_tuple(&mut self, node: rustpython_ast::ExprTuple) {
+        self.record_str_elts(&node.elts, node.range);
+        self.generic_visit_expr_tuple(node);
+    }
+
+    fn visit_expr_set(&mut self, node: rustpython_ast::ExprSet) {
+        self.record_str_elts(&node.elts, node.range);
+        self.generic_visit_expr_set(node);
+    }
+
+    fn visit_expr_call(&mut self, node: rustpython_ast::ExprCall) {
+        if let Expr::Attribute(attr) = node.func.as_ref()
+            && matches!(
+                attr.attr.as_str(),
+                "compile" | "search" | "match" | "fullmatch" | "sub" | "findall" | "split"
+            )
+            && let Expr::Name(base) = attr.value.as_ref()
+            && matches!(base.id.as_str(), "re" | "regex")
+            && let Some(Expr::Constant(c)) = node.args.first()
+            && let Constant::Str(pat) = &c.value
+        {
+            let line = offset_to_line(self.starts, node.range.start().to_usize());
+            let end_line = offset_to_line(self.starts, node.range.end().to_usize()).max(line);
+            self.regex_literals.push(RegexLiteralFact {
+                pattern: pat.clone(),
+                owner: self.cur_owner(),
+                line,
+                end_line,
+            });
+        }
+        self.generic_visit_expr_call(node);
+    }
 }
 
 /// Framework decorators on Python `async def` (e.g. `@work`, `@asynccontextmanager`,

@@ -1,14 +1,19 @@
 //! Pure-Rust TypeScript/JavaScript AST (`oxc_parser`) -> Mini-RVSDG lowerer.
 
 use super::{
-    BinOp, ConstVal, EffectKind, FileIr, ImportBinding, NodeId, PathCond, RvsdgFunction, RvsdgOp,
-    SafetyCheck, SinkKind, UnOp, line_starts, offset_to_line,
+    BinOp, ConstVal, EffectKind, FileIr, ImportBinding, NodeId, PathCond, RegexLiteralFact,
+    RvsdgFunction, RvsdgOp, SafetyCheck, SinkKind, TypeSchemaFact, UnOp, ValueSetFact, line_starts,
+    offset_to_line,
 };
+use oxc_ast::Visit;
 use oxc_ast::ast::{
-    Argument, AssignmentTarget, BindingPatternKind, ClassElement, Declaration, Expression,
-    FormalParameters, FunctionBody, ImportDeclarationSpecifier, MemberExpression,
-    ObjectPropertyKind, PropertyKey, Statement,
+    Argument, ArrayExpression, AssignmentTarget, BindingPatternKind, ClassElement, Declaration,
+    ExportNamedDeclaration, Expression, FormalParameters, Function, FunctionBody,
+    ImportDeclarationSpecifier, MemberExpression, NewExpression, ObjectPropertyKind, PropertyKey,
+    RegExpLiteral, Statement, TSInterfaceDeclaration, TSLiteral, TSSignature, TSType,
+    TSTypeAliasDeclaration, TSUnionType, VariableDeclarator,
 };
+use oxc_ast::visit::walk;
 use oxc_span::{GetSpan, SourceType};
 use oxc_syntax::operator::{BinaryOperator, LogicalOperator, UnaryOperator};
 use std::collections::HashMap;
@@ -72,6 +77,21 @@ pub(crate) fn lower_ts_file(file_path: &str, source: &str) -> Option<FileIr> {
         );
     }
 
+    let mut value_sets = Vec::new();
+    let mut regex_literals = Vec::new();
+    let mut type_schemas = Vec::new();
+    {
+        let mut collector = TsKnowledgeCollector {
+            starts: &starts,
+            in_export: false,
+            owner_stack: vec!["<module>".to_string()],
+            value_sets: &mut value_sets,
+            regex_literals: &mut regex_literals,
+            type_schemas: &mut type_schemas,
+        };
+        collector.visit_program(&parsed.program);
+    }
+
     Some(FileIr {
         file_path: file_path.to_string(),
         language: language.to_string(),
@@ -80,7 +100,211 @@ pub(crate) fn lower_ts_file(file_path: &str, source: &str) -> Option<FileIr> {
         functions,
         const_map_keys,
         class_nonnull_fields,
+        value_sets,
+        regex_literals,
+        type_schemas,
     })
+}
+
+struct TsKnowledgeCollector<'s> {
+    starts: &'s [usize],
+    in_export: bool,
+    owner_stack: Vec<String>,
+    value_sets: &'s mut Vec<ValueSetFact>,
+    regex_literals: &'s mut Vec<RegexLiteralFact>,
+    type_schemas: &'s mut Vec<TypeSchemaFact>,
+}
+
+impl<'s> TsKnowledgeCollector<'s> {
+    fn cur_owner(&self) -> String {
+        self.owner_stack
+            .last()
+            .cloned()
+            .unwrap_or_else(|| "<module>".to_string())
+    }
+
+    fn prop_key_name(key: &PropertyKey<'_>) -> Option<String> {
+        match key {
+            PropertyKey::StaticIdentifier(id) => Some(id.name.to_string()),
+            PropertyKey::StringLiteral(s) => Some(s.value.to_string()),
+            _ => None,
+        }
+    }
+
+    fn record_ts_schema(
+        &mut self,
+        name: String,
+        exported: bool,
+        sigs: &[TSSignature<'_>],
+        span: oxc_span::Span,
+    ) {
+        let mut fields = std::collections::BTreeSet::<String>::new();
+        for sig in sigs {
+            if let TSSignature::TSPropertySignature(prop) = sig
+                && let Some(fname) = Self::prop_key_name(&prop.key)
+            {
+                fields.insert(fname);
+            }
+        }
+        if fields.len() >= 4 {
+            let line = offset_to_line(self.starts, span.start as usize);
+            let end_line = offset_to_line(self.starts, span.end as usize).max(line);
+            self.type_schemas.push(TypeSchemaFact {
+                name,
+                exported,
+                fields: fields.into_iter().collect(),
+                line,
+                end_line,
+            });
+        }
+    }
+}
+
+impl<'a> Visit<'a> for TsKnowledgeCollector<'_> {
+    fn visit_export_named_declaration(&mut self, decl: &ExportNamedDeclaration<'a>) {
+        let prev = self.in_export;
+        self.in_export = true;
+        walk::walk_export_named_declaration(self, decl);
+        self.in_export = prev;
+    }
+
+    fn visit_variable_declarator(&mut self, decl: &VariableDeclarator<'a>) {
+        let pushed = if let BindingPatternKind::BindingIdentifier(id) = &decl.id.kind {
+            self.owner_stack.push(id.name.to_string());
+            true
+        } else {
+            false
+        };
+        walk::walk_variable_declarator(self, decl);
+        if pushed {
+            self.owner_stack.pop();
+        }
+    }
+
+    fn visit_function(
+        &mut self,
+        func: &Function<'a>,
+        flags: Option<oxc_syntax::scope::ScopeFlags>,
+    ) {
+        let pushed = if let Some(id) = &func.id {
+            self.owner_stack.push(id.name.to_string());
+            true
+        } else {
+            false
+        };
+        walk::walk_function(self, func, flags);
+        if pushed {
+            self.owner_stack.pop();
+        }
+    }
+
+    fn visit_ts_interface_declaration(&mut self, decl: &TSInterfaceDeclaration<'a>) {
+        let name = decl.id.name.to_string();
+        self.record_ts_schema(name.clone(), self.in_export, &decl.body.body, decl.span);
+        self.owner_stack.push(name);
+        let prev_exp = self.in_export;
+        self.in_export = false;
+        walk::walk_ts_interface_declaration(self, decl);
+        self.in_export = prev_exp;
+        self.owner_stack.pop();
+    }
+
+    fn visit_ts_type_alias_declaration(&mut self, decl: &TSTypeAliasDeclaration<'a>) {
+        let name = decl.id.name.to_string();
+        if let TSType::TSTypeLiteral(tl) = &decl.type_annotation {
+            self.record_ts_schema(name.clone(), self.in_export, &tl.members, decl.span);
+        }
+        self.owner_stack.push(name);
+        let prev_exp = self.in_export;
+        self.in_export = false;
+        walk::walk_ts_type_alias_declaration(self, decl);
+        self.in_export = prev_exp;
+        self.owner_stack.pop();
+    }
+
+    fn visit_ts_union_type(&mut self, ty: &TSUnionType<'a>) {
+        if (3..=25).contains(&ty.types.len()) {
+            let mut vals = std::collections::BTreeSet::<String>::new();
+            let mut all_str = true;
+            for member in &ty.types {
+                if let TSType::TSLiteralType(lit) = member
+                    && let TSLiteral::StringLiteral(s) = &lit.literal
+                {
+                    vals.insert(s.value.to_string());
+                } else {
+                    all_str = false;
+                    break;
+                }
+            }
+            if all_str && vals.len() >= 3 {
+                let line = offset_to_line(self.starts, ty.span.start as usize);
+                let end_line = offset_to_line(self.starts, ty.span.end as usize).max(line);
+                self.value_sets.push(ValueSetFact {
+                    values: vals.into_iter().collect(),
+                    owner: self.cur_owner(),
+                    line,
+                    end_line,
+                });
+            }
+        }
+        walk::walk_ts_union_type(self, ty);
+    }
+
+    fn visit_array_expression(&mut self, expr: &ArrayExpression<'a>) {
+        if (3..=25).contains(&expr.elements.len()) {
+            let mut vals = std::collections::BTreeSet::<String>::new();
+            let mut all_str = true;
+            for elem in &expr.elements {
+                if let Some(Expression::StringLiteral(s)) = elem.as_expression() {
+                    vals.insert(s.value.to_string());
+                } else {
+                    all_str = false;
+                    break;
+                }
+            }
+            if all_str && vals.len() >= 3 {
+                let line = offset_to_line(self.starts, expr.span.start as usize);
+                let end_line = offset_to_line(self.starts, expr.span.end as usize).max(line);
+                self.value_sets.push(ValueSetFact {
+                    values: vals.into_iter().collect(),
+                    owner: self.cur_owner(),
+                    line,
+                    end_line,
+                });
+            }
+        }
+        walk::walk_array_expression(self, expr);
+    }
+
+    fn visit_reg_expr_literal(&mut self, lit: &RegExpLiteral<'a>) {
+        let pat = lit.regex.pattern.as_str().to_string();
+        let line = offset_to_line(self.starts, lit.span.start as usize);
+        let end_line = offset_to_line(self.starts, lit.span.end as usize).max(line);
+        self.regex_literals.push(RegexLiteralFact {
+            pattern: pat,
+            owner: self.cur_owner(),
+            line,
+            end_line,
+        });
+    }
+
+    fn visit_new_expression(&mut self, expr: &NewExpression<'a>) {
+        if let Expression::Identifier(id) = &expr.callee
+            && id.name == "RegExp"
+            && let Some(first_arg) = expr.arguments.first()
+            && let Some(Expression::StringLiteral(s)) = first_arg.as_expression()
+        {
+            let line = offset_to_line(self.starts, expr.span.start as usize);
+            let end_line = offset_to_line(self.starts, expr.span.end as usize).max(line);
+            self.regex_literals.push(RegexLiteralFact {
+                pattern: s.value.to_string(),
+                owner: self.cur_owner(),
+                line,
+                end_line,
+            });
+        }
+        walk::walk_new_expression(self, expr);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
