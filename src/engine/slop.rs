@@ -171,6 +171,7 @@ pub(crate) fn analyze_cross_file_slop(cone: &LocalConeIndex) -> Vec<StructuralSl
         &referenced_as_value,
     ));
     out.extend(detect_s2_constant_plumbed_params(
+        cone,
         &funcs_by_name,
         &calls_by_callee,
         &referenced_as_value,
@@ -431,6 +432,7 @@ fn is_ignored_wrapper_name(name: &str) -> bool {
 /// Catches half-migrated feature flags / dead options plumbed across >= 3 call sites that always
 /// receive the exact same literal constant (or always default) at every call site in the repo!
 fn detect_s2_constant_plumbed_params(
+    cone: &LocalConeIndex,
     funcs_by_name: &HashMap<&str, Vec<(&str, &RvsdgFunction)>>,
     calls_by_callee: &HashMap<&str, Vec<CallSiteInfo<'_>>>,
     referenced_as_value: &HashSet<&str>,
@@ -525,8 +527,13 @@ fn detect_s2_constant_plumbed_params(
                 }
             }
 
+            let same_file_funcs = cone
+                .files
+                .get(file)
+                .map(|ir| ir.functions.as_slice())
+                .unwrap_or(&[]);
             let is_dead_param = summary.param_interferes.get(p_idx) == Some(&false)
-                && !func_uses_ident_in_nested(func, pname);
+                && !func_uses_ident_in_nested(func, same_file_funcs, pname);
 
             if is_dead_param {
                 let sample_caller = &callers[0];
@@ -626,11 +633,33 @@ fn detect_s2_constant_plumbed_params(
     results
 }
 
-fn func_uses_ident_in_nested(func: &RvsdgFunction, pname: &str) -> bool {
-    func.nodes.iter().any(|n| match &n.op {
+fn func_uses_ident_in_nested(
+    func: &RvsdgFunction,
+    same_file_funcs: &[RvsdgFunction],
+    pname: &str,
+) -> bool {
+    let local_hit = func.nodes.iter().any(|n| match &n.op {
         RvsdgOp::ObjPack { fields } => fields.iter().any(|(k, _)| k == pname),
         RvsdgOp::Unknown(s) => s == pname,
         _ => false,
+    });
+    if local_hit {
+        return true;
+    }
+    // Check nested inner functions / closures defined inside `func`'s line span that capture `pname`
+    // (without shadowing it in their own parameter list).
+    same_file_funcs.iter().any(|inner| {
+        inner.start_line > func.start_line
+            && inner.end_line <= func.end_line
+            && !inner.params.iter().any(
+                |&pid| matches!(&inner.node(pid).op, RvsdgOp::Param { name, .. } if name == pname),
+            )
+            && inner.nodes.iter().any(|n| match &n.op {
+                RvsdgOp::Unknown(s) => s == pname,
+                RvsdgOp::Call { callee, .. } => callee == pname,
+                RvsdgOp::ObjPack { fields } => fields.iter().any(|(k, _)| k == pname),
+                _ => false,
+            })
     })
 }
 
@@ -882,6 +911,10 @@ fn is_trivial_shared_callee(name: &str) -> bool {
             | "iter"
             | "collect"
             | "unwrap"
+            | "isRecord"
+            | "isArray"
+            | "useMemo"
+            | "String"
     )
 }
 

@@ -2840,6 +2840,263 @@ fn lex_escape(chars: &[u8]) -> usize {
 }
 
 #[test]
+fn audit_up_rejection_precision_regressions_all_seven_classes() {
+    use super::aar::{mine_may_belief_outliers, resolve_function_assumptions};
+    use super::slop::{SlopKind, analyze_cross_file_slop};
+    use std::collections::{BTreeMap, HashMap};
+
+    // 1. ResourceLeak: JS/TS `let handle; try { handle = openSync(...); return ... } finally { closeSync(handle); }`
+    //    and Python `if opened: try: content = self.open(...) ... try: ... finally: if opened: content.close()`.
+    let ts_fin = r#"
+function readLogTail(logPath: string): string {
+    let handle: number | undefined;
+    try {
+        handle = openSync(logPath, "r");
+        return readTail(handle);
+    } catch {
+        return "";
+    } finally {
+        if (handle !== undefined) {
+            closeSync(handle);
+        }
+    }
+}
+"#;
+    let ts_fin_ir = lower_source_file("log_tail.ts", ts_fin).unwrap();
+    let ts_leaks: Vec<_> = resolve_function_assumptions(&ts_fin_ir.functions[0], &ts_fin_ir, None)
+        .into_iter()
+        .filter(|r| !matches!(r.verdict, ResolutionVerdict::ProvenImpossible))
+        .collect();
+    assert!(
+        ts_leaks.is_empty(),
+        "TS try-return + finally closeSync(handle) must be UNSAT: {ts_leaks:?}"
+    );
+
+    let py_fin = r#"
+class Storage:
+    def hashed_name(self, name, content=None):
+        opened = content is None
+        if opened:
+            try:
+                content = self.open(name)
+            except OSError:
+                return name
+        try:
+            digest = self.file_hash(content)
+        finally:
+            if opened:
+                content.close()
+        return digest
+"#;
+    let py_fin_ir = lower_source_file("storage.py", py_fin).unwrap();
+    let py_leaks: Vec<_> = resolve_function_assumptions(&py_fin_ir.functions[0], &py_fin_ir, None)
+        .into_iter()
+        .filter(|r| !matches!(r.verdict, ResolutionVerdict::ProvenImpossible))
+        .collect();
+    assert!(
+        py_leaks.is_empty(),
+        "Python nested if/try open + finally content.close() must be UNSAT: {py_leaks:?}"
+    );
+
+    // 2. JS/TS optional chaining `?.` narrowing: `!teamId?.trim()`, `options?.flag === undefined ? ... : options.flag`,
+    //    and `snapshot?.interactive === true && snapshot.status` (both OPEN and A3).
+    let ts_opt = r#"
+function resolveSlack(user?: string, teamId?: string): string | undefined {
+    if (!user || !teamId?.trim()) {
+        return undefined;
+    }
+    return teamId.trim();
+}
+
+function formatMention(options?: { isDirectMention?: boolean }): boolean {
+    return options?.isDirectMention === undefined ? false : options.isDirectMention;
+}
+"#;
+    let ts_opt_ir = lower_source_file("opt_chain.ts", ts_opt).unwrap();
+    for f in &ts_opt_ir.functions {
+        let non_unsat: Vec<_> = resolve_function_assumptions(f, &ts_opt_ir, None)
+            .into_iter()
+            .filter(|r| !matches!(r.verdict, ResolutionVerdict::ProvenImpossible))
+            .collect();
+        assert!(
+            non_unsat.is_empty(),
+            "TS optional chaining guard in `{}` must prove deref UNSAT: {non_unsat:?}",
+            f.qual_name
+        );
+    }
+
+    // 3. JS/TS computed property key `{ [apiKeyField]: apiKey }` + nested closure reading outer param `names`
+    //    must NOT fire S2 dead-param.
+    let ts_s2 = r#"
+function setProviderApiKey(apiKeyField: string, apiKey: string) {
+    saveConfig({ [apiKeyField]: apiKey });
+}
+function parseCronField(raw: string, names?: string[]) {
+    function resolveValue(tok: string): number {
+        if (names) {
+            return names.indexOf(tok);
+        }
+        return Number(tok);
+    }
+    return resolveValue(raw);
+}
+export function caller() {
+    setProviderApiKey("a", "1");
+    setProviderApiKey("b", "2");
+    setProviderApiKey("c", "3");
+    parseCronField("1", ["a"]);
+    parseCronField("2", ["b"]);
+    parseCronField("3", ["c"]);
+}
+"#;
+    let ts_s2_ir = lower_source_file("s2_cases.ts", ts_s2).unwrap();
+    let mut ts_s2_files = BTreeMap::new();
+    let mut ts_s2_sums = HashMap::new();
+    for f in &ts_s2_ir.functions {
+        ts_s2_sums.insert(
+            ("s2_cases.ts".to_string(), f.qual_name.clone(), f.start_line),
+            FunctionSummary::from_rvsdg(f),
+        );
+    }
+    ts_s2_files.insert("s2_cases.ts".to_string(), ts_s2_ir);
+    let ts_s2_cone = LocalConeIndex {
+        repo_root: std::path::PathBuf::from("."),
+        files_indexed: 1,
+        files: ts_s2_files,
+        summaries: ts_s2_sums,
+        call_edges: Vec::new(),
+        elapsed_ms: 0,
+    };
+    let ts_s2_hits: Vec<_> = analyze_cross_file_slop(&ts_s2_cone)
+        .into_iter()
+        .filter(|c| c.kind == SlopKind::ConstantPlumbedParam)
+        .collect();
+    assert!(
+        ts_s2_hits.is_empty(),
+        "computed key `[apiKeyField]` and closure-captured `names` must NOT fire S2: {ts_s2_hits:?}"
+    );
+
+    // 4. Python loop-mutated boolean (`trimmed = False; for ...: join_tokens(s, trimmed); trimmed = True`)
+    //    must NOT fire S2 "always constant Bool(false)".
+    let py_loop_s2 = r#"
+def templatize(tokens_list):
+    trimmed = False
+    def join_tokens(tokens, trim=False):
+        msg = "".join(tokens)
+        if trim:
+            return msg.strip()
+        return msg
+    out = []
+    for tok in tokens_list:
+        if tok == "end":
+            out.append(join_tokens(["a"], trimmed))
+            out.append(join_tokens(["b"], trimmed))
+            out.append(join_tokens(["c"], trimmed))
+        elif tok == "trimmed":
+            trimmed = True
+    return out
+"#;
+    let py_loop_ir = lower_source_file("tmpl.py", py_loop_s2).unwrap();
+    let mut py_loop_files = BTreeMap::new();
+    let mut py_loop_sums = HashMap::new();
+    for f in &py_loop_ir.functions {
+        py_loop_sums.insert(
+            ("tmpl.py".to_string(), f.qual_name.clone(), f.start_line),
+            FunctionSummary::from_rvsdg(f),
+        );
+    }
+    py_loop_files.insert("tmpl.py".to_string(), py_loop_ir);
+    let py_loop_cone = LocalConeIndex {
+        repo_root: std::path::PathBuf::from("."),
+        files_indexed: 1,
+        files: py_loop_files,
+        summaries: py_loop_sums,
+        call_edges: Vec::new(),
+        elapsed_ms: 0,
+    };
+    let py_loop_hits: Vec<_> = analyze_cross_file_slop(&py_loop_cone)
+        .into_iter()
+        .filter(|c| c.kind == SlopKind::ConstantPlumbedParam)
+        .collect();
+    assert!(
+        py_loop_hits.is_empty(),
+        "loop-mutated `trimmed` passed to `join_tokens` must NOT fire S2: {py_loop_hits:?}"
+    );
+
+    // 5. Python `dict.get("next", {})` with non-None default must prove `.get("url")` UNSAT.
+    let py_dict_get = r#"
+def fetch_next(resp):
+    next_link = resp.links.get("next", {})
+    return next_link.get("url")
+"#;
+    let py_dict_ir = lower_source_file("fetch.py", py_dict_get).unwrap();
+    let py_dict_open: Vec<_> =
+        resolve_function_assumptions(&py_dict_ir.functions[0], &py_dict_ir, None)
+            .into_iter()
+            .filter(|r| !matches!(r.verdict, ResolutionVerdict::ProvenImpossible))
+            .collect();
+    assert!(
+        py_dict_open.is_empty(),
+        "dict.get('next', {{}}) with non-None default must be UNSAT: {py_dict_open:?}"
+    );
+
+    // 6. A3 bare-name collision: free function `get_converters()` guarded by callers must NOT
+    //    cross-contaminate unrelated class method `self.get_converters()`.
+    let py_urls = r#"
+def get_converters():
+    return None
+
+def u1():
+    c = get_converters()
+    if c is not None:
+        return c.keys()
+def u2():
+    c = get_converters()
+    if c is not None:
+        return c.values()
+def u3():
+    c = get_converters()
+    if c is not None:
+        return c.items()
+"#;
+    let py_compiler = r#"
+class SQLCompiler:
+    def get_converters(self, exprs):
+        converters = {}
+        if exprs:
+            sub = self.get_converters([])
+            for k, v in sub.items():
+                converters[k] = v
+        return converters
+"#;
+    let mut a3_files = BTreeMap::new();
+    let mut a3_sums = HashMap::new();
+    for (p, s) in [("urls.py", py_urls), ("compiler.py", py_compiler)] {
+        let ir = lower_source_file(p, s).unwrap();
+        for f in &ir.functions {
+            a3_sums.insert(
+                (p.to_string(), f.qual_name.clone(), f.start_line),
+                FunctionSummary::from_rvsdg(f),
+            );
+        }
+        a3_files.insert(p.to_string(), ir);
+    }
+    let a3_cone = LocalConeIndex {
+        repo_root: std::path::PathBuf::from("."),
+        files_indexed: 2,
+        files: a3_files,
+        summaries: a3_sums,
+        call_edges: Vec::new(),
+        elapsed_ms: 0,
+    };
+    let a3_hits = mine_may_belief_outliers(&a3_cone);
+    assert!(
+        a3_hits.is_empty(),
+        "free function `get_converters()` must NOT collide with `SQLCompiler.get_converters()`: {a3_hits:?}"
+    );
+}
+
+#[test]
 fn procedural_bloat_suite_b1_b2_b3_and_r7_r9_separates_bloat_from_cohesive_code() {
     use super::bloat::{
         detect_b1_control_flag_spaghetti, detect_b2_mixed_concerns, detect_b3_wheel_reinvention,

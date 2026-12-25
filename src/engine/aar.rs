@@ -856,14 +856,23 @@ fn resolve_function_assumptions_with_context(
 /// 2. **Unhandled-exception (`try/catch`) outliers:** >= 80% (min 3) of callers wrap `callee()` inside a
 ///    `try` block, while an outlier caller invokes it outside any `try`.
 pub(crate) fn mine_may_belief_outliers(cone: &LocalConeIndex) -> Vec<ResolvedAssumption> {
-    // Count definitions per `(language, name)` so ambiguous bare names shared across >= 4
-    // unrelated classes/files (e.g. `save()`, `insert()`, `first()`) never cross-contaminate.
-    let mut def_counts: HashMap<(&str, &str), usize> = HashMap::new();
+    // Count definitions per `(language, name, is_method)` and distinct defining classes for methods
+    // so free functions (`django.urls.converters.get_converters`) never collide with class methods
+    // (`SQLCompiler.get_converters`) and ambiguous methods across unrelated classes never mix.
+    let mut def_counts: HashMap<(&str, &str, bool), usize> = HashMap::new();
+    let mut method_classes: HashMap<(&str, &str), HashSet<&str>> = HashMap::new();
     for ir in cone.files.values() {
         for f in &ir.functions {
+            let is_method = f.qual_name.contains('.');
             *def_counts
-                .entry((f.language.as_str(), f.name.as_str()))
+                .entry((f.language.as_str(), f.name.as_str(), is_method))
                 .or_insert(0) += 1;
+            if let Some((cls, _)) = f.qual_name.rsplit_once('.') {
+                method_classes
+                    .entry((f.language.as_str(), f.name.as_str()))
+                    .or_default()
+                    .insert(cls);
+            }
         }
     }
 
@@ -930,7 +939,7 @@ pub(crate) fn mine_may_belief_outliers(cone: &LocalConeIndex) -> Vec<ResolvedAss
         )
     };
 
-    type CallerSiteMap = HashMap<(String, String), Vec<(String, String, usize)>>;
+    type CallerSiteMap = HashMap<(String, String, bool), Vec<(String, String, usize)>>;
     let mut guarded_callers: CallerSiteMap = HashMap::new();
     let mut unguarded_callers: CallerSiteMap = HashMap::new();
     let mut try_wrapped_callers: CallerSiteMap = HashMap::new();
@@ -955,6 +964,13 @@ pub(crate) fn mine_may_belief_outliers(cone: &LocalConeIndex) -> Vec<ResolvedAss
                     }
                     RvsdgOp::Gamma { cond, .. } => {
                         checked_ids.insert(*cond);
+                    }
+                    RvsdgOp::ObjGet {
+                        base,
+                        safe_default: true,
+                        ..
+                    } => {
+                        checked_ids.insert(*base);
                     }
                     RvsdgOp::Call { .. } => {
                         call_count += 1;
@@ -981,22 +997,35 @@ pub(crate) fn mine_may_belief_outliers(cone: &LocalConeIndex) -> Vec<ResolvedAss
             let is_thin_delegator = func.loc() <= 6 && call_count == 1;
 
             for node in &func.nodes {
-                let RvsdgOp::Call { callee, .. } = &node.op else {
+                let RvsdgOp::Call {
+                    callee, receiver, ..
+                } = &node.op
+                else {
                     continue;
                 };
                 if callee.len() < 4 || is_infallible_builtin_callee(callee) {
                     continue;
                 }
+                let has_receiver = receiver.is_some();
                 let def_cnt = def_counts
-                    .get(&(func.language.as_str(), callee.as_str()))
+                    .get(&(func.language.as_str(), callee.as_str(), has_receiver))
                     .copied()
                     .unwrap_or(0);
-                let is_repo_specific =
-                    (1..=3).contains(&def_cnt) && !is_generic_stdlib_or_orm(callee);
+                let distinct_cls = if has_receiver {
+                    method_classes
+                        .get(&(func.language.as_str(), callee.as_str()))
+                        .map(HashSet::len)
+                        .unwrap_or(0)
+                } else {
+                    0
+                };
+                let is_repo_specific = (1..=3).contains(&def_cnt)
+                    && (!has_receiver || distinct_cls <= 1)
+                    && !is_generic_stdlib_or_orm(callee);
                 let is_fallible_nullable_api =
                     matches!(callee.as_str(), "fullmatch" | "fetchone" | "fetch_one");
                 let call_id = node.id;
-                let key = (func.language.clone(), callee.clone());
+                let key = (func.language.clone(), callee.clone(), has_receiver);
 
                 // 1. Nullable-return belief mining (strictly repo-specific callees or unambiguous fallible APIs).
                 if is_repo_specific || is_fallible_nullable_api {
@@ -1864,23 +1893,28 @@ fn resource_is_safely_managed(
     if is_void_signal_connect {
         return true;
     }
-    // Propagate through single-hop Gamma merges (`output_context = output.open(...)` then `with output_context:`)
-    // and wrapper constructors (`return File(open(...))` transferring ownership to the caller).
-    let mut derived_ids = Vec::new();
-    for n in &func.nodes {
-        match &n.op {
-            RvsdgOp::Gamma {
-                then_val, else_val, ..
-            } if tracked_ids.contains(then_val) || tracked_ids.contains(else_val) => {
-                derived_ids.push(n.id);
+    // Propagate through up to 2 hops of Gamma merges (e.g. `if opened: try: content = self.open(...)`
+    // merged into outer `finally: if opened: content.close()`) and single-hop wrapper constructors
+    // (`return File(open(...))` transferring ownership to the caller).
+    for hop in 0..2 {
+        let mut derived_ids = Vec::new();
+        for n in &func.nodes {
+            match &n.op {
+                RvsdgOp::Gamma {
+                    then_val, else_val, ..
+                } if tracked_ids.contains(then_val) || tracked_ids.contains(else_val) => {
+                    derived_ids.push(n.id);
+                }
+                RvsdgOp::Call { args, .. }
+                    if hop == 0 && args.iter().any(|a| tracked_ids.contains(a)) =>
+                {
+                    derived_ids.push(n.id);
+                }
+                _ => {}
             }
-            RvsdgOp::Call { args, .. } if args.iter().any(|a| tracked_ids.contains(a)) => {
-                derived_ids.push(n.id);
-            }
-            _ => {}
         }
+        tracked_ids.extend(derived_ids);
     }
-    tracked_ids.extend(derived_ids);
 
     // 0. Consumed by a `with`/`async with` context manager (`func.awaited_nodes`)!
     if func.awaited_nodes.iter().any(|id| tracked_ids.contains(id)) {
@@ -1949,7 +1983,9 @@ fn resource_is_safely_managed(
             if !cleanup_name {
                 return false;
             }
-            if *receiver == Some(res_node) || args.contains(&res_node) {
+            if receiver.is_some_and(|r| tracked_ids.contains(&r))
+                || args.iter().any(|a| tracked_ids.contains(a))
+            {
                 return true;
             }
             // Also match receiver by variable name if lock/resource was re-looked up (`lock.release()`).
@@ -2491,6 +2527,7 @@ fn apply_cond(
                 if env.get(arg.0).nullability == NullState::MustBeNull {
                     *unsat = true;
                 }
+                narrow_optional_chain_nonnull(func, *arg, env);
                 env.get_mut(arg.0).nullability = NullState::MustBeNonNull;
             } else {
                 if env.get(arg.0).nullability == NullState::MustBeNonNull {
@@ -2510,6 +2547,7 @@ fn apply_cond(
                 if env.get(arg.0).nullability == NullState::MustBeNull {
                     *unsat = true;
                 }
+                narrow_optional_chain_nonnull(func, *arg, env);
                 env.get_mut(arg.0).nullability = NullState::MustBeNonNull;
             } else {
                 if env.get(arg.0).nullability == NullState::MustBeNonNull {
@@ -2953,27 +2991,44 @@ fn negate_cmp(op: BinOp) -> BinOp {
     }
 }
 
-/// Walk an optional-chaining expression (`a?.b?.c`) and mark all intermediate bases (and the leaf)
-/// as `MustBeNonNull`.
+/// Walk an optional-chaining expression (`a?.b?.c` or `a?.trim()`) and mark all intermediate
+/// bases (and the leaf) as `MustBeNonNull`.
 fn narrow_optional_chain_nonnull(func: &RvsdgFunction, start: NodeId, env: &mut RefinedFacts<'_>) {
     let mut cur = start;
     for _ in 0..6 {
         if cur.0 >= env.len() {
             break;
         }
-        if let RvsdgOp::ObjGet {
-            base,
-            safe_default: true,
-            ..
-        } = &func.node(cur).op
-        {
-            env.get_mut(cur.0).nullability = NullState::MustBeNonNull;
-            if base.0 < env.len() {
-                env.get_mut(base.0).nullability = NullState::MustBeNonNull;
+        match &func.node(cur).op {
+            RvsdgOp::ObjGet {
+                base,
+                safe_default: true,
+                ..
+            } => {
+                env.get_mut(cur.0).nullability = NullState::MustBeNonNull;
+                if base.0 < env.len() {
+                    env.get_mut(base.0).nullability = NullState::MustBeNonNull;
+                }
+                cur = *base;
             }
-            cur = *base;
-        } else {
-            break;
+            RvsdgOp::Gamma { cond, else_val, .. }
+                if matches!(func.node(*else_val).op, RvsdgOp::Const(ConstVal::Null)) =>
+            {
+                if let RvsdgOp::Unary {
+                    op: UnOp::IsNotNull,
+                    arg,
+                } = &func.node(*cond).op
+                {
+                    env.get_mut(cur.0).nullability = NullState::MustBeNonNull;
+                    if arg.0 < env.len() {
+                        env.get_mut(arg.0).nullability = NullState::MustBeNonNull;
+                    }
+                    cur = *arg;
+                } else {
+                    break;
+                }
+            }
+            _ => break,
         }
     }
 }

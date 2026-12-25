@@ -74,7 +74,7 @@ struct RepoContext {
     sources: HashMap<String, String>,
     func_spans: HashMap<(String, String), (usize, usize)>,
     class_ctors: HashMap<(String, String), (usize, usize)>,
-    callee_defs: HashMap<String, (String, usize, usize)>,
+    callee_defs: HashMap<String, Vec<(String, usize, usize)>>,
     functions_indexed: usize,
 }
 
@@ -1026,9 +1026,12 @@ fn allocate_query_budgets(
         CheckMode::Contracts => (max_queries.min(bug_avail), 0),
         CheckMode::Slop => (0, max_queries.min(slop_avail)),
         CheckMode::All => {
-            let half = max_queries / 2;
-            let b = bug_avail.min(half);
-            let s = slop_avail.min(max_queries - half);
+            // Prioritize high-value broken contracts (up to 2/3 of query budget) while reserving
+            // at least 1/3 for structural slop, spilling unused slots to the other half.
+            let bug_share = (max_queries * 2).div_ceil(3);
+            let slop_share = max_queries.saturating_sub(bug_share);
+            let b = bug_avail.min(bug_share);
+            let s = slop_avail.min(slop_share);
             let rem = max_queries.saturating_sub(b + s);
             let b_extra = (bug_avail - b).min(rem);
             let s_extra = (slop_avail - s).min(rem - b_extra);
@@ -1038,15 +1041,19 @@ fn allocate_query_budgets(
 }
 
 fn select_balanced_bugs(buckets: [Vec<OracleQuery>; 6], limit: usize) -> Vec<OracleQuery> {
+    // Buckets: [0: D2 async, 1: D1 drifted, 2: D3 swallow, 3: A3 outlier, 4: ResourceLeak, 5: OPEN].
+    // Give high-signal bug classes (`D2`, `D1`, `A3`, `ResourceLeak`) priority weight over
+    // noisier `D3`/`OPEN` probes so drifted clones and outliers are not starved.
+    const SCHEDULE: [usize; 8] = [0, 1, 3, 4, 1, 3, 2, 5];
     let mut out = Vec::new();
     let mut iters: [std::vec::IntoIter<OracleQuery>; 6] = buckets.map(IntoIterator::into_iter);
     while out.len() < limit {
         let mut added = false;
-        for it in &mut iters {
+        for &idx in &SCHEDULE {
             if out.len() >= limit {
                 break;
             }
-            if let Some(q) = it.next() {
+            if let Some(q) = iters[idx].next() {
                 out.push(q);
                 added = true;
             }
@@ -1287,7 +1294,7 @@ fn index_repository(
     let mut sources = HashMap::new();
     let mut func_spans = HashMap::new();
     let mut class_ctors = HashMap::new();
-    let mut callee_defs = HashMap::new();
+    let mut callee_defs: HashMap<String, Vec<(String, usize, usize)>> = HashMap::new();
     let mut functions_indexed = 0usize;
 
     let extra_ignore_set: HashSet<String> = extra_ignores
@@ -1341,9 +1348,11 @@ fn index_repository(
                     class_ctors.insert((rel.clone(), cls.to_string()), (f.start_line, f.end_line));
                 }
                 if f.qual_name == f.name {
-                    callee_defs
-                        .entry(f.name.clone())
-                        .or_insert_with(|| (rel.clone(), f.start_line, f.end_line));
+                    callee_defs.entry(f.name.clone()).or_default().push((
+                        rel.clone(),
+                        f.start_line,
+                        f.end_line,
+                    ));
                 }
                 summaries.insert(
                     (ir.file_path.clone(), f.qual_name.clone(), f.start_line),
@@ -1526,6 +1535,59 @@ fn git_changed_files(repo_root: &Path, base_rev: &str) -> Result<HashSet<String>
     Ok(changed)
 }
 
+fn resolve_best_callee_def<'a>(
+    ctx: &RepoContext,
+    rel_file: &str,
+    callee: &str,
+    defs: &'a [(String, usize, usize)],
+) -> Option<&'a (String, usize, usize)> {
+    if defs.is_empty() {
+        return None;
+    }
+    // 1. Same-file definition always wins.
+    if let Some(same) = defs.iter().find(|(f, _, _)| f == rel_file) {
+        return Some(same);
+    }
+    // 2. Match explicit import module specifier from `rel_file` (e.g. `import { openFile } from "@integrations/misc/open-file"`).
+    if let Some(ir) = ctx.cone.files.get(rel_file) {
+        for imp in &ir.imports {
+            if imp.local_name == callee || imp.imported_name == callee {
+                let norm_spec = imp
+                    .module_spec
+                    .trim_start_matches("./")
+                    .trim_start_matches("../")
+                    .trim_start_matches('@')
+                    .replace('.', "/");
+                if !norm_spec.is_empty()
+                    && let Some(matched) = defs.iter().find(|(f, _, _)| {
+                        let no_ext = f
+                            .rsplit_once('.')
+                            .map(|(stem, _)| stem)
+                            .unwrap_or(f.as_str());
+                        no_ext.ends_with(&norm_spec)
+                            || no_ext.ends_with(&format!("{norm_spec}/index"))
+                            || no_ext.ends_with(&format!("{norm_spec}/__init__"))
+                    })
+                {
+                    return Some(matched);
+                }
+            }
+        }
+    }
+    // 3. Unique repo-wide definition.
+    if defs.len() == 1 {
+        return defs.first();
+    }
+    // 4. Nearest definition sharing the longest directory prefix with `rel_file`.
+    let rel_parts: Vec<&str> = rel_file.split('/').collect();
+    defs.iter().max_by_key(|(f, _, _)| {
+        f.split('/')
+            .zip(rel_parts.iter())
+            .take_while(|(a, b)| a == *b)
+            .count()
+    })
+}
+
 fn lookup_extra_context(ctx: &RepoContext, rel_file: &str, func_qual: &str, sym: &str) -> String {
     let mut out = String::new();
     let clean = sym
@@ -1533,8 +1595,9 @@ fn lookup_extra_context(ctx: &RepoContext, rel_file: &str, func_qual: &str, sym:
         .trim_start_matches("resource:")
         .trim_start_matches("unawaited_async:")
         .trim_end_matches("()");
-    if let Some((cfile, cstart, cend)) = ctx.callee_defs.get(clean)
-        && let Some(csrc) = ctx.sources.get(cfile)
+    if let Some(defs) = ctx.callee_defs.get(clean)
+        && let Some((cfile, cstart, cend)) = resolve_best_callee_def(ctx, rel_file, clean, defs)
+        && let Some(csrc) = ctx.sources.get(cfile.as_str())
     {
         out.push_str(&format!("Callee `{clean}` in {cfile}:{cstart}-{cend}:\n"));
         out.push_str(&extract_function_excerpt(csrc, *cstart, *cend, None));

@@ -914,6 +914,11 @@ impl TsLowerCtx<'_> {
                 self.lower_stmts(&t.block.body, &mut try_env);
                 let try_eff = self.effect;
                 let try_exits = t.block.body.last().is_some_and(ts_stmt_exits_function);
+                let try_env_for_fin = if t.finalizer.is_some() && try_exits {
+                    Some((try_env.clone(), try_eff))
+                } else {
+                    None
+                };
                 self.path_conds.truncate(saved_pcs);
 
                 let mut surviving = Vec::new();
@@ -955,6 +960,19 @@ impl TsLowerCtx<'_> {
                 self.merge_branch_envs(surviving, try_guard, line, env);
                 if let Some(fin) = &t.finalizer {
                     let fline = self.line_of(fin.span);
+                    // `finally` executes even when `try` returned early, so bindings assigned
+                    // inside `try` (e.g. `let handle; try { handle = openSync(...); return ...; } finally { closeSync(handle); }`)
+                    // must be visible to the finalizer!
+                    if let Some((t_env, t_eff)) = try_env_for_fin {
+                        let cur_env = env.clone();
+                        let cur_eff = self.effect;
+                        self.merge_branch_envs(
+                            vec![(t_env, t_eff), (cur_env, cur_eff)],
+                            try_guard,
+                            fline,
+                            env,
+                        );
+                    }
                     let fin_guard = self.func.push_node(
                         RvsdgOp::Unknown("finally_body".into()),
                         fline,
@@ -969,10 +987,34 @@ impl TsLowerCtx<'_> {
                 }
             }
             Statement::FunctionDeclaration(f) => {
-                // Nested function declarations in JS/TS can mutate outer `let` bindings
-                // (e.g. Vue's `processDefineProps` mutating `propsRuntimeDecl`).
+                // Nested function declarations in JS/TS can both mutate outer `let` bindings
+                // (e.g. Vue's `processDefineProps` mutating `propsRuntimeDecl`) and capture
+                // outer parameters/locals (e.g. `parseCronField`'s `resolveValue` reading `names`).
                 if let Some(body) = &f.body {
                     let line = self.line_of(f.span);
+                    let mut read = std::collections::BTreeSet::new();
+                    collect_ts_read_idents(&body.statements, &mut read);
+                    let mut own_params = std::collections::HashSet::new();
+                    for p in &f.params.items {
+                        if let BindingPatternKind::BindingIdentifier(bi) = &p.pattern.kind {
+                            own_params.insert(bi.name.to_string());
+                        }
+                    }
+                    if let Some(id) = &f.id {
+                        let fields: Vec<(String, NodeId)> = env
+                            .iter()
+                            .filter(|(k, _)| read.contains(k.as_str()) && !own_params.contains(*k))
+                            .map(|(k, &v)| (k.clone(), v))
+                            .collect();
+                        if !fields.is_empty() {
+                            let closure = self.func.push_node(
+                                RvsdgOp::ObjPack { fields },
+                                line,
+                                &self.path_conds,
+                            );
+                            env.insert(id.name.to_string(), closure);
+                        }
+                    }
                     let mut mutated = std::collections::BTreeSet::new();
                     collect_ts_assigned_idents(&body.statements, &mut mutated);
                     for name in mutated {
@@ -1399,6 +1441,12 @@ impl TsLowerCtx<'_> {
                     match prop {
                         ObjectPropertyKind::ObjectProperty(p) => {
                             let k = prop_key_name(&p.key).unwrap_or_else(|| "_dyn".to_string());
+                            if p.computed
+                                && let Some(key_expr) = p.key.as_expression()
+                            {
+                                let key_node = self.lower_expr(key_expr, env);
+                                fields.push(("_dyn_key".to_string(), key_node));
+                            }
                             let v = self.lower_expr(&p.value, env);
                             fields.push((k, v));
                         }
@@ -1860,6 +1908,7 @@ impl TsLowerCtx<'_> {
         line: usize,
         env: &mut HashMap<String, NodeId>,
     ) -> NodeId {
+        let mut is_optional_receiver_call = false;
         let (callee, receiver) = match c.callee.without_parenthesized() {
             Expression::Identifier(id) => (id.name.to_string(), env.get(id.name.as_str()).copied()),
             Expression::StaticMemberExpression(s) => {
@@ -1872,6 +1921,11 @@ impl TsLowerCtx<'_> {
                 );
                 let safe =
                     optional_chain || s.optional || is_promise_combinator || explicit_nonnull;
+                if (optional_chain || s.optional)
+                    && !matches!(s.object, Expression::ThisExpression(_))
+                {
+                    is_optional_receiver_call = true;
+                }
                 if !safe && !matches!(s.object, Expression::ThisExpression(_)) {
                     self.func.safety_checks.push(SafetyCheck {
                         sink: SinkKind::DerefNonNull,
@@ -2027,6 +2081,30 @@ impl TsLowerCtx<'_> {
         }
         if !is_pure_ts_builtin(&callee) {
             self.effect = call_id;
+        }
+        if is_optional_receiver_call && let Some(recv) = receiver {
+            let cond = self.func.push_node(
+                RvsdgOp::Unary {
+                    op: UnOp::IsNotNull,
+                    arg: recv,
+                },
+                line,
+                &self.path_conds,
+            );
+            let null_val =
+                self.func
+                    .push_node(RvsdgOp::Const(ConstVal::Null), line, &self.path_conds);
+            return self.func.push_node(
+                RvsdgOp::Gamma {
+                    cond,
+                    then_val: call_id,
+                    else_val: null_val,
+                    then_effect: self.effect,
+                    else_effect: self.effect,
+                },
+                line,
+                &self.path_conds,
+            );
         }
         call_id
     }
@@ -2324,6 +2402,22 @@ fn collect_ts_hoisted_fn_mutations(stmts: &[Statement<'_>]) -> HashMap<String, V
         }
     }
     map
+}
+
+fn collect_ts_read_idents(stmts: &[Statement<'_>], out: &mut std::collections::BTreeSet<String>) {
+    use oxc_ast::Visit;
+    struct ReadFinder<'a> {
+        out: &'a mut std::collections::BTreeSet<String>,
+    }
+    impl<'a> Visit<'a> for ReadFinder<'_> {
+        fn visit_identifier_reference(&mut self, id: &oxc_ast::ast::IdentifierReference<'a>) {
+            self.out.insert(id.name.to_string());
+        }
+    }
+    let mut finder = ReadFinder { out };
+    for s in stmts {
+        finder.visit_statement(s);
+    }
 }
 
 fn collect_ts_assigned_idents(

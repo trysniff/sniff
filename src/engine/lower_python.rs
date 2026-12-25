@@ -632,6 +632,7 @@ impl PyLowerCtx<'_> {
                 );
                 let eff_in = self.effect;
                 self.widen_py_mutated_empty_collections(&w.body, line, "loop_mutated", env);
+                self.widen_py_loop_assigned_consts(&w.body, line, env);
                 let before_env = env.clone();
                 let saved_pcs = self.path_conds.len();
                 self.path_conds.push(PathCond {
@@ -776,6 +777,11 @@ impl PyLowerCtx<'_> {
                 self.lower_stmts(&t.body, &mut try_env);
                 let try_eff = self.effect;
                 let try_term = stmts_always_terminate(&t.body);
+                let try_env_for_fin = if !t.finalbody.is_empty() && try_term {
+                    Some((try_env.clone(), try_eff))
+                } else {
+                    None
+                };
                 self.path_conds.truncate(saved_pcs);
 
                 let mut surviving_envs: Vec<(HashMap<String, NodeId>, NodeId)> = Vec::new();
@@ -855,9 +861,20 @@ impl PyLowerCtx<'_> {
 
                 self.merge_py_branch_envs(surviving_envs, try_guard, line, env);
                 if !t.finalbody.is_empty() {
+                    let fline = self.line_of(t.finalbody[0].range());
+                    if let Some((t_env, t_eff)) = try_env_for_fin {
+                        let cur_env = env.clone();
+                        let cur_eff = self.effect;
+                        self.merge_py_branch_envs(
+                            vec![(t_env, t_eff), (cur_env, cur_eff)],
+                            try_guard,
+                            fline,
+                            env,
+                        );
+                    }
                     let fin_guard = self.func.push_node(
                         RvsdgOp::Unknown("finally_body".into()),
-                        self.line_of(t.finalbody[0].range()),
+                        fline,
                         &self.path_conds,
                     );
                     self.path_conds.push(PathCond {
@@ -1386,16 +1403,33 @@ impl PyLowerCtx<'_> {
                     })
                     .collect();
                 // Dict `.get("k")` lowers directly to safe `ObjGet` for deforestation!
+                // When a non-None literal default is provided (`d.get("next", {})`), the result
+                // is guaranteed non-None (`safe_default: false`).
                 if callee == "get"
                     && let Some(recv) = receiver
                     && let Some(Expr::Constant(k)) = c.args.first()
                     && let Constant::Str(field) = &k.value
                 {
+                    let is_non_none_lit = |e: &Expr| -> bool {
+                        match e {
+                            Expr::Constant(cv) => !matches!(cv.value, Constant::None),
+                            Expr::Dict(_)
+                            | Expr::List(_)
+                            | Expr::Tuple(_)
+                            | Expr::Set(_)
+                            | Expr::JoinedStr(_) => true,
+                            _ => false,
+                        }
+                    };
+                    let has_non_none_default = c.args.get(1).is_some_and(is_non_none_lit)
+                        || c.keywords.iter().any(|kw| {
+                            kw.arg.as_deref() == Some("default") && is_non_none_lit(&kw.value)
+                        });
                     return self.func.push_node(
                         RvsdgOp::ObjGet {
                             base: recv,
                             field: field.clone(),
-                            safe_default: true,
+                            safe_default: !has_non_none_default,
                         },
                         line,
                         &self.path_conds,
@@ -1689,6 +1723,7 @@ impl PyLowerCtx<'_> {
         let iter_node = self.lower_expr(iter, env);
         let eff_in = self.effect;
         self.widen_py_mutated_empty_collections(body, line, "loop_mutated", env);
+        self.widen_py_loop_assigned_consts(body, line, env);
         let before_env = env.clone();
         let saved_pcs = self.path_conds.len();
         let item =
@@ -1766,6 +1801,65 @@ impl PyLowerCtx<'_> {
                 line,
                 &self.path_conds,
             );
+            env.insert(name, widened);
+        }
+    }
+
+    fn widen_py_loop_assigned_consts(
+        &mut self,
+        stmts: &[Stmt],
+        line: usize,
+        env: &mut HashMap<String, NodeId>,
+    ) {
+        let const_vars: HashSet<String> = env
+            .iter()
+            .filter(|&(_, &id)| {
+                matches!(
+                    self.func.node(id).op,
+                    RvsdgOp::Const(
+                        ConstVal::Bool(_) | ConstVal::Str(_) | ConstVal::Null | ConstVal::Int(_)
+                    )
+                )
+            })
+            .map(|(k, _)| k.clone())
+            .collect();
+        if const_vars.is_empty() {
+            return;
+        }
+        let mut assigned = HashSet::new();
+        collect_py_assigned_names(stmts, &const_vars, &mut assigned);
+        for name in assigned {
+            let widened = if let Some(&prev_id) = env.get(&name)
+                && let RvsdgOp::Const(ConstVal::Bool(b)) = self.func.node(prev_id).op
+            {
+                // Preserve boolean domain (`Gamma(loop_backedge, !b, b)`) so B1 boolean-flag
+                // analysis still tracks it while S2 no longer sees a loop-invariant constant!
+                let cond = self.func.push_node(
+                    RvsdgOp::Unknown("loop_backedge".into()),
+                    line,
+                    &self.path_conds,
+                );
+                let flipped =
+                    self.func
+                        .push_node(RvsdgOp::Const(ConstVal::Bool(!b)), line, &self.path_conds);
+                self.func.push_node(
+                    RvsdgOp::Gamma {
+                        cond,
+                        then_val: flipped,
+                        else_val: prev_id,
+                        then_effect: self.effect,
+                        else_effect: self.effect,
+                    },
+                    line,
+                    &self.path_conds,
+                )
+            } else {
+                self.func.push_node(
+                    RvsdgOp::Unknown(format!("loop_var:{name}")),
+                    line,
+                    &self.path_conds,
+                )
+            };
             env.insert(name, widened);
         }
     }
@@ -1988,6 +2082,77 @@ fn collect_py_mutated_collections(
         rustpython_ast::Visitor::visit_stmt(&mut collector, s.clone());
     }
     collector.mutated
+}
+
+fn collect_py_assigned_names(
+    stmts: &[Stmt],
+    candidates: &HashSet<String>,
+    out: &mut HashSet<String>,
+) {
+    fn record_target(target: &Expr, candidates: &HashSet<String>, out: &mut HashSet<String>) {
+        match target {
+            Expr::Name(n) if candidates.contains(n.id.as_str()) => {
+                out.insert(n.id.to_string());
+            }
+            Expr::Tuple(t) => {
+                for elt in &t.elts {
+                    record_target(elt, candidates, out);
+                }
+            }
+            Expr::List(l) => {
+                for elt in &l.elts {
+                    record_target(elt, candidates, out);
+                }
+            }
+            Expr::Starred(s) => record_target(&s.value, candidates, out),
+            _ => {}
+        }
+    }
+    for s in stmts {
+        match s {
+            Stmt::Assign(a) => {
+                for t in &a.targets {
+                    record_target(t, candidates, out);
+                }
+            }
+            Stmt::AnnAssign(a) if a.value.is_some() => {
+                record_target(&a.target, candidates, out);
+            }
+            Stmt::AugAssign(a) => {
+                record_target(&a.target, candidates, out);
+            }
+            Stmt::If(i) => {
+                collect_py_assigned_names(&i.body, candidates, out);
+                collect_py_assigned_names(&i.orelse, candidates, out);
+            }
+            Stmt::For(f) => {
+                record_target(&f.target, candidates, out);
+                collect_py_assigned_names(&f.body, candidates, out);
+                collect_py_assigned_names(&f.orelse, candidates, out);
+            }
+            Stmt::AsyncFor(f) => {
+                record_target(&f.target, candidates, out);
+                collect_py_assigned_names(&f.body, candidates, out);
+                collect_py_assigned_names(&f.orelse, candidates, out);
+            }
+            Stmt::While(w) => {
+                collect_py_assigned_names(&w.body, candidates, out);
+                collect_py_assigned_names(&w.orelse, candidates, out);
+            }
+            Stmt::Try(t) => {
+                collect_py_assigned_names(&t.body, candidates, out);
+                collect_py_assigned_names(&t.orelse, candidates, out);
+                collect_py_assigned_names(&t.finalbody, candidates, out);
+                for h in &t.handlers {
+                    let rustpython_ast::ExceptHandler::ExceptHandler(eh) = h;
+                    collect_py_assigned_names(&eh.body, candidates, out);
+                }
+            }
+            Stmt::With(w) => collect_py_assigned_names(&w.body, candidates, out),
+            Stmt::AsyncWith(w) => collect_py_assigned_names(&w.body, candidates, out),
+            _ => {}
+        }
+    }
 }
 
 fn collect_py_captured_env_nodes(
