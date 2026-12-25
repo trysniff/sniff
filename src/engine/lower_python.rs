@@ -123,7 +123,7 @@ pub(crate) fn lower_python_file(file_path: &str, source: &str) -> Option<FileIr>
                 if is_exported {
                     exports.push(name.clone());
                 }
-                let is_ctx_mgr = py_has_contextmanager_decorator(&f.decorator_list);
+                let wraps_async = py_has_async_transforming_decorator(&f.decorator_list);
                 lower_py_function(
                     file_path,
                     &starts,
@@ -134,7 +134,7 @@ pub(crate) fn lower_python_file(file_path: &str, source: &str) -> Option<FileIr>
                     &f.body,
                     f.range,
                     is_exported,
-                    !is_ctx_mgr,
+                    !wraps_async,
                     &mut functions,
                 );
             }
@@ -174,7 +174,8 @@ pub(crate) fn lower_python_file(file_path: &str, source: &str) -> Option<FileIr>
                         Stmt::AsyncFunctionDef(f) => {
                             let mname = f.name.to_string();
                             let is_exported = !cls_name.starts_with('_') && !mname.starts_with('_');
-                            let is_ctx_mgr = py_has_contextmanager_decorator(&f.decorator_list);
+                            let wraps_async =
+                                py_has_async_transforming_decorator(&f.decorator_list);
                             lower_py_function(
                                 file_path,
                                 &starts,
@@ -185,7 +186,7 @@ pub(crate) fn lower_python_file(file_path: &str, source: &str) -> Option<FileIr>
                                 &f.body,
                                 f.range,
                                 is_exported,
-                                !is_ctx_mgr,
+                                !wraps_async,
                                 &mut functions,
                             );
                         }
@@ -208,7 +209,11 @@ pub(crate) fn lower_python_file(file_path: &str, source: &str) -> Option<FileIr>
     })
 }
 
-fn py_has_contextmanager_decorator(decorators: &[Expr]) -> bool {
+/// Framework decorators on Python `async def` (e.g. `@work`, `@asynccontextmanager`,
+/// `@celery.task`, `@shared_task`, `@property`) often transform the coroutine function into a
+/// synchronous launcher/descriptor whose return value is not an unawaited coroutine. Only treat
+/// undecorated `async def` or known coroutine-preserving decorators as raw coroutines for `D2`.
+fn py_has_async_transforming_decorator(decorators: &[Expr]) -> bool {
     decorators.iter().any(|d| {
         let name = match d {
             Expr::Name(n) => n.id.as_str(),
@@ -220,7 +225,22 @@ fn py_has_contextmanager_decorator(decorators: &[Expr]) -> bool {
             },
             _ => "",
         };
-        matches!(name, "asynccontextmanager" | "contextmanager")
+        !matches!(
+            name,
+            "staticmethod"
+                | "classmethod"
+                | "override"
+                | "final"
+                | "overload"
+                | "abstractmethod"
+                | "deprecated"
+                | "wraps"
+                | "lru_cache"
+                | "cache"
+                | "alru_cache"
+                | "async_lru"
+                | "retry"
+        )
     })
 }
 

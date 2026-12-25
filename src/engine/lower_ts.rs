@@ -440,6 +440,7 @@ fn lower_ts_function(
         effect: NodeId(0),
         path_conds: Vec::new(),
         is_ctor: name == "constructor" && owner_class.is_some(),
+        in_chain_expr: false,
         hoisted_fn_mutations,
     };
     // Bind destructured parameter patterns (`({ children, fallback })`) into `env` so
@@ -518,6 +519,7 @@ struct TsLowerCtx<'a> {
     effect: NodeId,
     path_conds: Vec<PathCond>,
     is_ctor: bool,
+    in_chain_expr: bool,
     hoisted_fn_mutations: HashMap<String, Vec<String>>,
 }
 
@@ -1154,6 +1156,14 @@ impl TsLowerCtx<'_> {
     }
 
     fn lower_expr(&mut self, expr: &Expression<'_>, env: &mut HashMap<String, NodeId>) -> NodeId {
+        if let Expression::ParenthesizedExpression(p) = expr {
+            // Parentheses break ECMAScript optional-chain short-circuiting: `(a?.b).c` throws!
+            let prev_chain = self.in_chain_expr;
+            self.in_chain_expr = false;
+            let res = self.lower_expr(&p.expression, env);
+            self.in_chain_expr = prev_chain;
+            return res;
+        }
         let line = self.line_of(expr.span());
         match expr.without_parenthesized() {
             Expression::NullLiteral(_)
@@ -1536,22 +1546,28 @@ impl TsLowerCtx<'_> {
                         .push_node(RvsdgOp::Unknown("member".into()), line, &self.path_conds)
                 }
             }
-            Expression::ChainExpression(ch) => match &ch.expression {
-                oxc_ast::ast::ChainElement::CallExpression(c) => {
-                    self.lower_call(c, true, line, env)
-                }
-                other => {
-                    if let Some(m) = other.as_member_expression() {
-                        self.lower_member(m, true, line, env)
-                    } else {
-                        self.func.push_node(
-                            RvsdgOp::Unknown("chain".into()),
-                            line,
-                            &self.path_conds,
-                        )
+            Expression::ChainExpression(ch) => {
+                let prev_chain = self.in_chain_expr;
+                self.in_chain_expr = true;
+                let res = match &ch.expression {
+                    oxc_ast::ast::ChainElement::CallExpression(c) => {
+                        self.lower_call(c, true, line, env)
                     }
-                }
-            },
+                    other => {
+                        if let Some(m) = other.as_member_expression() {
+                            self.lower_member(m, true, line, env)
+                        } else {
+                            self.func.push_node(
+                                RvsdgOp::Unknown("chain".into()),
+                                line,
+                                &self.path_conds,
+                            )
+                        }
+                    }
+                };
+                self.in_chain_expr = prev_chain;
+                res
+            }
             Expression::CallExpression(c) => self.lower_call(c, false, line, env),
             Expression::NewExpression(ne) => {
                 let (callee, receiver) = match ne.callee.without_parenthesized() {
@@ -1933,7 +1949,8 @@ impl TsLowerCtx<'_> {
                     s.object.without_parenthesized(),
                     Expression::TSNonNullExpression(_)
                 );
-                let safe = optional_chain || s.optional || explicit_nonnull;
+                let short_circuited = self.in_chain_expr && ts_chain_has_optional_prefix(&s.object);
+                let safe = optional_chain || s.optional || explicit_nonnull || short_circuited;
                 if !safe && !matches!(s.object, Expression::ThisExpression(_)) {
                     self.func.safety_checks.push(SafetyCheck {
                         sink: SinkKind::DerefNonNull,
@@ -1967,7 +1984,10 @@ impl TsLowerCtx<'_> {
                 // In JS/TS, out-of-bounds indexing (`arr[0]`) evaluates to `undefined` and never
                 // throws an IndexError (e.g. `arr[0]?.offset ?? 0` is safe), so do not emit `SeqNonEmpty`.
                 let base = self.lower_expr(&c.object, env);
+                let prev_chain = self.in_chain_expr;
+                self.in_chain_expr = false;
                 let idx = self.lower_expr(&c.expression, env);
+                self.in_chain_expr = prev_chain;
                 self.func.push_node(
                     RvsdgOp::IndexGet { base, index: idx },
                     line,
@@ -1976,11 +1996,12 @@ impl TsLowerCtx<'_> {
             }
             MemberExpression::PrivateFieldExpression(p) => {
                 let base = self.lower_expr(&p.object, env);
+                let short_circuited = self.in_chain_expr && ts_chain_has_optional_prefix(&p.object);
                 self.func.push_node(
                     RvsdgOp::ObjGet {
                         base,
                         field: p.field.name.to_string(),
-                        safe_default: optional_chain || p.optional,
+                        safe_default: optional_chain || p.optional || short_circuited,
                     },
                     line,
                     &self.path_conds,
@@ -2007,8 +2028,12 @@ impl TsLowerCtx<'_> {
                     s.object.without_parenthesized(),
                     Expression::TSNonNullExpression(_)
                 );
-                let safe =
-                    optional_chain || s.optional || is_promise_combinator || explicit_nonnull;
+                let short_circuited = self.in_chain_expr && ts_chain_has_optional_prefix(&s.object);
+                let safe = optional_chain
+                    || s.optional
+                    || is_promise_combinator
+                    || explicit_nonnull
+                    || short_circuited;
                 if s.optional && !matches!(s.object, Expression::ThisExpression(_)) {
                     is_optional_receiver_call = true;
                 }
@@ -2025,6 +2050,8 @@ impl TsLowerCtx<'_> {
             }
             _ => ("<call>".to_string(), None),
         };
+        let prev_chain = self.in_chain_expr;
+        self.in_chain_expr = false;
         let args: Vec<NodeId> = c
             .arguments
             .iter()
@@ -2033,6 +2060,7 @@ impl TsLowerCtx<'_> {
                 other => other.as_expression().map(|e| self.lower_expr(e, env)),
             })
             .collect();
+        self.in_chain_expr = prev_chain;
         // Note: JS/TS `String.prototype.substring(start, end)` clamps negative indices to `0`
         // (ECMAScript §22.1.3.25) and never slices from the end like `slice(0, -1)`.
         if (callee == "slice" || callee == "substring")
@@ -2532,11 +2560,45 @@ fn collect_ts_assigned_idents(
     }
 }
 
+fn ts_chain_has_optional_prefix(expr: &Expression<'_>) -> bool {
+    match expr {
+        Expression::StaticMemberExpression(s) => {
+            s.optional || ts_chain_has_optional_prefix(&s.object)
+        }
+        Expression::ComputedMemberExpression(c) => {
+            c.optional || ts_chain_has_optional_prefix(&c.object)
+        }
+        Expression::PrivateFieldExpression(p) => {
+            p.optional || ts_chain_has_optional_prefix(&p.object)
+        }
+        Expression::CallExpression(c) => c.optional || ts_chain_has_optional_prefix(&c.callee),
+        Expression::TSNonNullExpression(n) => ts_chain_has_optional_prefix(&n.expression),
+        _ => false,
+    }
+}
+
+fn ts_is_process_exit_call(stmt: &Statement<'_>) -> bool {
+    let Statement::ExpressionStatement(es) = stmt else {
+        return false;
+    };
+    let Expression::CallExpression(c) = es.expression.without_parenthesized() else {
+        return false;
+    };
+    let Expression::StaticMemberExpression(s) = c.callee.without_parenthesized() else {
+        return false;
+    };
+    s.property.name.as_str() == "exit"
+        && matches!(
+            s.object.without_parenthesized(),
+            Expression::Identifier(id) if matches!(id.name.as_str(), "process" | "Deno")
+        )
+}
+
 fn ts_stmt_exits_function(stmt: &Statement<'_>) -> bool {
     match stmt {
         Statement::ReturnStatement(_) | Statement::ThrowStatement(_) => true,
         Statement::BlockStatement(b) => b.body.last().is_some_and(ts_stmt_exits_function),
-        _ => false,
+        _ => ts_is_process_exit_call(stmt),
     }
 }
 
@@ -2547,7 +2609,7 @@ fn ts_stmt_terminates(stmt: &Statement<'_>) -> bool {
         | Statement::ContinueStatement(_)
         | Statement::BreakStatement(_) => true,
         Statement::BlockStatement(b) => b.body.last().is_some_and(ts_stmt_terminates),
-        _ => false,
+        _ => ts_is_process_exit_call(stmt),
     }
 }
 

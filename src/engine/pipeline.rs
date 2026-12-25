@@ -1515,6 +1515,8 @@ fn should_skip_path(rel: &str, extra_ignores: &HashSet<String>) -> bool {
         || lower.contains(".test.")
         || lower.contains(".spec.")
         || lower.contains(".stories.")
+        || lower.contains(".examples.")
+        || lower.contains(".example.")
         || lower.contains(".min.")
         || lower.ends_with(".d.ts")
         || lower.ends_with("/generated.rs")

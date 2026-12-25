@@ -370,10 +370,11 @@ fn resolve_function_assumptions_with_context(
 ) -> Vec<ResolvedAssumption> {
     let mut results = Vec::new();
     let search_by_recv = build_search_calls_by_recv(func);
-    let base_facts = compute_base_facts(func, callee_outcomes, &search_by_recv);
 
     // Collect `AlwaysThrows` (`NoReturn`) helper call sites in this function so an earlier
-    // `if cond: self._fail(...)` narrows subsequent checks with `!cond`.
+    // `if cond: self._fail(...)` narrows subsequent checks with `!cond` and unreachable
+    // `try/catch` / `if` branches ending in `AlwaysThrows` (`redirectOnError(): never`) drop out
+    // of `Gamma` joins.
     let owner_class = func.qual_name.rsplit_once('.').map(|(cls, _)| cls);
     let mut always_throws_names: HashSet<&str> = HashSet::new();
     for (name, outs) in callee_outcomes {
@@ -418,6 +419,8 @@ fn resolve_function_assumptions_with_context(
             break;
         }
     }
+    let base_facts =
+        compute_base_facts(func, callee_outcomes, &search_by_recv, &always_throws_names);
     let noreturn_guards: Vec<(usize, &[PathCond])> = if always_throws_names.is_empty() {
         Vec::new()
     } else {
@@ -629,8 +632,17 @@ fn resolve_function_assumptions_with_context(
                     } else if fact.from_unmodeled_boundary
                         && let Some(origin) = &fact.boundary_origin
                     {
-                        let sample: Vec<&str> =
-                            allowed_keys.iter().take(5).map(|s| s.as_str()).collect();
+                        let key_list = if allowed_keys.len() <= 24 {
+                            allowed_keys.join(", ")
+                        } else {
+                            let head: Vec<&str> =
+                                allowed_keys.iter().take(24).map(|s| s.as_str()).collect();
+                            format!(
+                                "{}, ... (+{} more)",
+                                head.join(", "),
+                                allowed_keys.len() - 24
+                            )
+                        };
                         results.push(ResolvedAssumption {
                             file_path: func.file_path.clone(),
                             function: func.qual_name.clone(),
@@ -639,8 +651,7 @@ fn resolve_function_assumptions_with_context(
                             predicate: format!("{label} in {map_name}"),
                             verdict: ResolutionVerdict::AbductivelyOpen {
                                 minimal_premise: format!(
-                                    "Can `{origin}` take a value outside `{map_name}` keys {{{}}} before line {}?",
-                                    sample.join(", "),
+                                    "Can `{origin}` take a value outside `{map_name}` keys {{{key_list}}} before line {}?",
                                     check.line
                                 ),
                                 boundary_symbol: origin.clone(),
@@ -1042,7 +1053,10 @@ pub(crate) fn mine_may_belief_outliers(cone: &LocalConeIndex) -> Vec<ResolvedAss
 
             for node in &func.nodes {
                 let RvsdgOp::Call {
-                    callee, receiver, ..
+                    callee,
+                    receiver,
+                    args,
+                    ..
                 } = &node.op
                 else {
                     continue;
@@ -1106,7 +1120,16 @@ pub(crate) fn mine_may_belief_outliers(cone: &LocalConeIndex) -> Vec<ResolvedAss
                         | "statSync"
                         | "parse"
                 );
-                if (is_repo_specific && callee.len() >= 6) || is_throwing_io_api {
+                let is_json_roundtrip = callee == "loads"
+                    && args.first().is_some_and(|&a0| {
+                        matches!(
+                            &func.node(a0).op,
+                            RvsdgOp::Call { callee: inner, .. } if inner == "dumps"
+                        )
+                    });
+                if ((is_repo_specific && callee.len() >= 6) || is_throwing_io_api)
+                    && !is_json_roundtrip
+                {
                     let in_try = node.path_conds.iter().any(|pc| {
                         matches!(&func.node(pc.cond).op, RvsdgOp::Unknown(s) if s == "try_body")
                     });
@@ -2226,6 +2249,7 @@ fn compute_base_facts(
     func: &RvsdgFunction,
     callee_outcomes: &HashMap<String, Vec<OutcomeFact>>,
     search_by_recv: &HashMap<ValueStructKey, Vec<NodeId>>,
+    always_throws_names: &HashSet<&str>,
 ) -> Vec<ValueFact> {
     let mut facts: Vec<ValueFact> = Vec::with_capacity(func.nodes.len());
 
@@ -2502,7 +2526,8 @@ fn compute_base_facts(
                 cond,
                 then_val,
                 else_val,
-                ..
+                then_effect,
+                else_effect,
             } => {
                 // Path-sensitive abstract join across `Gamma(cond, then_val, else_val)`:
                 // refine `then_val` under `node.path_conds + then_branch_pcs` and `else_val`
@@ -2522,10 +2547,25 @@ fn compute_base_facts(
                         negated: true,
                     });
                 }
-                let (then_env, then_unsat) =
+                let (then_env, mut then_unsat) =
                     refine_env_for_path(func, &facts, &then_pcs, callee_outcomes, search_by_recv);
-                let (else_env, else_unsat) =
+                let (else_env, mut else_unsat) =
                     refine_env_for_path(func, &facts, &else_pcs, callee_outcomes, search_by_recv);
+                // A branch whose final effect calls an `AlwaysThrows` (`: never` / `NoReturn`)
+                // helper never reaches the post-branch merge (e.g. `catch { redirectOnError(); }`).
+                if then_effect != else_effect {
+                    let eff_throws = |eid: NodeId| {
+                        matches!(
+                            &func.node(eid).op,
+                            RvsdgOp::Call { callee, .. } if always_throws_names.contains(callee.as_str())
+                        )
+                    };
+                    if eff_throws(*else_effect) && !eff_throws(*then_effect) {
+                        else_unsat = true;
+                    } else if eff_throws(*then_effect) && !eff_throws(*else_effect) {
+                        then_unsat = true;
+                    }
+                }
 
                 if then_unsat && !else_unsat {
                     resolve_fact_under_path(func, *else_val, &else_pcs, &else_env, 0).clone()
@@ -3072,6 +3112,22 @@ fn apply_cond(
                 );
             }
         }
+        RvsdgOp::Unary { op: UnOp::Len, arg } if !negated => {
+            // Truthy length (`if (audienceClaim?.length)` / `if len(xs):`) proves the container
+            // (and any optional-chaining bases) is non-null and non-empty!
+            if arg.0 < env.len() {
+                if env.get(arg.0).nullability == NullState::MustBeNull {
+                    *unsat = true;
+                }
+                narrow_optional_chain_nonnull(func, *arg, env);
+                let f = env.get_mut(arg.0);
+                f.nullability = NullState::MustBeNonNull;
+                f.non_empty = true;
+            }
+            let fc = env.get_mut(cond.0);
+            fc.nullability = NullState::MustBeNonNull;
+            fc.nonzero = true;
+        }
         RvsdgOp::Param { .. }
         | RvsdgOp::ObjGet { .. }
         | RvsdgOp::Const(_)
@@ -3209,6 +3265,12 @@ fn narrow_optional_chain_nonnull(func: &RvsdgFunction, start: NodeId, env: &mut 
             break;
         }
         match &func.node(cur).op {
+            RvsdgOp::Unary { op: UnOp::Len, arg } => {
+                if arg.0 < env.len() {
+                    env.get_mut(arg.0).nullability = NullState::MustBeNonNull;
+                }
+                cur = *arg;
+            }
             RvsdgOp::ObjGet {
                 base,
                 safe_default: true,

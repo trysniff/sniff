@@ -5523,3 +5523,250 @@ fn formal_multi_repo_live_audit() {
         );
     }
 }
+
+#[test]
+fn blind_eval_contract_precision_regressions() {
+    // 1. TS: `if (audienceClaim?.length && ...)` narrows `audienceClaim` non-null;
+    //    `connection?.directory.fixtures` short-circuits within ChainExpression, while `(a?.b).c`
+    //    and `obj?.fn(x.y)` still check `a?.b` and `x`; `process.exit(1)` and `: never` callees
+    //    terminate `catch` so `try`-assigned vars are not uninitialized after `try/catch`.
+    let ts_errors = r#"
+export function redirectOnError(url: string): never {
+    throw new Error(url);
+}
+"#;
+    let ts_main = r#"
+import { redirectOnError } from "./errors";
+
+export function validateToken(resources?: string[], scopes?: string[]) {
+    const audienceClaim = resources ? [...resources] : undefined;
+    if (audienceClaim?.length && scopes?.includes("openid")) {
+        if (!audienceClaim.includes("userinfo")) {
+            audienceClaim.push("userinfo");
+        }
+    }
+}
+
+export function parseState(raw: string) {
+    let parsed: { errorURL?: string };
+    try {
+        parsed = JSON.parse(raw);
+    } catch {
+        redirectOnError("/error");
+    }
+    return parsed.errorURL;
+}
+
+export function batchMain(raw: string) {
+    let resolved: { source: string };
+    try {
+        resolved = JSON.parse(raw);
+    } catch {
+        process.exit(1);
+    }
+    return resolved.source;
+}
+
+export function chainShortCircuit(connection?: { directory: { fixtures: string[] } }) {
+    return connection?.directory.fixtures.find((x) => x === "a");
+}
+
+export function brokenParenChain(connection?: { directory: { fixtures: string[] } }) {
+    return (connection?.directory).fixtures;
+}
+"#;
+    let ir_err = lower_source_file("errors.ts", ts_errors).unwrap();
+    let ir_main = lower_source_file("main.ts", ts_main).unwrap();
+    let mut files = std::collections::BTreeMap::new();
+    let mut summaries = std::collections::HashMap::new();
+    for ir in [&ir_err, &ir_main] {
+        for f in &ir.functions {
+            summaries.insert(
+                (ir.file_path.clone(), f.qual_name.clone(), f.start_line),
+                FunctionSummary::from_rvsdg(f),
+            );
+        }
+        files.insert(ir.file_path.clone(), ir.clone());
+    }
+    let cone = LocalConeIndex {
+        repo_root: std::path::PathBuf::from("."),
+        files_indexed: files.len(),
+        files,
+        summaries,
+        call_edges: Vec::new(),
+        elapsed_ms: 0,
+    };
+    let resolved: Vec<super::aar::ResolvedAssumption> = cone
+        .files
+        .values()
+        .flat_map(|ir| {
+            ir.functions
+                .iter()
+                .flat_map(|f| resolve_function_assumptions(f, ir, Some(&cone)))
+        })
+        .collect();
+    let sat_in = |fn_name: &str| {
+        resolved.iter().any(|r| {
+            r.function == fn_name && matches!(r.verdict, ResolutionVerdict::ProvenViolated { .. })
+        })
+    };
+    let open_in = |fn_name: &str| {
+        resolved.iter().any(|r| {
+            r.function == fn_name && matches!(r.verdict, ResolutionVerdict::AbductivelyOpen { .. })
+        })
+    };
+    assert!(
+        !sat_in("validateToken"),
+        "if (audienceClaim?.length) must narrow audienceClaim non-null: {resolved:?}"
+    );
+    assert!(
+        !sat_in("parseState"),
+        "catch ending in AlwaysThrows redirectOnError() must not leave parsed null: {resolved:?}"
+    );
+    assert!(
+        !sat_in("batchMain"),
+        "catch ending in process.exit(1) must not leave resolved null: {resolved:?}"
+    );
+    assert!(
+        !sat_in("chainShortCircuit") && !open_in("chainShortCircuit"),
+        "connection?.directory.fixtures short-circuits inside ChainExpression: {resolved:?}"
+    );
+    assert!(
+        open_in("brokenParenChain") || sat_in("brokenParenChain"),
+        "negative regression: (connection?.directory).fixtures breaks optional chain and must still flag"
+    );
+
+    // 2. Python: `@work async def` is NOT a raw coroutine for D2, while plain `async def` STILL is;
+    //    `KeyInMap` lists >5 keys (no 5-key truncation dropping `"solid"`);
+    //    `json.loads(json.dumps(x))` is excluded from A3-Try while `json.loads(raw)` STILL flags.
+    let py_src = r#"
+import json
+
+_VERTICAL_LINE_CHARS = {
+    "ascii": "|",
+    "blank": " ",
+    "dashed": "d",
+    "double": "=",
+    "heavy": "h",
+    "hidden": " ",
+    "none": " ",
+    "solid": "|",
+    "thick": "t",
+}
+
+def render_rule(line_style: str) -> str:
+    return _VERTICAL_LINE_CHARS[line_style]
+
+class Palette:
+    @work(exclusive=True)
+    async def gather_commands(self, q: str) -> None:
+        return None
+
+    async def raw_coro(self) -> None:
+        return None
+
+    def on_input(self, q: str) -> None:
+        self.gather_commands(q)
+        self.raw_coro()
+
+def c1(s: str):
+    try:
+        return json.loads(s)
+    except Exception:
+        return {}
+
+def c2(s: str):
+    try:
+        return json.loads(s)
+    except Exception:
+        return {}
+
+def c3(s: str):
+    try:
+        return json.loads(s)
+    except Exception:
+        return {}
+
+def c4(s: str):
+    try:
+        return json.loads(s)
+    except Exception:
+        return {}
+
+def render_frontmatter(fields: dict):
+    normalized = {str(k): v for k, v in fields.items()}
+    copied = json.loads(json.dumps(normalized))
+    if not copied:
+        return ""
+    return str(copied)
+
+def unguarded_parse(raw: str):
+    cleaned = raw.strip()
+    if not cleaned:
+        return {}
+    parsed = json.loads(cleaned)
+    if not isinstance(parsed, dict):
+        return {}
+    return parsed
+"#;
+    let py_ir = lower_source_file("app.py", py_src).unwrap();
+    let mut py_files = std::collections::BTreeMap::new();
+    let mut py_summaries = std::collections::HashMap::new();
+    for f in &py_ir.functions {
+        py_summaries.insert(
+            (py_ir.file_path.clone(), f.qual_name.clone(), f.start_line),
+            FunctionSummary::from_rvsdg(f),
+        );
+    }
+    py_files.insert(py_ir.file_path.clone(), py_ir);
+    let py_cone = LocalConeIndex {
+        repo_root: std::path::PathBuf::from("."),
+        files_indexed: 1,
+        files: py_files,
+        summaries: py_summaries,
+        call_edges: Vec::new(),
+        elapsed_ms: 0,
+    };
+    let py_resolved: Vec<super::aar::ResolvedAssumption> = py_cone
+        .files
+        .values()
+        .flat_map(|ir| {
+            ir.functions
+                .iter()
+                .flat_map(|f| resolve_function_assumptions(f, ir, Some(&py_cone)))
+        })
+        .collect();
+    let d2 = super::aar::mine_unawaited_async_calls(&py_cone);
+    let a3 = mine_may_belief_outliers(&py_cone);
+
+    let rule_premise = py_resolved
+        .iter()
+        .find(|r| r.function == "render_rule")
+        .and_then(|r| match &r.verdict {
+            ResolutionVerdict::AbductivelyOpen {
+                minimal_premise, ..
+            } => Some(minimal_premise.as_str()),
+            _ => None,
+        })
+        .expect("render_rule should emit KeyInMap OPEN premise");
+    assert!(
+        rule_premise.contains("solid") && rule_premise.contains("thick"),
+        "KeyInMap premise must not truncate 9-key dict at 5 keys: {rule_premise}"
+    );
+    assert!(
+        !d2.iter().any(|r| r.predicate.contains("gather_commands")),
+        "@work decorated async def must not trigger D2: {d2:?}"
+    );
+    assert!(
+        d2.iter().any(|r| r.predicate.contains("raw_coro")),
+        "negative regression: plain undecorated async def must still trigger D2: {d2:?}"
+    );
+    assert!(
+        !a3.iter().any(|r| r.function == "render_frontmatter"),
+        "json.loads(json.dumps(fields)) round-trip must not trigger A3-Try: {a3:?}"
+    );
+    assert!(
+        a3.iter().any(|r| r.function == "unguarded_parse"),
+        "negative regression: unguarded json.loads(raw) must still trigger A3-Try: {a3:?}"
+    );
+}
