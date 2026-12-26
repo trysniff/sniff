@@ -54,5 +54,5 @@ All notable changes to Sniff will be documented here.
 - Preserve unresolved contract questions as explicit non-successful analysis results.
 - Add typed symbol and call resolution across Python, JavaScript, TypeScript, Rust, Go, and Kotlin.
 - Add same-file method batching, bounded concurrency, prompt caching metrics, durable checkpoints, and targeted response repair.
-- Add intent-based semantic gold cases and verified dogfood coverage for Bumpkin, Brandset, Pillit, and Sniff.
+- Add intent-based semantic gold cases and verified multi-repo dogfood coverage.
 - Split analyzer dossiers, structural proofs, language contracts, method refinement, symbol resolution, and their tests into focused modules.

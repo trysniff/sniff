@@ -3781,9 +3781,13 @@ export function atomicInstall(a: string, b: string, hasA: boolean, hasB: boolean
 }
 
 #[test]
-#[ignore = "Benchmarks Phases 1-3 at $0 LLM cost across all 10 cloned flagship repos in D:\\Sniff-cache\\tmp\\stage2-flagships"]
+#[ignore = "Benchmarks Phases 1-3 at $0 LLM cost across cloned flagship repos in SNIFF_BENCHMARK_DIR"]
 fn formal_flagship_benchmark() {
-    let base = Path::new(r"D:\Sniff-cache\tmp\stage2-flagships");
+    let base_buf = std::path::PathBuf::from(
+        std::env::var("SNIFF_BENCHMARK_DIR")
+            .expect("set SNIFF_BENCHMARK_DIR to local flagship benchmark clone directory"),
+    );
+    let base = base_buf.as_path();
     let targets = [
         ("pallets_flask", "src/flask/templating.py"),
         ("fastapi_fastapi", "fastapi/_compat/v2.py"),
@@ -3916,7 +3920,11 @@ fn formal_flagship_benchmark() {
 #[test]
 #[ignore = "Full-repo $0 AAR + CSC bug & slop hunt across ALL production files in all 10 flagship repos"]
 fn formal_full_repo_flagship_hunt() {
-    let base = Path::new(r"D:\Sniff-cache\tmp\stage2-flagships");
+    let base_buf = std::path::PathBuf::from(
+        std::env::var("SNIFF_BENCHMARK_DIR")
+            .expect("set SNIFF_BENCHMARK_DIR to local flagship benchmark clone directory"),
+    );
+    let base = base_buf.as_path();
     let repos = [
         ("pallets_flask", "py"),
         ("fastapi_fastapi", "py"),
@@ -4147,7 +4155,11 @@ fn formal_live_oracle_truth_test() {
         cfg.model, cfg.endpoint
     );
 
-    let base = Path::new(r"D:\Sniff-cache\tmp\stage2-flagships");
+    let base_buf = std::path::PathBuf::from(
+        std::env::var("SNIFF_BENCHMARK_DIR")
+            .expect("set SNIFF_BENCHMARK_DIR to local flagship benchmark clone directory"),
+    );
+    let base = base_buf.as_path();
     let repos = [
         "pallets_flask",
         "fastapi_fastapi",
@@ -4514,7 +4526,11 @@ fn formal_live_oracle_truth_test() {
 #[test]
 #[ignore = "Real-repo CSC slop truth test across all 10 full flagship repos after fixing DP depth truncation & leaf CSE inflation"]
 fn formal_csc_real_repo_truth_test() {
-    let base = Path::new(r"D:\Sniff-cache\tmp\stage2-flagships");
+    let base_buf = std::path::PathBuf::from(
+        std::env::var("SNIFF_BENCHMARK_DIR")
+            .expect("set SNIFF_BENCHMARK_DIR to local flagship benchmark clone directory"),
+    );
+    let base = base_buf.as_path();
     let repos = [
         "pallets_flask",
         "fastapi_fastapi",
@@ -4829,7 +4845,11 @@ fn formal_cross_file_slop_truth_test() {
         cfg.model
     );
 
-    let base = Path::new(r"D:\Sniff-cache\tmp\stage2-flagships");
+    let base_buf = std::path::PathBuf::from(
+        std::env::var("SNIFF_BENCHMARK_DIR")
+            .expect("set SNIFF_BENCHMARK_DIR to local flagship benchmark clone directory"),
+    );
+    let base = base_buf.as_path();
     let repos = [
         "pallets_flask",
         "fastapi_fastapi",
