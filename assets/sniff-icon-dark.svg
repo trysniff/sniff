@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" fill="none">
+  <defs>
+    <linearGradient id="tileBg" x1="0" y1="0" x2="512" y2="512" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#151A24"/>
+      <stop offset="100%" stop-color="#0B0E14"/>
+    </linearGradient>
+    <linearGradient id="sniffCoralDark" x1="256" y1="134" x2="256" y2="384" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FF6F5B"/>
+      <stop offset="55%" stop-color="#FF5441"/>
+      <stop offset="100%" stop-color="#E03B2A"/>
+    </linearGradient>
+    <filter id="noseShadow" x="-15%" y="-15%" width="130%" height="140%">
+      <feDropShadow dx="0" dy="12" stdDeviation="14" flood-color="#000000" flood-opacity="0.45"/>
+    </filter>
+  </defs>
+  <rect x="16" y="16" width="480" height="480" rx="108" fill="url(#tileBg)" stroke="#232A3A" stroke-width="4"/>
+  <g filter="url(#noseShadow)">
+    <path fill-rule="evenodd" clip-rule="evenodd" fill="url(#sniffCoralDark)" d="M 256 134 C 334 134 400 147 415 194 C 429 240 390 301 346 340 C 319 364 294 378 266 382 L 266 322 C 266 316.5 261.5 312 256 312 C 250.5 312 246 316.5 246 322 L 246 382 C 218 378 193 364 166 340 C 122 301 83 240 97 194 C 112 147 178 134 256 134 Z M 223 216 C 223 195 202 185 181 193 C 154 204 140 237 150 266 C 158 289 181 297 198 287 C 208 281 204 266 196 256 C 186 243 190 229 204 227 C 215 226 223 227 223 216 Z M 289 216 C 289 195 310 185 331 193 C 358 204 372 237 362 266 C 354 289 331 297 314 287 C 304 281 308 266 316 256 C 326 243 322 229 308 227 C 297 226 289 227 289 216 Z"/>
+  </g>
+</svg>

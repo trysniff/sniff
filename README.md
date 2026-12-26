@@ -1,171 +1,169 @@
 <div align="center">
+  <img src="assets/sniff-logo.svg" alt="Sniff logo" width="96" />
   <h1>Sniff</h1>
-  <p><strong>Exhaustive, compiler-backed slop finder for real codebases.</strong></p>
+  <p><strong>Whole-repo structural slop and drift analyzer for TypeScript/JavaScript, Python, and Rust.</strong></p>
   <p>
     <a href="https://crates.io/crates/sniff-cli"><img src="https://img.shields.io/crates/v/sniff-cli.svg" alt="crates.io version"></a>
     <a href="https://docs.rs/sniff-cli"><img src="https://img.shields.io/docsrs/sniff-cli.svg" alt="docs.rs"></a>
-    <img src="https://img.shields.io/badge/license-AGPL--3.0-blue.svg" alt="AGPL-3.0 license">
+    <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue.svg" alt="Apache-2.0 license"></a>
   </p>
 </div>
 
-Sniff combines pinned compiler semantic indexes, whole-repository structural graphs, and exhaustive LLM method reviews to find **slop**:
+Sniff parses your entire repository in pure Rust (`oxc_parser`, `rustpython-parser`, `syn`) — with zero language-server or runtime setup — to catch cross-file **slop and drift** that single-file linters and diff-only reviewers miss:
 
-> Unnecessary or misleading implementation machinery that superficially
-> satisfies a task while transferring disproportionate comprehension,
-> verification, or change burden to future developers.
+- **Duplicated domain knowledge (`S8`):** The same allowed-value lists, validation regexes, or structural schemas re-declared in multiple files instead of sharing a single source of truth.
+- **Scattered helpers & behavioral drift (`S9`):** The same small utility re-implemented across 3+ files, highlighting where copies have started to diverge (throw vs. return empty/null, async vs. sync, arity) and pointing to a canonical copy.
+- **Semantic clones (`S3`):** Copy-pasted or half-migrated routines across files matched on normalized RVSDG dataflow/control-flow structure rather than raw formatting.
+- **Dead plumbing (`S1`, `S2`, `S4`):** Unreferenced internal helpers, parameters that receive the exact same constant across every caller in the repo, and pointless single-caller pass-through wrappers.
+- **Broken cross-caller contracts (`--check contracts`):** Deterministic contract violations, missing guards present in a twin routine (`D1`), unawaited async calls (`D2`), and swallowed errors around mutations (`D3`).
 
-It does not matter whether AI or a human wrote the code. Sniff is not an
-AI-authorship detector, security scanner, bug finder, linter, generic
-maintainability score, architecture-opinion engine, IDE, automatic refactoring
-tool, or PR reviewer.
+With **`--since <rev>`**, Sniff compares your repository against any baseline commit or tag in memory and reports **only newly introduced findings and grown duplications** (`[New since <rev>]` / `[Grew M -> N files]`), staying silent when nothing drifted.
 
-Active development and validation focus on **Python** and **TypeScript/JavaScript**.
-Existing Rust, Go, and Kotlin support is retained, though those analyzer paths are
-not part of the active validation scope.
+---
 
-> **Privacy notice:** A normal Sniff scan sends source code to the LLM endpoint
-> you configure. Check your provider's retention and training policy before
-> scanning private code. `sniff --estimate`, `sniff doctor`, and `sniff status`
-> run completely offline; only `sniff doctor --probe` and scans contact your
-> configured endpoint.
+## Privacy & Execution Modes
 
-## What Sniff Catches
+Sniff runs in two modes:
 
-Rather than flagging style nits, Sniff indexes the full repository first so every method review sees its real callers, callees, exports, and architectural context:
+1. **Offline mode (`--offline`, `$0`, zero network calls):** Runs deterministic static analysis completely locally — no API key required and no source code leaves your machine.
+2. **Online mode (default when an API key is configured):** The engine filters out the noise statically first, then sends **only minimal code slices** (one focused yes/no verification question per candidate) to an OpenAI-compatible chat-completions endpoint to reject intentional boundaries and coincidental matches.
+   - **Default provider:** DeepSeek (`https://api.deepseek.com/v1/chat/completions`, model `deepseek-chat`).
+   - **Any OpenAI-compatible model works:** Point `SNIFF_ENDPOINT`, `SNIFF_MODEL`, and `SNIFF_API_KEY` at OpenAI, OpenRouter, Gemini (OpenAI-compatible endpoint), Groq, Together, or a local Ollama / vLLM server.
+   - Check your provider's data-retention policy before running online mode on private repositories. `sniff doctor` and `sniff --offline` never contact the network.
 
-- **Dead code & unreachable islands:** dead internal subgraphs, test-only production subgraphs, leftover variables, and unused parameters.
-- **Needless indirection & layer tax:** multi-hop pass-through forwarding chains, single-implementation abstractions with no test seam, DTO / translation echo chambers, and 1:1 mechanical mappers.
-- **Cross-file duplication & contract drift:** structural twins and diverging guard/error-handling rules across sibling copies, paired with empirical `git` co-change coupling.
-- **Implicit workflow state & redundant guards:** scattered state-machine fields partitioned by owner type (with guarded transitions and unguarded bypass writes) and compiler-proven redundant null/type checks.
-
-Every report opens with **Subsystem Rollups** (explaining what each cluster does today and the simplification tradeoff), followed by findings ranked **Verified edit** first, **Advisory — manual verification needed** second, and **Rejected by Checks** separately so unverified or failing patches are never silently hidden or recommended.
+---
 
 ## Quickstart
 
-Install [Rust](https://rustup.rs), then install Sniff from crates.io:
+Install [Rust](https://rustup.rs), then install Sniff:
 
 ```console
 cargo install sniff-cli --locked
 ```
 
-Configure your LLM provider in a `.env` file (in your workspace or current directory):
-
-```dotenv
-SNIFF_API_KEY=your-deepseek-key
-SNIFF_ENDPOINT=https://api.deepseek.com
-SNIFF_MODEL=deepseek-flash
-```
-
-Then inspect and scan any repository:
+### Run offline (`$0`, no API key)
 
 ```console
-# Check configuration and discovered files offline.
+# Check discovered files and local configuration (offline).
 sniff doctor
 
-# Preview method count, runtime range, and estimated cost offline.
-sniff --estimate
+# Scan a repository for structural slop offline.
+sniff --offline --check slop
 
-# Run a full-repository review (writes sniff-report.md).
-sniff
-
-# Scope the review to a git diff or specific files while still indexing the full repo.
-sniff --diff main
-sniff --only src/api.ts --only src/core
-
-# Pause at an estimated spend limit and resume later without repeating work.
-sniff --budget-usd 0.50
-sniff status
-sniff resume --budget-usd 1.00
+# Report only new or grown slop introduced since a tag or commit.
+sniff --offline --since v0.4.0 --check slop
 ```
 
-Compiler semantic indexes are cached locally (override location with `SNIFF_CACHE_DIR`) so repeat and scoped runs skip re-indexing when files are unchanged.
+### Run with binary-oracle verification (online)
 
-## What A Finding Looks Like
+Configure any OpenAI-compatible provider via environment variables or `.env`:
 
-A real finding from scanning [`unjs/ofetch`](https://github.com/unjs/ofetch) (`1dbc37f`) — missed by both `tsc --strict` and ESLint because `if (abortTimeout)` counts as a read:
-
-```markdown
-### `src/fetch.ts` :: `$fetchRaw`
-
-- **Verdict:** `Kinda Slop`
-- **Pattern:** `residual_machinery`
-- **Verification:** Advisory — manual verification needed (`P0 source reasoning`)
-- **Lines:** `169-198`
-- **Mechanism:** Declares `let abortTimeout: NodeJS.Timeout | undefined;` and clears it in `finally`, but `abortTimeout` is never assigned anywhere in the function (leftover timer cleanup after migrating to `AbortSignal.timeout`).
-- **Contract boundary:** Removing the dead variable and `finally` branch preserves runtime behavior and the public `$fetchRaw` contract.
-- **Counterfactual:** Remove `abortTimeout` and the unreachable `clearTimeout(abortTimeout)` cleanup.
-```
-
-## Public OSS Benchmarks
-
-Recent full-repository runs on public open-source repositories using `deepseek-flash`:
-
-| Repository | Language | Commit | Methods Reviewed | Runtime (cached index) | Estimated Cost | Findings |
-| --- | --- | --- | ---: | ---: | ---: | --- |
-| [`unjs/ofetch`](https://github.com/unjs/ofetch) | TypeScript | `1dbc37f` | 28 / 28 | 15.7s | $0.02 | 1 real (`$fetchRaw` dead `abortTimeout`), 0 FP |
-| [`psf/requests`](https://github.com/psf/requests) | Python | `76dfda3` | 268 / 268 | 59.4s | $0.17 | 2 real (`_urllib3_request_context` dead param, `MockResponse.getheaders` missing `return`), 0 FP |
-
-Run `sniff --estimate` on your own repo before committing to a scan; scans estimated above `$1`, two hours, or 2,000 methods ask for confirmation unless `--yes` is passed.
-
-## Provider Configuration
-
-Sniff reads `SNIFF_API_KEY`, `SNIFF_ENDPOINT`, and `SNIFF_MODEL` (plus optional per-million token rate vars for cost estimates). Verify current model slugs and pricing on your provider's documentation page before large runs.
-
-**DeepSeek** ([pricing](https://api-docs.deepseek.com/quick_start/pricing/))
 ```dotenv
-SNIFF_API_KEY=your-deepseek-key
-SNIFF_ENDPOINT=https://api.deepseek.com
-SNIFF_MODEL=deepseek-flash
-SNIFF_INPUT_COST_PER_MILLION=0.30
-SNIFF_CACHED_INPUT_COST_PER_MILLION=0.006
-SNIFF_OUTPUT_COST_PER_MILLION=1.20
+# DeepSeek (default endpoint & model)
+SNIFF_API_KEY=your-api-key
+SNIFF_ENDPOINT=https://api.deepseek.com/v1/chat/completions
+SNIFF_MODEL=deepseek-chat
 ```
 
-**OpenAI** ([pricing](https://developers.openai.com/api/docs/models/gpt-4.1-mini))
+<details>
+<summary>Other OpenAI-compatible provider examples (OpenAI, OpenRouter, local Ollama)</summary>
+
+**OpenAI**
 ```dotenv
 SNIFF_API_KEY=your-openai-key
-SNIFF_ENDPOINT=https://api.openai.com/v1
-SNIFF_MODEL=gpt-4.1-mini
-SNIFF_INPUT_COST_PER_MILLION=0.40
-SNIFF_CACHED_INPUT_COST_PER_MILLION=0.10
-SNIFF_OUTPUT_COST_PER_MILLION=1.60
+SNIFF_ENDPOINT=https://api.openai.com/v1/chat/completions
+SNIFF_MODEL=gpt-4o-mini
 ```
 
-**Anthropic** ([pricing](https://platform.claude.com/docs/en/about-claude/pricing))
-```dotenv
-SNIFF_API_KEY=your-anthropic-key
-SNIFF_ENDPOINT=https://api.anthropic.com
-SNIFF_MODEL=claude-haiku-4-5-20251001
-SNIFF_INPUT_COST_PER_MILLION=1.00
-SNIFF_CACHED_INPUT_COST_PER_MILLION=0.10
-SNIFF_OUTPUT_COST_PER_MILLION=5.00
-```
-
-**OpenRouter** ([models](https://openrouter.ai/models))
+**OpenRouter**
 ```dotenv
 SNIFF_API_KEY=your-openrouter-key
-SNIFF_ENDPOINT=https://openrouter.ai/api/v1
-SNIFF_MODEL=anthropic/claude-haiku-4.5
+SNIFF_ENDPOINT=https://openrouter.ai/api/v1/chat/completions
+SNIFF_MODEL=deepseek/deepseek-chat
 ```
 
-## Optional Behavioral Proof
-
-Sniff never guesses or runs repository commands automatically. To let proposed edits earn test or differential verification inside an isolated sandbox, add a `[proof]` block in `sniff.config.toml`:
-
-```toml
-[proof]
-test_command = ["python", "-m", "pytest", "tests"]
-# Optional deterministic check whose bounded output must match before/after:
-differential_command = ["python", "scripts/behavior_probe.py"]
+**Local Ollama (stays 100% on your machine)**
+```dotenv
+SNIFF_API_KEY=ollama
+SNIFF_ENDPOINT=http://localhost:11434/v1/chat/completions
+SNIFF_MODEL=qwen2.5-coder:14b
 ```
 
-## Exit Codes
+</details>
 
-- `0` — Complete report with no findings
-- `1` — Complete report containing `Slop` or `Kinda Slop` findings
-- `2` — Failed scan (no incomplete report is emitted as success)
-- `3` — Paused at `--budget-usd` limit (continue with `sniff resume --budget-usd <higher-limit>`)
+Then run a delta sweep or full scan:
+
+```console
+# Delta sweep: only new or grown slop since a baseline commit or tag.
+sniff --since HEAD~15 --check slop --budget-usd 0.05
+
+# Scope findings to files changed vs. main (while indexing the full repo).
+sniff --diff main
+
+# Scope to specific paths and emit JSON.
+sniff --only src/api --format json --output sniff-report.json
+
+# Full scan (broken contracts + structural slop, writes sniff-report.md).
+sniff --budget-usd 0.25
+
+# Snapshot existing findings and suppress them on future runs.
+sniff --write-baseline .sniff-baseline.json
+sniff --baseline .sniff-baseline.json
+```
+
+---
+
+## GitHub Action (`sniff --since`)
+
+Sniff includes a stateless composite GitHub Action (`action.yml`) for **release PRs**, **release tags**, and **manual sweeps** — no tracking issues or hidden repository state. See [tools/action/README.md](tools/action/README.md) for all inputs and trigger examples.
+
+```yaml
+name: Release Slop Check
+
+on:
+  pull_request:
+    branches: [release, main]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  sniff:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: trysniff/sniff@main
+        with:
+          check: slop
+          api_key: ${{ secrets.SNIFF_API_KEY }}
+          budget_usd: "0.10"
+          report_mode: pr-comment
+```
+
+---
+
+## Benchmark Summary
+
+Evaluated on **50 strictly unseen open-source repositories** (20 TypeScript/JS, 20 Python, 10 Rust — including 13 clean libraries as negative controls) across **199 sequential 15-commit `--since` sweeps** (2,985 commits) using `deepseek-chat`:
+
+- **Total oracle spend:** `$0.09` across all 199 sweeps (`218` queries)
+- **Independent agent audit of all 142 surfaced findings:** `100` `FIX` (`70.4%`), `34` factually true / leave (`23.9%`), `8` false positives (`5.6%` on the frozen pre-fix binary)
+- **Clean-library controls:** `0` `FIX` findings across the clean library controls that completed on the frozen baseline (`4` TS, `5` Python, `3` Rust)
+
+---
+
+## Configuration & Inline Suppressions
+
+Optional repo-level settings live in `sniff.config.toml` (for ignore globs, default model, and endpoint). Individual findings can be suppressed inline with `// sniff-ignore` or `# sniff-ignore` (optionally scoped by kind, e.g. `// sniff-ignore s8-duplicated-knowledge`).
+
+---
 
 ## License
 
-Sniff is licensed under the GNU Affero General Public License, version 3 (`AGPL-3.0-only`).
+Licensed under the [Apache License, Version 2.0](LICENSE). See [TRADEMARKS.md](TRADEMARKS.md) for trademark guidelines regarding the Sniff name and logo.
