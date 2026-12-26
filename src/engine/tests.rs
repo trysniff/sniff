@@ -6339,3 +6339,146 @@ fn s8_dedup_rolls_up_same_file_set_and_suppresses_s3_subsumed_hits() {
         "unrelated rolled-up S8 finding must be retained: {findings:?}"
     );
 }
+
+#[test]
+fn fifty_repo_audit_regressions_utf8_regex_s4_raw_ident_and_s2_callback_calls() {
+    use super::lower_source_file;
+    use super::slop::{
+        SlopKind, analyze_cross_file_slop_with_sources, detect_s4_dead_internal_helpers,
+        detect_s8_duplicated_knowledge,
+    };
+    use super::summaries::{FunctionSummary, LocalConeIndex};
+    use std::collections::{BTreeMap, HashMap};
+
+    let build_cone = |items: &[(&str, &str)]| -> (LocalConeIndex, HashMap<String, String>) {
+        let mut files = BTreeMap::new();
+        let mut sums = HashMap::new();
+        let mut sources = HashMap::new();
+        for &(path, src) in items {
+            let ir = lower_source_file(path, src).expect("lower fixture");
+            for f in &ir.functions {
+                sums.insert(
+                    (ir.file_path.clone(), f.qual_name.clone(), f.start_line),
+                    FunctionSummary::from_rvsdg(f),
+                );
+            }
+            files.insert(path.to_string(), ir);
+            sources.insert(path.to_string(), src.to_string());
+        }
+        (
+            LocalConeIndex {
+                repo_root: std::path::PathBuf::from("__nonexistent_test_root__"),
+                files_indexed: files.len(),
+                files,
+                summaries: sums,
+                call_edges: Vec::new(),
+                elapsed_ms: 0,
+            },
+            sources,
+        )
+    };
+
+    // 1. Multi-byte UTF-8 regex > 64 bytes (<= 140 bytes) must never panic when truncating preview in S8 (date-fns).
+    let utf8_src = r#"
+export const LOCALE_MATCH = /^(январь|февраль|март|апрель|май|июнь|июль|август)/i;
+"#;
+    let (utf8_cone, _) = build_cone(&[
+        ("src/locale/ru/a.ts", utf8_src),
+        ("src/locale/ru/b.ts", utf8_src),
+    ]);
+    let utf8_s8 = detect_s8_duplicated_knowledge(&utf8_cone);
+    assert!(
+        utf8_s8
+            .iter()
+            .any(|c| c.kind == SlopKind::DuplicatedKnowledge),
+        "expected S8 duplicated regex with non-ASCII UTF-8 bytes without panicking: {utf8_s8:?}"
+    );
+
+    // 2. S4 must recognize Rust raw identifier call sites (`r#move(lua)?`) and NOT flag as dead,
+    //    while still flagging a genuinely dead `r#match` helper even if `match` keyword appears.
+    let rust_raw_src = r#"
+pub fn compose(lua: &Lua, name: &[u8]) -> Result<()> {
+    match name {
+        b"move" => r#move(lua)?,
+        _ => {}
+    }
+    Ok(())
+}
+
+fn r#move(lua: &Lua) -> Result<()> {
+    let a = lua.create_function(1);
+    let b = a + 1;
+    let c = b + 2;
+    let d = c + 3;
+    let e = d + 4;
+    let f = e + 5;
+    let g = f + 6;
+    Ok(g)
+}
+
+fn r#match(lua: &Lua) -> Result<()> {
+    let a = lua.create_function(1);
+    let b = a + 1;
+    let c = b + 2;
+    let d = c + 3;
+    let e = d + 4;
+    let f = e + 5;
+    let g = f + 6;
+    Ok(g)
+}
+"#;
+    let (rs_cone, rs_sources) = build_cone(&[("src/fs.rs", rust_raw_src)]);
+    let s4_hits = detect_s4_dead_internal_helpers(&rs_cone, &rs_sources);
+    assert!(
+        !s4_hits.iter().any(|c| c.primary_function == "r#move"),
+        "S4 must not flag actively called Rust raw identifier `r#move`: {s4_hits:?}"
+    );
+    assert!(
+        s4_hits.iter().any(|c| c.primary_function == "r#match"),
+        "S4 must still flag genuinely unreferenced Rust raw identifier `r#match`: {s4_hits:?}"
+    );
+
+    // 3. S2 must NOT claim a param is always false when a 4th call passes `true` inside a
+    //    block-body arrow callback (`setTimeout(() => { this.refreshSub(true); })`).
+    let ts_cb_src = r#"
+class Client {
+    attempts = 0;
+
+    private refreshSub(fromReconnect = false) {
+        if (!fromReconnect) {
+            this.attempts = 0;
+        }
+        return this.attempts + 1;
+    }
+
+    connectA() {
+        return this.refreshSub(false);
+    }
+
+    connectB() {
+        return this.refreshSub(false);
+    }
+
+    connectC() {
+        return this.refreshSub(false);
+    }
+
+    scheduleReconnect() {
+        setTimeout(() => {
+            void this.refreshSub(true);
+        }, 100);
+    }
+}
+"#;
+    let (cb_cone, cb_sources) = build_cone(&[("src/client.ts", ts_cb_src)]);
+    let s2_hits: Vec<_> = analyze_cross_file_slop_with_sources(&cb_cone, Some(&cb_sources))
+        .into_iter()
+        .filter(|c| {
+            c.kind == SlopKind::ConstantPlumbedParam && c.primary_function.contains("refreshSub")
+        })
+        .collect();
+    assert!(
+        s2_hits.is_empty(),
+        "S2 must not fire when an unlowered callback passes a different argument: {s2_hits:?}"
+    );
+}

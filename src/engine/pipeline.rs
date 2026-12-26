@@ -15,7 +15,7 @@ use super::report::{
     render_json, render_markdown,
 };
 use super::slop::{
-    DriftedCloneCandidate, SlopKind, StructuralSlopCandidate, analyze_cross_file_slop,
+    DriftedCloneCandidate, SlopKind, StructuralSlopCandidate, analyze_cross_file_slop_with_sources,
     detect_drifted_clone_guards, detect_s4_dead_internal_helpers, detect_s5_ceremony_compression,
     detect_s7_single_impl_abstractions, detect_s8_duplicated_knowledge,
     detect_s9_scattered_helpers, find_cluster_site_in_cone, is_generated_source,
@@ -432,7 +432,7 @@ pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
 
     // --- True delta filtering for `--since <rev>` (NEW findings + GREW multi-file clusters) ---
     if let Some(since_rev) = opts.since.as_deref() {
-        let base_ctx = build_base_repo_context(
+        let (base_ctx, rename_map) = build_base_repo_context(
             &repo_root,
             since_rev,
             &ctx,
@@ -445,7 +445,42 @@ pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
             let base_all_slop =
                 collect_slop_candidates_scoped(&base_ctx, &base_aar_cache, &|_| true);
             let mut base_slop_files: HashMap<String, HashSet<String>> = HashMap::new();
-            for bc in base_all_slop {
+            // Track pre-existing `S3` pairs whose `(file, qual_name)` disappeared at HEAD (moved/renamed
+            // or split across files, e.g. `lib3/foo.py` replacing `lib/foo.py` without `git diff` `R`).
+            let mut base_moved_s3_pairs: HashSet<(String, String)> = HashSet::new();
+            for mut bc in base_all_slop {
+                if bc.kind == SlopKind::SemanticClonePair
+                    && let Some(ref sf) = bc.secondary_file
+                    && let Some(ref sfn) = bc.secondary_function
+                {
+                    let orig_a_gone = !ctx
+                        .func_spans
+                        .contains_key(&(bc.primary_file.clone(), bc.primary_function.clone()));
+                    let orig_b_gone = !ctx.func_spans.contains_key(&(sf.clone(), sfn.clone()));
+                    if orig_a_gone || orig_b_gone {
+                        let pair = if bc.primary_function <= *sfn {
+                            (bc.primary_function.clone(), sfn.clone())
+                        } else {
+                            (sfn.clone(), bc.primary_function.clone())
+                        };
+                        base_moved_s3_pairs.insert(pair);
+                    }
+                }
+                // Remap renamed paths (`old -> new`) so moving an unchanged file does not falsely
+                // re-emit pre-existing findings as `[New since <rev>]`.
+                if let Some(mapped) = rename_map.get(&bc.primary_file) {
+                    bc.primary_file = mapped.clone();
+                }
+                if let Some(ref sf) = bc.secondary_file
+                    && let Some(mapped) = rename_map.get(sf)
+                {
+                    bc.secondary_file = Some(mapped.clone());
+                }
+                for rf in &mut bc.related_files {
+                    if let Some(mapped) = rename_map.get(rf.as_str()) {
+                        *rf = mapped.clone();
+                    }
+                }
                 let key = bc.canonical_delta_key();
                 let entry = base_slop_files.entry(key).or_default();
                 if bc.related_files.is_empty() {
@@ -465,6 +500,18 @@ pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
                 let key = cand.canonical_delta_key();
                 match base_slop_files.get(&key) {
                     None => {
+                        if cand.kind == SlopKind::SemanticClonePair
+                            && let Some(ref sfn) = cand.secondary_function
+                        {
+                            let pair = if cand.primary_function <= *sfn {
+                                (cand.primary_function.clone(), sfn.clone())
+                            } else {
+                                (sfn.clone(), cand.primary_function.clone())
+                            };
+                            if base_moved_s3_pairs.contains(&pair) {
+                                continue;
+                            }
+                        }
                         cand.proof_fact = format!("[New since {since_rev}] {}", cand.proof_fact);
                         delta_slop.push(cand);
                     }
@@ -2108,7 +2155,7 @@ fn collect_slop_candidates_scoped(
 ) -> Vec<StructuralSlopCandidate> {
     let mut slop_candidates = Vec::new();
     let mut already_flagged = HashSet::<(String, String)>::new();
-    for cand in analyze_cross_file_slop(&ctx.cone) {
+    for cand in analyze_cross_file_slop_with_sources(&ctx.cone, Some(&ctx.sources)) {
         let primary_match = is_in_scope(&cand.primary_file);
         let secondary_match = cand.secondary_file.as_deref().is_some_and(is_in_scope);
         if primary_match || secondary_match {
@@ -2352,7 +2399,7 @@ fn build_base_repo_context(
     head_ctx: &RepoContext,
     extra_ignores: &[String],
     explicit_targets: &HashSet<String>,
-) -> Result<RepoContext, String> {
+) -> Result<(RepoContext, HashMap<String, String>), String> {
     let t0 = std::time::Instant::now();
     let extra_ignore_set: HashSet<String> = extra_ignores
         .iter()
@@ -2362,6 +2409,7 @@ fn build_base_repo_context(
     let entries = git_diff_name_status(repo_root, base_rev)?;
     let mut remove_from_base: HashSet<String> = HashSet::new();
     let mut fetch_at_base: Vec<String> = Vec::new();
+    let mut rename_map: HashMap<String, String> = HashMap::new();
 
     for e in entries {
         match e {
@@ -2376,6 +2424,7 @@ fn build_base_repo_context(
                 fetch_at_base.push(p);
             }
             GitStatusEntry::Renamed { old, new } => {
+                rename_map.insert(old.clone(), new.clone());
                 remove_from_base.insert(new);
                 fetch_at_base.push(old);
             }
@@ -2469,14 +2518,17 @@ fn build_base_repo_context(
         elapsed_ms: t0.elapsed().as_millis(),
     };
 
-    Ok(RepoContext {
-        cone,
-        sources,
-        func_spans: HashMap::new(),
-        class_ctors: HashMap::new(),
-        callee_defs: HashMap::new(),
-        functions_indexed,
-    })
+    Ok((
+        RepoContext {
+            cone,
+            sources,
+            func_spans: HashMap::new(),
+            class_ctors: HashMap::new(),
+            callee_defs: HashMap::new(),
+            functions_indexed,
+        },
+        rename_map,
+    ))
 }
 
 fn resolve_report_path(

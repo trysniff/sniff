@@ -133,6 +133,16 @@ pub(crate) fn same_monorepo_package(a: &str, b: &str) -> bool {
 
 /// Run all 3 cross-file structural slop proofs (`S1`, `S2`, `S3`) across a `LocalConeIndex`.
 pub(crate) fn analyze_cross_file_slop(cone: &LocalConeIndex) -> Vec<StructuralSlopCandidate> {
+    analyze_cross_file_slop_with_sources(cone, None)
+}
+
+/// Run `S1`, `S2`, and `S3` with optional source map so `S2` can verify no unlowered syntactic
+/// call sites (e.g. inside block-body arrow callbacks) were missed before claiming a parameter
+/// receives the same constant at every call site.
+pub(crate) fn analyze_cross_file_slop_with_sources(
+    cone: &LocalConeIndex,
+    sources: Option<&HashMap<String, String>>,
+) -> Vec<StructuralSlopCandidate> {
     // 1. Index every function by short name to distinguish uniquely-resolvable internal functions
     //    from polymorphic method names shared across multiple classes (e.g. `parse`, `run`, `get`).
     let mut funcs_by_name: HashMap<&str, Vec<(&str, &RvsdgFunction)>> = HashMap::new();
@@ -216,6 +226,7 @@ pub(crate) fn analyze_cross_file_slop(cone: &LocalConeIndex) -> Vec<StructuralSl
     ));
     out.extend(detect_s2_constant_plumbed_params(
         cone,
+        sources,
         &funcs_by_name,
         &calls_by_callee,
         &referenced_as_value,
@@ -479,6 +490,7 @@ fn is_ignored_wrapper_name(name: &str) -> bool {
 /// receive the exact same literal constant (or always default) at every call site in the repo!
 fn detect_s2_constant_plumbed_params(
     cone: &LocalConeIndex,
+    sources: Option<&HashMap<String, String>>,
     funcs_by_name: &HashMap<&str, Vec<(&str, &RvsdgFunction)>>,
     calls_by_callee: &HashMap<&str, Vec<CallSiteInfo<'_>>>,
     referenced_as_value: &HashSet<&str>,
@@ -616,6 +628,16 @@ fn detect_s2_constant_plumbed_params(
                     continue;
                 }
                 if observed_vals.iter().all(|v| v == first) {
+                    // Soundness guard: if raw source contains more syntactic `callee(` calls than
+                    // were lowered into `calls_by_callee` (e.g. calls inside block-body arrow
+                    // callbacks like `setTimeout(() => { this.foo(true); })`), do not claim every
+                    // caller passes the same constant.
+                    if let Some(srcs) = sources
+                        && count_syntactic_call_sites(srcs, file, func.start_line, name)
+                            > all_callers.len()
+                    {
+                        continue;
+                    }
                     // Extra high-signal filter: parameter actually controls a branch (`Gamma`) or
                     // is a bool/null/str option plumbed across >= 3 sites!
                     let controls_branch = func.nodes.iter().any(|n| {
@@ -834,7 +856,7 @@ pub(crate) fn detect_drifted_clone_guards(cone: &LocalConeIndex) -> Vec<DriftedC
         }
     }
     let fps = build_clone_fingerprints(&all_funcs, 12, 12);
-    let mut buckets: HashMap<&str, Vec<usize>> = HashMap::new();
+    let mut buckets: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
     for (idx, fp) in fps.iter().enumerate() {
         for k in &fp.bucket_keys {
             buckets.entry(k.as_str()).or_default().push(idx);
@@ -1164,8 +1186,8 @@ fn detect_s3_semantic_clone_pairs(
 ) -> Vec<StructuralSlopCandidate> {
     let fps = build_clone_fingerprints(all_funcs, 15, 18);
 
-    // Build inverted index by callee bucket (cap bucket size to skip ubiquitous builtins like `append`/`push`).
-    let mut buckets: HashMap<&str, Vec<usize>> = HashMap::new();
+    // Build deterministic inverted index by callee bucket (cap bucket size to skip ubiquitous builtins).
+    let mut buckets: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
     for (idx, fp) in fps.iter().enumerate() {
         for k in &fp.bucket_keys {
             buckets.entry(k.as_str()).or_default().push(idx);
@@ -1173,8 +1195,7 @@ fn detect_s3_semantic_clone_pairs(
     }
 
     let mut checked_pairs = HashSet::<(usize, usize)>::new();
-    let mut results = Vec::new();
-    let mut used_funcs = HashSet::<usize>::new();
+    let mut scored_pairs: Vec<(f64, usize, usize)> = Vec::new();
 
     for indices in buckets.values() {
         if indices.len() < 2 || indices.len() > 45 {
@@ -1211,65 +1232,87 @@ fn detect_s3_semantic_clone_pairs(
                 if sim < 0.85 {
                     continue;
                 }
-                // Deduplicate transitive clone cliques (only emit top pair per function).
-                if used_funcs.contains(&a) || used_funcs.contains(&b) {
-                    continue;
-                }
-                used_funcs.insert(a);
-                used_funcs.insert(b);
-
-                let cross_file = fa.file != fb.file;
-                let pkg_a = monorepo_package_id(fa.file);
-                let pkg_b = monorepo_package_id(fb.file);
-                let cross_package_note = match (pkg_a, pkg_b) {
-                    (Some(pa), Some(pb)) if pa != pb => {
-                        format!(" [NOTE: across separate monorepo packages `{pa}` vs `{pb}`]")
-                    }
-                    _ => String::new(),
-                };
-                results.push(StructuralSlopCandidate {
-                    kind: SlopKind::SemanticClonePair,
-                    primary_file: fa.file.to_string(),
-                    primary_function: fa.func.qual_name.clone(),
-                    primary_line: fa.func.start_line,
-                    primary_end_line: fa.func.end_line,
-                    secondary_file: Some(fb.file.to_string()),
-                    secondary_function: Some(fb.func.qual_name.clone()),
-                    secondary_line: Some(fb.func.start_line),
-                    secondary_end_line: Some(fb.func.end_line),
-                    related_files: Vec::new(),
-                    cluster_key: None,
-                    proof_fact: format!(
-                        "{} RVSDG semantic clone ({:.0}% structural/dataflow overlap): `{}` ({} LOC) vs `{}` ({} LOC){cross_package_note}",
-                        if cross_file { "Cross-file" } else { "Same-file" },
-                        sim * 100.0,
-                        fa.func.qual_name,
-                        fa.loc,
-                        fb.func.qual_name,
-                        fb.loc
-                    ),
-                    binary_question: format!(
-                        "`{}` ({}:{}, {} LOC) and `{}` ({}:{}, {} LOC) share {:.0}% identical normalized RVSDG dataflow/control-flow structure{cross_package_note}. Should these be unified into a shared helper, or is there a concrete engineering reason to keep them separate?",
-                        fa.func.qual_name,
-                        fa.file,
-                        fa.func.start_line,
-                        fa.loc,
-                        fb.func.qual_name,
-                        fb.file,
-                        fb.func.start_line,
-                        fb.loc,
-                        sim * 100.0
-                    ),
-                    score: sim
-                        + if cross_file { 0.05 } else { 0.0 }
-                        - if !cross_package_note.is_empty() {
-                            0.08
-                        } else {
-                            0.0
-                        },
-                });
+                scored_pairs.push((sim, a, b));
             }
         }
+    }
+
+    // Sort candidate pairs deterministically BEFORE greedy clique deduplication so `--since`
+    // base and head scans always pair multi-copy clones identically (no HashMap-order refires).
+    scored_pairs.sort_by(|&(sim1, a1, b1), &(sim2, a2, b2)| {
+        sim2.partial_cmp(&sim1)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| fps[a1].file.cmp(fps[a2].file))
+            .then_with(|| fps[a1].func.qual_name.cmp(&fps[a2].func.qual_name))
+            .then_with(|| fps[a1].func.start_line.cmp(&fps[a2].func.start_line))
+            .then_with(|| fps[b1].file.cmp(fps[b2].file))
+            .then_with(|| fps[b1].func.qual_name.cmp(&fps[b2].func.qual_name))
+            .then_with(|| fps[b1].func.start_line.cmp(&fps[b2].func.start_line))
+    });
+
+    let mut results = Vec::new();
+    let mut used_funcs = HashSet::<usize>::new();
+
+    for (sim, a, b) in scored_pairs {
+        // Deduplicate transitive clone cliques (only emit top pair per function).
+        if used_funcs.contains(&a) || used_funcs.contains(&b) {
+            continue;
+        }
+        used_funcs.insert(a);
+        used_funcs.insert(b);
+
+        let fa = &fps[a];
+        let fb = &fps[b];
+        let cross_file = fa.file != fb.file;
+        let pkg_a = monorepo_package_id(fa.file);
+        let pkg_b = monorepo_package_id(fb.file);
+        let cross_package_note = match (pkg_a, pkg_b) {
+            (Some(pa), Some(pb)) if pa != pb => {
+                format!(" [NOTE: across separate monorepo packages `{pa}` vs `{pb}`]")
+            }
+            _ => String::new(),
+        };
+        results.push(StructuralSlopCandidate {
+            kind: SlopKind::SemanticClonePair,
+            primary_file: fa.file.to_string(),
+            primary_function: fa.func.qual_name.clone(),
+            primary_line: fa.func.start_line,
+            primary_end_line: fa.func.end_line,
+            secondary_file: Some(fb.file.to_string()),
+            secondary_function: Some(fb.func.qual_name.clone()),
+            secondary_line: Some(fb.func.start_line),
+            secondary_end_line: Some(fb.func.end_line),
+            related_files: Vec::new(),
+            cluster_key: None,
+            proof_fact: format!(
+                "{} RVSDG semantic clone ({:.0}% structural/dataflow overlap): `{}` ({} LOC) vs `{}` ({} LOC){cross_package_note}",
+                if cross_file { "Cross-file" } else { "Same-file" },
+                sim * 100.0,
+                fa.func.qual_name,
+                fa.loc,
+                fb.func.qual_name,
+                fb.loc
+            ),
+            binary_question: format!(
+                "`{}` ({}:{}, {} LOC) and `{}` ({}:{}, {} LOC) share {:.0}% identical normalized RVSDG dataflow/control-flow structure{cross_package_note}. Should these be unified into a shared helper, or is there a concrete engineering reason to keep them separate?",
+                fa.func.qual_name,
+                fa.file,
+                fa.func.start_line,
+                fa.loc,
+                fb.func.qual_name,
+                fb.file,
+                fb.func.start_line,
+                fb.loc,
+                sim * 100.0
+            ),
+            score: sim
+                + if cross_file { 0.05 } else { 0.0 }
+                - if !cross_package_note.is_empty() {
+                    0.08
+                } else {
+                    0.0
+                },
+        });
     }
     results
 }
@@ -1393,8 +1436,15 @@ pub(crate) fn detect_s4_dead_internal_helpers(
             {
                 continue;
             }
-            // Check if referenced in ANY other production file.
-            if let Some(files_with_tok) = ident_files.get(func.name.as_str())
+            // Check if referenced in ANY other production file (including Rust raw idents like `r#move`).
+            let is_rust_raw_ident = func.name.starts_with("r#");
+            if is_rust_raw_ident {
+                if sources.iter().any(|(other_f, other_src)| {
+                    other_f != file && contains_exact_ident_token(other_src, &func.name)
+                }) {
+                    continue;
+                }
+            } else if let Some(files_with_tok) = ident_files.get(func.name.as_str())
                 && files_with_tok.iter().any(|&f| f != file.as_str())
             {
                 continue;
@@ -1405,7 +1455,11 @@ pub(crate) fn detect_s4_dead_internal_helpers(
                 if lno >= func.start_line && lno <= func.end_line {
                     return false;
                 }
-                extract_ident_tokens(line_txt).any(|t| t == func.name.as_str())
+                if is_rust_raw_ident {
+                    contains_exact_ident_token(line_txt, &func.name)
+                } else {
+                    extract_ident_tokens(line_txt).any(|t| t == func.name.as_str())
+                }
             });
             if referenced_outside_body {
                 continue;
@@ -2422,6 +2476,99 @@ fn extract_ident_tokens(src: &str) -> impl Iterator<Item = &str> {
         })
 }
 
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
+}
+
+/// Whole-token match supporting both regular identifiers and Rust raw identifiers (`r#move`).
+fn contains_exact_ident_token(text: &str, token: &str) -> bool {
+    if token.is_empty() || !text.contains(token) {
+        return false;
+    }
+    let bytes = text.as_bytes();
+    let tlen = token.len();
+    let mut offset = 0usize;
+    while let Some(pos) = text[offset..].find(token) {
+        let start = offset + pos;
+        let end = start + tlen;
+        let left_ok = start == 0 || !is_ident_byte(bytes[start - 1]);
+        let right_ok = end == bytes.len() || !is_ident_byte(bytes[end]);
+        if left_ok && right_ok {
+            return true;
+        }
+        offset = start + 1;
+    }
+    false
+}
+
+/// Count syntactic call sites `<name>(` across all indexed sources (excluding comments and
+/// the function's own signature line) to ensure `S2` never proves `all_const` when a call site
+/// lives inside an unlowered callback body (e.g. `setTimeout(() => { this.foo(true); })`).
+fn count_syntactic_call_sites(
+    sources: &HashMap<String, String>,
+    def_file: &str,
+    def_start_line: usize,
+    name: &str,
+) -> usize {
+    if name.is_empty() {
+        return 0;
+    }
+    let mut total = 0usize;
+    let nlen = name.len();
+    for (file, src) in sources {
+        if !src.contains(name) {
+            continue;
+        }
+        for (idx, raw_line) in src.lines().enumerate() {
+            let lno = idx + 1;
+            if file == def_file && lno == def_start_line {
+                continue;
+            }
+            let trimmed = raw_line.trim_start();
+            if trimmed.starts_with("//") || trimmed.starts_with('#') || trimmed.starts_with('*') {
+                continue;
+            }
+            // Strip trailing line comments outside quotes (cheap conservative pass).
+            let line = raw_line.split("//").next().unwrap_or(raw_line);
+            if !line.contains(name) {
+                continue;
+            }
+            let bytes = line.as_bytes();
+            let mut offset = 0usize;
+            while let Some(pos) = line[offset..].find(name) {
+                let start = offset + pos;
+                let end = start + nlen;
+                let left_ok = start == 0 || !is_ident_byte(bytes[start - 1]);
+                let right_ok = end == bytes.len() || !is_ident_byte(bytes[end]);
+                if left_ok && right_ok {
+                    // Check next non-whitespace byte is '(' (call expression) and skip definitions.
+                    let rest = line[end..].trim_start();
+                    let before = line[..start].trim_end();
+                    let is_def_kw = before.ends_with("function")
+                        || before.ends_with("def")
+                        || before.ends_with("fn");
+                    if rest.starts_with('(') && !is_def_kw {
+                        total += 1;
+                    }
+                }
+                offset = start + 1;
+            }
+        }
+    }
+    total
+}
+
+fn truncate_utf8_prefix(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
 fn is_ignored_dead_helper_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     matches!(
@@ -3072,7 +3219,7 @@ pub(crate) fn detect_s8_duplicated_knowledge(
         let &(prim_owner, prim_line, prim_end) = &by_file[prim_file];
         let &(sec_owner, sec_line, sec_end) = &by_file[sec_file];
         let pat_short = if pat.len() > 64 {
-            format!("{}...", &pat[..64])
+            format!("{}...", truncate_utf8_prefix(pat, 64))
         } else {
             pat.to_string()
         };
