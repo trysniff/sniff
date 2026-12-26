@@ -1,13 +1,13 @@
-# GitHub Action (`sniff --since`)
+# Sniff GitHub Action
 
-Sniff ships a stateless composite GitHub Action (`action.yml`) built around `--since <rev>` delta mode: it reports **only newly introduced findings and grown cross-file duplications** (`[New]` / `[Grew M -> N files]`), stores no hidden issues or state in your repo, and stays silent when nothing drifted.
+Run `sniff --since` in GitHub Actions to report only newly introduced findings and grown duplications (`[New]` / `[Grew M -> N files]`), staying silent when nothing drifted.
 
-## 1. Release PR Check
+## 1. Pull Request Check
 
-Compares the PR against its base SHA (`--since <base.sha>`) and posts or updates one PR comment **only** when new or grown slop is present:
+Compares the PR against its base commit and posts or updates one PR comment only when new or grown findings exist:
 
 ```yaml
-name: Release Slop Check
+name: Sniff
 
 on:
   pull_request:
@@ -35,12 +35,12 @@ jobs:
           report_mode: pr-comment
 ```
 
-## 2. Manual Sweep (`workflow_dispatch`)
+## 2. On-Demand Run (`workflow_dispatch`)
 
-Pass any baseline commit SHA or release tag (`v0.4.0`) and read the report directly in the workflow **Job Summary** (needs only `contents: read`):
+Compare against any commit SHA or tag (`v0.4.0`) and view the report in the workflow **Job Summary**:
 
 ```yaml
-name: Sniff Delta Sweep
+name: Sniff
 
 on:
   workflow_dispatch:
@@ -72,18 +72,20 @@ jobs:
           report_mode: summary-only
 ```
 
-## 3. Release Tag Sweep
+## 3. Release Tag Check
 
-If your repository cuts release tags without release PRs, trigger on tag pushes (`push: tags: ['v*']`) with `since` omitted — Sniff automatically compares against the previous git tag (`git describe --tags --abbrev=0 HEAD^`) and writes the digest to the workflow Job Summary.
+Trigger on tag pushes (`push: tags: ['v*']`) with `since` omitted to automatically compare against the previous git tag and write the report to the workflow Job Summary.
 
-## Key Inputs
+## Inputs
 
 | Input | Default | Description |
 | :--- | :--- | :--- |
-| `since` | *(event-resolved)* | Baseline commit SHA or tag. Required on `workflow_dispatch`; auto-resolved to PR base SHA on `pull_request` or previous tag on tag push. |
+| `since` | *(auto)* | Baseline commit SHA or tag. Required for `workflow_dispatch`; auto-resolved to the PR base SHA on `pull_request` or previous tag on tag push. |
 | `check` | `slop` | `slop`, `contracts`, or `all`. |
-| `offline` | `false` | `$0` deterministic static mode (auto-enabled if `api_key` is empty). |
-| `api_key` | `""` | DeepSeek / OpenAI-compatible API key for binary oracle verification. |
-| `budget_usd` | `0.10` | Per-sweep spend cap in USD. |
+| `offline` | `false` | `$0` local static mode (used automatically when `api_key` is empty). |
+| `api_key` | `""` | API key for online verification (default provider: DeepSeek `deepseek-flash`). |
+| `endpoint` | `""` | Optional OpenAI-compatible chat completions URL override. |
+| `model` | `""` | Optional model name override. |
+| `budget_usd` | `0.10` | Per-run spend cap in USD. |
 | `report_mode` | `auto` | `auto` (`pr-comment` on PRs, `summary-only` otherwise), `pr-comment`, or `summary-only`. |
-| `fail_on_findings` | `false` | Advisory by default; set `true` to exit non-zero on findings. |
+| `fail_on_findings` | `false` | Advisory by default; set `true` to fail the job when findings are reported. |

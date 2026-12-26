@@ -16,7 +16,7 @@ generic_names = [
 
 generic_file_names = ["utils", "helpers", "misc", "common", "shared", "tools"]
 
-model = "your-model"
+# model = "deepseek-flash"
 
 [llm]
 system_context = ""

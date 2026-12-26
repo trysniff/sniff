@@ -53,7 +53,7 @@ impl OracleConfig {
                 let s = resolved.model.trim();
                 (!s.is_empty()).then(|| s.to_string())
             })
-            .unwrap_or_else(|| "deepseek-chat".to_string());
+            .unwrap_or_else(|| "deepseek-flash".to_string());
         Ok(Self {
             endpoint,
             api_key,

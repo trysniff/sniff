@@ -20,6 +20,7 @@ include = [
   "/LICENSE",
   "/LICENSES/**",
   "/README.md",
+  "/USAGE.md",
   "/SECURITY.md",
   "/THIRD_PARTY_NOTICES.md",
   "/TRADEMARKS.md",
