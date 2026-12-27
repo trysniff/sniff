@@ -10,7 +10,9 @@ fn main() {
         .stack_size(64 * 1024 * 1024)
         .spawn(move || {
             let args = cli::CliArgs::parse();
-            cli_banner::print();
+            if !args.is_json_output() {
+                cli_banner::print();
+            }
             cli::run(args).map_err(|e| e.to_string())
         }) {
         Ok(handle) => handle,

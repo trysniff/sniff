@@ -137,6 +137,44 @@ pub fn render_json(report: &ScanReport) -> Result<String, String> {
     serde_json::to_string_pretty(report).map_err(|err| format!("failed to serialize JSON: {err}"))
 }
 
+/// Render a concise, scannable plain-text view of findings for interactive terminal output.
+pub fn render_terminal(report: &ScanReport, max_items: usize) -> String {
+    let mut out = String::new();
+    let shown = report.findings.len().min(max_items);
+    for f in report.findings.iter().take(shown) {
+        let loc = match (&f.secondary_file, f.secondary_line) {
+            (Some(sf), Some(sl)) => {
+                format!("{}:{} ({}) <-> {}:{}", f.file, f.line, f.function, sf, sl)
+            }
+            _ => format!("{}:{} ({})", f.file, f.line, f.function),
+        };
+        let _ = writeln!(out, "[{}] {}  {}", f.tier.label(), f.kind, loc);
+        let fact = sanitize_single_line(&f.proof_fact);
+        if !fact.is_empty() {
+            let _ = writeln!(out, "  {fact}");
+        }
+        if f.verification == VerificationMode::OracleVerified {
+            let detail = sanitize_single_line(&f.detail);
+            if !detail.is_empty() {
+                let _ = writeln!(out, "  Why: {detail}");
+            }
+            let fix = sanitize_single_line(&f.actionable_fix);
+            if !fix.is_empty() {
+                let _ = writeln!(out, "  Fix: {fix}");
+            }
+        }
+        let _ = writeln!(out);
+    }
+    let remaining = report.findings.len().saturating_sub(shown);
+    if remaining > 0 {
+        let _ = writeln!(
+            out,
+            "... and {remaining} more finding(s) in the report file."
+        );
+    }
+    out
+}
+
 pub fn render_markdown(report: &ScanReport) -> String {
     let mut out = String::new();
     let contracts = report.count_by_category(FindingCategory::Contract);
@@ -317,5 +355,72 @@ fn sanitize_table_cell(text: &str, max_chars: usize) -> String {
     } else {
         let prefix: String = trimmed.chars().take(max_chars.saturating_sub(1)).collect();
         format!("{prefix}…")
+    }
+}
+
+fn sanitize_single_line(text: &str) -> String {
+    const MAX_CHARS: usize = 220;
+    let collapsed: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.chars().count() <= MAX_CHARS {
+        collapsed
+    } else {
+        let prefix: String = collapsed
+            .chars()
+            .take(MAX_CHARS.saturating_sub(1))
+            .collect();
+        format!("{prefix}…")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_finding(id: &str, verification: VerificationMode) -> Finding {
+        Finding {
+            id: id.to_string(),
+            tier: FindingTier::Low,
+            category: FindingCategory::Slop,
+            kind: "s9-scattered-helper".to_string(),
+            verification,
+            confidence: "unverified".to_string(),
+            file: "src/a.ts".to_string(),
+            line: 12,
+            end_line: 18,
+            function: "isRecord".to_string(),
+            secondary_file: Some("src/b.ts".to_string()),
+            secondary_line: Some(4),
+            secondary_function: Some("isRecord".to_string()),
+            proof_fact: "Scattered helper `isRecord` duplicated across 3 files.".to_string(),
+            detail: "Verified detail".to_string(),
+            actionable_fix: "Extract into shared helper.".to_string(),
+        }
+    }
+
+    #[test]
+    fn render_terminal_shows_findings_and_overflow_count() {
+        let report = ScanReport {
+            schema_version: 1,
+            tool_version: "0.5.1".to_string(),
+            target: ".".to_string(),
+            scope: None,
+            stats: ScanStats::default(),
+            findings: vec![
+                sample_finding("SNF-001", VerificationMode::OfflineCandidate),
+                sample_finding("SNF-002", VerificationMode::OracleVerified),
+            ],
+        };
+        let limited = render_terminal(&report, 1);
+        assert!(
+            limited.contains("[LOW] s9-scattered-helper  src/a.ts:12 (isRecord) <-> src/b.ts:4")
+        );
+        assert!(limited.contains("Scattered helper `isRecord` duplicated across 3 files."));
+        assert!(!limited.contains("Why: Verified detail"));
+        assert!(limited.contains("... and 1 more finding(s) in the report file."));
+
+        let full = render_terminal(&report, 10);
+        assert!(full.contains("Why: Verified detail"));
+        assert!(full.contains("Fix: Extract into shared helper."));
+        assert!(!full.contains("more finding(s)"));
     }
 }

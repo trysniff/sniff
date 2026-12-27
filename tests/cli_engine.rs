@@ -729,3 +729,99 @@ export function useC(s: string, x: unknown) {
         "pre-existing unchanged PLAN_TIERS value set must NOT be re-reported: {findings:?}"
     );
 }
+
+#[test]
+fn markdown_mode_prints_findings_to_stdout_and_gates_exploratory_detectors() {
+    let tmp = TempDir::with_prefix("sniff-terminal-ux-").unwrap();
+    std::fs::write(
+        tmp.path().join("a.ts"),
+        r#"
+export interface SingleImplPort {
+    open(id: string): void;
+    close(id: string): void;
+}
+export class ConcretePort implements SingleImplPort {
+    open(id: string): void { console.log(id); }
+    close(id: string): void { console.log(id); }
+}
+export function isRecord(v: unknown): boolean {
+    return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        tmp.path().join("b.ts"),
+        r#"
+function isRecord(v: unknown): boolean {
+    return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+export const useB = (x: unknown) => isRecord(x);
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        tmp.path().join("c.ts"),
+        r#"
+function isRecord(v: unknown): boolean {
+    return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+export const useC = (x: unknown) => isRecord(x);
+"#,
+    )
+    .unwrap();
+
+    // Default --offline --check slop prints S9 directly to stdout and excludes S7 by default.
+    let md_out = run_sniff(
+        tmp.path(),
+        &["--skip-dotenv", "--offline", "--check", "slop", "."],
+        &[],
+    );
+    assert_eq!(
+        md_out.status.code(),
+        Some(1),
+        "stderr: {}",
+        String::from_utf8_lossy(&md_out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&md_out.stdout);
+    assert!(
+        stdout.contains("s9-scattered-helper"),
+        "expected findings printed to stdout in md mode: {stdout}"
+    );
+    assert!(
+        !stdout.contains("s7-single-impl-abstraction"),
+        "S7 should be gated behind --include-open by default: {stdout}"
+    );
+    let md_report =
+        std::fs::read_to_string(tmp.path().join("sniff-report.md")).expect("report written");
+    assert!(
+        !md_report.contains("(YES)"),
+        "offline report must not leak raw LLM YES/NO prompts: {md_report}"
+    );
+
+    // Opting in with --include-open re-enables S7 exploratory findings.
+    let open_out = run_sniff(
+        tmp.path(),
+        &[
+            "--skip-dotenv",
+            "--offline",
+            "--include-open",
+            "--check",
+            "slop",
+            "--format",
+            "json",
+            ".",
+        ],
+        &[],
+    );
+    assert_eq!(open_out.status.code(), Some(1));
+    let ojson: serde_json::Value = serde_json::from_slice(&open_out.stdout).unwrap();
+    assert!(
+        ojson["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["kind"] == "s7-single-impl-abstraction"),
+        "expected S7 finding when --include-open is set: {ojson}"
+    );
+}

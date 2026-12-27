@@ -12,7 +12,7 @@ use super::oracle::{
 };
 use super::report::{
     Finding, FindingCategory, FindingTier, ReportFormat, ScanReport, ScanStats, VerificationMode,
-    render_json, render_markdown,
+    render_json, render_markdown, render_terminal,
 };
 use super::slop::{
     DriftedCloneCandidate, SlopKind, StructuralSlopCandidate, analyze_cross_file_slop_with_sources,
@@ -424,10 +424,11 @@ pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
         }
     }
 
-    // --- Half 2: Cross-File & Repo-Wide Structural Slop (S1–S6) ---
+    // --- Half 2: Cross-File & Repo-Wide Structural Slop ---
     let mut slop_candidates: Vec<StructuralSlopCandidate> = Vec::new();
     if matches!(opts.check, CheckMode::All | CheckMode::Slop) {
-        slop_candidates = collect_slop_candidates_scoped(&ctx, &aar_cache, &is_in_scope);
+        slop_candidates =
+            collect_slop_candidates_scoped(&ctx, &aar_cache, &is_in_scope, opts.include_open);
     }
 
     // --- True delta filtering for `--since <rev>` (NEW findings + GREW multi-file clusters) ---
@@ -442,8 +443,12 @@ pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
         let base_aar_cache = RepoAarCache::build(&base_ctx.cone);
 
         if matches!(opts.check, CheckMode::All | CheckMode::Slop) && !slop_candidates.is_empty() {
-            let base_all_slop =
-                collect_slop_candidates_scoped(&base_ctx, &base_aar_cache, &|_| true);
+            let base_all_slop = collect_slop_candidates_scoped(
+                &base_ctx,
+                &base_aar_cache,
+                &|_| true,
+                opts.include_open,
+            );
             let mut base_slop_files: HashMap<String, HashSet<String>> = HashMap::new();
             // Track pre-existing `S3` pairs whose `(file, qual_name)` disappeared at HEAD (moved/renamed
             // or split across files, e.g. `lib3/foo.py` replacing `lib/foo.py` without `git diff` `R`).
@@ -942,9 +947,10 @@ pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
                 secondary_line: cand.secondary_line,
                 secondary_function: cand.secondary_function,
                 proof_fact: cand.proof_fact,
-                detail: cand.binary_question,
-                actionable_fix: "Review or re-run without `--offline` for oracle confirmation."
-                    .to_string(),
+                detail: String::new(),
+                actionable_fix:
+                    "Review locally or re-run with an API key (without `--offline`) for LLM verification."
+                        .to_string(),
             });
             next_id += 1;
         }
@@ -1128,11 +1134,16 @@ pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
     // Drop 2-file S8 findings whose sites are strictly subsumed inside an emitted S3 clone pair.
     suppress_s8_subsumed_by_s3(&mut findings, &s8_two_file_sites, &ctx.func_spans);
 
-    // Deterministic sort: Critical -> High -> Medium -> Low, then Contracts before Slop, then file:line
+    // Deterministic sort: Critical -> High -> Medium -> Low, Contracts before Slop,
+    // high-signal duplication/drift kinds first, then file:line.
     findings.sort_by(|a, b| {
         a.tier
             .cmp(&b.tier)
             .then_with(|| a.category.cmp(&b.category))
+            .then_with(|| {
+                finding_kind_priority(&a.kind, &a.proof_fact)
+                    .cmp(&finding_kind_priority(&b.kind, &b.proof_fact))
+            })
             .then_with(|| a.file.cmp(&b.file))
             .then_with(|| a.line.cmp(&b.line))
             .then_with(|| a.function.cmp(&b.function))
@@ -1215,14 +1226,24 @@ pub fn run_cli_scan(opts: &ScanOptions) -> Result<i32, Box<dyn std::error::Error
 
     let contracts = report.count_by_category(FindingCategory::Contract);
     let slop = report.count_by_category(FindingCategory::Slop);
-    eprintln!(
-        "Indexed {} files ({} in scope), {} functions in {:.2}s | {} sites proved safe (UNSAT)",
-        report.stats.files_indexed,
-        report.stats.files_in_scope,
-        report.stats.functions_indexed,
-        report.stats.elapsed_ms as f64 / 1000.0,
-        report.stats.unsat_killed
-    );
+    if opts.check == CheckMode::Slop && report.stats.unsat_killed == 0 {
+        eprintln!(
+            "Indexed {} files ({} in scope), {} functions in {:.2}s",
+            report.stats.files_indexed,
+            report.stats.files_in_scope,
+            report.stats.functions_indexed,
+            report.stats.elapsed_ms as f64 / 1000.0
+        );
+    } else {
+        eprintln!(
+            "Indexed {} files ({} in scope), {} functions in {:.2}s | {} sites proved safe (UNSAT)",
+            report.stats.files_indexed,
+            report.stats.files_in_scope,
+            report.stats.functions_indexed,
+            report.stats.elapsed_ms as f64 / 1000.0,
+            report.stats.unsat_killed
+        );
+    }
     if !report.stats.offline {
         eprintln!(
             "Oracle: {} queries ({} rejected, {} errors) | ~${:.4}",
@@ -1256,8 +1277,16 @@ pub fn run_cli_scan(opts: &ScanOptions) -> Result<i32, Box<dyn std::error::Error
         );
         Ok(0)
     } else {
+        if opts.format == ReportFormat::Md {
+            use std::io::Write as _;
+            let terminal = render_terminal(&report, 20);
+            let mut stdout = std::io::stdout().lock();
+            let _ = writeln!(stdout);
+            let _ = write!(stdout, "{terminal}");
+            let _ = stdout.flush();
+        }
         eprintln!(
-            "Found {} issue(s) ({contracts} broken contracts, {slop} structural slop) — {} critical, {} high, {} medium, {} low. Report written to {}",
+            "Found {} issue(s) ({contracts} broken contracts, {slop} structural slop) — {} critical, {} high, {} medium, {} low. Full report written to {}",
             report.findings.len(),
             report.count_by_tier(FindingTier::Critical),
             report.count_by_tier(FindingTier::High),
@@ -2148,10 +2177,39 @@ fn build_scope_description(
     }
 }
 
+fn finding_kind_priority(kind: &str, proof_fact: &str) -> u8 {
+    match kind {
+        "s9-scattered-helper" => {
+            if proof_fact.contains("drift") || proof_fact.starts_with("[Grew ") {
+                0
+            } else {
+                1
+            }
+        }
+        "s3-semantic-clone" => 2,
+        "s8-duplicated-knowledge" => {
+            if proof_fact.starts_with("[Grew ") {
+                2
+            } else {
+                3
+            }
+        }
+        "s4-dead-internal-helper" => 4,
+        "s6-dead-defensive-branch" => 5,
+        "s2-constant-plumbed-param" => 6,
+        "s1-passthrough-wrapper" => 7,
+        "s5-ceremony-compression" => 8,
+        "s7-single-impl-abstraction" => 9,
+        "b1-control-flag-spaghetti" | "b2-mixed-concerns" | "b3-wheel-reinvention" => 10,
+        _ => 5,
+    }
+}
+
 fn collect_slop_candidates_scoped(
     ctx: &RepoContext,
     aar_cache: &RepoAarCache,
     is_in_scope: &dyn Fn(&str) -> bool,
+    include_extended_slop: bool,
 ) -> Vec<StructuralSlopCandidate> {
     let mut slop_candidates = Vec::new();
     let mut already_flagged = HashSet::<(String, String)>::new();
@@ -2169,17 +2227,19 @@ fn collect_slop_candidates_scoped(
             slop_candidates.push(cand);
         }
     }
-    for cand in detect_s5_ceremony_compression(&ctx.cone, &already_flagged) {
-        if is_in_scope(&cand.primary_file) {
-            already_flagged.insert((cand.primary_file.clone(), cand.primary_function.clone()));
-            slop_candidates.push(cand);
+    if include_extended_slop {
+        for cand in detect_s5_ceremony_compression(&ctx.cone, &already_flagged) {
+            if is_in_scope(&cand.primary_file) {
+                already_flagged.insert((cand.primary_file.clone(), cand.primary_function.clone()));
+                slop_candidates.push(cand);
+            }
         }
-    }
-    for cand in detect_s7_single_impl_abstractions(&ctx.cone, &ctx.sources) {
-        let primary_match = is_in_scope(&cand.primary_file);
-        let secondary_match = cand.secondary_file.as_deref().is_some_and(is_in_scope);
-        if primary_match || secondary_match {
-            slop_candidates.push(cand);
+        for cand in detect_s7_single_impl_abstractions(&ctx.cone, &ctx.sources) {
+            let primary_match = is_in_scope(&cand.primary_file);
+            let secondary_match = cand.secondary_file.as_deref().is_some_and(is_in_scope);
+            if primary_match || secondary_match {
+                slop_candidates.push(cand);
+            }
         }
     }
     for ir in ctx.cone.files.values() {
@@ -2210,9 +2270,11 @@ fn collect_slop_candidates_scoped(
             slop_candidates.push(cand);
         }
     }
-    for cand in super::bloat::detect_procedural_bloat(&ctx.cone, &already_flagged) {
-        if is_in_scope(&cand.primary_file) {
-            slop_candidates.push(cand);
+    if include_extended_slop {
+        for cand in super::bloat::detect_procedural_bloat(&ctx.cone, &already_flagged) {
+            if is_in_scope(&cand.primary_file) {
+                slop_candidates.push(cand);
+            }
         }
     }
     slop_candidates

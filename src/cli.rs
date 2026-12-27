@@ -68,7 +68,7 @@ pub struct CliArgs {
 
     #[arg(
         long,
-        help = "in --offline mode, also include unverified abductive OPEN probes (A3, D1, D3, ResourceLeak)"
+        help = "also include exploratory heuristics (S5, S7, B1-B3) and, in --offline mode, unverified abductive contract probes (A3, D1, D3, ResourceLeak)"
     )]
     pub include_open: bool,
 
@@ -117,6 +117,12 @@ pub struct CliArgs {
         help = "write surfaced findings as a JSON baseline snapshot to this file path"
     )]
     pub write_baseline: Option<PathBuf>,
+}
+
+impl CliArgs {
+    pub fn is_json_output(&self) -> bool {
+        self.format == ReportFormat::Json
+    }
 }
 
 #[derive(Subcommand, Debug)]
