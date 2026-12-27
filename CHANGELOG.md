@@ -2,6 +2,13 @@
 
 All notable changes to Sniff will be documented here.
 
+## 0.5.2 - 2026-12-28
+
+- Print a concise, scannable list of findings directly to stdout in default Markdown mode while keeping `--format json` strictly JSON (and suppressing the ASCII banner in JSON mode).
+- Label unverified `--offline` candidates as `[UNVERIFIED]` in terminal output (retaining `[CRITICAL]` for deterministic proofs and tier badges for LLM-verified findings) with an offline summary footer.
+- Gate exploratory low-yield slop heuristics (`S5`, `S7`, `B1`–`B3`) behind `--include-open`, sort findings by detector signal rather than alphabetical path, and remove raw internal YES/NO prompt text from offline reports.
+- Refresh `README.md`, `Cargo.toml` description, and rustdoc crate metadata for npm, crates.io, and docs.rs.
+
 ## 0.5.1 - 2026-12-27
 
 - Add prebuilt 6-platform release binaries (Linux x64/arm64, macOS x64/arm64, Windows x64/arm64) with `SHA256SUMS` and build provenance attestation on tagged releases.
