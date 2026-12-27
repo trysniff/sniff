@@ -1285,15 +1285,34 @@ pub fn run_cli_scan(opts: &ScanOptions) -> Result<i32, Box<dyn std::error::Error
             let _ = write!(stdout, "{terminal}");
             let _ = stdout.flush();
         }
-        eprintln!(
-            "Found {} issue(s) ({contracts} broken contracts, {slop} structural slop) — {} critical, {} high, {} medium, {} low. Full report written to {}",
-            report.findings.len(),
-            report.count_by_tier(FindingTier::Critical),
-            report.count_by_tier(FindingTier::High),
-            report.count_by_tier(FindingTier::Medium),
-            report.count_by_tier(FindingTier::Low),
-            report_path.display()
-        );
+        let unverified = report
+            .findings
+            .iter()
+            .filter(|f| f.verification == VerificationMode::OfflineCandidate)
+            .count();
+        let verified = report.findings.len().saturating_sub(unverified);
+        if unverified == 0 {
+            eprintln!(
+                "Found {} issue(s) ({contracts} broken contracts, {slop} structural slop) — {} critical, {} high, {} medium, {} low. Full report written to {}",
+                report.findings.len(),
+                report.count_by_tier(FindingTier::Critical),
+                report.count_by_tier(FindingTier::High),
+                report.count_by_tier(FindingTier::Medium),
+                report.count_by_tier(FindingTier::Low),
+                report_path.display()
+            );
+        } else if verified == 0 {
+            eprintln!(
+                "Found {unverified} offline candidate(s) ({contracts} broken contracts, {slop} structural slop). Re-run without `--offline` (with `SNIFF_API_KEY`) for LLM verification. Full report written to {}",
+                report_path.display()
+            );
+        } else {
+            eprintln!(
+                "Found {} item(s) ({verified} verified, {unverified} unverified offline candidates; {contracts} broken contracts, {slop} structural slop). Re-run without `--offline` (with `SNIFF_API_KEY`) to verify candidates. Full report written to {}",
+                report.findings.len(),
+                report_path.display()
+            );
+        }
         Ok(1)
     }
 }

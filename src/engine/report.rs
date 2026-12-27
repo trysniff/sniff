@@ -148,7 +148,12 @@ pub fn render_terminal(report: &ScanReport, max_items: usize) -> String {
             }
             _ => format!("{}:{} ({})", f.file, f.line, f.function),
         };
-        let _ = writeln!(out, "[{}] {}  {}", f.tier.label(), f.kind, loc);
+        let badge = if f.verification == VerificationMode::OfflineCandidate {
+            "UNVERIFIED"
+        } else {
+            f.tier.label()
+        };
+        let _ = writeln!(out, "[{badge}] {}  {}", f.kind, loc);
         let fact = sanitize_single_line(&f.proof_fact);
         if !fact.is_empty() {
             let _ = writeln!(out, "  {fact}");
@@ -412,13 +417,16 @@ mod tests {
         };
         let limited = render_terminal(&report, 1);
         assert!(
-            limited.contains("[LOW] s9-scattered-helper  src/a.ts:12 (isRecord) <-> src/b.ts:4")
+            limited.contains(
+                "[UNVERIFIED] s9-scattered-helper  src/a.ts:12 (isRecord) <-> src/b.ts:4"
+            )
         );
         assert!(limited.contains("Scattered helper `isRecord` duplicated across 3 files."));
         assert!(!limited.contains("Why: Verified detail"));
         assert!(limited.contains("... and 1 more finding(s) in the report file."));
 
         let full = render_terminal(&report, 10);
+        assert!(full.contains("[LOW] s9-scattered-helper  src/a.ts:12 (isRecord) <-> src/b.ts:4"));
         assert!(full.contains("Why: Verified detail"));
         assert!(full.contains("Fix: Extract into shared helper."));
         assert!(!full.contains("more finding(s)"));

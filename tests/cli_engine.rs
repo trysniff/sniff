@@ -784,9 +784,14 @@ export const useC = (x: unknown) => isRecord(x);
         String::from_utf8_lossy(&md_out.stderr)
     );
     let stdout = String::from_utf8_lossy(&md_out.stdout);
+    let stderr = String::from_utf8_lossy(&md_out.stderr);
     assert!(
-        stdout.contains("s9-scattered-helper"),
-        "expected findings printed to stdout in md mode: {stdout}"
+        stdout.contains("[UNVERIFIED] s9-scattered-helper"),
+        "expected unverified offline findings printed to stdout in md mode: {stdout}"
+    );
+    assert!(
+        stderr.contains("offline candidate(s)"),
+        "expected offline candidate footer on stderr: {stderr}"
     );
     assert!(
         !stdout.contains("s7-single-impl-abstraction"),
