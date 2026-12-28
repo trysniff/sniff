@@ -12,7 +12,7 @@ use super::oracle::{
 };
 use super::report::{
     Finding, FindingCategory, FindingTier, ReportFormat, ScanReport, ScanStats, VerificationMode,
-    render_json, render_markdown, render_terminal,
+    is_minor_s8_proof, render_json, render_markdown, render_terminal,
 };
 use super::slop::{
     DriftedCloneCandidate, SlopKind, StructuralSlopCandidate, analyze_cross_file_slop_with_sources,
@@ -2209,6 +2209,8 @@ fn finding_kind_priority(kind: &str, proof_fact: &str) -> u8 {
         "s8-duplicated-knowledge" => {
             if proof_fact.starts_with("[Grew ") {
                 2
+            } else if is_minor_s8_proof(proof_fact) {
+                7
             } else {
                 3
             }

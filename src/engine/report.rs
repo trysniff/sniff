@@ -137,11 +137,76 @@ pub fn render_json(report: &ScanReport) -> Result<String, String> {
     serde_json::to_string_pretty(report).map_err(|err| format!("failed to serialize JSON: {err}"))
 }
 
+/// Return `true` when an `s8-duplicated-knowledge` proof fact describes a small 2-file pattern
+/// (2-file regex/value set or 2-file 4-field schema) rather than a 3+ file spread or 5+ field schema.
+pub(crate) fn is_minor_s8_proof(proof_fact: &str) -> bool {
+    if proof_fact.starts_with("[Grew ") {
+        return false;
+    }
+    let files = extract_leading_count_before(proof_fact, " files");
+    if files.is_some_and(|n| n >= 3) {
+        return false;
+    }
+    let fields = extract_leading_count_before(proof_fact, " identical fields");
+    if fields.is_some_and(|n| n >= 5) {
+        return false;
+    }
+    true
+}
+
+fn extract_leading_count_before(text: &str, marker: &str) -> Option<usize> {
+    let idx = text.find(marker)?;
+    let prefix = text[..idx].trim_end();
+    let digits: String = prefix
+        .chars()
+        .rev()
+        .take_while(|c| c.is_ascii_digit())
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect();
+    if digits.is_empty() {
+        None
+    } else {
+        digits.parse::<usize>().ok()
+    }
+}
+
+fn is_minor_offline_candidate(f: &Finding) -> bool {
+    if f.verification != VerificationMode::OfflineCandidate || f.category != FindingCategory::Slop {
+        return false;
+    }
+    if f.proof_fact.starts_with("[Grew ") {
+        return false;
+    }
+    match f.kind.as_str() {
+        "s8-duplicated-knowledge" => is_minor_s8_proof(&f.proof_fact),
+        "s1-passthrough-wrapper"
+        | "s5-ceremony-compression"
+        | "s7-single-impl-abstraction"
+        | "b1-control-flag-spaghetti"
+        | "b2-mixed-concerns"
+        | "b3-wheel-reinvention" => true,
+        _ => false,
+    }
+}
+
 /// Render a concise, scannable plain-text view of findings for interactive terminal output.
 pub fn render_terminal(report: &ScanReport, max_items: usize) -> String {
+    let (primary, minor): (Vec<&Finding>, Vec<&Finding>) = report
+        .findings
+        .iter()
+        .partition(|f| !is_minor_offline_candidate(f));
+
+    let (display_list, tucked_minor) = if primary.is_empty() {
+        (minor, 0usize)
+    } else {
+        (primary, minor.len())
+    };
+
     let mut out = String::new();
-    let shown = report.findings.len().min(max_items);
-    for f in report.findings.iter().take(shown) {
+    let shown = display_list.len().min(max_items);
+    for f in display_list.iter().take(shown) {
         let loc = match (&f.secondary_file, f.secondary_line) {
             (Some(sf), Some(sl)) => {
                 format!("{}:{} ({}) <-> {}:{}", f.file, f.line, f.function, sf, sl)
@@ -170,12 +235,21 @@ pub fn render_terminal(report: &ScanReport, max_items: usize) -> String {
         }
         let _ = writeln!(out);
     }
-    let remaining = report.findings.len().saturating_sub(shown);
-    if remaining > 0 {
-        let _ = writeln!(
-            out,
-            "... and {remaining} more finding(s) in the report file."
-        );
+    let extra_primary = display_list.len().saturating_sub(shown);
+    match (extra_primary, tucked_minor) {
+        (0, 0) => {}
+        (p, 0) => {
+            let _ = writeln!(out, "... and {p} more finding(s) in the report file.");
+        }
+        (0, m) => {
+            let _ = writeln!(out, "+ {m} minor candidate(s) in the report file.");
+        }
+        (p, m) => {
+            let _ = writeln!(
+                out,
+                "... and {p} more finding(s) + {m} minor candidate(s) in the report file."
+            );
+        }
     }
     out
 }
@@ -430,5 +504,46 @@ mod tests {
         assert!(full.contains("Why: Verified detail"));
         assert!(full.contains("Fix: Extract into shared helper."));
         assert!(!full.contains("more finding(s)"));
+    }
+
+    #[test]
+    fn render_terminal_tucks_minor_offline_candidates_when_primary_findings_exist() {
+        let primary = sample_finding("SNF-001", VerificationMode::OfflineCandidate);
+        let mut minor_s8 = sample_finding("SNF-002", VerificationMode::OfflineCandidate);
+        minor_s8.kind = "s8-duplicated-knowledge".to_string();
+        minor_s8.proof_fact =
+            "Duplicated value set (2 files): ['down', 'enter', 'up'] declared across a.ts, b.ts"
+                .to_string();
+        let mut major_s8 = sample_finding("SNF-003", VerificationMode::OfflineCandidate);
+        major_s8.kind = "s8-duplicated-knowledge".to_string();
+        major_s8.proof_fact =
+            "Duplicated schema (2 files, 9 identical fields): `DiagA / DiagB` across a.ts, b.ts"
+                .to_string();
+        let mut minor_s1 = sample_finding("SNF-004", VerificationMode::OfflineCandidate);
+        minor_s1.kind = "s1-passthrough-wrapper".to_string();
+
+        let report = ScanReport {
+            schema_version: 1,
+            tool_version: "0.5.3".to_string(),
+            target: ".".to_string(),
+            scope: None,
+            stats: ScanStats::default(),
+            findings: vec![primary, major_s8, minor_s8.clone(), minor_s1],
+        };
+        let out = render_terminal(&report, 20);
+        assert!(out.contains("s9-scattered-helper"));
+        assert!(out.contains("DiagA / DiagB"));
+        assert!(!out.contains("'down', 'enter', 'up'"));
+        assert!(!out.contains("s1-passthrough-wrapper"));
+        assert!(out.contains("+ 2 minor candidate(s) in the report file."));
+
+        // If a repo only has minor candidates, still show them instead of printing nothing.
+        let minor_only = ScanReport {
+            findings: vec![minor_s8],
+            ..report
+        };
+        let fallback = render_terminal(&minor_only, 20);
+        assert!(fallback.contains("'down', 'enter', 'up'"));
+        assert!(!fallback.contains("minor candidate(s)"));
     }
 }
