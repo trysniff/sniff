@@ -41,7 +41,7 @@ dotenvy = "0.15"
 ignore = "0.4"
 oxc_allocator = "0.13"
 oxc_ast = "0.13"
-oxc_parser = "0.13"
+oxc_parser = "0.54"
 oxc_span = "0.13"
 oxc_syntax = "0.13"
 proc-macro2 = { version = "1.0.106", features = ["span-locations"] }
