@@ -14,6 +14,7 @@ use super::report::{
     Finding, FindingCategory, FindingTier, ReportFormat, ScanReport, ScanStats, VerificationMode,
     is_minor_s8_proof, render_json, render_markdown, render_terminal,
 };
+use super::semantic::run_semantic_reinvention_pass;
 use super::slop::{
     DriftedCloneCandidate, SlopKind, StructuralSlopCandidate, analyze_cross_file_slop_with_sources,
     detect_drifted_clone_guards, detect_s4_dead_internal_helpers, detect_s5_ceremony_compression,
@@ -1128,6 +1129,87 @@ pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
                     }
                 }
             }
+
+            // S10: Type-4 Semantic Redundancy ("Same Job Done Different Ways") — online only.
+            // Runs after static S1–S9 verification, skipping pairs already emitted by S3/S9,
+            // caching distilled Job Cards by body hash, and strictly honoring `--budget-usd`.
+            if matches!(opts.check, CheckMode::All | CheckMode::Slop)
+                && !stats.budget_paused
+                && !budget_exhausted(stats.estimated_cost_usd)
+                && opts.max_queries > 0
+            {
+                let mut already_emitted_pairs: HashSet<(String, String, String, String)> =
+                    HashSet::new();
+                for q in &selected_slop {
+                    if let (Some(sf), Some(sfn)) =
+                        (&q.candidate.secondary_file, &q.candidate.secondary_function)
+                    {
+                        already_emitted_pairs.insert((
+                            q.candidate.primary_file.clone(),
+                            q.candidate.primary_function.clone(),
+                            sf.clone(),
+                            sfn.clone(),
+                        ));
+                    }
+                }
+                for f in &findings {
+                    if let (Some(sf), Some(sfn)) = (&f.secondary_file, &f.secondary_function) {
+                        already_emitted_pairs.insert((
+                            f.file.clone(),
+                            f.function.clone(),
+                            sf.clone(),
+                            sfn.clone(),
+                        ));
+                    }
+                }
+                let semantic_verify_cap = opts
+                    .max_queries
+                    .saturating_sub(stats.oracle_queries_sent)
+                    .max(if opts.max_queries >= 8 {
+                        8
+                    } else {
+                        opts.max_queries
+                    })
+                    .min(12);
+                let since_changed = if opts.since.is_some() {
+                    scoped_files.as_ref()
+                } else {
+                    None
+                };
+                let sem = run_semantic_reinvention_pass(
+                    &repo_root,
+                    &ctx.cone,
+                    &ctx.sources,
+                    &cfg,
+                    &is_in_scope,
+                    opts.since.as_deref(),
+                    since_changed,
+                    &already_emitted_pairs,
+                    semantic_verify_cap,
+                    stats.estimated_cost_usd,
+                    opts.budget_usd,
+                    &estimate_usd,
+                );
+                stats.oracle_queries_sent += sem.queries_sent;
+                stats.oracle_rejected += sem.rejected;
+                stats.oracle_errors += sem.errors;
+                stats.prompt_tokens += sem.prompt_tokens;
+                stats.completion_tokens += sem.completion_tokens;
+                stats.estimated_cost_usd =
+                    estimate_usd(stats.prompt_tokens, stats.completion_tokens);
+                if sem.budget_paused {
+                    stats.budget_paused = true;
+                }
+                for mut f in sem.findings {
+                    if is_suppressed(&f.file, f.line, &f.kind, &f.function) {
+                        stats.suppressed += 1;
+                        continue;
+                    }
+                    f.id = format!("SNF-{next_id:03}");
+                    next_id += 1;
+                    findings.push(f);
+                }
+            }
         }
     }
 
@@ -2198,6 +2280,13 @@ fn build_scope_description(
 
 fn finding_kind_priority(kind: &str, proof_fact: &str) -> u8 {
     match kind {
+        "s10-semantic-reinvention" => {
+            if proof_fact.contains("Drift:") {
+                0
+            } else {
+                1
+            }
+        }
         "s9-scattered-helper" => {
             if proof_fact.contains("drift") || proof_fact.starts_with("[Grew ") {
                 0

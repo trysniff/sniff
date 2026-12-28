@@ -830,3 +830,124 @@ export const useC = (x: unknown) => isRecord(x);
         "expected S7 finding when --include-open is set: {ojson}"
     );
 }
+
+#[test]
+fn online_s10_semantic_reinvention_distills_caches_and_verifies_type4_drift() {
+    let tmp = TempDir::with_prefix("sniff-s10-type4-").unwrap();
+    std::fs::write(
+        tmp.path().join("body_a.ts"),
+        r#"
+export function getBodyJson(req: any) {
+    return new Promise((resolve, reject) => {
+        let body = "";
+        req.setEncoding("utf8");
+        req.on("data", (chunk: string) => {
+            body += chunk;
+        });
+        req.on("error", reject);
+        req.on("end", () => {
+            try {
+                resolve(JSON.parse(body) || {});
+            } catch (err) {
+                reject(err);
+            }
+        });
+    });
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        tmp.path().join("body_b.ts"),
+        r#"
+export function readJsonBody(req: any, maxBytes: number) {
+    return new Promise((resolve, reject) => {
+        const chunks: Buffer[] = [];
+        let size = 0;
+        req.on("data", (chunk: Buffer) => {
+            size += chunk.length;
+            if (size > maxBytes) {
+                reject(new Error("Request body too large"));
+                req.destroy();
+                return;
+            }
+            chunks.push(chunk);
+        });
+        req.on("end", () => {
+            try {
+                const raw = Buffer.concat(chunks).toString("utf-8");
+                resolve(raw ? JSON.parse(raw) : {});
+            } catch {
+                reject(new Error("Invalid JSON body"));
+            }
+        });
+        req.on("error", reject);
+    });
+}
+"#,
+    )
+    .unwrap();
+    init_git(tmp.path());
+
+    // Cold run expects 3 oracle calls: (1) distill batch, (2) card match, (3) source verify.
+    let distill_resp = r#"{"cards":[{"id":0,"job":"read HTTP request body stream and parse JSON","category":"url_http","reusable_job":true},{"id":1,"job":"read HTTP request body stream and parse JSON with size limit","category":"url_http","reusable_job":true}]}"#.to_string();
+    let match_resp =
+        r#"{"pairs":[{"id_a":0,"id_b":1,"shared_job":"read and parse JSON HTTP request body"}]}"#
+            .to_string();
+    let verify_resp = r#"{"same_job":true,"confidence":"high","severity":"critical_drift","edge_case_drift":"readJsonBody enforces maxBytes and checks empty raw string, whereas getBodyJson has no size cap and coerces falsy JSON via || {}","actionable_fix":"Consolidate on readJsonBody with a configurable size limit.","reason":"Both read an IncomingMessage stream and parse JSON, with concrete size-limit and empty-body drift."}"#.to_string();
+
+    let (cold_url, cold_hits) =
+        spawn_mock_oracle(vec![distill_resp, match_resp.clone(), verify_resp.clone()]);
+    let cold = run_sniff(
+        tmp.path(),
+        &["--skip-dotenv", "--check", "slop", "--format", "json", "."],
+        &[
+            ("SNIFF_API_KEY", "test-key"),
+            ("SNIFF_ENDPOINT", &cold_url),
+            ("SNIFF_MODEL", "mock-model"),
+        ],
+    );
+    assert_eq!(
+        cold.status.code(),
+        Some(1),
+        "stderr: {}",
+        String::from_utf8_lossy(&cold.stderr)
+    );
+    assert_eq!(cold_hits.load(Ordering::SeqCst), 3);
+    let cjson: serde_json::Value = serde_json::from_slice(&cold.stdout).unwrap();
+    let findings = cjson["findings"].as_array().unwrap();
+    assert!(
+        findings.iter().any(|f| {
+            f["kind"] == "s10-semantic-reinvention"
+                && f["tier"] == "high"
+                && f["proof_fact"].as_str().unwrap_or("").contains("maxBytes")
+        }),
+        "expected verified high-tier S10 finding: {findings:?}"
+    );
+    // Cache must live inside .git/sniff-cache (zero untracked working-tree files!)
+    assert!(
+        tmp.path()
+            .join(".git")
+            .join("sniff-cache")
+            .join("job-cards-v1.json")
+            .exists()
+    );
+
+    // Warm run skips distillation (only 2 calls: card match + source verify)!
+    let (warm_url, warm_hits) = spawn_mock_oracle(vec![match_resp, verify_resp]);
+    let warm = run_sniff(
+        tmp.path(),
+        &["--skip-dotenv", "--check", "slop", "--format", "json", "."],
+        &[
+            ("SNIFF_API_KEY", "test-key"),
+            ("SNIFF_ENDPOINT", &warm_url),
+            ("SNIFF_MODEL", "mock-model"),
+        ],
+    );
+    assert_eq!(warm.status.code(), Some(1));
+    assert_eq!(
+        warm_hits.load(Ordering::SeqCst),
+        2,
+        "warm run must reuse cached Job Cards and skip distillation"
+    );
+}
