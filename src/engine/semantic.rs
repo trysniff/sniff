@@ -112,6 +112,8 @@ equivalently, leave `edge_case_drift` as an empty string and set `severity` to \
 
 Be STRICT. Set `same_job: false` and `severity: \"reject\"` if:
 - They perform different jobs that only sound similar in an abstract summary.
+- They are distinct provider/protocol adapters (e.g. OpenAI vs Gemini, Azure vs xAI) whose differences are intentional provider semantics.
+- Their docstrings or code show intentionally different contracts (e.g. subpath-preserving URL append vs RFC urljoin, or browser vs Node config merging with different array rules).
 - They serve distinct domain contracts where merging would create awkward coupling.
 - One calls or thinly wraps the other.
 
@@ -429,7 +431,12 @@ pub(crate) fn run_semantic_reinvention_pass(
             res.prompt_tokens += pt;
             res.completion_tokens += ct;
             match verdict_res {
-                Ok(v) if v.same_job && !v.severity.eq_ignore_ascii_case("reject") => {
+                Ok(v)
+                    if v.same_job
+                        && v.confidence.eq_ignore_ascii_case("high")
+                        && !v.severity.eq_ignore_ascii_case("reject")
+                        && !v.severity.eq_ignore_ascii_case("minor") =>
+                {
                     next_idx += 1;
                     let f_a = &funcs[cluster.primary_idx];
                     let f_b = &funcs[cluster.secondary_idx];
