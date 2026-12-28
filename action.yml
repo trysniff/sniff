@@ -1,8 +1,7 @@
 name: Sniff Slop & Drift Sweep
 description: >-
-  Run Sniff in --since delta mode to surface only newly introduced or grown
-  cross-file slop since a PR base commit, previous release tag, or explicit git
-  revision — staying silent when clean.
+  Catch new or grown cross-file duplication and drift in TS/JS, Python, and Rust
+  PRs and releases.
 
 branding:
   icon: search
@@ -16,7 +15,7 @@ inputs:
   since:
     description: >-
       Baseline git revision for delta comparison (commit SHA or tag, e.g.
-      v0.5.2). Required for manual workflow_dispatch runs; automatically
+      v0.5.3). Required for manual workflow_dispatch runs; automatically
       resolved to the PR base SHA on pull_request events or the previous git tag
       on tag push events.
     required: false
@@ -161,7 +160,7 @@ runs:
       run: |
         set -euo pipefail
         if ! command -v cargo >/dev/null 2>&1; then
-          echo "::error::cargo is not installed. Pin a release tag (e.g. uses: trysniff/sniff@v0.5.2) to use prebuilt binaries, or install Rust with dtolnay/rust-toolchain."
+          echo "::error::cargo is not installed. Pin a release tag (e.g. uses: trysniff/sniff@v0.5.3) to use prebuilt binaries, or install Rust with dtolnay/rust-toolchain."
           exit 1
         fi
         mkdir -p "${{ steps.bin-cache-key.outputs.bin_dir }}"

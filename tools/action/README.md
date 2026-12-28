@@ -2,7 +2,7 @@
 
 Run `sniff --since` in GitHub Actions to report only newly introduced findings and grown duplications (`[New]` / `[Grew M -> N files]`), staying silent when nothing drifted.
 
-Pinned release tags (`trysniff/sniff@v0.5.2`) download and SHA-256-verify the prebuilt native binary automatically — no Rust toolchain setup needed.
+Pinned release tags (`trysniff/sniff@v0.5.3`) download and SHA-256-verify the prebuilt native binary automatically — no Rust toolchain setup needed.
 
 ## 1. Pull Request Check
 
@@ -27,7 +27,7 @@ jobs:
         with:
           fetch-depth: 0
 
-      - uses: trysniff/sniff@v0.5.2
+      - uses: trysniff/sniff@v0.5.3
         with:
           check: slop
           api_key: ${{ secrets.SNIFF_API_KEY }}
@@ -37,7 +37,7 @@ jobs:
 
 ## 2. On-Demand Run (`workflow_dispatch`)
 
-Compare against any commit SHA or tag (`v0.5.2`) and view the report in the workflow **Job Summary**:
+Compare against any commit SHA or tag (`v0.5.3`) and view the report in the workflow **Job Summary**:
 
 ```yaml
 name: Sniff
@@ -46,7 +46,7 @@ on:
   workflow_dispatch:
     inputs:
       since:
-        description: Baseline commit SHA or tag (e.g. v0.5.2)
+        description: Baseline commit SHA or tag (e.g. v0.5.3)
         required: true
         type: string
 
@@ -61,7 +61,7 @@ jobs:
         with:
           fetch-depth: 0
 
-      - uses: trysniff/sniff@v0.5.2
+      - uses: trysniff/sniff@v0.5.3
         with:
           since: ${{ inputs.since }}
           check: slop

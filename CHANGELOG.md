@@ -2,6 +2,12 @@
 
 All notable changes to Sniff will be documented here.
 
+## 0.5.3 - 2026-12-28
+
+- Rank high-signal duplication and drift (`s9` scattered helpers, `s3` clones, 3+ file `s8` spreads, and 5+ field duplicated schemas) ahead of smaller 2-file patterns and single-caller wrappers in terminal and Markdown output.
+- Tuck minor `--offline` candidates into a concise `+ N minor candidate(s) in the report file.` footer in terminal output when primary findings exist, while keeping every finding in `sniff-report.md` and `--format json`.
+- Shorten `action.yml` description to meet GitHub Marketplace's 125-character limit.
+
 ## 0.5.2 - 2026-12-28
 
 - Print a concise, scannable list of findings directly to stdout in default Markdown mode while keeping `--format json` strictly JSON (and suppressing the ASCII banner in JSON mode).
