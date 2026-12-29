@@ -74,6 +74,12 @@ pub struct CliArgs {
 
     #[arg(
         long,
+        help = "enable online Type-4 semantic reinvention checks (S10: same job written differently across files; requires an API key)"
+    )]
+    pub semantic: bool,
+
+    #[arg(
+        long,
         default_value_t = 60,
         value_name = "N",
         help = "maximum number of binary oracle queries per scan"
@@ -147,6 +153,9 @@ pub fn run(args: CliArgs) -> Result<i32, Box<dyn std::error::Error>> {
     if args.command.is_some() && (args.baseline.is_some() || args.write_baseline.is_some()) {
         return Err("--baseline and --write-baseline are only valid for a scan".into());
     }
+    if args.command.is_some() && args.semantic {
+        return Err("--semantic is only valid for a scan".into());
+    }
 
     match args.command {
         Some(CliCommand::Doctor { path }) => run_doctor(Path::new(&path), args.skip_dotenv),
@@ -159,6 +168,7 @@ pub fn run(args: CliArgs) -> Result<i32, Box<dyn std::error::Error>> {
                 check: args.check,
                 offline: args.offline,
                 include_open: args.include_open,
+                semantic: args.semantic,
                 format: args.format,
                 output: args.output,
                 baseline: args.baseline,
@@ -272,5 +282,14 @@ mod tests {
         assert_eq!(args.since.as_deref(), Some("HEAD~15"));
         assert_eq!(args.check, CheckMode::Slop);
         assert_eq!(args.path, "repo");
+        assert!(!args.semantic);
+    }
+
+    #[test]
+    fn parses_semantic_opt_in_flag() {
+        let args = CliArgs::try_parse_from(["sniff", "--semantic", "--check", "slop", "repo"])
+            .expect("semantic args");
+        assert!(args.semantic);
+        assert_eq!(args.check, CheckMode::Slop);
     }
 }

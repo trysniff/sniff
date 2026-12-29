@@ -44,6 +44,7 @@ pub struct ScanOptions {
     pub check: CheckMode,
     pub offline: bool,
     pub include_open: bool,
+    pub semantic: bool,
     pub format: ReportFormat,
     pub output: Option<PathBuf>,
     pub baseline: Option<PathBuf>,
@@ -63,6 +64,7 @@ impl Default for ScanOptions {
             check: CheckMode::All,
             offline: false,
             include_open: false,
+            semantic: false,
             format: ReportFormat::Md,
             output: None,
             baseline: None,
@@ -823,6 +825,9 @@ pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
         .collect();
 
     if opts.offline {
+        if opts.semantic && opts.format != ReportFormat::Json {
+            eprintln!("Note: --semantic requires online mode (skipped with --offline).");
+        }
         // Offline $0 mode: by default emit deterministic / high-precision findings (`SAT`, `A2`,
         // scoped `D2`, and balanced structural slop). Unverified abductive `OPEN` probes (`D1`,
         // `A3`, `D3`, `ResourceLeak`) are opt-in via `--include-open`.
@@ -1130,10 +1135,12 @@ pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
                 }
             }
 
-            // S10: Type-4 Semantic Redundancy ("Same Job Done Different Ways") — online only.
-            // Runs after static S1–S9 verification, skipping pairs already emitted by S3/S9,
-            // caching distilled Job Cards by body hash, and strictly honoring `--budget-usd`.
-            if matches!(opts.check, CheckMode::All | CheckMode::Slop)
+            // S10: Type-4 Semantic Redundancy ("Same Job Done Different Ways") — opt-in online only.
+            // Runs after static S1–S9 verification when `--semantic` is set, skipping pairs already
+            // emitted by S3/S9, caching distilled Job Cards by body hash, and strictly honoring
+            // `--budget-usd`.
+            if opts.semantic
+                && matches!(opts.check, CheckMode::All | CheckMode::Slop)
                 && !stats.budget_paused
                 && !budget_exhausted(stats.estimated_cost_usd)
                 && opts.max_queries > 0

@@ -148,7 +148,7 @@ pub(crate) fn is_minor_s8_proof(proof_fact: &str) -> bool {
         return false;
     }
     let fields = extract_leading_count_before(proof_fact, " identical fields");
-    !fields.is_some_and(|n| n >= 5)
+    fields.is_none_or(|n| n < 5)
 }
 
 fn extract_leading_count_before(text: &str, marker: &str) -> Option<usize> {

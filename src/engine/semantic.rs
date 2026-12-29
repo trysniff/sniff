@@ -112,8 +112,6 @@ equivalently, leave `edge_case_drift` as an empty string and set `severity` to \
 
 Be STRICT. Set `same_job: false` and `severity: \"reject\"` if:
 - They perform different jobs that only sound similar in an abstract summary.
-- They are distinct provider/protocol adapters (e.g. OpenAI vs Gemini, Azure vs xAI) whose differences are intentional provider semantics.
-- Their docstrings or code show intentionally different contracts (e.g. subpath-preserving URL append vs RFC urljoin, or browser vs Node config merging with different array rules).
 - They serve distinct domain contracts where merging would create awkward coupling.
 - One calls or thinly wraps the other.
 
@@ -125,6 +123,49 @@ Return ONLY valid JSON:
   \"edge_case_drift\": \"specific visible code difference on guards/limits/errors, or empty string if none\",
   \"actionable_fix\": \"concrete 1-sentence consolidation or drift fix\",
   \"reason\": \"1-2 crisp sentences grounded directly in the code\"
+}";
+
+const VETO_SYSTEM: &str = "\
+You are a skeptical repository maintainer acting as Devil's Advocate on a proposed cross-file deduplication finding.
+Your ONLY job is to decide whether there is a LEGITIMATE architectural, protocol, or contract reason to KEEP Function A \
+and Function B separate (VETO the finding).
+
+Inspect the file paths, imports/module headers, enclosing class/impl, leading comments, function bodies, and call sites.
+
+Set `keep_separate: true` (VETO) if ANY of these clearly hold:
+1. Distinct external provider, protocol, database, or cloud adapters (e.g. OpenAI vs Gemini/Anthropic, Azure vs xAI, \
+Postgres vs SQLite) where the differences reflect distinct external APIs or wire semantics — UNLESS both copies \
+duplicate the same substantial shared algorithm (>= 20 LOC) with an obvious bugfix applied to only one.
+2. Intentionally different contracts evidenced by docstrings, types, names, or callers (e.g. subpath-preserving URL \
+append vs RFC urljoin, browser vs Node runtime behavior, sync vs async intentional dual API, strict vs permissive \
+variant required by different callers, or separate public API surfaces).
+3. Distinct domain entities or independent plugins/packages where sharing a helper would create awkward coupling for \
+small boilerplate logic.
+4. One function directly/indirectly delegates to the other, or the pair does NOT actually do the same job once imports \
+and callers are considered.
+
+Set `keep_separate: false` (ALLOW) ONLY if a real maintainer would genuinely want to consolidate them or reconcile \
+accidental behavioral drift between them.
+
+Return ONLY valid JSON:
+{
+  \"keep_separate\": true|false,
+  \"veto_reason\": \"1 concise sentence citing the specific import, comment, caller, or code reason\"
+}";
+
+const DRIFT_AUDIT_SYSTEM: &str = "\
+You are auditing a claimed behavioral difference (`edge_case_drift`) between Function A and Function B.
+Check ONLY whether the claimed difference is backed by a CONCRETE, VISIBLE code construct (an explicit guard, limit, \
+branch, timeout, header, error path, or type case present in one function and visibly absent or different in the other).
+
+Set `drift_verified: false` if:
+- Both functions are actually behaviorally equivalent rewrites (the claimed edge-case bug is a hallucinated execution trace).
+- The claimed missing check is already handled in another syntactic form (e.g. helper call, regex, default value, or earlier guard).
+
+Return ONLY valid JSON:
+{
+  \"drift_verified\": true|false,
+  \"grounded_drift\": \"concise 1-sentence description citing the exact code construct, or empty string if drift_verified is false\"
 }";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -223,6 +264,40 @@ struct VerifyVerdict {
     actionable_fix: String,
     #[serde(default)]
     reason: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct VetoVerdict {
+    #[serde(default)]
+    keep_separate: bool,
+    #[serde(default)]
+    veto_reason: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct DriftAuditVerdict {
+    #[serde(default)]
+    drift_verified: bool,
+    #[serde(default)]
+    grounded_drift: String,
+}
+
+#[derive(Debug, Clone, Default)]
+struct FunctionContext {
+    module_header: String,
+    enclosing_scope: String,
+    leading_comments: String,
+    callers: Vec<String>,
+}
+
+struct CascadeOutcome {
+    cluster: CandidateCluster,
+    accepted: Option<VerifyVerdict>,
+    queries_sent: usize,
+    rejected: usize,
+    errors: usize,
+    prompt_tokens: usize,
+    completion_tokens: usize,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -400,7 +475,8 @@ pub(crate) fn run_semantic_reinvention_pass(
         return res;
     }
 
-    // Stage 4: Concurrent source-grounded verification in waves of 4
+    // Stage 4: Cascaded source-grounded verification (Gate 1 -> Gate 2 Devil's Advocate Veto ->
+    // Gate 3 Drift Auditor) in waves of 4.
     let mut next_idx = 0usize;
     for wave in clusters.chunks(4) {
         if budget_hit(&res) {
@@ -413,8 +489,16 @@ pub(crate) fn run_semantic_reinvention_pass(
                 let client_ref = &client;
                 let funcs_ref = &funcs;
                 let cards_ref = &cards;
+                let sources_ref = sources;
                 handles.push(s.spawn(move || {
-                    verify_one_cluster(client_ref, cfg, funcs_ref, cards_ref, cluster)
+                    verify_one_cluster_cascaded(
+                        client_ref,
+                        cfg,
+                        funcs_ref,
+                        cards_ref,
+                        sources_ref,
+                        cluster,
+                    )
                 }));
             }
             let mut out = Vec::with_capacity(handles.len());
@@ -426,98 +510,92 @@ pub(crate) fn run_semantic_reinvention_pass(
             out
         });
 
-        for (cluster, verdict_res, pt, ct) in outcomes {
-            res.queries_sent += 1;
-            res.prompt_tokens += pt;
-            res.completion_tokens += ct;
-            match verdict_res {
-                Ok(v)
-                    if v.same_job
-                        && v.confidence.eq_ignore_ascii_case("high")
-                        && !v.severity.eq_ignore_ascii_case("reject")
-                        && !v.severity.eq_ignore_ascii_case("minor") =>
-                {
-                    next_idx += 1;
-                    let f_a = &funcs[cluster.primary_idx];
-                    let f_b = &funcs[cluster.secondary_idx];
-                    let job_label = cards
-                        .get(&f_a.idx)
-                        .map(|c| c.job.as_str())
-                        .unwrap_or("duplicated job");
-                    let total_files = 2 + cluster.extra_members.len();
-                    let cross_pkg = package_bucket(&f_a.file) != package_bucket(&f_b.file);
-                    let diff_names = !f_a.name.eq_ignore_ascii_case(&f_b.name);
-                    let drift = v.edge_case_drift.trim();
+        for outcome in outcomes {
+            res.queries_sent += outcome.queries_sent;
+            res.rejected += outcome.rejected;
+            res.errors += outcome.errors;
+            res.prompt_tokens += outcome.prompt_tokens;
+            res.completion_tokens += outcome.completion_tokens;
 
-                    let mut prefix = String::new();
-                    if let Some(rev) = since_rev {
-                        prefix = format!("[New since {rev}] ");
-                    }
-                    let name_note = if diff_names {
-                        format!(
-                            ", {:.0}% token overlap, different names",
-                            cluster.token_overlap * 100.0
-                        )
-                    } else {
-                        format!(", {:.0}% token overlap", cluster.token_overlap * 100.0)
-                    };
-                    let pkg_note = if cross_pkg { " (cross-package)" } else { "" };
-                    let extra_note = if !cluster.extra_members.is_empty() {
-                        let others: Vec<String> = cluster
-                            .extra_members
-                            .iter()
-                            .take(3)
-                            .map(|&i| format!("{}:{}", funcs[i].file, funcs[i].line))
-                            .collect();
-                        format!(" Also in: {}.", others.join(", "))
-                    } else {
-                        String::new()
-                    };
-                    let drift_note = if !drift.is_empty() {
-                        format!(" Drift: {drift}")
-                    } else {
-                        String::new()
-                    };
+            let Some(v) = outcome.accepted else {
+                continue;
+            };
+            let cluster = outcome.cluster;
+            next_idx += 1;
+            let f_a = &funcs[cluster.primary_idx];
+            let f_b = &funcs[cluster.secondary_idx];
+            let job_label = cards
+                .get(&f_a.idx)
+                .map(|c| c.job.as_str())
+                .unwrap_or("duplicated job");
+            let total_files = 2 + cluster.extra_members.len();
+            let cross_pkg = package_bucket(&f_a.file) != package_bucket(&f_b.file);
+            let diff_names = !f_a.name.eq_ignore_ascii_case(&f_b.name);
+            let drift = v.edge_case_drift.trim();
 
-                    let proof_fact = format!(
-                        "{prefix}Parallel implementation of \"{job_label}\" across {total_files} files{pkg_note} ({}L vs {}L{name_note}).{extra_note}{drift_note}",
-                        f_a.loc, f_b.loc
-                    );
-
-                    let tier = if v.severity.eq_ignore_ascii_case("critical_drift")
-                        && v.confidence.eq_ignore_ascii_case("high")
-                    {
-                        FindingTier::High
-                    } else if v.severity.eq_ignore_ascii_case("minor")
-                        || v.confidence.eq_ignore_ascii_case("low")
-                    {
-                        FindingTier::Low
-                    } else {
-                        FindingTier::Medium
-                    };
-
-                    res.findings.push(Finding {
-                        id: format!("SNF-S10-{next_idx:03}"),
-                        tier,
-                        category: FindingCategory::Slop,
-                        kind: "s10-semantic-reinvention".to_string(),
-                        verification: VerificationMode::OracleVerified,
-                        confidence: normalize_confidence(&v.confidence),
-                        file: f_a.file.clone(),
-                        line: f_a.line,
-                        end_line: f_a.end_line,
-                        function: f_a.qual_name.clone(),
-                        secondary_file: Some(f_b.file.clone()),
-                        secondary_line: Some(f_b.line),
-                        secondary_function: Some(f_b.qual_name.clone()),
-                        proof_fact,
-                        detail: v.reason.trim().to_string(),
-                        actionable_fix: v.actionable_fix.trim().to_string(),
-                    });
-                }
-                Ok(_) => res.rejected += 1,
-                Err(_) => res.errors += 1,
+            let mut prefix = String::new();
+            if let Some(rev) = since_rev {
+                prefix = format!("[New since {rev}] ");
             }
+            let name_note = if diff_names {
+                format!(
+                    ", {:.0}% token overlap, different names",
+                    cluster.token_overlap * 100.0
+                )
+            } else {
+                format!(", {:.0}% token overlap", cluster.token_overlap * 100.0)
+            };
+            let pkg_note = if cross_pkg { " (cross-package)" } else { "" };
+            let extra_note = if !cluster.extra_members.is_empty() {
+                let others: Vec<String> = cluster
+                    .extra_members
+                    .iter()
+                    .take(3)
+                    .map(|&i| format!("{}:{}", funcs[i].file, funcs[i].line))
+                    .collect();
+                format!(" Also in: {}.", others.join(", "))
+            } else {
+                String::new()
+            };
+            let drift_note = if !drift.is_empty() {
+                format!(" Drift: {drift}")
+            } else {
+                String::new()
+            };
+
+            let proof_fact = format!(
+                "{prefix}Parallel implementation of \"{job_label}\" across {total_files} files{pkg_note} ({}L vs {}L{name_note}).{extra_note}{drift_note}",
+                f_a.loc, f_b.loc
+            );
+
+            let tier = if v.severity.eq_ignore_ascii_case("critical_drift") && !drift.is_empty() {
+                FindingTier::High
+            } else if v.severity.eq_ignore_ascii_case("minor")
+                || v.confidence.eq_ignore_ascii_case("low")
+            {
+                FindingTier::Low
+            } else {
+                FindingTier::Medium
+            };
+
+            res.findings.push(Finding {
+                id: format!("SNF-S10-{next_idx:03}"),
+                tier,
+                category: FindingCategory::Slop,
+                kind: "s10-semantic-reinvention".to_string(),
+                verification: VerificationMode::OracleVerified,
+                confidence: normalize_confidence(&v.confidence),
+                file: f_a.file.clone(),
+                line: f_a.line,
+                end_line: f_a.end_line,
+                function: f_a.qual_name.clone(),
+                secondary_file: Some(f_b.file.clone()),
+                secondary_line: Some(f_b.line),
+                secondary_function: Some(f_b.qual_name.clone()),
+                proof_fact,
+                detail: v.reason.trim().to_string(),
+                actionable_fix: v.actionable_fix.trim().to_string(),
+            });
         }
     }
 
@@ -574,7 +652,8 @@ fn extract_semantic_functions(
             let hi = func.end_line.max(lo).min(lines.len());
             let slice = &lines[lo - 1..hi];
             let non_empty_loc = slice.iter().filter(|l| !l.trim().is_empty()).count();
-            if !(8..=85).contains(&non_empty_loc) {
+            let exec_loc = count_executable_loc(&ir.language, slice);
+            if !(10..=85).contains(&exec_loc) || non_empty_loc > 110 {
                 continue;
             }
             let raw_code = slice.join("\n");
@@ -595,7 +674,7 @@ fn extract_semantic_functions(
                 end_line: func.end_line,
                 name: func.name.clone(),
                 qual_name: func.qual_name.clone(),
-                loc: non_empty_loc,
+                loc: exec_loc,
                 code,
                 body_hash,
                 tokens,
@@ -622,6 +701,65 @@ fn extract_semantic_functions(
         f.idx = idx;
     }
     out
+}
+
+fn count_executable_loc(language: &str, lines: &[&str]) -> usize {
+    let is_python = language.eq_ignore_ascii_case("python") || language.eq_ignore_ascii_case("py");
+    let mut in_py_triple: Option<&str> = None;
+    let mut in_block_comment = false;
+    let mut count = 0usize;
+
+    for &line in lines {
+        let t = line.trim();
+        if t.is_empty() {
+            continue;
+        }
+        if is_python {
+            if let Some(delim) = in_py_triple {
+                if t.contains(delim) {
+                    in_py_triple = None;
+                }
+                continue;
+            }
+            if t.starts_with('#') {
+                continue;
+            }
+            let triple = if t.starts_with("\"\"\"") {
+                Some("\"\"\"")
+            } else if t.starts_with("'''") {
+                Some("'''")
+            } else {
+                None
+            };
+            if let Some(delim) = triple {
+                // Single-line docstring like `"""desc."""` opens and closes on the same line.
+                let rest = &t[3..];
+                if !rest.contains(delim) {
+                    in_py_triple = Some(delim);
+                }
+                continue;
+            }
+            count += 1;
+        } else {
+            if in_block_comment {
+                if t.contains("*/") {
+                    in_block_comment = false;
+                }
+                continue;
+            }
+            if t.starts_with("//") {
+                continue;
+            }
+            if t.starts_with("/*") {
+                if !t.contains("*/") {
+                    in_block_comment = true;
+                }
+                continue;
+            }
+            count += 1;
+        }
+    }
+    count
 }
 
 fn is_priority_module(file: &str) -> bool {
@@ -768,7 +906,7 @@ fn distill_one_batch(
             f.idx, f.file, f.line, f.name, f.loc, snippet
         ));
     }
-    let body = build_chat_body(cfg, DISTILL_SYSTEM, &user_prompt, 2400);
+    let body = build_chat_body(cfg, DISTILL_SYSTEM, &user_prompt, 3200);
     let raw = match post_oracle_json_with_retry(client, cfg, &body) {
         Ok(t) => t,
         Err(e) => return (Err(e), 0, 0),
@@ -1115,58 +1253,368 @@ fn build_candidate_clusters(
     clusters
 }
 
-fn verify_one_cluster(
+fn extract_function_context(
+    func: &SemanticFunc,
+    sources: &HashMap<String, String>,
+) -> FunctionContext {
+    let mut ctx = FunctionContext::default();
+    if let Some(src) = sources.get(&func.file) {
+        let lines: Vec<&str> = src.lines().collect();
+
+        // 1. Module header / imports (first 12 non-empty import/use/from/module-doc lines in top 40 lines)
+        let mut header_lines = Vec::new();
+        for &l in lines.iter().take(40) {
+            let trimmed = l.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if trimmed.starts_with("import ")
+                || trimmed.starts_with("from ")
+                || trimmed.starts_with("use ")
+                || trimmed.starts_with("export ")
+                || trimmed.starts_with("//! ")
+                || trimmed.starts_with("///")
+                || trimmed.starts_with("/**")
+                || trimmed.starts_with("\"\"\"")
+                || trimmed.starts_with("const ")
+            {
+                header_lines.push(l);
+                if header_lines.len() >= 10 {
+                    break;
+                }
+            }
+        }
+        ctx.module_header = clip_utf8(&header_lines.join("\n"), 650).to_string();
+
+        // 2. Leading comments / docstrings immediately above `func.line` (up to 8 lines)
+        let def_idx = func.line.saturating_sub(1).min(lines.len());
+        let mut lead = Vec::new();
+        let mut i = def_idx;
+        while i > 0 && lead.len() < 8 {
+            i -= 1;
+            let t = lines[i].trim();
+            if t.is_empty() {
+                if !lead.is_empty() {
+                    break;
+                }
+                continue;
+            }
+            if t.starts_with("//")
+                || t.starts_with('#')
+                || t.starts_with("/*")
+                || t.starts_with('*')
+                || t.ends_with("*/")
+                || t.starts_with('@')
+                || t.starts_with("#[")
+            {
+                lead.push(lines[i]);
+            } else {
+                break;
+            }
+        }
+        lead.reverse();
+        ctx.leading_comments = clip_utf8(&lead.join("\n"), 500).to_string();
+
+        // 3. Enclosing class / impl / interface / namespace header
+        if func.qual_name != func.name {
+            ctx.enclosing_scope = func.qual_name.clone();
+        }
+        let def_indent = lines
+            .get(def_idx)
+            .map(|l| l.len() - l.trim_start().len())
+            .unwrap_or(0);
+        if def_indent > 0 {
+            for idx in (0..def_idx).rev() {
+                let l = lines[idx];
+                let t = l.trim();
+                if t.is_empty() {
+                    continue;
+                }
+                let ind = l.len() - l.trim_start().len();
+                if ind < def_indent
+                    && (t.starts_with("class ")
+                        || t.starts_with("export class ")
+                        || t.starts_with("abstract class ")
+                        || t.starts_with("impl ")
+                        || t.starts_with("impl<")
+                        || t.starts_with("trait ")
+                        || t.starts_with("pub trait ")
+                        || t.starts_with("interface ")
+                        || t.starts_with("export interface ")
+                        || t.starts_with("namespace "))
+                {
+                    ctx.enclosing_scope = clip_utf8(t, 200).to_string();
+                    break;
+                }
+            }
+        }
+    }
+
+    // 4. Up to 2 repo-wide call sites (excluding definition span and obvious test files)
+    if func.name.len() >= 3 {
+        let needle = format!("{}(", func.name);
+        let mut sorted_files: Vec<(&String, &String)> = sources.iter().collect();
+        sorted_files.sort_by(|a, b| a.0.cmp(b.0));
+
+        'outer: for (rel, src) in sorted_files {
+            let lower = rel.to_ascii_lowercase();
+            if lower.contains(".test.")
+                || lower.contains(".spec.")
+                || lower.contains("/test/")
+                || lower.contains("/tests/")
+                || lower.starts_with("tests/")
+            {
+                continue;
+            }
+            if !src.contains(&needle) {
+                continue;
+            }
+            let lines: Vec<&str> = src.lines().collect();
+            for (li, line) in lines.iter().enumerate() {
+                let line_no = li + 1;
+                if *rel == func.file && line_no >= func.line && line_no <= func.end_line {
+                    continue;
+                }
+                if !contains_word_call(line, &func.name) {
+                    continue;
+                }
+                let t = line.trim();
+                if t.starts_with("def ")
+                    || t.starts_with("async def ")
+                    || t.starts_with("function ")
+                    || t.starts_with("export function ")
+                    || t.starts_with("async function ")
+                    || t.starts_with("export async function ")
+                    || t.starts_with("fn ")
+                    || t.starts_with("pub fn ")
+                    || t.starts_with("pub(crate) fn ")
+                    || t.starts_with("//")
+                    || t.starts_with('#')
+                {
+                    continue;
+                }
+                let lo = li.saturating_sub(1);
+                let hi = (li + 2).min(lines.len());
+                let joined = lines[lo..hi].join("\n");
+                let excerpt = clip_utf8(&joined, 320);
+                ctx.callers
+                    .push(format!("`{rel}:{line_no}`:\n```\n{excerpt}\n```"));
+                if ctx.callers.len() >= 2 {
+                    break 'outer;
+                }
+                break;
+            }
+        }
+    }
+
+    ctx
+}
+
+fn contains_word_call(line: &str, name: &str) -> bool {
+    let needle = format!("{name}(");
+    let mut start = 0;
+    while let Some(pos) = line[start..].find(&needle) {
+        let abs = start + pos;
+        let prev_ok = abs == 0
+            || !line[..abs]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+        if prev_ok {
+            return true;
+        }
+        start = abs + 1;
+    }
+    false
+}
+
+fn format_func_block(
+    label: &str,
+    f: &SemanticFunc,
+    c: Option<&JobCard>,
+    ctx: &FunctionContext,
+    include_rich: bool,
+) -> String {
+    let mut out = format!(
+        "### Function {label}: `{}:{}` (`{}`, {} LOC)\nJob card: {}\n",
+        f.file,
+        f.line,
+        f.qual_name,
+        f.loc,
+        c.map(|x| x.job.as_str()).unwrap_or(""),
+    );
+    if include_rich {
+        if !ctx.enclosing_scope.is_empty() {
+            out.push_str(&format!("Enclosing scope: `{}`\n", ctx.enclosing_scope));
+        }
+        if !ctx.module_header.is_empty() {
+            out.push_str(&format!(
+                "File imports/header:\n```\n{}\n```\n",
+                ctx.module_header
+            ));
+        }
+    }
+    if !ctx.leading_comments.is_empty() {
+        out.push_str(&format!(
+            "Leading comments:\n```\n{}\n```\n",
+            ctx.leading_comments
+        ));
+    }
+    out.push_str(&format!("Code:\n```\n{}\n```\n", f.code));
+    if include_rich && !ctx.callers.is_empty() {
+        out.push_str("Call sites:\n");
+        for caller in &ctx.callers {
+            out.push_str(caller);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+fn verify_one_cluster_cascaded(
     client: &reqwest::blocking::Client,
     cfg: &OracleConfig,
     funcs: &[SemanticFunc],
     cards: &HashMap<usize, JobCard>,
+    sources: &HashMap<String, String>,
     cluster: &CandidateCluster,
-) -> (
-    CandidateCluster,
-    Result<VerifyVerdict, String>,
-    usize,
-    usize,
-) {
+) -> CascadeOutcome {
+    let mut out = CascadeOutcome {
+        cluster: cluster.clone(),
+        accepted: None,
+        queries_sent: 0,
+        rejected: 0,
+        errors: 0,
+        prompt_tokens: 0,
+        completion_tokens: 0,
+    };
+
     let f_a = &funcs[cluster.primary_idx];
     let f_b = &funcs[cluster.secondary_idx];
     let c_a = cards.get(&f_a.idx);
     let c_b = cards.get(&f_b.idx);
+    let ctx_a = extract_function_context(f_a, sources);
+    let ctx_b = extract_function_context(f_b, sources);
 
-    let prompt = format!(
-        "Candidate Type-4 pair (category: `{}` vs `{}`, token overlap: {:.0}%):\n\n\
-         ### Function A: `{}:{}` (`{}`, {} LOC)\n\
-         Job card: {}\n```\n{}\n```\n\n\
-         ### Function B: `{}:{}` (`{}`, {} LOC)\n\
-         Job card: {}\n```\n{}\n```",
+    // Gate 1: Same-job check (full bodies + leading docstrings)
+    let gate1_prompt = format!(
+        "Candidate Type-4 pair (category: `{}` vs `{}`, token overlap: {:.0}%):\n\n{}\n{}",
         c_a.map(|c| c.category.as_str()).unwrap_or("unknown"),
         c_b.map(|c| c.category.as_str()).unwrap_or("unknown"),
         cluster.token_overlap * 100.0,
-        f_a.file,
-        f_a.line,
-        f_a.name,
-        f_a.loc,
-        c_a.map(|c| c.job.as_str()).unwrap_or(""),
-        f_a.code,
-        f_b.file,
-        f_b.line,
-        f_b.name,
-        f_b.loc,
-        c_b.map(|c| c.job.as_str()).unwrap_or(""),
-        f_b.code,
+        format_func_block("A", f_a, c_a, &ctx_a, false),
+        format_func_block("B", f_b, c_b, &ctx_b, false),
     );
-
-    let body = build_chat_body(cfg, VERIFY_SYSTEM, &prompt, 550);
-    let raw = match post_oracle_json_with_retry(client, cfg, &body) {
+    let body1 = build_chat_body(cfg, VERIFY_SYSTEM, &gate1_prompt, 550);
+    out.queries_sent += 1;
+    let raw1 = match post_oracle_json_with_retry(client, cfg, &body1) {
         Ok(t) => t,
-        Err(e) => return (cluster.clone(), Err(e), 0, 0),
+        Err(_) => {
+            out.errors += 1;
+            return out;
+        }
     };
-    let (cleaned, pt, ct) = match extract_content_and_usage(&raw) {
+    let (cleaned1, pt1, ct1) = match extract_content_and_usage(&raw1) {
         Ok(v) => v,
-        Err(e) => return (cluster.clone(), Err(e), 0, 0),
+        Err(_) => {
+            out.errors += 1;
+            return out;
+        }
     };
-    let parsed = serde_json::from_str::<VerifyVerdict>(&cleaned)
-        .map_err(|e| format!("parse verify JSON failed: {e}"));
-    (cluster.clone(), parsed, pt, ct)
+    out.prompt_tokens += pt1;
+    out.completion_tokens += ct1;
+    let mut verdict = match serde_json::from_str::<VerifyVerdict>(&cleaned1) {
+        Ok(v) => v,
+        Err(_) => {
+            out.errors += 1;
+            return out;
+        }
+    };
+
+    if !verdict.same_job
+        || !verdict.confidence.eq_ignore_ascii_case("high")
+        || verdict.severity.eq_ignore_ascii_case("reject")
+        || verdict.severity.eq_ignore_ascii_case("minor")
+    {
+        out.rejected += 1;
+        return out;
+    }
+
+    // Gate 2: Devil's Advocate Veto with full module/import/enclosing/caller context
+    let gate2_prompt = format!(
+        "Proposed deduplication claim:\n- Reason: {}\n- Suggested fix: {}\n\n{}\n{}",
+        verdict.reason.trim(),
+        verdict.actionable_fix.trim(),
+        format_func_block("A", f_a, c_a, &ctx_a, true),
+        format_func_block("B", f_b, c_b, &ctx_b, true),
+    );
+    let body2 = build_chat_body(cfg, VETO_SYSTEM, &gate2_prompt, 300);
+    out.queries_sent += 1;
+    let raw2 = match post_oracle_json_with_retry(client, cfg, &body2) {
+        Ok(t) => t,
+        Err(_) => {
+            out.errors += 1;
+            return out;
+        }
+    };
+    let (cleaned2, pt2, ct2) = match extract_content_and_usage(&raw2) {
+        Ok(v) => v,
+        Err(_) => {
+            out.errors += 1;
+            return out;
+        }
+    };
+    out.prompt_tokens += pt2;
+    out.completion_tokens += ct2;
+    let veto = match serde_json::from_str::<VetoVerdict>(&cleaned2) {
+        Ok(v) => v,
+        Err(_) => {
+            out.errors += 1;
+            return out;
+        }
+    };
+    let _ = &veto.veto_reason;
+    if veto.keep_separate {
+        out.rejected += 1;
+        return out;
+    }
+
+    // Gate 3: Code-Difference Drift Auditor (only when Gate 1 claimed non-empty edge_case_drift)
+    if !verdict.edge_case_drift.trim().is_empty() {
+        let gate3_prompt = format!(
+            "Claimed behavioral drift:\n{}\n\n\
+             ### Function A (`{}:{}`):\n```\n{}\n```\n\n\
+             ### Function B (`{}:{}`):\n```\n{}\n```",
+            verdict.edge_case_drift.trim(),
+            f_a.file,
+            f_a.line,
+            f_a.code,
+            f_b.file,
+            f_b.line,
+            f_b.code,
+        );
+        let body3 = build_chat_body(cfg, DRIFT_AUDIT_SYSTEM, &gate3_prompt, 250);
+        out.queries_sent += 1;
+        if let Ok(raw3) = post_oracle_json_with_retry(client, cfg, &body3)
+            && let Ok((cleaned3, pt3, ct3)) = extract_content_and_usage(&raw3)
+        {
+            out.prompt_tokens += pt3;
+            out.completion_tokens += ct3;
+            if let Ok(audit) = serde_json::from_str::<DriftAuditVerdict>(&cleaned3) {
+                if audit.drift_verified && !audit.grounded_drift.trim().is_empty() {
+                    verdict.edge_case_drift = audit.grounded_drift.trim().to_string();
+                } else {
+                    verdict.edge_case_drift.clear();
+                    if verdict.severity.eq_ignore_ascii_case("critical_drift") {
+                        verdict.severity = "useful_consolidation".to_string();
+                    }
+                }
+            }
+        }
+    }
+
+    out.accepted = Some(verdict);
+    out
 }
 
 fn package_bucket(rel: &str) -> String {
@@ -1290,5 +1738,80 @@ mod tests {
         save_cache(&path, "deepseek-flash", &entries);
         assert_eq!(load_cache(&path, "deepseek-flash").len(), 1);
         assert!(load_cache(&path, "other-model").is_empty());
+    }
+
+    #[test]
+    fn extract_function_context_collects_imports_enclosing_class_comments_and_callers() {
+        let mut sources = HashMap::new();
+        sources.insert(
+            "src/providers/openai.ts".to_string(),
+            "\
+import { OpenAIClient } from 'openai';
+
+export class OpenAIAdapter {
+  // Build provider-specific auth headers for OpenAI endpoints.
+  buildHeaders(token: string) {
+    return { Authorization: `Bearer ${token}` };
+  }
+}
+"
+            .to_string(),
+        );
+        sources.insert(
+            "src/runner.ts".to_string(),
+            "\
+import { OpenAIAdapter } from './providers/openai';
+export function run(a: OpenAIAdapter, tok: string) {
+  const h = a.buildHeaders(tok);
+  return h;
+}
+"
+            .to_string(),
+        );
+        let mut f = mk_func(
+            0,
+            "src/providers/openai.ts",
+            "buildHeaders",
+            "  buildHeaders(token: string) {\n    return { Authorization: `Bearer ${token}` };\n  }",
+        );
+        f.line = 5;
+        f.end_line = 7;
+        let ctx = extract_function_context(&f, &sources);
+        assert!(ctx.module_header.contains("import { OpenAIClient }"));
+        assert!(ctx.enclosing_scope.contains("export class OpenAIAdapter"));
+        assert!(
+            ctx.leading_comments
+                .contains("provider-specific auth headers")
+        );
+        assert_eq!(ctx.callers.len(), 1);
+        assert!(ctx.callers[0].contains("src/runner.ts:3"));
+    }
+
+    #[test]
+    fn count_executable_loc_ignores_python_docstrings_and_c_style_comments() {
+        let py = [
+            "def send_from_directory(directory, path):",
+            "    \"\"\"Long docstring.",
+            "    line 2",
+            "    line 3",
+            "    line 4",
+            "    \"\"\"",
+            "    p = safe_join(directory, path)",
+            "    if p is None:",
+            "        raise NotFound()",
+            "    return send_file(p)",
+        ];
+        assert_eq!(count_executable_loc("python", &py), 5);
+
+        let ts = [
+            "/* block",
+            " * comment",
+            " */",
+            "// single",
+            "export function f(x: number) {",
+            "  return x + 1;",
+            "}",
+        ];
+        assert_eq!(count_executable_loc("typescript", &ts), 3);
     }
 }

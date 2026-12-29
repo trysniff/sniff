@@ -41,7 +41,11 @@ sniff --check all --budget-usd 0.25
 # Cap oracle calls or spend per run
 sniff --max-queries 24 --budget-usd 0.10
 
-# $0 local deterministic analysis (no API key, no network)
+# Opt-in online Type-4 semantic reinvention check (same job written differently across files)
+# Distills cached Job Cards under .git/sniff-cache/ (~2-3 cents/repo on DeepSeek Flash; skipped with --offline)
+sniff --semantic --check slop --budget-usd 0.15
+
+# $0 local deterministic analysis (no API key, no network; findings marked [UNVERIFIED])
 sniff --offline --check slop
 ```
 

@@ -889,18 +889,54 @@ export function readJsonBody(req: any, maxBytes: number) {
     .unwrap();
     init_git(tmp.path());
 
-    // Cold run expects 3 oracle calls: (1) distill batch, (2) card match, (3) source verify.
+    // Cold run with `--semantic` expects 5 oracle calls:
+    // (1) distill batch, (2) card match, (3) Gate 1 verify, (4) Gate 2 veto (allow), (5) Gate 3 drift audit.
     let distill_resp = r#"{"cards":[{"id":0,"job":"read HTTP request body stream and parse JSON","category":"url_http","reusable_job":true},{"id":1,"job":"read HTTP request body stream and parse JSON with size limit","category":"url_http","reusable_job":true}]}"#.to_string();
     let match_resp =
         r#"{"pairs":[{"id_a":0,"id_b":1,"shared_job":"read and parse JSON HTTP request body"}]}"#
             .to_string();
     let verify_resp = r#"{"same_job":true,"confidence":"high","severity":"critical_drift","edge_case_drift":"readJsonBody enforces maxBytes and checks empty raw string, whereas getBodyJson has no size cap and coerces falsy JSON via || {}","actionable_fix":"Consolidate on readJsonBody with a configurable size limit.","reason":"Both read an IncomingMessage stream and parse JSON, with concrete size-limit and empty-body drift."}"#.to_string();
+    let veto_allow_resp =
+        r#"{"keep_separate":false,"veto_reason":"No distinct protocol or contract reason to maintain two stream JSON readers."}"#
+            .to_string();
+    let drift_ok_resp = r#"{"drift_verified":true,"grounded_drift":"readJsonBody enforces maxBytes and checks empty raw string, whereas getBodyJson omits both."}"#.to_string();
 
-    let (cold_url, cold_hits) =
-        spawn_mock_oracle(vec![distill_resp, match_resp.clone(), verify_resp.clone()]);
-    let cold = run_sniff(
+    // Without `--semantic`, S10 must stay completely off (0 oracle calls for this fixture).
+    let (default_url, default_hits) = spawn_mock_oracle(vec![]);
+    let default_run = run_sniff(
         tmp.path(),
         &["--skip-dotenv", "--check", "slop", "--format", "json", "."],
+        &[
+            ("SNIFF_API_KEY", "test-key"),
+            ("SNIFF_ENDPOINT", &default_url),
+            ("SNIFF_MODEL", "mock-model"),
+        ],
+    );
+    assert_eq!(default_run.status.code(), Some(0));
+    assert_eq!(
+        default_hits.load(Ordering::SeqCst),
+        0,
+        "default scan without --semantic must not invoke S10"
+    );
+
+    let (cold_url, cold_hits) = spawn_mock_oracle(vec![
+        distill_resp,
+        match_resp.clone(),
+        verify_resp.clone(),
+        veto_allow_resp.clone(),
+        drift_ok_resp.clone(),
+    ]);
+    let cold = run_sniff(
+        tmp.path(),
+        &[
+            "--skip-dotenv",
+            "--semantic",
+            "--check",
+            "slop",
+            "--format",
+            "json",
+            ".",
+        ],
         &[
             ("SNIFF_API_KEY", "test-key"),
             ("SNIFF_ENDPOINT", &cold_url),
@@ -913,7 +949,7 @@ export function readJsonBody(req: any, maxBytes: number) {
         "stderr: {}",
         String::from_utf8_lossy(&cold.stderr)
     );
-    assert_eq!(cold_hits.load(Ordering::SeqCst), 3);
+    assert_eq!(cold_hits.load(Ordering::SeqCst), 5);
     let cjson: serde_json::Value = serde_json::from_slice(&cold.stdout).unwrap();
     let findings = cjson["findings"].as_array().unwrap();
     assert!(
@@ -933,11 +969,24 @@ export function readJsonBody(req: any, maxBytes: number) {
             .exists()
     );
 
-    // Warm run skips distillation (only 2 calls: card match + source verify)!
-    let (warm_url, warm_hits) = spawn_mock_oracle(vec![match_resp, verify_resp]);
+    // Warm run skips distillation (only 4 calls: card match + Gate 1 + Gate 2 + Gate 3)!
+    let (warm_url, warm_hits) = spawn_mock_oracle(vec![
+        match_resp.clone(),
+        verify_resp.clone(),
+        veto_allow_resp.clone(),
+        drift_ok_resp,
+    ]);
     let warm = run_sniff(
         tmp.path(),
-        &["--skip-dotenv", "--check", "slop", "--format", "json", "."],
+        &[
+            "--skip-dotenv",
+            "--semantic",
+            "--check",
+            "slop",
+            "--format",
+            "json",
+            ".",
+        ],
         &[
             ("SNIFF_API_KEY", "test-key"),
             ("SNIFF_ENDPOINT", &warm_url),
@@ -947,7 +996,75 @@ export function readJsonBody(req: any, maxBytes: number) {
     assert_eq!(warm.status.code(), Some(1));
     assert_eq!(
         warm_hits.load(Ordering::SeqCst),
-        2,
+        4,
         "warm run must reuse cached Job Cards and skip distillation"
+    );
+
+    // Gate 2 veto (`keep_separate: true`) must drop the candidate immediately without calling Gate 3 (3 warm calls).
+    let veto_block_resp =
+        r#"{"keep_separate":true,"veto_reason":"Distinct protocol adapters with separate wire contracts."}"#
+            .to_string();
+    let (veto_url, veto_hits) = spawn_mock_oracle(vec![
+        match_resp.clone(),
+        verify_resp.clone(),
+        veto_block_resp,
+    ]);
+    let veto_run = run_sniff(
+        tmp.path(),
+        &[
+            "--skip-dotenv",
+            "--semantic",
+            "--check",
+            "slop",
+            "--format",
+            "json",
+            ".",
+        ],
+        &[
+            ("SNIFF_API_KEY", "test-key"),
+            ("SNIFF_ENDPOINT", &veto_url),
+            ("SNIFF_MODEL", "mock-model"),
+        ],
+    );
+    assert_eq!(veto_run.status.code(), Some(0));
+    assert_eq!(
+        veto_hits.load(Ordering::SeqCst),
+        3,
+        "Gate 2 veto must short-circuit before Gate 3"
+    );
+
+    // Gate 3 drift rejection (`drift_verified: false`) must clear hallucinated drift and downgrade tier to medium.
+    let drift_false_resp = r#"{"drift_verified":false,"grounded_drift":""}"#.to_string();
+    let (drift_url, drift_hits) = spawn_mock_oracle(vec![
+        match_resp,
+        verify_resp,
+        veto_allow_resp,
+        drift_false_resp,
+    ]);
+    let drift_run = run_sniff(
+        tmp.path(),
+        &[
+            "--skip-dotenv",
+            "--semantic",
+            "--check",
+            "slop",
+            "--format",
+            "json",
+            ".",
+        ],
+        &[
+            ("SNIFF_API_KEY", "test-key"),
+            ("SNIFF_ENDPOINT", &drift_url),
+            ("SNIFF_MODEL", "mock-model"),
+        ],
+    );
+    assert_eq!(drift_run.status.code(), Some(1));
+    assert_eq!(drift_hits.load(Ordering::SeqCst), 4);
+    let djson: serde_json::Value = serde_json::from_slice(&drift_run.stdout).unwrap();
+    let df = &djson["findings"].as_array().unwrap()[0];
+    assert_eq!(df["tier"], "medium");
+    assert!(
+        !df["proof_fact"].as_str().unwrap_or("").contains("Drift:"),
+        "ungrounded drift must be stripped from proof_fact: {df:?}"
     );
 }
