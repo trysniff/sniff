@@ -1068,3 +1068,58 @@ export function readJsonBody(req: any, maxBytes: number) {
         "ungrounded drift must be stripped from proof_fact: {df:?}"
     );
 }
+
+#[test]
+fn all_oracle_errors_exit_two_instead_of_reporting_clean() {
+    let tmp = TempDir::new().unwrap();
+    std::fs::create_dir_all(tmp.path().join("src")).unwrap();
+    let helper = "export function parseThing(raw: string) {\n  const x = raw.trim();\n  return x.length > 0 ? x : '';\n}\n";
+    std::fs::write(tmp.path().join("src/a.ts"), helper).unwrap();
+    std::fs::write(tmp.path().join("src/b.ts"), helper).unwrap();
+    std::fs::write(tmp.path().join("src/c.ts"), helper).unwrap();
+
+    // Spawn a local HTTP server returning 402 Insufficient Balance on every request.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = thread::spawn(move || {
+        let err_body =
+            r#"{"error":{"message":"Insufficient Balance","code":"insufficient_balance_error"}}"#;
+        let resp = format!(
+            "HTTP/1.1 402 Payment Required\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            err_body.len(),
+            err_body
+        );
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            let _ = stream.write_all(resp.as_bytes());
+        }
+    });
+
+    let url = format!("http://{addr}/v1/chat/completions");
+    let run = run_sniff(
+        tmp.path(),
+        &["--skip-dotenv", "--check", "slop", "--format", "json", "."],
+        &[
+            ("SNIFF_API_KEY", "test-key"),
+            ("SNIFF_ENDPOINT", &url),
+            ("SNIFF_MODEL", "mock-model"),
+        ],
+    );
+    let _ = handle.join();
+
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert_eq!(
+        run.status.code(),
+        Some(2),
+        "all-error oracle run must exit 2 instead of Clean (0): stderr={stderr}"
+    );
+    assert!(
+        stderr.contains("HTTP 402") && stderr.contains("Insufficient Balance"),
+        "stderr must surface the actual oracle error: {stderr}"
+    );
+    assert!(
+        !stderr.contains("Clean: 0 findings"),
+        "all-error oracle run must never report Clean: {stderr}"
+    );
+}

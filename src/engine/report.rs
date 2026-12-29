@@ -98,6 +98,8 @@ pub struct ScanStats {
     pub oracle_queries_sent: usize,
     pub oracle_rejected: usize,
     pub oracle_errors: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_oracle_error: Option<String>,
     pub prompt_tokens: usize,
     pub completion_tokens: usize,
     pub estimated_cost_usd: f64,

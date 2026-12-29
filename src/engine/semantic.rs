@@ -342,6 +342,7 @@ pub(crate) struct SemanticRunResult {
     pub(crate) queries_sent: usize,
     pub(crate) rejected: usize,
     pub(crate) errors: usize,
+    pub(crate) first_error: Option<String>,
     pub(crate) prompt_tokens: usize,
     pub(crate) completion_tokens: usize,
     pub(crate) budget_paused: bool,
@@ -424,6 +425,7 @@ struct CascadeOutcome {
     queries_sent: usize,
     rejected: usize,
     errors: usize,
+    first_error: Option<String>,
     prompt_tokens: usize,
     completion_tokens: usize,
 }
@@ -579,7 +581,12 @@ pub(crate) fn run_semantic_reinvention_pass(
                                 }
                             }
                         }
-                        Err(_) => res.errors += 1,
+                        Err(e) => {
+                            res.errors += 1;
+                            if res.first_error.is_none() {
+                                res.first_error = Some(e);
+                            }
+                        }
                     }
                 }
             }
@@ -615,7 +622,12 @@ pub(crate) fn run_semantic_reinvention_pass(
                 res.completion_tokens += ct;
                 match matched {
                     Ok(pairs) => llm_pairs = pairs,
-                    Err(_) => res.errors += 1,
+                    Err(e) => {
+                        res.errors += 1;
+                        if res.first_error.is_none() {
+                            res.first_error = Some(e);
+                        }
+                    }
                 }
             }
             // Stage 3B: Hybrid TF-IDF cosine + connected-component cluster collapse
@@ -703,6 +715,9 @@ pub(crate) fn run_semantic_reinvention_pass(
             res.queries_sent += outcome.queries_sent;
             res.rejected += outcome.rejected;
             res.errors += outcome.errors;
+            if res.first_error.is_none() {
+                res.first_error = outcome.first_error;
+            }
             res.prompt_tokens += outcome.prompt_tokens;
             res.completion_tokens += outcome.completion_tokens;
 
@@ -1866,6 +1881,7 @@ fn verify_one_cluster_cascaded(
         queries_sent: 0,
         rejected: 0,
         errors: 0,
+        first_error: None,
         prompt_tokens: 0,
         completion_tokens: 0,
     };
@@ -1890,15 +1906,17 @@ fn verify_one_cluster_cascaded(
     out.queries_sent += 1;
     let raw1 = match post_oracle_json_with_retry(client, cfg, &body1) {
         Ok(t) => t,
-        Err(_) => {
+        Err(e) => {
             out.errors += 1;
+            out.first_error = Some(e);
             return out;
         }
     };
     let (cleaned1, pt1, ct1) = match extract_content_and_usage(&raw1) {
         Ok(v) => v,
-        Err(_) => {
+        Err(e) => {
             out.errors += 1;
+            out.first_error = Some(e);
             return out;
         }
     };
@@ -1933,8 +1951,9 @@ fn verify_one_cluster_cascaded(
     out.queries_sent += 1;
     let raw2 = match post_oracle_json_with_retry(client, cfg, &body2) {
         Ok(t) => t,
-        Err(_) => {
+        Err(e) => {
             out.errors += 1;
+            out.first_error = Some(e);
             return out;
         }
     };

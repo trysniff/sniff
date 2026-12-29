@@ -1081,7 +1081,12 @@ pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
                             next_id += 1;
                         }
                         Ok(_) => stats.oracle_rejected += 1,
-                        Err(_) => stats.oracle_errors += 1,
+                        Err(e) => {
+                            stats.oracle_errors += 1;
+                            if stats.first_oracle_error.is_none() {
+                                stats.first_oracle_error = Some(e);
+                            }
+                        }
                     }
                 }
             }
@@ -1135,7 +1140,12 @@ pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
                             next_id += 1;
                         }
                         Ok(_) => stats.oracle_rejected += 1,
-                        Err(_) => stats.oracle_errors += 1,
+                        Err(e) => {
+                            stats.oracle_errors += 1;
+                            if stats.first_oracle_error.is_none() {
+                                stats.first_oracle_error = Some(e);
+                            }
+                        }
                     }
                 }
             }
@@ -1205,6 +1215,9 @@ pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
                 stats.oracle_queries_sent += sem.queries_sent;
                 stats.oracle_rejected += sem.rejected;
                 stats.oracle_errors += sem.errors;
+                if stats.first_oracle_error.is_none() {
+                    stats.first_oracle_error = sem.first_error;
+                }
                 stats.prompt_tokens += sem.prompt_tokens;
                 stats.completion_tokens += sem.completion_tokens;
                 stats.estimated_cost_usd =
@@ -1346,6 +1359,14 @@ pub fn run_cli_scan(opts: &ScanOptions) -> Result<i32, Box<dyn std::error::Error
             report.stats.oracle_errors,
             report.stats.estimated_cost_usd
         );
+        if report.stats.oracle_errors > 0
+            && let Some(err) = report.stats.first_oracle_error.as_deref()
+        {
+            eprintln!(
+                "Warning: {} oracle request(s) failed (first error: {err})",
+                report.stats.oracle_errors
+            );
+        }
     }
     if let Some(baseline_out) = opts.write_baseline.as_deref() {
         let count = write_baseline_entries(baseline_out, &report.findings)
@@ -1362,6 +1383,24 @@ pub fn run_cli_scan(opts: &ScanOptions) -> Result<i32, Box<dyn std::error::Error
             "Suppressed {} finding(s) via inline `sniff-ignore` or baseline",
             report.stats.suppressed
         );
+    }
+
+    if !report.stats.offline
+        && report.stats.oracle_queries_sent > 0
+        && report.stats.oracle_errors == report.stats.oracle_queries_sent
+        && report.findings.is_empty()
+    {
+        let reason = report
+            .stats
+            .first_oracle_error
+            .as_deref()
+            .unwrap_or("unknown oracle error");
+        eprintln!(
+            "Error: all {} oracle request(s) failed ({reason}); scan could not verify candidates. Report written to {}",
+            report.stats.oracle_errors,
+            report_path.display()
+        );
+        return Ok(2);
     }
 
     if report.findings.is_empty() {
