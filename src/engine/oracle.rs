@@ -28,7 +28,7 @@ impl OracleConfig {
         if !skip_dotenv {
             let _ = dotenvy::dotenv();
         }
-        let resolved = crate::config_loader::resolve_config(repo_root).unwrap_or_default();
+        let resolved = crate::config_loader::resolve_config(repo_root)?;
         let api_key = crate::env_value::read("SNIFF_API_KEY")
             .or_else(|| crate::env_value::read("DEEPSEEK_API_KEY"))
             .or_else(|| crate::env_value::read("OPENAI_API_KEY"))
