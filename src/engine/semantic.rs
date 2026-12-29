@@ -19,7 +19,10 @@
 //!    to the configured oracle with strict code-grounded drift rules.
 
 use super::RvsdgOp;
-use super::oracle::{OracleConfig, post_oracle_json_with_retry};
+use super::oracle::{
+    OracleConfig, build_chat_body, clip_utf8_prefix as clip_utf8, extract_content_and_usage,
+    post_oracle_json_with_retry,
+};
 use super::report::{Finding, FindingCategory, FindingTier, VerificationMode};
 use super::slop::extract_source_drift_markers;
 use super::summaries::LocalConeIndex;
@@ -1107,46 +1110,6 @@ fn save_cache(path: &Path, model: &str, entries: &BTreeMap<String, JobCard>) {
     }
 }
 
-fn build_chat_body(
-    cfg: &OracleConfig,
-    system_prompt: &str,
-    user_prompt: &str,
-    max_tokens: usize,
-) -> serde_json::Value {
-    let mut body = serde_json::json!({
-        "model": cfg.model,
-        "temperature": 0.0,
-        "max_tokens": max_tokens,
-        "response_format": { "type": "json_object" },
-        "messages": [
-            { "role": "system", "content": system_prompt },
-            { "role": "user", "content": user_prompt }
-        ]
-    });
-    if cfg.endpoint.contains("deepseek") {
-        body["thinking"] = serde_json::json!({ "type": "disabled" });
-    }
-    body
-}
-
-fn extract_content_and_usage(raw_response: &str) -> Result<(String, usize, usize), String> {
-    let parsed: serde_json::Value =
-        serde_json::from_str(raw_response).map_err(|e| format!("invalid API JSON: {e}"))?;
-    let pt = parsed["usage"]["prompt_tokens"].as_u64().unwrap_or(0) as usize;
-    let ct = parsed["usage"]["completion_tokens"].as_u64().unwrap_or(0) as usize;
-    let content = parsed["choices"][0]["message"]["content"]
-        .as_str()
-        .unwrap_or("");
-    let cleaned = content
-        .trim()
-        .trim_start_matches("```json")
-        .trim_start_matches("```")
-        .trim_end_matches("```")
-        .trim()
-        .to_string();
-    Ok((cleaned, pt, ct))
-}
-
 fn distill_one_batch(
     client: &reqwest::blocking::Client,
     cfg: &OracleConfig,
@@ -1855,7 +1818,7 @@ fn contains_word_call(line: &str, name: &str) -> bool {
         if prev_ok {
             return true;
         }
-        start = abs + 1;
+        start = abs + needle.len();
     }
     false
 }
@@ -2095,17 +2058,6 @@ fn package_bucket(rel: &str) -> String {
     } else {
         ".".to_string()
     }
-}
-
-fn clip_utf8(s: &str, max_bytes: usize) -> &str {
-    if s.len() <= max_bytes {
-        return s;
-    }
-    let mut end = max_bytes;
-    while !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    &s[..end]
 }
 
 #[cfg(test)]
@@ -2353,6 +2305,9 @@ export function run(a: OpenAIAdapter, tok: string) {
             calls_func(&caller_direct, &callee),
             "parse() must be recognized as a direct call to parse()"
         );
+        // Multi-byte non-ASCII identifier preceded by identifier char must not panic on UTF-8 boundary
+        assert!(!contains_word_call("x_計算()", "計算"));
+        assert!(contains_word_call("return 計算()", "計算"));
 
         let tmp = tempfile::TempDir::with_prefix("sniff-atomic-cache-").unwrap();
         let cache_path = tmp.path().join("job-cards-v1.json");

@@ -78,3 +78,93 @@ fn doctor_runs_offline_and_reports_discovery_without_requiring_api_key() {
     assert!(stdout.contains("[warn] oracle:"), "{stdout}");
     assert_eq!(stderr(&output).matches(r"\|_________|").count(), 1);
 }
+
+#[test]
+fn doctor_supports_json_output_without_banner() {
+    for argv in [
+        &["--format", "json", "--skip-dotenv", "doctor", "."][..],
+        &["doctor", ".", "--format", "json", "--skip-dotenv"][..],
+    ] {
+        let (_root, output) = invoke(argv);
+        assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+        assert!(
+            !stderr(&output).contains(r"\|_________|"),
+            "json doctor must not print banner"
+        );
+        let parsed: serde_json::Value = serde_json::from_slice(&output.stdout)
+            .expect("doctor --format json must be valid JSON");
+        assert_eq!(parsed["schema_version"], 1);
+        assert_eq!(parsed["config"]["status"], "ok");
+        assert_eq!(parsed["discovery"]["status"], "ok");
+        assert_eq!(parsed["oracle"]["status"], "warn");
+        assert_eq!(parsed["oracle"]["configured"], false);
+    }
+}
+
+#[test]
+fn doctor_rejects_all_scan_only_flags_via_cli() {
+    for argv in [
+        &["--offline", "doctor"][..],
+        &["--include-open", "doctor"][..],
+        &["--check", "slop", "doctor"][..],
+        &["--max-queries", "10", "doctor"][..],
+        &["--output", "out.md", "doctor"][..],
+    ] {
+        let (_root, output) = invoke(argv);
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "expected exit 2 for {argv:?}, stderr={}",
+            stderr(&output)
+        );
+        assert!(
+            stderr(&output).contains("only valid for a scan"),
+            "unexpected stderr for {argv:?}: {}",
+            stderr(&output)
+        );
+    }
+}
+
+#[test]
+fn diff_and_since_conflict_via_cli() {
+    let (_root, output) = invoke(&["--diff", "HEAD", "--since", "HEAD~1", "."]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(
+        stderr(&output).contains("cannot be used with"),
+        "expected clap conflict error, got: {}",
+        stderr(&output)
+    );
+}
+
+#[test]
+fn doctor_loads_dotenv_from_target_repo_root() {
+    let cwd = TempDir::with_prefix("sniff-cwd-").unwrap();
+    let target = TempDir::with_prefix("sniff-target-").unwrap();
+    std::fs::write(
+        target.path().join(".env"),
+        "SNIFF_API_KEY=repo-env-test-key\nSNIFF_MODEL=repo-env-model\n",
+    )
+    .unwrap();
+    let target_str = target.path().to_str().unwrap();
+
+    // Without --skip-dotenv, target repo's `.env` must be loaded even when CWD is elsewhere.
+    let output = command(&cwd, &["--format", "json", "doctor", target_str])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let parsed: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(parsed["oracle"]["status"], "ok");
+    assert_eq!(parsed["oracle"]["configured"], true);
+    assert_eq!(parsed["oracle"]["model"], "repo-env-model");
+
+    // With --skip-dotenv, target repo's `.env` must NOT be loaded.
+    let skipped = command(
+        &cwd,
+        &["--format", "json", "--skip-dotenv", "doctor", target_str],
+    )
+    .output()
+    .unwrap();
+    assert_eq!(skipped.status.code(), Some(0), "{}", stderr(&skipped));
+    let skipped_json: serde_json::Value = serde_json::from_slice(&skipped.stdout).unwrap();
+    assert_eq!(skipped_json["oracle"]["configured"], false);
+}

@@ -26,6 +26,10 @@ impl OracleConfig {
 
     pub(crate) fn resolve(repo_root: &Path, skip_dotenv: bool) -> Result<Self, String> {
         if !skip_dotenv {
+            let repo_env = repo_root.join(".env");
+            if repo_env.is_file() {
+                let _ = dotenvy::from_path(&repo_env);
+            }
             let _ = dotenvy::dotenv();
         }
         let resolved = crate::config_loader::resolve_config(repo_root)?;
@@ -320,56 +324,14 @@ Respond ONLY with valid JSON:
         ));
     }
 
-    let mut body = serde_json::json!({
-        "model": cfg.model,
-        "temperature": 0.0,
-        "max_tokens": 512,
-        "response_format": { "type": "json_object" },
-        "messages": [
-            { "role": "system", "content": system_prompt },
-            { "role": "user", "content": user_prompt }
-        ]
-    });
-    if cfg.endpoint.contains("deepseek") {
-        body["thinking"] = serde_json::json!({ "type": "disabled" });
-    }
-
-    let text = match post_oracle_json_with_retry(client, cfg, &body) {
-        Ok(t) => t,
-        Err(e) => {
-            return OracleOutcome {
-                query,
-                verdict: Err(e),
-                prompt_tokens: 0,
-                completion_tokens: 0,
-            };
-        }
-    };
-
-    let parsed: serde_json::Value = match serde_json::from_str(&text) {
-        Ok(v) => v,
-        Err(e) => {
-            return OracleOutcome {
-                query,
-                verdict: Err(format!("invalid API JSON: {e}")),
-                prompt_tokens: 0,
-                completion_tokens: 0,
-            };
-        }
-    };
-    let prompt_tokens = parsed["usage"]["prompt_tokens"].as_u64().unwrap_or(0) as usize;
-    let completion_tokens = parsed["usage"]["completion_tokens"].as_u64().unwrap_or(0) as usize;
-    let content = parsed["choices"][0]["message"]["content"]
-        .as_str()
-        .unwrap_or("");
-    let cleaned = content
-        .trim()
-        .trim_start_matches("```json")
-        .trim_start_matches("```")
-        .trim_end_matches("```")
-        .trim();
-    let verdict = serde_json::from_str::<OracleVerdict>(cleaned)
-        .map_err(|e| format!("parse verdict JSON failed: {e} | raw={cleaned}"));
+    let (verdict, prompt_tokens, completion_tokens) = request_oracle_json::<OracleVerdict>(
+        client,
+        cfg,
+        system_prompt,
+        &user_prompt,
+        512,
+        "parse verdict JSON failed",
+    );
 
     OracleOutcome {
         query,
@@ -582,10 +544,33 @@ Respond ONLY with valid JSON:
         ));
     }
 
+    let (verdict, prompt_tokens, completion_tokens) = request_oracle_json::<SlopOracleVerdict>(
+        client,
+        cfg,
+        system_prompt,
+        &user_prompt,
+        512,
+        "parse slop verdict JSON failed",
+    );
+
+    SlopOracleOutcome {
+        query,
+        verdict,
+        prompt_tokens,
+        completion_tokens,
+    }
+}
+
+pub(crate) fn build_chat_body(
+    cfg: &OracleConfig,
+    system_prompt: &str,
+    user_prompt: &str,
+    max_tokens: usize,
+) -> serde_json::Value {
     let mut body = serde_json::json!({
         "model": cfg.model,
         "temperature": 0.0,
-        "max_tokens": 512,
+        "max_tokens": max_tokens,
         "response_format": { "type": "json_object" },
         "messages": [
             { "role": "system", "content": system_prompt },
@@ -595,32 +580,16 @@ Respond ONLY with valid JSON:
     if cfg.endpoint.contains("deepseek") {
         body["thinking"] = serde_json::json!({ "type": "disabled" });
     }
+    body
+}
 
-    let text = match post_oracle_json_with_retry(client, cfg, &body) {
-        Ok(t) => t,
-        Err(e) => {
-            return SlopOracleOutcome {
-                query,
-                verdict: Err(e),
-                prompt_tokens: 0,
-                completion_tokens: 0,
-            };
-        }
-    };
-
-    let parsed: serde_json::Value = match serde_json::from_str(&text) {
-        Ok(v) => v,
-        Err(e) => {
-            return SlopOracleOutcome {
-                query,
-                verdict: Err(format!("invalid API JSON: {e}")),
-                prompt_tokens: 0,
-                completion_tokens: 0,
-            };
-        }
-    };
-    let prompt_tokens = parsed["usage"]["prompt_tokens"].as_u64().unwrap_or(0) as usize;
-    let completion_tokens = parsed["usage"]["completion_tokens"].as_u64().unwrap_or(0) as usize;
+pub(crate) fn extract_content_and_usage(
+    raw_response: &str,
+) -> Result<(String, usize, usize), String> {
+    let parsed: serde_json::Value =
+        serde_json::from_str(raw_response).map_err(|e| format!("invalid API JSON: {e}"))?;
+    let pt = parsed["usage"]["prompt_tokens"].as_u64().unwrap_or(0) as usize;
+    let ct = parsed["usage"]["completion_tokens"].as_u64().unwrap_or(0) as usize;
     let content = parsed["choices"][0]["message"]["content"]
         .as_str()
         .unwrap_or("");
@@ -629,16 +598,31 @@ Respond ONLY with valid JSON:
         .trim_start_matches("```json")
         .trim_start_matches("```")
         .trim_end_matches("```")
-        .trim();
-    let verdict = serde_json::from_str::<SlopOracleVerdict>(cleaned)
-        .map_err(|e| format!("parse slop verdict JSON failed: {e} | raw={cleaned}"));
+        .trim()
+        .to_string();
+    Ok((cleaned, pt, ct))
+}
 
-    SlopOracleOutcome {
-        query,
-        verdict,
-        prompt_tokens,
-        completion_tokens,
-    }
+fn request_oracle_json<T: serde::de::DeserializeOwned>(
+    client: &reqwest::blocking::Client,
+    cfg: &OracleConfig,
+    system_prompt: &str,
+    user_prompt: &str,
+    max_tokens: usize,
+    parse_err_label: &str,
+) -> (Result<T, String>, usize, usize) {
+    let body = build_chat_body(cfg, system_prompt, user_prompt, max_tokens);
+    let raw = match post_oracle_json_with_retry(client, cfg, &body) {
+        Ok(t) => t,
+        Err(e) => return (Err(e), 0, 0),
+    };
+    let (cleaned, prompt_tokens, completion_tokens) = match extract_content_and_usage(&raw) {
+        Ok(v) => v,
+        Err(e) => return (Err(e), 0, 0),
+    };
+    let verdict = serde_json::from_str::<T>(&cleaned)
+        .map_err(|e| format!("{parse_err_label}: {e} | raw={cleaned}"));
+    (verdict, prompt_tokens, completion_tokens)
 }
 
 pub(crate) fn clip_utf8_prefix(s: &str, max_bytes: usize) -> &str {

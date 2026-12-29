@@ -1358,6 +1358,42 @@ fn cts_files_are_indexed_and_since_tags_new_contract_findings() {
 }
 
 #[test]
+fn output_flag_creates_missing_parent_directories() {
+    let tmp = TempDir::with_prefix("sniff-nested-out-").unwrap();
+    std::fs::write(
+        tmp.path().join("clean.ts"),
+        "export function ok(x: number) { return x + 1; }\n",
+    )
+    .unwrap();
+    let nested = tmp
+        .path()
+        .join("reports")
+        .join("nested")
+        .join("sniff-out.md");
+
+    let out = run_sniff(
+        tmp.path(),
+        &[
+            "--skip-dotenv",
+            "--offline",
+            "--output",
+            nested.to_str().unwrap(),
+            ".",
+        ],
+        &[],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(nested.is_file(), "expected report at {}", nested.display());
+    let body = std::fs::read_to_string(&nested).unwrap();
+    assert!(body.contains("Sniff"), "unexpected report body: {body}");
+}
+
+#[test]
 fn all_oracle_errors_exit_two_instead_of_reporting_clean() {
     let tmp = TempDir::new().unwrap();
     std::fs::create_dir_all(tmp.path().join("src")).unwrap();
