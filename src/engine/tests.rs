@@ -6958,3 +6958,188 @@ pub async fn move_file(from: &Path, to: &Path) -> Result<()> {
         "S9-Drift must skip intentional sync vs async twin without guard drift: {rs_s9:?}"
     );
 }
+
+#[test]
+fn contract_precision_fixes_doc_comment_d1_nonnull_packaging_and_s3_s9_dedup() {
+    use super::oracle::extract_bug_excerpt;
+    use super::pipeline::{CheckMode, ScanOptions, run_scan, suppress_s3_duplicate_of_s9};
+    use super::report::{Finding, FindingCategory, FindingTier, ReportFormat, VerificationMode};
+    use super::slop::detect_drifted_clone_guards;
+
+    // 1. Oracle bug excerpt must include contiguous leading JSDoc / Rust doc comments above the function.
+    let ts_src = "\
+const unrelated = 1;
+
+/**
+ * The app of an address, \"<app>/<agent>\".
+ */
+const appOf = (address: string): string => {
+  return address.slice(0, address.indexOf(\"/\"));
+};
+";
+    let excerpt = extract_bug_excerpt(ts_src, 6, 8, 7, &[7]);
+    assert!(
+        excerpt.contains("The app of an address"),
+        "extract_bug_excerpt must include leading JSDoc above func_start_line:\n{excerpt}"
+    );
+    assert!(
+        !excerpt.contains("unrelated"),
+        "extract_bug_excerpt must stop at the blank line before leading JSDoc:\n{excerpt}"
+    );
+
+    // 2. D1 must NOT emit `drifted_null:<callee>` when the same-file callee provably returns
+    // an object literal (never null/undefined), even if a refactored twin returns a primitive.
+    let pkg_a = r#"
+class TokenSubscription {
+  public async connect() {
+    if (typeof WebSocket === "undefined") {
+      throw new Error("no ws");
+    }
+    let key = this.token.key;
+    if (!key) {
+      key = (await this.lazilyGetSubscriptionToken(this.token)).key;
+      if (!key) {
+        throw new Error("missing key");
+      }
+    }
+    const url = await this.getWsUrl(key);
+    this.openSocket(url);
+    return url;
+  }
+
+  private async lazilyGetSubscriptionToken(args: any) {
+    const channelId = args.channel;
+    const key = await fetchTokenKey(channelId);
+    const token = { channel: channelId, key };
+    return token;
+  }
+}
+"#;
+    let pkg_b = r#"
+class TokenSubscription {
+  public async connect() {
+    if (typeof WebSocket === "undefined") {
+      throw new Error("no ws");
+    }
+    let key = this.token.key;
+    if (!key) {
+      key = await this.lazilyGetSubscriptionToken();
+      if (!key) {
+        throw new Error("missing key");
+      }
+    }
+    const url = await this.getWsUrl(key);
+    this.openSocket(url);
+    return url;
+  }
+
+  private async lazilyGetSubscriptionToken() {
+    return await fetchTokenKey(this.channelId);
+  }
+}
+"#;
+    let (d1_cone, _) = build_v06_test_cone(&[
+        ("packages/realtime/src/TokenSubscription.ts", pkg_a),
+        ("packages/inngest/src/TokenSubscription.ts", pkg_b),
+    ]);
+    let d1_hits = detect_drifted_clone_guards(&d1_cone);
+    assert!(
+        !d1_hits
+            .iter()
+            .any(|c| c.boundary_symbol == "drifted_null:lazilyGetSubscriptionToken"),
+        "D1 must not flag drifted_null when same-file callee always returns an object literal: {d1_hits:?}"
+    );
+
+    // 3. One-shot packaging/build scripts (e.g. `setup.py`) must not emit `resource-leak`,
+    // while real runtime modules still do.
+    let tmp = std::env::temp_dir().join(format!(
+        "sniff_contract_pkg_test_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(tmp.join("app")).unwrap();
+    std::fs::write(
+        tmp.join("setup.py"),
+        "def long_description():\n    return open('README.rst').read()\n",
+    )
+    .unwrap();
+    std::fs::write(
+        tmp.join("app/worker.py"),
+        "import os\ndef redirect_null(fd):\n    dest = os.open(os.devnull, os.O_RDWR)\n    os.dup2(dest, fd)\n",
+    )
+    .unwrap();
+    let report = run_scan(&ScanOptions {
+        target_path: tmp.clone(),
+        check: CheckMode::Contracts,
+        offline: true,
+        include_open: true,
+        format: ReportFormat::Json,
+        skip_dotenv: true,
+        ..Default::default()
+    })
+    .unwrap();
+    let _ = std::fs::remove_dir_all(&tmp);
+    assert!(
+        !report
+            .findings
+            .iter()
+            .any(|f| f.kind == "resource-leak" && f.file.ends_with("setup.py")),
+        "setup.py must not emit resource-leak: {:?}",
+        report.findings
+    );
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|f| f.kind == "resource-leak" && f.file.ends_with("app/worker.py")),
+        "real runtime resource-leak in app/worker.py must still fire: {:?}",
+        report.findings
+    );
+
+    // 4. `suppress_s3_duplicate_of_s9` must drop S3 when S9 already emitted the exact same pair
+    // (even with primary/secondary reversed).
+    let mut findings = vec![
+        Finding {
+            id: "SNF-001".into(),
+            tier: FindingTier::High,
+            category: FindingCategory::Slop,
+            kind: "s9-scattered-helper".into(),
+            verification: VerificationMode::OracleVerified,
+            confidence: "high".into(),
+            file: "packages/inngest/src/dollar.ts".into(),
+            line: 162,
+            end_line: 207,
+            function: "buildArgv".into(),
+            secondary_file: Some("packages/ci/src/command.ts".into()),
+            secondary_line: Some(112),
+            secondary_function: Some("buildArgv".into()),
+            proof_fact: "Diverged 2-copy helper".into(),
+            detail: String::new(),
+            actionable_fix: String::new(),
+        },
+        Finding {
+            id: "SNF-002".into(),
+            tier: FindingTier::Medium,
+            category: FindingCategory::Slop,
+            kind: "s3-semantic-clone".into(),
+            verification: VerificationMode::OracleVerified,
+            confidence: "high".into(),
+            file: "packages/ci/src/command.ts".into(),
+            line: 112,
+            end_line: 161,
+            function: "buildArgv".into(),
+            secondary_file: Some("packages/inngest/src/dollar.ts".into()),
+            secondary_line: Some(162),
+            secondary_function: Some("buildArgv".into()),
+            proof_fact: "Cross-file RVSDG semantic clone".into(),
+            detail: String::new(),
+            actionable_fix: String::new(),
+        },
+    ];
+    suppress_s3_duplicate_of_s9(&mut findings);
+    assert_eq!(findings.len(), 1);
+    assert_eq!(findings[0].kind, "s9-scattered-helper");
+}

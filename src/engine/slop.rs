@@ -953,8 +953,8 @@ pub(crate) fn detect_drifted_clone_guards(cone: &LocalConeIndex) -> Vec<DriftedC
                     continue;
                 }
 
-                if let Some(cand) =
-                    compare_twin_guards(fa, fb, sim).or_else(|| compare_twin_guards(fb, fa, sim))
+                if let Some(cand) = compare_twin_guards(cone, fa, fb, sim)
+                    .or_else(|| compare_twin_guards(cone, fb, fa, sim))
                     && seen_target.insert((
                         cand.unguarded_file.clone(),
                         cand.unguarded_function.clone(),
@@ -1042,7 +1042,54 @@ fn is_trivial_shared_callee(name: &str) -> bool {
     )
 }
 
+fn node_always_non_null(func: &RvsdgFunction, nid: super::NodeId, depth: usize) -> bool {
+    if depth > 6 {
+        return false;
+    }
+    match &func.node(nid).op {
+        RvsdgOp::ObjPack { .. } => true,
+        RvsdgOp::Const(c) => !matches!(c, super::ConstVal::Null | super::ConstVal::Unknown),
+        RvsdgOp::Gamma {
+            then_val, else_val, ..
+        } => {
+            node_always_non_null(func, *then_val, depth + 1)
+                && node_always_non_null(func, *else_val, depth + 1)
+        }
+        _ => false,
+    }
+}
+
+/// Returns true iff `callee` is defined in `file` (matching either the caller's enclosing class
+/// `Class.callee` or a top-level function `callee`) and every explicit return path produces a
+/// provably non-null value (e.g. an object literal `{ ... }` or non-null constant).
+fn same_file_callee_always_non_null(
+    cone: &LocalConeIndex,
+    file: &str,
+    caller_qual: &str,
+    callee: &str,
+) -> bool {
+    let Some(ir) = cone.files.get(file) else {
+        return false;
+    };
+    let same_class_qual = caller_qual
+        .split_once('.')
+        .map(|(cls, _)| format!("{cls}.{callee}"));
+    let target = same_class_qual
+        .as_deref()
+        .and_then(|q| ir.functions.iter().find(|f| f.qual_name == q))
+        .or_else(|| ir.functions.iter().find(|f| f.qual_name == callee));
+    let Some(func) = target else {
+        return false;
+    };
+    !func.return_nodes.is_empty()
+        && func
+            .return_nodes
+            .iter()
+            .all(|&(ret_id, _, _)| node_always_non_null(func, ret_id, 0))
+}
+
 fn compare_twin_guards(
+    cone: &LocalConeIndex,
     guarded: &CloneFingerprint<'_>,
     unguarded: &CloneFingerprint<'_>,
     sim: f64,
@@ -1173,6 +1220,12 @@ fn compare_twin_guards(
             && g_checked.contains(callee.as_str())
             && !g_unguarded.contains(callee.as_str())
             && !u_checked.contains(callee.as_str())
+            && !same_file_callee_always_non_null(
+                cone,
+                unguarded.file,
+                &unguarded.func.qual_name,
+                callee,
+            )
             && let Some(sink_line) = find_unguarded_deref_line(unguarded.func, n.id)
         {
             return Some(DriftedCloneCandidate {

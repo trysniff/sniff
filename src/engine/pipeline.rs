@@ -82,6 +82,7 @@ struct RepoContext {
     func_spans: HashMap<(String, String), (usize, usize)>,
     class_ctors: HashMap<(String, String), (usize, usize)>,
     callee_defs: HashMap<String, Vec<(String, usize, usize)>>,
+    method_defs: HashMap<String, Vec<(String, usize, usize)>>,
     functions_indexed: usize,
 }
 
@@ -193,7 +194,7 @@ pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
                 .get(&dc.unguarded_file)
                 .map(String::as_str)
                 .unwrap_or("");
-            let twin_code = ctx
+            let mut twin_code = ctx
                 .sources
                 .get(&dc.guarded_file)
                 .map(|s| {
@@ -212,6 +213,34 @@ pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
                     )
                 })
                 .unwrap_or_default();
+            if let Some(callee) = dc
+                .boundary_symbol
+                .strip_prefix("drifted_null:")
+                .or_else(|| dc.boundary_symbol.strip_prefix("drifted_try:"))
+            {
+                let u_def = lookup_d1_callee_snippet(
+                    &ctx,
+                    &dc.unguarded_file,
+                    &dc.unguarded_function,
+                    callee,
+                );
+                if !u_def.is_empty() {
+                    twin_code.push('\n');
+                    twin_code.push_str(&u_def);
+                }
+                if dc.guarded_file != dc.unguarded_file {
+                    let g_def = lookup_d1_callee_snippet(
+                        &ctx,
+                        &dc.guarded_file,
+                        &dc.guarded_function,
+                        callee,
+                    );
+                    if !g_def.is_empty() && g_def != u_def {
+                        twin_code.push('\n');
+                        twin_code.push_str(&g_def);
+                    }
+                }
+            }
             let ra = ResolvedAssumption {
                 file_path: dc.unguarded_file.clone(),
                 function: dc.unguarded_function.clone(),
@@ -387,6 +416,9 @@ pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
                                     boundary_symbol,
                                 );
                                 let is_leak = boundary_symbol.starts_with("resource:");
+                                if is_leak && is_packaging_or_build_script(&r.file_path) {
+                                    continue;
+                                }
                                 let is_mut_swallow =
                                     boundary_symbol.starts_with("mutation_swallow:");
                                 if !is_leak
@@ -1239,9 +1271,11 @@ pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
     }
 
     // Drop 2-file S8 findings whose sites are strictly subsumed inside an emitted S3 clone pair,
-    // and drop S11 inline-block findings whose primary+secondary sites already fall inside an
-    // emitted S9/S3 function-level finding.
+    // drop S3 pairs already emitted by S9-Drift for the exact same function pair, and drop S11
+    // inline-block findings whose primary+secondary sites already fall inside an emitted S9/S3
+    // function-level finding.
     suppress_s8_subsumed_by_s3(&mut findings, &s8_two_file_sites, &ctx.func_spans);
+    suppress_s3_duplicate_of_s9(&mut findings);
     suppress_s11_subsumed_by_func_slop(&mut findings, &ctx.func_spans);
 
     // Deterministic sort: Critical -> High -> Medium -> Low, Contracts before Slop,
@@ -1778,6 +1812,7 @@ fn index_repository(
     let mut func_spans = HashMap::new();
     let mut class_ctors = HashMap::new();
     let mut callee_defs: HashMap<String, Vec<(String, usize, usize)>> = HashMap::new();
+    let mut method_defs: HashMap<String, Vec<(String, usize, usize)>> = HashMap::new();
     let mut functions_indexed = 0usize;
 
     let extra_ignore_set: HashSet<String> = extra_ignores
@@ -1836,6 +1871,37 @@ fn index_repository(
                         f.start_line,
                         f.end_line,
                     ));
+                } else if f.name.len() >= 5
+                    && !matches!(
+                        f.name.as_str(),
+                        "constructor"
+                            | "__init__"
+                            | "toString"
+                            | "valueOf"
+                            | "close"
+                            | "reset"
+                            | "clear"
+                            | "start"
+                            | "create"
+                            | "build"
+                            | "parse"
+                            | "write"
+                            | "fetch"
+                            | "render"
+                            | "update"
+                            | "delete"
+                            | "remove"
+                            | "insert"
+                            | "append"
+                            | "format"
+                            | "clone"
+                    )
+                {
+                    method_defs.entry(f.name.clone()).or_default().push((
+                        rel.clone(),
+                        f.start_line,
+                        f.end_line,
+                    ));
                 }
                 summaries.insert(
                     (ir.file_path.clone(), f.qual_name.clone(), f.start_line),
@@ -1862,6 +1928,7 @@ fn index_repository(
         func_spans,
         class_ctors,
         callee_defs,
+        method_defs,
         functions_indexed,
     })
 }
@@ -2300,6 +2367,57 @@ fn resolve_best_callee_def<'a>(
     })
 }
 
+fn is_packaging_or_build_script(rel: &str) -> bool {
+    let base = rel.rsplit('/').next().unwrap_or(rel).to_ascii_lowercase();
+    if matches!(
+        base.as_str(),
+        "setup.py"
+            | "noxfile.py"
+            | "fabfile.py"
+            | "conftest.py"
+            | "build.rs"
+            | "gulpfile.js"
+            | "gruntfile.js"
+            | "gruntfile.ts"
+    ) {
+        return true;
+    }
+    matches!(
+        base.rsplit_once(".config."),
+        Some((_, "js" | "ts" | "mjs" | "cjs" | "mts" | "cts"))
+    )
+}
+
+fn lookup_d1_callee_snippet(
+    ctx: &RepoContext,
+    rel_file: &str,
+    func_qual: &str,
+    callee: &str,
+) -> String {
+    if let Some(ir) = ctx.cone.files.get(rel_file)
+        && let Some(src) = ctx.sources.get(rel_file)
+    {
+        let same_class = func_qual
+            .split_once('.')
+            .map(|(cls, _)| format!("{cls}.{callee}"));
+        let found = same_class
+            .as_deref()
+            .and_then(|q| ir.functions.iter().find(|f| f.qual_name == q))
+            .or_else(|| ir.functions.iter().find(|f| f.qual_name == callee));
+        if let Some(f) = found {
+            return format!(
+                "Callee `{}` in {}:{}-{}:\n{}",
+                f.qual_name,
+                rel_file,
+                f.start_line,
+                f.end_line,
+                extract_function_excerpt(src, f.start_line, f.end_line, None)
+            );
+        }
+    }
+    lookup_extra_context(ctx, rel_file, func_qual, callee)
+}
+
 fn lookup_extra_context(ctx: &RepoContext, rel_file: &str, func_qual: &str, sym: &str) -> String {
     let mut out = String::new();
     let clean = sym
@@ -2307,8 +2425,17 @@ fn lookup_extra_context(ctx: &RepoContext, rel_file: &str, func_qual: &str, sym:
         .trim_start_matches("resource:")
         .trim_start_matches("unawaited_async:")
         .trim_end_matches("()");
-    if let Some(defs) = ctx.callee_defs.get(clean)
-        && let Some((cfile, cstart, cend)) = resolve_best_callee_def(ctx, rel_file, clean, defs)
+    let resolved_def = ctx
+        .callee_defs
+        .get(clean)
+        .and_then(|defs| resolve_best_callee_def(ctx, rel_file, clean, defs))
+        .or_else(|| {
+            ctx.method_defs
+                .get(clean)
+                .filter(|defs| defs.len() <= 4)
+                .and_then(|defs| resolve_best_callee_def(ctx, rel_file, clean, defs))
+        });
+    if let Some((cfile, cstart, cend)) = resolved_def
         && let Some(csrc) = ctx.sources.get(cfile.as_str())
     {
         out.push_str(&format!("Callee `{clean}` in {cfile}:{cstart}-{cend}:\n"));
@@ -2784,6 +2911,7 @@ fn build_base_repo_context(
             func_spans: HashMap::new(),
             class_ctors: HashMap::new(),
             callee_defs: HashMap::new(),
+            method_defs: HashMap::new(),
             functions_indexed,
         },
         rename_map,
@@ -3018,6 +3146,41 @@ pub(crate) fn suppress_s8_subsumed_by_s3(
             })
         });
         !all_subsumed
+    });
+}
+
+/// Remove emitted `s3-semantic-clone` findings when an emitted `s9-scattered-helper` already
+/// reports the exact same unordered `(file, function)` pair so drifted same-name twins are not
+/// surfaced twice under two rule IDs.
+pub(crate) fn suppress_s3_duplicate_of_s9(findings: &mut Vec<Finding>) {
+    let mut s9_pairs: HashSet<((String, String), (String, String))> = HashSet::new();
+    for f in findings.iter() {
+        if f.kind != "s9-scattered-helper" {
+            continue;
+        }
+        if let (Some(sf), Some(sfn)) = (&f.secondary_file, &f.secondary_function) {
+            let a = (f.file.clone(), f.function.clone());
+            let b = (sf.clone(), sfn.clone());
+            let key = if a <= b { (a, b) } else { (b, a) };
+            s9_pairs.insert(key);
+        }
+    }
+    if s9_pairs.is_empty() {
+        return;
+    }
+    findings.retain(|f| {
+        if f.kind != "s3-semantic-clone" {
+            return true;
+        }
+        if let (Some(sf), Some(sfn)) = (&f.secondary_file, &f.secondary_function) {
+            let a = (f.file.clone(), f.function.clone());
+            let b = (sf.clone(), sfn.clone());
+            let key = if a <= b { (a, b) } else { (b, a) };
+            if s9_pairs.contains(&key) {
+                return false;
+            }
+        }
+        true
     });
 }
 

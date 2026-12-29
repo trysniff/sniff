@@ -92,6 +92,34 @@ pub(crate) struct OracleOutcome {
     pub(crate) completion_tokens: usize,
 }
 
+/// Walk upward from `func_start_line` (1-based) over any immediately contiguous leading
+/// doc-comment or decorator/attribute block (`/** ... */`, `///`, `//`, `#`, `@`, `#[...]` )
+/// so TS/JS/Rust docstrings above a function signature are visible to the oracle.
+fn leading_doc_comment_start(lines: &[&str], func_start_line: usize) -> usize {
+    const MAX_DOC_LINES: usize = 15;
+    let mut start = func_start_line.max(1).min(lines.len());
+    let floor = start.saturating_sub(MAX_DOC_LINES).max(1);
+    let mut cur = start;
+    while cur > floor {
+        let prev = lines[cur - 2].trim();
+        if prev.is_empty() {
+            break;
+        }
+        let is_doc_or_attr = prev.starts_with("//")
+            || prev.starts_with("/*")
+            || prev.starts_with('*')
+            || prev.starts_with("*/")
+            || prev.starts_with('#')
+            || prev.starts_with('@');
+        if !is_doc_or_attr {
+            break;
+        }
+        cur -= 1;
+        start = cur;
+    }
+    start
+}
+
 /// Build a full-function source excerpt (with `>>>` marking `sink_line`) whenever the enclosing
 /// function fits within a 16,000-char safety budget (~4,000 tokens), eliminating multi-line call
 /// clipping (e.g. multi-line `next(..., None)`). Falls back to thin-slice excerpting only for
@@ -108,7 +136,7 @@ pub(crate) fn extract_bug_excerpt(
     if lines.is_empty() {
         return String::new();
     }
-    let lo = func_start_line.max(1).min(lines.len());
+    let lo = leading_doc_comment_start(&lines, func_start_line);
     let hi = func_end_line.max(lo).max(sink_line).min(lines.len());
 
     let mut full = String::new();
@@ -126,8 +154,8 @@ pub(crate) fn extract_bug_excerpt(
     extract_thin_slice_excerpt(source, func_start_line, sink_line, thin_slice_lines)
 }
 
-/// Build a compact thin-slice source excerpt for giant monoliths (>16k chars): function signature
-/// + thin-slice lines (±2 lines) + sink line (±8 lines).
+/// Build a compact thin-slice source excerpt for giant monoliths (>16k chars): leading doc-comment
+/// + function signature + thin-slice lines (±2 lines) + sink line (±8 lines).
 pub(crate) fn extract_thin_slice_excerpt(
     source: &str,
     func_start_line: usize,
@@ -139,7 +167,8 @@ pub(crate) fn extract_thin_slice_excerpt(
         return String::new();
     }
     let mut keep = BTreeSet::<usize>::new();
-    for l in func_start_line..=(func_start_line + 5).min(lines.len()) {
+    let doc_lo = leading_doc_comment_start(&lines, func_start_line);
+    for l in doc_lo..=(func_start_line + 5).min(lines.len()) {
         if l >= 1 {
             keep.insert(l);
         }
