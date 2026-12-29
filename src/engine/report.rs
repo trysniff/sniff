@@ -108,6 +108,8 @@ pub struct ScanStats {
     pub budget_paused: bool,
     #[serde(default, skip_serializing_if = "is_zero_usize")]
     pub suppressed: usize,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub open_boundaries_skipped: usize,
 }
 
 fn is_zero_usize(v: &usize) -> bool {

@@ -341,64 +341,79 @@ pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
                     match &r.verdict {
                         ResolutionVerdict::ProvenImpossible => unsat_killed += 1,
                         ResolutionVerdict::ProvenViolated { witness } => {
-                            // Two-tier `-1` sentinel-to-slice resolution:
-                            // - `--offline`: emit deterministically as Critical SAT (full offline recall).
-                            // - Online mode: route through the binary oracle at top priority with
-                            //   in-repo caller snippets so format/type invariants (`DataURL`, prior
-                            //   regex checks) are distinguished from real slice-truncation bugs.
-                            if !opts.offline
-                                && r.predicate.contains("not -1 sentinel")
-                                && seen_bug.insert((
+                            // Two-tier SAT resolution:
+                            // - `--offline`: emit deterministically as Critical SAT (full $0 recall).
+                            // - Online mode: route ALL SAT witnesses through the binary oracle at
+                            //   top priority so coupled loop invariants, mutated module dicts, and
+                            //   format/type invariants never emit unverified `CRITICAL` FPs when an
+                            //   API key is active.
+                            if !opts.offline {
+                                let is_neg1_slice = r.predicate.contains("not -1 sentinel");
+                                let dedup_tag = if is_neg1_slice {
+                                    format!("sentinel_slice:{}", r.line)
+                                } else {
+                                    format!("sat_check:{}:{}", r.line, r.predicate)
+                                };
+                                if seen_bug.insert((
                                     r.file_path.clone(),
                                     r.function.clone(),
-                                    format!("sentinel_slice:{}", r.line),
-                                ))
-                            {
-                                let src = ctx
-                                    .sources
-                                    .get(&r.file_path)
-                                    .map(String::as_str)
-                                    .unwrap_or("");
-                                let mut extra = if func.is_exported {
-                                    "Visibility: exported / public\n".to_string()
-                                } else {
-                                    "Visibility: private (non-exported) helper\n".to_string()
-                                };
-                                if let Some(cidx) = &caller_index {
-                                    extra.push_str(&format_caller_context(
-                                        cidx,
-                                        &ctx.sources,
-                                        func,
-                                        None,
-                                    ));
-                                }
-                                let premise = if func.is_exported {
-                                    format!(
-                                        "{witness}. In JS/Python, slicing with `-1` as the end index silently drops the last element/character rather than raising an error. Can a realistic runtime input reach line {} without the searched delimiter/item (vs. being guaranteed present by an upstream check, regex, or type invariant)?",
-                                        r.line
-                                    )
-                                } else {
-                                    format!(
-                                        "{witness}. In JS/Python, slicing with `-1` as the end index silently drops the last element/character rather than raising an error. This function is a private (non-exported) helper: set `can_violate: false` if its callers only pass internally constructed formatted identifiers (e.g. `<app>/<id>`, `<owner>/<repo>`, structured keys) expected to contain the delimiter by internal convention, and set `can_violate: true` ONLY if a caller can realistically pass user input, config strings, external API data, or an unvalidated string lacking the delimiter to line {}.",
-                                        r.line
-                                    )
-                                };
-                                let routed = ResolvedAssumption {
-                                    verdict: ResolutionVerdict::AbductivelyOpen {
-                                        minimal_premise: premise,
-                                        boundary_symbol: format!("sentinel_slice:{}", r.line),
-                                    },
-                                    ..r
-                                };
-                                if let Some(q) = make_query(
-                                    &repo_label,
-                                    routed,
-                                    src,
-                                    func.start_line,
-                                    func.end_line,
-                                    extra,
-                                ) {
-                                    sentinel_queries.push(q);
+                                    dedup_tag,
+                                )) {
+                                    let src = ctx
+                                        .sources
+                                        .get(&r.file_path)
+                                        .map(String::as_str)
+                                        .unwrap_or("");
+                                    let mut extra = if func.is_exported {
+                                        "Visibility: exported / public\n".to_string()
+                                    } else {
+                                        "Visibility: private (non-exported) helper\n".to_string()
+                                    };
+                                    if let Some(cidx) = &caller_index {
+                                        extra.push_str(&format_caller_context(
+                                            cidx,
+                                            &ctx.sources,
+                                            func,
+                                            None,
+                                        ));
+                                    }
+                                    let (premise, bsym) = if is_neg1_slice {
+                                        let p = if func.is_exported {
+                                            format!(
+                                                "{witness}. In JS/Python, slicing with `-1` as the end index silently drops the last element/character rather than raising an error. Can a realistic runtime input reach line {} without the searched delimiter/item (vs. being guaranteed present by an upstream check, regex, or type invariant)?",
+                                                r.line
+                                            )
+                                        } else {
+                                            format!(
+                                                "{witness}. In JS/Python, slicing with `-1` as the end index silently drops the last element/character rather than raising an error. This function is a private (non-exported) helper: set `can_violate: false` if its callers only pass internally constructed formatted identifiers (e.g. `<app>/<id>`, `<owner>/<repo>`, structured keys) expected to contain the delimiter by internal convention, and set `can_violate: true` ONLY if a caller can realistically pass user input, config strings, external API data, or an unvalidated string lacking the delimiter to line {}.",
+                                                r.line
+                                            )
+                                        };
+                                        (p, format!("sentinel_slice:{}", r.line))
+                                    } else {
+                                        let p = format!(
+                                            "{witness}. Inspect the full function (including loop invariants, earlier `if`/`elif` branches, and state transitions): can this violation actually occur at line {} on a realistic execution path?",
+                                            r.line
+                                        );
+                                        (p, format!("sat_contract:{}", r.line))
+                                    };
+                                    let routed = ResolvedAssumption {
+                                        verdict: ResolutionVerdict::AbductivelyOpen {
+                                            minimal_premise: premise,
+                                            boundary_symbol: bsym,
+                                        },
+                                        ..r
+                                    };
+                                    if let Some(q) = make_query(
+                                        &repo_label,
+                                        routed,
+                                        src,
+                                        func.start_line,
+                                        func.end_line,
+                                        extra,
+                                    ) {
+                                        sentinel_queries.push(q);
+                                    }
                                 }
                             } else {
                                 sat_findings.push(r);
@@ -1016,8 +1031,16 @@ pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
         }
     } else if let Some(cfg) = oracle_cfg {
         // Online mode: allocate max_queries across Half 1 (bugs) and Half 2 (slop).
-        // Round-robin across contract buckets (`D2`, `D1`, `D3`, `A3`, `ResourceLeak`, `OPEN`)
-        // so one prolific category (e.g. `D1`) cannot starve other bug classes!
+        // Round-robin across self-contained contract buckets (`SAT-sentinel`, `D2`, `D1`, `D3`,
+        // `A3`, `ResourceLeak`). Speculative single-function `OPEN` boundary probes (whose safety
+        // depends on unseen callers or unwritten API contracts) are opt-in via `--include-open`,
+        // matching `--offline` mode.
+        let active_open_queries = if opts.include_open {
+            open_queries
+        } else {
+            stats.open_boundaries_skipped = open_queries.len();
+            Vec::new()
+        };
         let drifted_only: Vec<OracleQuery> = drifted_queries.into_iter().map(|(q, _)| q).collect();
         let all_bug_q = select_balanced_bugs(
             [
@@ -1027,7 +1050,7 @@ pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
                 swallow_queries,
                 a3_queries,
                 leak_queries,
-                open_queries,
+                active_open_queries,
             ],
             opts.max_queries,
         );
@@ -1441,6 +1464,12 @@ pub fn run_cli_scan(opts: &ScanOptions) -> Result<i32, Box<dyn std::error::Error
             report.stats.suppressed
         );
     }
+    if report.stats.open_boundaries_skipped > 0 {
+        eprintln!(
+            "Skipped {} open-boundary check(s) (require caller/API context; re-run with --include-open to inspect)",
+            report.stats.open_boundaries_skipped
+        );
+    }
 
     if !report.stats.offline
         && report.stats.oracle_queries_sent > 0
@@ -1514,6 +1543,12 @@ fn estimate_usd(prompt_tokens: usize, completion_tokens: usize) -> f64 {
 fn contract_kind(q: &OracleQuery) -> String {
     if q.boundary_symbol.starts_with("sentinel_slice:") {
         "sat-sentinel-violation".to_string()
+    } else if q.boundary_symbol.starts_with("sat_contract:") {
+        match q.assumption.source {
+            AssumptionSource::MustBeliefContradiction => "a2-must-belief-contradiction".to_string(),
+            AssumptionSource::AdversarialOutcomeProbe => "sat-sentinel-violation".to_string(),
+            _ => "sat-contract-violation".to_string(),
+        }
     } else if q.boundary_symbol.starts_with("drifted_") {
         "d1-drifted-clone-missing-guard".to_string()
     } else if q.boundary_symbol.starts_with("unawaited_async:") {

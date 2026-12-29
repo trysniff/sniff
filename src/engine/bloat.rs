@@ -381,10 +381,12 @@ pub(crate) fn detect_b2_mixed_concerns(
     // branch arms so AST visitors, compilers, and event-type switchers never false-positive!).
     let mut roots: Vec<(NodeId, String, usize)> = Vec::new();
     for n in &func.nodes {
-        let is_unconditional_or_try = n
-            .path_conds
-            .iter()
-            .all(|pc| matches!(&func.node(pc.cond).op, RvsdgOp::Unknown(s) if s == "try_body"));
+        let is_unconditional_or_try = n.path_conds.iter().all(|pc| {
+            matches!(
+                &func.node(pc.cond).op,
+                RvsdgOp::Unknown(s) if s == "try_body" || s == "try_finally_body"
+            )
+        });
         if is_unconditional_or_try
             && let RvsdgOp::Call { callee, .. } = &n.op
             && callee.len() >= 5

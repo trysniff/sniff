@@ -889,6 +889,7 @@ pub(crate) fn mine_may_belief_outliers(cone: &LocalConeIndex) -> Vec<ResolvedAss
     let mut def_counts: HashMap<(&str, &str, bool), usize> = HashMap::new();
     let mut method_classes: HashMap<(&str, &str), HashSet<&str>> = HashMap::new();
     let mut guaranteed_nonnull_defs: HashSet<(&str, &str, bool)> = HashSet::new();
+    let mut pure_no_throw_preds: HashSet<(&str, &str, bool)> = HashSet::new();
     for ir in cone.files.values() {
         for f in &ir.functions {
             let is_method = f.qual_name.contains('.');
@@ -899,6 +900,23 @@ pub(crate) fn mine_may_belief_outliers(cone: &LocalConeIndex) -> Vec<ResolvedAss
                     .entry((f.language.as_str(), f.name.as_str()))
                     .or_default()
                     .insert(cls);
+            }
+            let is_pred_name = {
+                let b = f.name.as_bytes();
+                (f.name.starts_with("is_") || f.name.starts_with("has_"))
+                    || (f.name.starts_with("is") && b.get(2).is_some_and(u8::is_ascii_uppercase))
+                    || (f.name.starts_with("has") && b.get(3).is_some_and(u8::is_ascii_uppercase))
+            };
+            if f.loc() <= 3
+                && is_pred_name
+                && f.throw_nodes.is_empty()
+                && f.safety_checks.is_empty()
+                && !f
+                    .nodes
+                    .iter()
+                    .any(|n| matches!(n.op, RvsdgOp::Call { .. } | RvsdgOp::Effect { .. }))
+            {
+                pure_no_throw_preds.insert(dkey);
             }
             if !f.return_nodes.is_empty()
                 && f.return_nodes
@@ -1127,7 +1145,14 @@ pub(crate) fn mine_may_belief_outliers(cone: &LocalConeIndex) -> Vec<ResolvedAss
                             RvsdgOp::Call { callee: inner, .. } if inner == "dumps"
                         )
                     });
-                if ((is_repo_specific && callee.len() >= 6) || is_throwing_io_api)
+                let is_pure_no_throw_pred = def_cnt == 1
+                    && pure_no_throw_preds.contains(&(
+                        func.language.as_str(),
+                        callee.as_str(),
+                        has_receiver,
+                    ));
+                if ((is_repo_specific && callee.len() >= 6 && !is_pure_no_throw_pred)
+                    || is_throwing_io_api)
                     && !is_json_roundtrip
                 {
                     let in_try = node.path_conds.iter().any(|pc| {
@@ -2020,7 +2045,21 @@ fn resource_is_safely_managed(
                             | "decode"
                             | "encode"
                     ))
-                    || (hop == 0 && args.iter().any(|a| tracked_ids.contains(a))) =>
+                    || (hop == 0
+                        && !matches!(
+                            callee.as_str(),
+                            "load"
+                                | "loads"
+                                | "safe_load"
+                                | "read"
+                                | "readline"
+                                | "readlines"
+                                | "reader"
+                                | "parse"
+                                | "dump"
+                                | "dumps"
+                        )
+                        && args.iter().any(|a| tracked_ids.contains(a))) =>
                 {
                     derived_ids.push(n.id);
                 }
@@ -2036,6 +2075,37 @@ fn resource_is_safely_managed(
 
     // 0. Consumed by a `with`/`async with` context manager (`func.awaited_nodes`)!
     if func.awaited_nodes.iter().any(|id| tracked_ids.contains(id)) {
+        return true;
+    }
+
+    // 0b. Function unconditionally terminates the process after acquiring the resource
+    //     (`raise SystemExit(...)`, `sys.exit(...)`, `os._exit(...)`, `process.exit(...)`)
+    //     with empty path_conds and no normal return paths — OS immediately reclaims fds.
+    let throws_unconditional_system_exit = func.throw_nodes.iter().any(|(tid, pcs, tline)| {
+        pcs.is_empty()
+            && *tline >= acquire_line
+            && matches!(
+                &func.node(*tid).op,
+                RvsdgOp::Call { callee, .. } if callee == "SystemExit"
+            )
+    });
+    let calls_unconditional_process_exit = func.nodes.iter().any(|n| {
+        n.path_conds.is_empty()
+            && n.line >= acquire_line
+            && matches!(
+                &n.op,
+                RvsdgOp::Call {
+                    callee, receiver, ..
+                } if matches!(callee.as_str(), "exit" | "_exit")
+                    && receiver.is_none_or(|r| matches!(
+                        &func.node(r).op,
+                        RvsdgOp::Unknown(name) if matches!(name.as_str(), "sys" | "os" | "process")
+                    ))
+            )
+    });
+    if func.return_nodes.is_empty()
+        && (throws_unconditional_system_exit || calls_unconditional_process_exit)
+    {
         return true;
     }
 
@@ -2076,17 +2146,44 @@ fn resource_is_safely_managed(
         {
             return true;
         }
-        // Passed as an argument to an ownership-transfer / context-manager helper (`os.fdopen`, `enter_context`, etc.)
-        if let RvsdgOp::Call { callee, args, .. } = &node.op
-            && (callee == "fdopen"
+        // Passed as an argument to an ownership-transfer / context-manager helper (`os.fdopen`,
+        // `enter_context`, `wrap_file`, etc.) or stored onto `self`/`this` via a mutator method
+        // (`self.add(name, FileStorage(file_obj))`, `self._files.append(f)`).
+        if let RvsdgOp::Call {
+            callee,
+            receiver,
+            args,
+            ..
+        } = &node.op
+            && args.iter().any(|a| tracked_ids.contains(a))
+        {
+            let is_ownership_helper = callee == "fdopen"
+                || callee == "wrap_file"
                 || callee.contains("enter_context")
                 || callee.contains("callback")
                 || callee.contains("close")
                 || callee.contains("release")
-                || callee.contains("register"))
-            && args.iter().any(|a| tracked_ids.contains(a))
-        {
-            return true;
+                || callee.contains("register");
+            let stored_on_self = matches!(
+                callee.as_str(),
+                "add" | "append" | "extend" | "insert" | "set" | "push" | "put" | "store"
+                    | "attach"
+            ) && receiver.is_some_and(|r| {
+                matches!(
+                    &func.node(r).op,
+                    RvsdgOp::Param { name, .. } if name == "self" || name == "this" || name == "cls"
+                ) || matches!(
+                    &func.node(r).op,
+                    RvsdgOp::ObjGet { base, .. }
+                        if matches!(
+                            &func.node(*base).op,
+                            RvsdgOp::Param { name, .. } if name == "self" || name == "this" || name == "cls"
+                        )
+                )
+            });
+            if is_ownership_helper || stored_on_self {
+                return true;
+            }
         }
     }
 
@@ -2852,6 +2949,31 @@ fn apply_cond(
                     if matches!(eff_op, BinOp::Eq | BinOp::Ne) {
                         narrow_typeof_cmp(func, *lhs, *rhs, eff_op, env);
                         narrow_typeof_cmp(func, *rhs, *lhs, eff_op, env);
+                        // String literal equality/inequality narrowing (`elif color_system == "auto": ... else:`):
+                        // on `x == "lit"` narrow `str_tags` to `{"lit"}`; on `x != "lit"` remove `"lit"`!
+                        for (var_id, lit_id) in [(*lhs, *rhs), (*rhs, *lhs)] {
+                            if var_id.0 < env.len()
+                                && let RvsdgOp::Const(ConstVal::Str(lit)) = &func.node(lit_id).op
+                            {
+                                let vf = env.get_mut(var_id.0);
+                                if eff_op == BinOp::Eq {
+                                    if vf.nullability == NullState::MustBeNull {
+                                        *unsat = true;
+                                    } else {
+                                        let mut tags = BTreeSet::new();
+                                        tags.insert(lit.clone());
+                                        vf.str_tags = Some(tags);
+                                        vf.nullability = NullState::MustBeNonNull;
+                                        vf.non_empty = !lit.is_empty();
+                                    }
+                                } else if let Some(tags) = vf.str_tags.as_mut() {
+                                    tags.remove(lit);
+                                    if tags.is_empty() {
+                                        vf.str_tags = None;
+                                    }
+                                }
+                            }
+                        }
                     }
                     if lhs.0 < env.len()
                         && let RvsdgOp::Const(ConstVal::Int(k)) = &func.node(*rhs).op

@@ -460,6 +460,107 @@ export function caller() {
     let on_rej_json: serde_json::Value = serde_json::from_slice(&on_rej.stdout).unwrap();
     assert_eq!(on_rej_json["stats"]["sat_proven"], 0);
     assert_eq!(on_rej_json["stats"]["oracle_rejected"], 1);
+
+    // Non-sentinel SAT (`DerefNonNull` null-in-loop) MUST ALSO route through the online oracle
+    // instead of bypassing it as unverified CRITICAL, AND `open-contract-boundary` must be
+    // skipped by default online (`open_boundaries_skipped > 0`) unless `--include-open` is passed.
+    let sat_and_open = TempDir::with_prefix("sniff-sat-open-").unwrap();
+    std::fs::write(
+        sat_and_open.path().join("loop_and_open.js"),
+        r#"
+export function getStrongest(items) {
+    const out = [];
+    let strongest = null;
+    for (const item of items) {
+        if (out.length === 0) {
+            out.push(item);
+            strongest = item;
+            continue;
+        }
+        out.push(strongest.alg);
+    }
+    return out;
+}
+
+export function openBoundary(app = null) {
+    return app.name;
+}
+"#,
+    )
+    .unwrap();
+    let (mock_url, mock_hits) = spawn_mock_oracle(vec![
+        r#"{"fact_verified": false, "can_violate": false, "confidence": "high", "concrete_trigger": "", "reason": "Loop invariant guarantees strongest is non-null when out.length > 0."}"#.to_string(),
+        r#"{"fact_verified": true, "can_violate": true, "confidence": "high", "concrete_trigger": "openBoundary()", "reason": "Default app=null dereferenced."}"#.to_string(),
+    ]);
+    // Default online (without --include-open): only the SAT loop candidate hits the oracle,
+    // gets rejected cleanly (exit 0), and openBoundary is counted in open_boundaries_skipped.
+    let def_out = run_sniff(
+        sat_and_open.path(),
+        &[
+            "--skip-dotenv",
+            "--check",
+            "contracts",
+            "--format",
+            "json",
+            ".",
+        ],
+        &[
+            ("SNIFF_API_KEY", "test-key"),
+            ("SNIFF_ENDPOINT", &mock_url),
+            ("SNIFF_MODEL", "mock-model"),
+        ],
+    );
+    assert_eq!(
+        def_out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&def_out.stderr)
+    );
+    assert_eq!(mock_hits.load(Ordering::SeqCst), 1);
+    let def_json: serde_json::Value = serde_json::from_slice(&def_out.stdout).unwrap();
+    assert_eq!(def_json["stats"]["sat_proven"], 0);
+    assert_eq!(def_json["stats"]["oracle_rejected"], 1);
+    assert!(
+        def_json["stats"]["open_boundaries_skipped"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 1,
+        "expected open_boundaries_skipped >= 1 without --include-open: {def_json}"
+    );
+
+    // With --include-open: BOTH candidates are queried (including openBoundary),
+    // and open-contract-boundary surfaces cleanly regardless of concurrent worker order!
+    let (inc_url, inc_hits) = spawn_mock_oracle(vec![
+        r#"{"fact_verified": true, "can_violate": true, "confidence": "high", "concrete_trigger": "openBoundary()", "reason": "Confirmed by mock oracle."}"#.to_string(),
+        r#"{"fact_verified": true, "can_violate": true, "confidence": "high", "concrete_trigger": "openBoundary()", "reason": "Confirmed by mock oracle."}"#.to_string(),
+    ]);
+    let inc_out = run_sniff(
+        sat_and_open.path(),
+        &[
+            "--skip-dotenv",
+            "--check",
+            "contracts",
+            "--include-open",
+            "--format",
+            "json",
+            ".",
+        ],
+        &[
+            ("SNIFF_API_KEY", "test-key"),
+            ("SNIFF_ENDPOINT", &inc_url),
+            ("SNIFF_MODEL", "mock-model"),
+        ],
+    );
+    assert_eq!(inc_out.status.code(), Some(1));
+    assert_eq!(inc_hits.load(Ordering::SeqCst), 2);
+    let inc_json: serde_json::Value = serde_json::from_slice(&inc_out.stdout).unwrap();
+    assert!(
+        inc_json["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["kind"] == "open-contract-boundary" && f["function"] == "openBoundary")
+    );
 }
 
 #[test]
