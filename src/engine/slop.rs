@@ -4209,7 +4209,12 @@ pub(crate) fn detect_s9_scattered_helpers_with_sources(
         let async_diff = fn_a.is_async != fn_b.is_async;
         let arity_diff = fn_a.params.len() != fn_b.params.len();
         let loc_diff = fn_a.loc().abs_diff(fn_b.loc());
-        let has_concrete_drift = !asym_markers.is_empty() || throw_diff || async_diff || arity_diff;
+        // Skip intentional sync vs async twins (e.g. Rust `fn move_file` vs `async fn move_file`)
+        // when there are no asymmetric defensive guards or error-handling differences.
+        if async_diff && asym_markers.is_empty() && !throw_diff {
+            continue;
+        }
+        let has_concrete_drift = !asym_markers.is_empty() || throw_diff || arity_diff;
         if !(has_concrete_drift || (loc_diff >= 2 && sim >= 0.45)) {
             continue;
         }
@@ -4405,7 +4410,21 @@ pub(crate) fn detect_s11_repeated_inline_blocks(
             continue;
         }
         let pkg = s11_package_bucket(rel);
-        let raw_lines: Vec<&str> = src.lines().collect();
+        // Truncate Rust files at `#[cfg(test)]` so inline unit-test fixtures/arrays never leak into S11.
+        let effective_src: &str = if rel.ends_with(".rs") {
+            src.lines()
+                .position(|l| l.trim().starts_with("#[cfg(test)]"))
+                .and_then(|line_idx| {
+                    src.match_indices('\n')
+                        .nth(line_idx.saturating_sub(1))
+                        .map(|(byte_idx, _)| &src[..byte_idx])
+                })
+                .unwrap_or(src.as_str())
+        } else {
+            src.as_str()
+        };
+        let is_jsx_file = rel.ends_with(".tsx") || rel.ends_with(".jsx");
+        let raw_lines: Vec<&str> = effective_src.lines().collect();
         let mut norm_items: Vec<(usize, String)> = Vec::new();
         for (idx, line) in raw_lines.iter().enumerate() {
             if let Some(nl) = normalize_inline_line(line) {
@@ -4430,14 +4449,16 @@ pub(crate) fn detect_s11_repeated_inline_blocks(
             if joined.contains("interface ") || joined.matches("type ").count() > 2 {
                 continue;
             }
-            // Skip JSX/TSX layout markup blocks (e.g. Tailwind `<div ...>` / `<span>` / `/>`) so
+            // Skip JSX/TSX layout markup blocks (e.g. Tailwind `<div ...>` / `<span>` / `/>` / `>`) so
             // S11 focuses on duplicated executable logic rather than presentational UI markup.
             let first_line = chunk[0].1.as_str();
             let jsx_tags = joined.matches("</").count() + joined.matches("/>").count();
             if jsx_tags >= 2
+                || (is_jsx_file && jsx_tags >= 1)
                 || joined.contains("className=")
                 || first_line.starts_with('<')
                 || first_line.starts_with("/>")
+                || first_line == ">"
                 || first_line.starts_with("{show")
             {
                 continue;

@@ -6894,4 +6894,67 @@ export function PanelA(props: any) {
         s11.is_empty(),
         "JSX layout markup must not trigger S11: {s11:?}"
     );
+
+    // 5. S11 must truncate Rust files at `#[cfg(test)]` so duplicated test fixtures never fire.
+    let rust_with_cfg_test = r#"
+pub fn dot_product(a: &[f32], b: &[f32]) -> f32 {
+    a.iter().zip(b.iter()).map(|(x, y)| x * y).sum()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn test_vector_scores() {
+        let v1 = vec![
+            compute_sample(1.1, 2.2, 3.3, 4.4, 5.5),
+            compute_sample(2.1, 3.2, 4.3, 5.4, 6.5),
+            compute_sample(3.1, 4.2, 5.3, 6.4, 7.5),
+            compute_sample(4.1, 5.2, 6.3, 7.4, 8.5),
+            compute_sample(5.1, 6.2, 7.3, 8.4, 9.5),
+            compute_sample(6.1, 7.2, 8.3, 9.4, 10.5),
+            compute_sample(7.1, 8.2, 9.3, 10.4, 11.5),
+        ];
+        assert!(!v1.is_empty());
+    }
+}
+"#;
+    // 6. S9-Drift must skip intentional sync vs async twins when no guard markers differ.
+    let sync_move = r#"
+pub fn move_file(from: &Path, to: &Path) -> Result<()> {
+    if rename(from, to).is_ok() {
+        return Ok(());
+    }
+    copy_file(from, to)?;
+    remove_file(from)?;
+    Ok(())
+}
+"#;
+    let async_move = r#"
+pub async fn move_file(from: &Path, to: &Path) -> Result<()> {
+    if tokio_rename(from, to).await.is_ok() {
+        return Ok(());
+    }
+    tokio_copy(from, to).await?;
+    tokio_remove(from).await?;
+    Ok(())
+}
+"#;
+    let (rs_cone, rs_sources) = build_v06_test_cone(&[
+        ("lib/segment/src/dot.rs", rust_with_cfg_test),
+        ("lib/segment/src/euclid.rs", rust_with_cfg_test),
+        ("lib/segment/src/cosine.rs", rust_with_cfg_test),
+        ("lib/common/src/move.rs", sync_move),
+        ("lib/collection/src/file_utils.rs", async_move),
+    ]);
+    let rs_s11 = detect_s11_repeated_inline_blocks(&rs_cone, &rs_sources);
+    assert!(
+        rs_s11.is_empty(),
+        "S11 must ignore Rust #[cfg(test)] inline test blocks: {rs_s11:?}"
+    );
+    let rs_s9 = detect_s9_scattered_helpers_with_sources(&rs_cone, Some(&rs_sources));
+    assert!(
+        !rs_s9.iter().any(|c| c.proof_fact.contains("move_file")),
+        "S9-Drift must skip intentional sync vs async twin without guard drift: {rs_s9:?}"
+    );
 }

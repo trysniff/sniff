@@ -1893,6 +1893,8 @@ fn should_skip_path(rel: &str, extra_ignores: &HashSet<String>) -> bool {
                 | "stories"
                 | "fixtures"
                 | "__fixtures__"
+                | "mocks"
+                | "__mocks__"
                 | "tests"
                 | "test"
                 | "testing"
@@ -1940,6 +1942,12 @@ fn should_skip_path(rel: &str, extra_ignores: &HashSet<String>) -> bool {
         || lower.ends_with("_test.py")
         || lower.ends_with("/conftest.py")
         || lower == "conftest.py"
+        || lower.ends_with("/fixtures.rs")
+        || lower == "fixtures.rs"
+        || lower.ends_with("/fixtures.ts")
+        || lower == "fixtures.ts"
+        || lower.ends_with("/fixtures.py")
+        || lower == "fixtures.py"
         || lower.starts_with("test_")
         || lower.contains("/test_")
         || lower.starts_with("test-")
@@ -3050,6 +3058,18 @@ fn suppress_s11_subsumed_by_func_slop(
             .as_deref()
             .zip(f.secondary_line)
             .is_some_and(|(sf, sl)| is_covered(sf, sl));
-        !(prim_cov && sec_cov)
+        if prim_cov && sec_cov {
+            return false;
+        }
+        // Also drop S11 windows that start on a function definition already covered by S9/S3
+        // at either site (multi-file S9 clusters only record 2 representative files in Finding).
+        let starts_fn_decl = f.proof_fact.contains("(`export function ")
+            || f.proof_fact.contains("(`function ")
+            || f.proof_fact.contains("(`async function ")
+            || f.proof_fact.contains("(`def ")
+            || f.proof_fact.contains("(`async def ")
+            || f.proof_fact.contains("(`fn ")
+            || f.proof_fact.contains("(`pub fn ");
+        !(starts_fn_decl && (prim_cov || sec_cov))
     });
 }
