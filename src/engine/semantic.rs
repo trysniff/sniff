@@ -481,6 +481,8 @@ pub(crate) fn run_semantic_reinvention_pass(
     };
 
     let verify_cap = max_verify_queries.min(MAX_CLUSTERS_TO_VERIFY);
+    let remaining_queries =
+        |r: &SemanticRunResult| -> usize { max_verify_queries.saturating_sub(r.queries_sent) };
 
     // Stage 2A ($0, 100% of repo): Rare-Callee IDF retrieval catches Type-4 parallel reinventions
     // across arbitrarily large repositories without paying Job-Card distillation tokens.
@@ -537,15 +539,21 @@ pub(crate) fn run_semantic_reinvention_pass(
                 .map(|c| c.to_vec())
                 .collect();
 
-            // Process in waves of 4 concurrent batches so `--budget-usd` can pause cleanly between waves.
+            // Process in waves of up to 4 concurrent batches while strictly honoring both
+            // `--budget-usd` and the remaining `--max-queries` budget.
             for wave in batches.chunks(4) {
                 if budget_hit(&res) {
                     res.budget_paused = true;
                     break;
                 }
+                let rem = remaining_queries(&res);
+                if rem == 0 {
+                    break;
+                }
+                let admitted = &wave[..wave.len().min(rem)];
                 let wave_outcomes = std::thread::scope(|s| {
-                    let mut handles = Vec::with_capacity(wave.len());
-                    for batch in wave {
+                    let mut handles = Vec::with_capacity(admitted.len());
+                    for batch in admitted {
                         let client_ref = &client;
                         let funcs_ref = &funcs;
                         handles.push(
@@ -614,7 +622,7 @@ pub(crate) fn run_semantic_reinvention_pass(
         let mut merged = if reusable_ids.len() >= 2 {
             // Stage 3A: Single whole-repo LLM semantic matching call (~$0.001)
             let mut llm_pairs: Vec<(usize, usize)> = Vec::new();
-            if !budget_hit(&res) {
+            if !budget_hit(&res) && remaining_queries(&res) > 0 {
                 let (matched, pt, ct) =
                     match_cards_via_llm(&client, cfg, &funcs, &cards, &reusable_ids);
                 res.queries_sent += 1;
@@ -677,13 +685,28 @@ pub(crate) fn run_semantic_reinvention_pass(
     }
 
     // Stage 4: Cascaded source-grounded verification (Gate 1 -> Gate 2 Devil's Advocate Veto ->
-    // Gate 3 Drift Auditor) in waves of 4.
+    // Gate 3 Drift Auditor), strictly respecting `max_verify_queries` across all gates.
     let mut next_idx = 0usize;
-    for wave in clusters.chunks(4) {
+    let mut cursor = 0usize;
+    while cursor < clusters.len() {
         if budget_hit(&res) {
             res.budget_paused = true;
             break;
         }
+        let rem = remaining_queries(&res);
+        // Require at least 2 remaining queries so Gate 1 is always paired with Gate 2 veto.
+        if rem < 2 {
+            break;
+        }
+        // Admit up to 4 concurrent clusters only when each has room for all 3 cascade gates;
+        // when remaining budget is tight, verify one cluster at a time with its exact gate cap.
+        let (wave_len, gate_budget) = if rem >= 3 {
+            ((rem / 3).clamp(1, 4).min(clusters.len() - cursor), 3usize)
+        } else {
+            (1usize, rem)
+        };
+        let wave = &clusters[cursor..cursor + wave_len];
+        cursor += wave_len;
         let outcomes = std::thread::scope(|s| {
             let mut handles = Vec::with_capacity(wave.len());
             for cluster in wave {
@@ -699,6 +722,7 @@ pub(crate) fn run_semantic_reinvention_pass(
                         cards_ref,
                         sources_ref,
                         cluster,
+                        gate_budget,
                     )
                 }));
             }
@@ -1055,9 +1079,10 @@ fn load_cache(path: &Path, model: &str) -> BTreeMap<String, JobCard> {
 }
 
 fn save_cache(path: &Path, model: &str, entries: &BTreeMap<String, JobCard>) {
-    if let Some(parent) = path.parent()
-        && std::fs::create_dir_all(parent).is_err()
-    {
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    if std::fs::create_dir_all(parent).is_err() {
         return;
     }
     let payload = JobCardCacheFile {
@@ -1065,8 +1090,20 @@ fn save_cache(path: &Path, model: &str, entries: &BTreeMap<String, JobCard>) {
         model: model.to_string(),
         entries: entries.clone(),
     };
-    if let Ok(json) = serde_json::to_string(&payload) {
-        let _ = std::fs::write(path, json);
+    let Ok(json) = serde_json::to_string(&payload) else {
+        return;
+    };
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_path = parent.join(format!(".job-cards.{}.{}.tmp", std::process::id(), nanos));
+    if std::fs::write(&tmp_path, json).is_ok() {
+        if std::fs::rename(&tmp_path, path).is_err() {
+            let _ = std::fs::remove_file(&tmp_path);
+        }
+    } else {
+        let _ = std::fs::remove_file(&tmp_path);
     }
 }
 
@@ -1239,7 +1276,7 @@ fn token_jaccard(a: &HashSet<String>, b: &HashSet<String>) -> f64 {
 }
 
 fn calls_func(caller: &SemanticFunc, callee: &SemanticFunc) -> bool {
-    callee.name.len() >= 3 && caller.code.contains(&format!("{}(", callee.name))
+    callee.name.len() >= 3 && contains_word_call(&caller.code, &callee.name)
 }
 
 fn direct_call_between(a: &SemanticFunc, b: &SemanticFunc) -> bool {
@@ -1874,6 +1911,7 @@ fn verify_one_cluster_cascaded(
     cards: &HashMap<usize, JobCard>,
     sources: &HashMap<String, String>,
     cluster: &CandidateCluster,
+    gate_budget: usize,
 ) -> CascadeOutcome {
     let mut out = CascadeOutcome {
         cluster: cluster.clone(),
@@ -1924,8 +1962,9 @@ fn verify_one_cluster_cascaded(
     out.completion_tokens += ct1;
     let mut verdict = match serde_json::from_str::<VerifyVerdict>(&cleaned1) {
         Ok(v) => v,
-        Err(_) => {
+        Err(e) => {
             out.errors += 1;
+            out.first_error = Some(format!("parse Gate 1 JSON failed: {e}"));
             return out;
         }
     };
@@ -1959,8 +1998,9 @@ fn verify_one_cluster_cascaded(
     };
     let (cleaned2, pt2, ct2) = match extract_content_and_usage(&raw2) {
         Ok(v) => v,
-        Err(_) => {
+        Err(e) => {
             out.errors += 1;
+            out.first_error = Some(e);
             return out;
         }
     };
@@ -1968,8 +2008,9 @@ fn verify_one_cluster_cascaded(
     out.completion_tokens += ct2;
     let veto = match serde_json::from_str::<VetoVerdict>(&cleaned2) {
         Ok(v) => v,
-        Err(_) => {
+        Err(e) => {
             out.errors += 1;
+            out.first_error = Some(format!("parse Gate 2 JSON failed: {e}"));
             return out;
         }
     };
@@ -1979,36 +2020,59 @@ fn verify_one_cluster_cascaded(
         return out;
     }
 
-    // Gate 3: Code-Difference Drift Auditor (only when Gate 1 claimed non-empty edge_case_drift)
+    // Gate 3: Code-Difference Drift Auditor (only when Gate 1 claimed non-empty edge_case_drift).
+    // Never retain an unverified Gate 1 drift claim if Gate 3 cannot run or fails!
     if !verdict.edge_case_drift.trim().is_empty() {
-        let gate3_prompt = format!(
-            "Claimed behavioral drift:\n{}\n\n\
-             ### Function A (`{}:{}`):\n```\n{}\n```\n\n\
-             ### Function B (`{}:{}`):\n```\n{}\n```",
-            verdict.edge_case_drift.trim(),
-            f_a.file,
-            f_a.line,
-            f_a.code,
-            f_b.file,
-            f_b.line,
-            f_b.code,
-        );
-        let body3 = build_chat_body(cfg, DRIFT_AUDIT_SYSTEM, &gate3_prompt, 250);
-        out.queries_sent += 1;
-        if let Ok(raw3) = post_oracle_json_with_retry(client, cfg, &body3)
-            && let Ok((cleaned3, pt3, ct3)) = extract_content_and_usage(&raw3)
-        {
-            out.prompt_tokens += pt3;
-            out.completion_tokens += ct3;
-            if let Ok(audit) = serde_json::from_str::<DriftAuditVerdict>(&cleaned3) {
-                if audit.drift_verified && !audit.grounded_drift.trim().is_empty() {
-                    verdict.edge_case_drift = audit.grounded_drift.trim().to_string();
-                } else {
-                    verdict.edge_case_drift.clear();
-                    if verdict.severity.eq_ignore_ascii_case("critical_drift") {
-                        verdict.severity = "useful_consolidation".to_string();
+        let mut drift_verified = false;
+        if gate_budget >= 3 {
+            let gate3_prompt = format!(
+                "Claimed behavioral drift:\n{}\n\n\
+                 ### Function A (`{}:{}`):\n```\n{}\n```\n\n\
+                 ### Function B (`{}:{}`):\n```\n{}\n```",
+                verdict.edge_case_drift.trim(),
+                f_a.file,
+                f_a.line,
+                f_a.code,
+                f_b.file,
+                f_b.line,
+                f_b.code,
+            );
+            let body3 = build_chat_body(cfg, DRIFT_AUDIT_SYSTEM, &gate3_prompt, 250);
+            out.queries_sent += 1;
+            match post_oracle_json_with_retry(client, cfg, &body3) {
+                Ok(raw3) => match extract_content_and_usage(&raw3) {
+                    Ok((cleaned3, pt3, ct3)) => {
+                        out.prompt_tokens += pt3;
+                        out.completion_tokens += ct3;
+                        match serde_json::from_str::<DriftAuditVerdict>(&cleaned3) {
+                            Ok(audit) => {
+                                if audit.drift_verified && !audit.grounded_drift.trim().is_empty() {
+                                    verdict.edge_case_drift =
+                                        audit.grounded_drift.trim().to_string();
+                                    drift_verified = true;
+                                }
+                            }
+                            Err(e) => {
+                                out.errors += 1;
+                                out.first_error = Some(format!("parse Gate 3 JSON failed: {e}"));
+                            }
+                        }
                     }
+                    Err(e) => {
+                        out.errors += 1;
+                        out.first_error = Some(e);
+                    }
+                },
+                Err(e) => {
+                    out.errors += 1;
+                    out.first_error = Some(e);
                 }
+            }
+        }
+        if !drift_verified {
+            verdict.edge_case_drift.clear();
+            if verdict.severity.eq_ignore_ascii_case("critical_drift") {
+                verdict.severity = "useful_consolidation".to_string();
             }
         }
     }
@@ -2273,6 +2337,46 @@ export function run(a: OpenAIAdapter, tok: string) {
             clusters[0]
                 .shared_callees
                 .contains(&"hash_string_sha256".to_string())
+        );
+    }
+
+    #[test]
+    fn calls_func_respects_word_boundaries_and_save_cache_is_atomic() {
+        let callee = mk_func(0, "a.py", "parse", "def parse(x): return x");
+        let caller_suffix = mk_func(1, "b.py", "load", "def load(x): return json_parse(x)");
+        let caller_direct = mk_func(2, "c.py", "run", "def run(x): return parse(x)");
+        assert!(
+            !calls_func(&caller_suffix, &callee),
+            "json_parse() must not be treated as a direct call to parse()"
+        );
+        assert!(
+            calls_func(&caller_direct, &callee),
+            "parse() must be recognized as a direct call to parse()"
+        );
+
+        let tmp = tempfile::TempDir::with_prefix("sniff-atomic-cache-").unwrap();
+        let cache_path = tmp.path().join("job-cards-v1.json");
+        let mut entries = BTreeMap::new();
+        entries.insert(
+            "abc".to_string(),
+            JobCard {
+                job: "parse json".to_string(),
+                category: "parsing".to_string(),
+                reusable_job: true,
+            },
+        );
+        save_cache(&cache_path, "deepseek-flash", &entries);
+        let loaded = load_cache(&cache_path, "deepseek-flash");
+        assert_eq!(loaded.len(), 1);
+        // No stray `.tmp` files left behind after atomic rename
+        let leftovers: Vec<_> = std::fs::read_dir(tmp.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "stray temp cache files: {leftovers:?}"
         );
     }
 }

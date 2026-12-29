@@ -1115,8 +1115,12 @@ pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
                     stats.oracle_queries_sent += 1;
                     stats.prompt_tokens += o.prompt_tokens;
                     stats.completion_tokens += o.completion_tokens;
-                    stats.estimated_cost_usd =
-                        estimate_usd(stats.prompt_tokens, stats.completion_tokens);
+                    stats.estimated_cost_usd = estimate_usd_for_provider(
+                        &cfg.endpoint,
+                        &cfg.model,
+                        stats.prompt_tokens,
+                        stats.completion_tokens,
+                    );
                     match o.verdict {
                         Ok(v) if v.fact_verified && v.can_violate => {
                             let tier = if v.confidence.eq_ignore_ascii_case("high") {
@@ -1177,8 +1181,12 @@ pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
                     stats.oracle_queries_sent += 1;
                     stats.prompt_tokens += o.prompt_tokens;
                     stats.completion_tokens += o.completion_tokens;
-                    stats.estimated_cost_usd =
-                        estimate_usd(stats.prompt_tokens, stats.completion_tokens);
+                    stats.estimated_cost_usd = estimate_usd_for_provider(
+                        &cfg.endpoint,
+                        &cfg.model,
+                        stats.prompt_tokens,
+                        stats.completion_tokens,
+                    );
                     match o.verdict {
                         Ok(v) if v.fact_verified && v.is_slop => {
                             let is_cross_pkg =
@@ -1260,56 +1268,71 @@ pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
                         ));
                     }
                 }
-                let semantic_verify_cap = opts
-                    .max_queries
-                    .saturating_sub(stats.oracle_queries_sent)
-                    .max(if opts.max_queries >= 8 {
-                        8
+                let semantic_query_budget =
+                    opts.max_queries.saturating_sub(stats.oracle_queries_sent);
+                if semantic_query_budget > 0 {
+                    let since_changed = if opts.since.is_some() {
+                        scoped_files.as_ref()
                     } else {
-                        opts.max_queries
-                    })
-                    .min(12);
-                let since_changed = if opts.since.is_some() {
-                    scoped_files.as_ref()
-                } else {
-                    None
-                };
-                let sem = run_semantic_reinvention_pass(
-                    &repo_root,
-                    &ctx.cone,
-                    &ctx.sources,
-                    &cfg,
-                    &is_in_scope,
-                    opts.since.as_deref(),
-                    since_changed,
-                    &already_emitted_pairs,
-                    semantic_verify_cap,
-                    stats.estimated_cost_usd,
-                    opts.budget_usd,
-                    &estimate_usd,
-                );
-                stats.oracle_queries_sent += sem.queries_sent;
-                stats.oracle_rejected += sem.rejected;
-                stats.oracle_errors += sem.errors;
-                if stats.first_oracle_error.is_none() {
-                    stats.first_oracle_error = sem.first_error;
-                }
-                stats.prompt_tokens += sem.prompt_tokens;
-                stats.completion_tokens += sem.completion_tokens;
-                stats.estimated_cost_usd =
-                    estimate_usd(stats.prompt_tokens, stats.completion_tokens);
-                if sem.budget_paused {
-                    stats.budget_paused = true;
-                }
-                for mut f in sem.findings {
-                    if is_suppressed(&f.file, f.line, &f.kind, &f.function) {
-                        stats.suppressed += 1;
-                        continue;
+                        None
+                    };
+                    let cost_estimator = |pt: usize, ct: usize| {
+                        estimate_usd_for_provider(&cfg.endpoint, &cfg.model, pt, ct)
+                    };
+                    let sem = run_semantic_reinvention_pass(
+                        &repo_root,
+                        &ctx.cone,
+                        &ctx.sources,
+                        &cfg,
+                        &is_in_scope,
+                        opts.since.as_deref(),
+                        since_changed,
+                        &already_emitted_pairs,
+                        semantic_query_budget,
+                        stats.estimated_cost_usd,
+                        opts.budget_usd,
+                        &cost_estimator,
+                    );
+                    stats.oracle_queries_sent += sem.queries_sent;
+                    stats.oracle_rejected += sem.rejected;
+                    stats.oracle_errors += sem.errors;
+                    if stats.first_oracle_error.is_none() {
+                        stats.first_oracle_error = sem.first_error;
                     }
-                    f.id = format!("SNF-{next_id:03}");
-                    next_id += 1;
-                    findings.push(f);
+                    stats.prompt_tokens += sem.prompt_tokens;
+                    stats.completion_tokens += sem.completion_tokens;
+                    stats.estimated_cost_usd = estimate_usd_for_provider(
+                        &cfg.endpoint,
+                        &cfg.model,
+                        stats.prompt_tokens,
+                        stats.completion_tokens,
+                    );
+                    if sem.budget_paused {
+                        stats.budget_paused = true;
+                    }
+                    for mut f in sem.findings {
+                        if is_suppressed(&f.file, f.line, &f.kind, &f.function) {
+                            stats.suppressed += 1;
+                            continue;
+                        }
+                        f.id = format!("SNF-{next_id:03}");
+                        next_id += 1;
+                        findings.push(f);
+                    }
                 }
+            }
+        }
+    }
+
+    // In `--since <rev>` mode, ensure newly introduced contract findings also carry the
+    // `[New since <rev>] ` prefix (matching slop findings and GitHub Action digest counts).
+    if let Some(since_rev) = opts.since.as_deref() {
+        for f in &mut findings {
+            if f.category == FindingCategory::Contract
+                && !f.proof_fact.starts_with("[New since ")
+                && !f.proof_fact.starts_with("[Grew ")
+            {
+                f.proof_fact = format!("[New since {since_rev}] {}", f.proof_fact);
             }
         }
     }
@@ -1537,8 +1560,56 @@ pub fn run_cli_scan(opts: &ScanOptions) -> Result<i32, Box<dyn std::error::Error
     }
 }
 
-fn estimate_usd(prompt_tokens: usize, completion_tokens: usize) -> f64 {
-    (prompt_tokens as f64 * 0.28 + completion_tokens as f64 * 0.42) / 1_000_000.0
+fn is_local_endpoint(endpoint: &str) -> bool {
+    let lower = endpoint.trim().to_ascii_lowercase();
+    let rest = lower
+        .strip_prefix("http://")
+        .or_else(|| lower.strip_prefix("https://"))
+        .unwrap_or(&lower);
+    let host_port = rest.split('/').next().unwrap_or("");
+    let host = if host_port.starts_with('[') {
+        host_port
+            .split(']')
+            .next()
+            .unwrap_or("")
+            .trim_start_matches('[')
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    matches!(host, "localhost" | "127.0.0.1" | "::1" | "0.0.0.0")
+}
+
+pub(crate) fn estimate_usd_for_provider(
+    endpoint: &str,
+    model: &str,
+    prompt_tokens: usize,
+    completion_tokens: usize,
+) -> f64 {
+    if is_local_endpoint(endpoint) {
+        return 0.0;
+    }
+    let m = model.to_ascii_lowercase();
+    let (in_per_m, out_per_m) = if m.contains("gpt-4o-mini") {
+        (0.15, 0.60)
+    } else if m.contains("gpt-4o") {
+        (2.50, 10.00)
+    } else if m.contains("gpt-4.1-nano") {
+        (0.10, 0.40)
+    } else if m.contains("gpt-4.1-mini") {
+        (0.40, 1.60)
+    } else if m.contains("gpt-4.1") {
+        (2.00, 8.00)
+    } else if m.contains("claude") && m.contains("haiku") {
+        (0.80, 4.00)
+    } else if m.contains("claude") && m.contains("sonnet") {
+        (3.00, 15.00)
+    } else if m.contains("gemini") && m.contains("flash") {
+        (0.15, 0.60)
+    } else {
+        // Default DeepSeek reference rates ($0.28/M input, $0.42/M output).
+        (0.28, 0.42)
+    };
+    (prompt_tokens as f64 * in_per_m + completion_tokens as f64 * out_per_m) / 1_000_000.0
 }
 
 fn contract_kind(q: &OracleQuery) -> String {
@@ -1972,7 +2043,7 @@ fn index_repository(
         };
         if !matches!(
             ext.to_ascii_lowercase().as_str(),
-            "py" | "pyi" | "ts" | "tsx" | "mts" | "js" | "jsx" | "mjs" | "cjs" | "rs"
+            "py" | "pyi" | "ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs" | "rs"
         ) {
             continue;
         }
@@ -3026,7 +3097,18 @@ fn build_base_repo_context(
                 .map(|s| s.to_ascii_lowercase());
             let supported = matches!(
                 ext.as_deref(),
-                Some("py" | "pyi" | "ts" | "tsx" | "mts" | "js" | "jsx" | "mjs" | "cjs" | "rs")
+                Some(
+                    "py" | "pyi"
+                        | "ts"
+                        | "tsx"
+                        | "mts"
+                        | "cts"
+                        | "js"
+                        | "jsx"
+                        | "mjs"
+                        | "cjs"
+                        | "rs"
+                )
             );
             supported
                 && (explicit_targets.contains(rel) || !should_skip_path(rel, &extra_ignore_set))

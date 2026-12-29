@@ -2184,8 +2184,15 @@ pub(crate) fn detect_s7_single_impl_abstractions(
             if !p.is_file() {
                 continue;
             }
-            let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("");
-            if !matches!(ext, "py" | "ts" | "tsx" | "js" | "jsx" | "rs") {
+            let ext = p
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if !matches!(
+                ext.as_str(),
+                "py" | "pyi" | "ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs" | "rs"
+            ) {
                 continue;
             }
             if entry.metadata().is_ok_and(|m| m.len() > 262_144) {
@@ -2201,8 +2208,8 @@ pub(crate) fn detect_s7_single_impl_abstractions(
             let Ok(content) = std::fs::read_to_string(p) else {
                 continue;
             };
-            let lang = match ext {
-                "py" => "py",
+            let lang = match ext.as_str() {
+                "py" | "pyi" => "py",
                 "rs" => "rs",
                 _ => "ts",
             };
@@ -2808,6 +2815,7 @@ fn find_idents_in_non_indexed_files(
                 | "ts"
                 | "tsx"
                 | "mts"
+                | "cts"
                 | "js"
                 | "jsx"
                 | "mjs"

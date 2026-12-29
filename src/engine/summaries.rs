@@ -748,10 +748,15 @@ fn resolve_import_to_repo_file(
             ".ts",
             ".tsx",
             ".mts",
+            ".cts",
             ".js",
             ".jsx",
+            ".mjs",
+            ".cjs",
             "/index.ts",
             "/index.tsx",
+            "/index.mts",
+            "/index.cts",
             "/index.js",
         ] {
             let rel = format!("{joined}{suffix}");
