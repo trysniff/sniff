@@ -2202,24 +2202,61 @@ fn resolve_scope(
     Ok(Some(selected))
 }
 
-fn git_changed_files(repo_root: &Path, base_rev: &str) -> Result<HashSet<String>, String> {
+/// Validate a user-supplied git revision string and resolve it to its canonical commit SHA.
+/// Rejects leading `-` and control characters (preventing git option injection and `cat-file`
+/// stdin injection), and passes `--end-of-options` to `git rev-parse`.
+fn resolve_git_commit_sha(repo_root: &Path, raw_rev: &str) -> Result<String, String> {
+    let trimmed = raw_rev.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('-')
+        || trimmed.bytes().any(|b| b.is_ascii_control())
+    {
+        return Err(format!(
+            "invalid git revision `{raw_rev}`: revisions must be non-empty and must not start with `-`"
+        ));
+    }
+    let spec = format!("{trimmed}^{{commit}}");
     let verify = std::process::Command::new("git")
         .arg("-C")
         .arg(repo_root)
-        .args(["rev-parse", "--verify", "--quiet", base_rev])
+        .args([
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            "--end-of-options",
+            &spec,
+        ])
         .output()
-        .map_err(|err| format!("failed to run git for --diff {base_rev}: {err}"))?;
+        .map_err(|err| format!("failed to run git for revision `{raw_rev}`: {err}"))?;
     if !verify.status.success() {
         return Err(format!(
-            "invalid git revision `{base_rev}` for --diff in {}",
+            "invalid git revision `{raw_rev}` in {}",
             repo_root.display()
         ));
     }
+    let sha = String::from_utf8_lossy(&verify.stdout).trim().to_string();
+    if sha.len() < 40 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!(
+            "unexpected git revision output for `{raw_rev}` in {}",
+            repo_root.display()
+        ));
+    }
+    Ok(sha)
+}
+
+fn git_changed_files(repo_root: &Path, base_rev: &str) -> Result<HashSet<String>, String> {
+    let resolved_sha = resolve_git_commit_sha(repo_root, base_rev)?;
 
     let diff = std::process::Command::new("git")
         .arg("-C")
         .arg(repo_root)
-        .args(["diff", "--name-only", "--diff-filter=ACMRT", base_rev])
+        .args([
+            "diff",
+            "--name-only",
+            "--diff-filter=ACMRT",
+            &resolved_sha,
+            "--",
+        ])
         .output()
         .map_err(|err| format!("failed to run git diff against `{base_rev}`: {err}"))?;
     if !diff.status.success() {
@@ -2811,10 +2848,11 @@ enum GitStatusEntry {
 }
 
 fn git_diff_name_status(repo_root: &Path, base_rev: &str) -> Result<Vec<GitStatusEntry>, String> {
+    let resolved_sha = resolve_git_commit_sha(repo_root, base_rev)?;
     let diff = std::process::Command::new("git")
         .arg("-C")
         .arg(repo_root)
-        .args(["diff", "--name-status", "-z", base_rev])
+        .args(["diff", "--name-status", "-z", &resolved_sha, "--"])
         .output()
         .map_err(|err| format!("failed to run git diff --name-status `{base_rev}`: {err}"))?;
     if !diff.status.success() {
@@ -2933,7 +2971,8 @@ fn build_base_repo_context(
         .map(|s| s.trim_matches('/').to_ascii_lowercase())
         .collect();
 
-    let entries = git_diff_name_status(repo_root, base_rev)?;
+    let resolved_sha = resolve_git_commit_sha(repo_root, base_rev)?;
+    let entries = git_diff_name_status(repo_root, &resolved_sha)?;
     let mut remove_from_base: HashSet<String> = HashSet::new();
     let mut fetch_at_base: Vec<String> = Vec::new();
     let mut rename_map: HashMap<String, String> = HashMap::new();
@@ -2994,7 +3033,7 @@ fn build_base_repo_context(
         })
         .collect();
 
-    let fetched_blobs = git_batch_read_at_rev(repo_root, base_rev, &eligible_fetch);
+    let fetched_blobs = git_batch_read_at_rev(repo_root, &resolved_sha, &eligible_fetch);
 
     // Clone unchanged files/sources/summaries from `head_ctx`, excluding removed/modified paths.
     let mut files_map = BTreeMap::new();
