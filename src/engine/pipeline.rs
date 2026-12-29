@@ -1238,8 +1238,11 @@ pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
         }
     }
 
-    // Drop 2-file S8 findings whose sites are strictly subsumed inside an emitted S3 clone pair.
+    // Drop 2-file S8 findings whose sites are strictly subsumed inside an emitted S3 clone pair,
+    // and drop S11 inline-block findings whose primary+secondary sites already fall inside an
+    // emitted S9/S3 function-level finding.
     suppress_s8_subsumed_by_s3(&mut findings, &s8_two_file_sites, &ctx.func_spans);
+    suppress_s11_subsumed_by_func_slop(&mut findings, &ctx.func_spans);
 
     // Deterministic sort: Critical -> High -> Medium -> Low, Contracts before Slop,
     // high-signal duplication/drift kinds first, then file:line.
@@ -3007,5 +3010,46 @@ pub(crate) fn suppress_s8_subsumed_by_s3(
             })
         });
         !all_subsumed
+    });
+}
+
+/// Remove emitted `s11-repeated-inline-block` findings when BOTH their primary and secondary
+/// lines already fall inside an emitted `s9-scattered-helper` or `s3-semantic-clone` function
+/// span so the same duplicated block is not reported twice under two rule IDs.
+fn suppress_s11_subsumed_by_func_slop(
+    findings: &mut Vec<Finding>,
+    func_spans: &HashMap<(String, String), (usize, usize)>,
+) {
+    let mut covered_spans: Vec<(String, usize, usize)> = Vec::new();
+    for f in findings.iter() {
+        if f.kind != "s9-scattered-helper" && f.kind != "s3-semantic-clone" {
+            continue;
+        }
+        covered_spans.push((f.file.clone(), f.line, f.end_line.max(f.line)));
+        if let (Some(sf), Some(sfn)) = (&f.secondary_file, &f.secondary_function)
+            && let Some(&(s_start, s_end)) = func_spans.get(&(sf.clone(), sfn.clone()))
+        {
+            covered_spans.push((sf.clone(), s_start, s_end.max(s_start)));
+        }
+    }
+    if covered_spans.is_empty() {
+        return;
+    }
+    let is_covered = |file: &str, line: usize| -> bool {
+        covered_spans
+            .iter()
+            .any(|(f, s, e)| f == file && line >= *s && line <= *e)
+    };
+    findings.retain(|f| {
+        if f.kind != "s11-repeated-inline-block" {
+            return true;
+        }
+        let prim_cov = is_covered(&f.file, f.line);
+        let sec_cov = f
+            .secondary_file
+            .as_deref()
+            .zip(f.secondary_line)
+            .is_some_and(|(sf, sl)| is_covered(sf, sl));
+        !(prim_cov && sec_cov)
     });
 }
