@@ -7142,4 +7142,131 @@ class TokenSubscription {
     suppress_s3_duplicate_of_s9(&mut findings);
     assert_eq!(findings.len(), 1);
     assert_eq!(findings[0].kind, "s9-scattered-helper");
+
+    // 5. `format_caller_context` for a private (non-exported) top-level helper must ONLY include
+    // callers in the same file, never callers of a same-named private helper in another file.
+    let file_a = r#"
+const appOf = (address: string): string => {
+  return address.slice(0, address.indexOf("/"));
+};
+export function runA(card: { address: string }) {
+  return appOf(card.address);
+}
+"#;
+    let file_b = r#"
+const appOf = (address: string): string => {
+  return address.slice(0, address.indexOf("/"));
+};
+export function runB(rawUserInput: string) {
+  return appOf(rawUserInput);
+}
+"#;
+    let (priv_cone, priv_sources) =
+        build_v06_test_cone(&[("src/discovery.ts", file_a), ("src/match.ts", file_b)]);
+    let cidx = super::pipeline::build_caller_snippet_index(&priv_cone);
+    let func_a = priv_cone.files["src/discovery.ts"]
+        .functions
+        .iter()
+        .find(|f| f.name == "appOf")
+        .unwrap();
+    let ctx_a = super::pipeline::format_caller_context(&cidx, &priv_sources, func_a, None);
+    assert!(
+        ctx_a.contains("src/discovery.ts") && !ctx_a.contains("src/match.ts"),
+        "private top-level helper must not bleed callers from other files:\n{ctx_a}"
+    );
+
+    // 6. Python walrus operator (`:=`) inside `if (router := expr) is None: router = Router(...)`
+    // must bind `router` in the `else` branch so subsequent dereference is NOT a CRITICAL SAT FP.
+    let walrus_py = r#"
+class OpenAPIPlugin:
+    def create_openapi_router(self):
+        if (router := self.openapi_config.openapi_router) is None:
+            router = Router("/schema")
+        router.register("handler")
+        return router
+"#;
+    let walrus_ir = lower_source_file("plugin.py", walrus_py).unwrap();
+    let walrus_fn = walrus_ir
+        .functions
+        .iter()
+        .find(|f| f.name == "create_openapi_router")
+        .unwrap();
+    let walrus_res = resolve_function_assumptions(walrus_fn, &walrus_ir, None);
+    assert!(
+        !walrus_res
+            .iter()
+            .any(|r| matches!(r.verdict, ResolutionVerdict::ProvenViolated { .. })),
+        "Python walrus `if (router := ...) is None: router = ...` must not emit SAT violation: {walrus_res:?}"
+    );
+
+    // 7. Python `try: x = self.plugins.get("Name"); x.mw() except KeyError:` must not treat
+    // `.get()` as a None-returning dict lookup (dict.get never raises KeyError).
+    let registry_get_py = r#"
+class App:
+    def build(self, handler):
+        try:
+            otel_plugin = self.plugins.get("OpenTelemetryPlugin")
+            handler = otel_plugin.middleware(handler)
+        except KeyError:
+            pass
+        return handler
+"#;
+    let reg_ir = lower_source_file("app.py", registry_get_py).unwrap();
+    let reg_fn = reg_ir.functions.iter().find(|f| f.name == "build").unwrap();
+    let reg_res = resolve_function_assumptions(reg_fn, &reg_ir, None);
+    assert!(
+        !reg_res.iter().any(|r| {
+            matches!(
+                r.verdict,
+                ResolutionVerdict::AbductivelyOpen { .. }
+                    | ResolutionVerdict::ProvenViolated { .. }
+            ) && r.predicate.contains("None/null")
+        }),
+        "registry.get() inside try..except KeyError must not flag null deref: {reg_res:?}"
+    );
+
+    // 8. Python `Literal[...]` typed class attribute indexing a matching constant dict must NOT
+    // emit DictKeyPresent, while an untyped `str` lookup on a constant dict MUST still emit.
+    let literal_dict_py = r#"
+from typing import Literal
+
+DurationUnit = Literal["second", "minute", "hour", "day"]
+DURATION_VALUES = {"second": 1, "minute": 60, "hour": 3600, "day": 86400}
+
+class RateLimitMiddleware:
+    def __init__(self, rate_limit):
+        self.unit: DurationUnit = rate_limit[0]
+
+    def duration(self):
+        return DURATION_VALUES[self.unit]
+
+def raw_lookup(scheme: str):
+    return DURATION_VALUES[scheme]
+"#;
+    let lit_ir = lower_source_file("rate_limit.py", literal_dict_py).unwrap();
+    let dur_fn = lit_ir
+        .functions
+        .iter()
+        .find(|f| f.name == "duration")
+        .unwrap();
+    let dur_res = resolve_function_assumptions(dur_fn, &lit_ir, None);
+    assert!(
+        !dur_res
+            .iter()
+            .any(|r| r.predicate.contains("DURATION_VALUES")),
+        "Literal-typed self.unit indexing DURATION_VALUES must not fire DictKeyPresent: {dur_res:?}"
+    );
+    let raw_fn = lit_ir
+        .functions
+        .iter()
+        .find(|f| f.name == "raw_lookup")
+        .unwrap();
+    let raw_res = resolve_function_assumptions(raw_fn, &lit_ir, None);
+    assert!(
+        raw_res.iter().any(|r| {
+            r.predicate.contains("DURATION_VALUES")
+                && matches!(r.verdict, ResolutionVerdict::AbductivelyOpen { .. })
+        }),
+        "untyped str indexing DURATION_VALUES must still emit OPEN DictKeyPresent: {raw_res:?}"
+    );
 }

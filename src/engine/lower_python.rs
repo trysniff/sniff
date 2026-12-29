@@ -20,10 +20,13 @@ pub(crate) fn lower_python_file(file_path: &str, source: &str) -> Option<FileIr>
     let mut exports = Vec::new();
     let mut functions = Vec::new();
     let mut const_map_keys = HashMap::new();
+    let mut literal_aliases: HashMap<String, Vec<String>> = HashMap::new();
     let mut module_consts: HashMap<String, ConstVal> = HashMap::new();
     let mut class_nonnull_fields: HashMap<String, Vec<String>> = HashMap::new();
 
-    // Pre-collect module-level scalar constants (`MAX_LEN = 78`) so functions resolve them accurately.
+    // Pre-collect module-level scalar constants (`MAX_LEN = 78`), constant dict keys
+    // (`DURATION_VALUES = {...}`), and `Literal[...]` type aliases (`DurationUnit = Literal[...]`)
+    // so functions and class methods resolve them accurately regardless of declaration order.
     for stmt in &module.body {
         match stmt {
             Stmt::Assign(assign) if assign.targets.len() == 1 => {
@@ -31,6 +34,13 @@ pub(crate) fn lower_python_file(file_path: &str, source: &str) -> Option<FileIr>
                     let cv = eval_simple_py_const(&assign.value);
                     if matches!(cv, ConstVal::Int(_) | ConstVal::Bool(_) | ConstVal::Str(_)) {
                         module_consts.insert(n.id.to_string(), cv);
+                    }
+                    if let Some(keys) = extract_const_dict_keys(&assign.value) {
+                        const_map_keys.insert(n.id.to_string(), keys);
+                    }
+                    if let Some(lits) = extract_py_literal_strings(&assign.value, &literal_aliases)
+                    {
+                        literal_aliases.insert(n.id.to_string(), lits);
                     }
                 }
             }
@@ -42,12 +52,19 @@ pub(crate) fn lower_python_file(file_path: &str, source: &str) -> Option<FileIr>
                     if matches!(cv, ConstVal::Int(_) | ConstVal::Bool(_) | ConstVal::Str(_)) {
                         module_consts.insert(n.id.to_string(), cv);
                     }
+                    if let Some(keys) = extract_const_dict_keys(val) {
+                        const_map_keys.insert(n.id.to_string(), keys);
+                    }
+                    if let Some(lits) = extract_py_literal_strings(val, &literal_aliases) {
+                        literal_aliases.insert(n.id.to_string(), lits);
+                    }
                 }
             }
             _ => {}
         }
     }
 
+    let empty_literal_attrs: HashMap<String, Vec<String>> = HashMap::new();
     for stmt in &module.body {
         match stmt {
             Stmt::Import(imp) => {
@@ -83,22 +100,6 @@ pub(crate) fn lower_python_file(file_path: &str, source: &str) -> Option<FileIr>
                     });
                 }
             }
-            Stmt::Assign(assign) => {
-                if assign.targets.len() == 1
-                    && let Expr::Name(n) = &assign.targets[0]
-                    && let Some(keys) = extract_const_dict_keys(&assign.value)
-                {
-                    const_map_keys.insert(n.id.to_string(), keys);
-                }
-            }
-            Stmt::AnnAssign(assign) => {
-                if let Expr::Name(n) = assign.target.as_ref()
-                    && let Some(val) = assign.value.as_deref()
-                    && let Some(keys) = extract_const_dict_keys(val)
-                {
-                    const_map_keys.insert(n.id.to_string(), keys);
-                }
-            }
             Stmt::FunctionDef(f) => {
                 let name = f.name.to_string();
                 let is_exported = !name.starts_with('_');
@@ -109,6 +110,9 @@ pub(crate) fn lower_python_file(file_path: &str, source: &str) -> Option<FileIr>
                     file_path,
                     &starts,
                     &module_consts,
+                    &const_map_keys,
+                    &literal_aliases,
+                    &empty_literal_attrs,
                     None,
                     &name,
                     &f.args,
@@ -130,6 +134,9 @@ pub(crate) fn lower_python_file(file_path: &str, source: &str) -> Option<FileIr>
                     file_path,
                     &starts,
                     &module_consts,
+                    &const_map_keys,
+                    &literal_aliases,
+                    &empty_literal_attrs,
                     None,
                     &name,
                     &f.args,
@@ -145,6 +152,8 @@ pub(crate) fn lower_python_file(file_path: &str, source: &str) -> Option<FileIr>
                 if !cls_name.starts_with('_') {
                     exports.push(cls_name.clone());
                 }
+                let class_literal_attrs =
+                    collect_py_class_literal_attrs(&cls.body, &literal_aliases);
                 for item in &cls.body {
                     match item {
                         Stmt::FunctionDef(f) => {
@@ -154,6 +163,9 @@ pub(crate) fn lower_python_file(file_path: &str, source: &str) -> Option<FileIr>
                                 file_path,
                                 &starts,
                                 &module_consts,
+                                &const_map_keys,
+                                &literal_aliases,
+                                &class_literal_attrs,
                                 Some(&cls_name),
                                 &mname,
                                 &f.args,
@@ -182,6 +194,9 @@ pub(crate) fn lower_python_file(file_path: &str, source: &str) -> Option<FileIr>
                                 file_path,
                                 &starts,
                                 &module_consts,
+                                &const_map_keys,
+                                &literal_aliases,
+                                &class_literal_attrs,
                                 Some(&cls_name),
                                 &mname,
                                 &f.args,
@@ -434,11 +449,155 @@ fn extract_const_dict_keys(expr: &Expr) -> Option<Vec<String>> {
     }
 }
 
+fn extract_py_literal_strings(
+    expr: &Expr,
+    aliases: &HashMap<String, Vec<String>>,
+) -> Option<Vec<String>> {
+    match expr {
+        Expr::Name(n) => aliases.get(n.id.as_str()).cloned(),
+        Expr::Subscript(s) => {
+            let is_literal = match s.value.as_ref() {
+                Expr::Name(n) => n.id.as_str() == "Literal",
+                Expr::Attribute(a) => a.attr.as_str() == "Literal",
+                _ => false,
+            };
+            if !is_literal {
+                return None;
+            }
+            let mut out = Vec::new();
+            match s.slice.as_ref() {
+                Expr::Tuple(t) => {
+                    for elt in &t.elts {
+                        if let Expr::Constant(c) = elt
+                            && let Constant::Str(sv) = &c.value
+                        {
+                            out.push(sv.clone());
+                        } else {
+                            return None;
+                        }
+                    }
+                }
+                Expr::Constant(c) => {
+                    if let Constant::Str(sv) = &c.value {
+                        out.push(sv.clone());
+                    } else {
+                        return None;
+                    }
+                }
+                _ => return None,
+            }
+            (!out.is_empty()).then_some(out)
+        }
+        _ => None,
+    }
+}
+
+fn collect_py_class_literal_attrs(
+    cls_body: &[Stmt],
+    aliases: &HashMap<String, Vec<String>>,
+) -> HashMap<String, Vec<String>> {
+    let mut attrs = HashMap::new();
+    for item in cls_body {
+        match item {
+            Stmt::AnnAssign(a) => {
+                if let Expr::Name(n) = a.target.as_ref()
+                    && let Some(lits) = extract_py_literal_strings(&a.annotation, aliases)
+                {
+                    attrs.insert(n.id.to_string(), lits);
+                }
+            }
+            Stmt::FunctionDef(f) if f.name.as_str() == "__init__" => {
+                for s in &f.body {
+                    if let Stmt::AnnAssign(a) = s
+                        && let Expr::Attribute(attr) = a.target.as_ref()
+                        && matches!(attr.value.as_ref(), Expr::Name(n) if n.id.as_str() == "self")
+                        && let Some(lits) = extract_py_literal_strings(&a.annotation, aliases)
+                    {
+                        attrs.insert(attr.attr.to_string(), lits);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    attrs
+}
+
+fn py_handler_catches_keyerror(h: &rustpython_ast::ExceptHandler) -> bool {
+    let rustpython_ast::ExceptHandler::ExceptHandler(eh) = h;
+    let Some(ty) = eh.type_.as_deref() else {
+        return false;
+    };
+    fn matches_keyerror(e: &Expr) -> bool {
+        match e {
+            Expr::Name(n) => n.id.as_str() == "KeyError",
+            Expr::Tuple(t) => t.elts.iter().any(matches_keyerror),
+            _ => false,
+        }
+    }
+    matches_keyerror(ty)
+}
+
+fn py_expr_has_subscript(expr: &Expr) -> bool {
+    match expr {
+        Expr::Subscript(_) => true,
+        Expr::Attribute(a) => py_expr_has_subscript(&a.value),
+        Expr::Call(c) => {
+            py_expr_has_subscript(&c.func)
+                || c.args.iter().any(py_expr_has_subscript)
+                || c.keywords.iter().any(|k| py_expr_has_subscript(&k.value))
+        }
+        Expr::BinOp(b) => py_expr_has_subscript(&b.left) || py_expr_has_subscript(&b.right),
+        Expr::UnaryOp(u) => py_expr_has_subscript(&u.operand),
+        Expr::BoolOp(b) => b.values.iter().any(py_expr_has_subscript),
+        Expr::Compare(c) => {
+            py_expr_has_subscript(&c.left) || c.comparators.iter().any(py_expr_has_subscript)
+        }
+        Expr::IfExp(i) => {
+            py_expr_has_subscript(&i.test)
+                || py_expr_has_subscript(&i.body)
+                || py_expr_has_subscript(&i.orelse)
+        }
+        Expr::NamedExpr(n) => py_expr_has_subscript(&n.value),
+        Expr::Await(a) => py_expr_has_subscript(&a.value),
+        Expr::List(l) => l.elts.iter().any(py_expr_has_subscript),
+        Expr::Tuple(t) => t.elts.iter().any(py_expr_has_subscript),
+        Expr::Dict(d) => {
+            d.keys.iter().flatten().any(py_expr_has_subscript)
+                || d.values.iter().any(py_expr_has_subscript)
+        }
+        _ => false,
+    }
+}
+
+fn py_stmts_have_subscript(stmts: &[Stmt]) -> bool {
+    stmts.iter().any(|s| match s {
+        Stmt::Assign(a) => {
+            a.targets.iter().any(py_expr_has_subscript) || py_expr_has_subscript(&a.value)
+        }
+        Stmt::AnnAssign(a) => {
+            py_expr_has_subscript(&a.target)
+                || a.value.as_deref().is_some_and(py_expr_has_subscript)
+        }
+        Stmt::Expr(e) => py_expr_has_subscript(&e.value),
+        Stmt::Return(r) => r.value.as_deref().is_some_and(py_expr_has_subscript),
+        Stmt::If(i) => {
+            py_expr_has_subscript(&i.test)
+                || py_stmts_have_subscript(&i.body)
+                || py_stmts_have_subscript(&i.orelse)
+        }
+        _ => false,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn lower_py_function(
     file_path: &str,
     starts: &[usize],
     module_consts: &HashMap<String, ConstVal>,
+    const_map_keys: &HashMap<String, Vec<String>>,
+    literal_aliases: &HashMap<String, Vec<String>>,
+    class_literal_attrs: &HashMap<String, Vec<String>>,
     owner_class: Option<&str>,
     name: &str,
     args: &rustpython_ast::Arguments,
@@ -466,6 +625,7 @@ fn lower_py_function(
     func.is_async = is_async;
 
     let mut env = HashMap::<String, NodeId>::new();
+    let mut var_literal_tags: HashMap<String, Vec<String>> = HashMap::new();
     let mut param_index = 0usize;
     let all_args = args
         .posonlyargs
@@ -490,6 +650,11 @@ fn lower_py_function(
             continue;
         }
         let default_val = arg.default.as_deref().map(eval_simple_py_const);
+        if let Some(ann) = arg.def.annotation.as_deref()
+            && let Some(lits) = extract_py_literal_strings(ann, literal_aliases)
+        {
+            var_literal_tags.insert(pname.clone(), lits);
+        }
         let type_nullable = arg
             .def
             .annotation
@@ -515,6 +680,10 @@ fn lower_py_function(
     let mut ctx = PyLowerCtx {
         starts,
         module_consts,
+        const_map_keys,
+        literal_aliases,
+        class_literal_attrs,
+        var_literal_tags,
         func: &mut func,
         effect: NodeId(0),
         path_conds: Vec::new(),
@@ -526,6 +695,7 @@ fn lower_py_function(
         },
         is_init: name == "__init__" && owner_class.is_some(),
         in_with_context: false,
+        in_keyerror_try: false,
         global_or_nonlocal_vars: HashSet::new(),
     };
     ctx.lower_stmts(body, &mut env);
@@ -582,6 +752,10 @@ fn py_annotation_is_nullable(expr: &Expr) -> bool {
 struct PyLowerCtx<'a> {
     starts: &'a [usize],
     module_consts: &'a HashMap<String, ConstVal>,
+    const_map_keys: &'a HashMap<String, Vec<String>>,
+    literal_aliases: &'a HashMap<String, Vec<String>>,
+    class_literal_attrs: &'a HashMap<String, Vec<String>>,
+    var_literal_tags: HashMap<String, Vec<String>>,
     func: &'a mut RvsdgFunction,
     effect: NodeId,
     path_conds: Vec<PathCond>,
@@ -590,6 +764,7 @@ struct PyLowerCtx<'a> {
     owner_prefix: String,
     is_init: bool,
     in_with_context: bool,
+    in_keyerror_try: bool,
     global_or_nonlocal_vars: HashSet<String>,
 }
 
@@ -966,8 +1141,15 @@ impl PyLowerCtx<'_> {
                     cond: try_guard,
                     negated: false,
                 });
+                let prev_keyerror_try = self.in_keyerror_try;
+                if t.handlers.iter().any(py_handler_catches_keyerror)
+                    && !py_stmts_have_subscript(&t.body)
+                {
+                    self.in_keyerror_try = true;
+                }
                 let mut try_env = pre_env.clone();
                 self.lower_stmts(&t.body, &mut try_env);
+                self.in_keyerror_try = prev_keyerror_try;
                 let try_eff = self.effect;
                 let try_term = stmts_always_terminate(&t.body);
                 let try_env_snap = try_env.clone();
@@ -1123,6 +1305,9 @@ impl PyLowerCtx<'_> {
                     self.file_path,
                     self.starts,
                     self.module_consts,
+                    self.const_map_keys,
+                    self.literal_aliases,
+                    self.class_literal_attrs,
                     Some(&self.owner_prefix),
                     f.name.as_str(),
                     &f.args,
@@ -1149,6 +1334,9 @@ impl PyLowerCtx<'_> {
                     self.file_path,
                     self.starts,
                     self.module_consts,
+                    self.const_map_keys,
+                    self.literal_aliases,
+                    self.class_literal_attrs,
                     Some(&self.owner_prefix),
                     f.name.as_str(),
                     &f.args,
@@ -1577,13 +1765,35 @@ impl PyLowerCtx<'_> {
                                     path_conds: self.path_conds.clone(),
                                 });
                             } else {
-                                self.func.safety_checks.push(SafetyCheck {
-                                    sink: SinkKind::DictKeyPresent { map_name },
-                                    target: index,
-                                    target_name: py_expr_ident(other),
-                                    line,
-                                    path_conds: self.path_conds.clone(),
-                                });
+                                let literal_key_proven = self
+                                    .const_map_keys
+                                    .get(&map_name)
+                                    .is_some_and(|allowed| {
+                                        let key_lits: Option<&Vec<String>> = match other {
+                                            Expr::Attribute(a)
+                                                if matches!(a.value.as_ref(), Expr::Name(n) if n.id.as_str() == "self") =>
+                                            {
+                                                self.class_literal_attrs.get(a.attr.as_str())
+                                            }
+                                            Expr::Name(n) => {
+                                                self.var_literal_tags.get(n.id.as_str())
+                                            }
+                                            _ => None,
+                                        };
+                                        key_lits.is_some_and(|lits| {
+                                            !lits.is_empty()
+                                                && lits.iter().all(|k| allowed.contains(k))
+                                        })
+                                    });
+                                if !literal_key_proven {
+                                    self.func.safety_checks.push(SafetyCheck {
+                                        sink: SinkKind::DictKeyPresent { map_name },
+                                        target: index,
+                                        target_name: py_expr_ident(other),
+                                        line,
+                                        path_conds: self.path_conds.clone(),
+                                    });
+                                }
                             }
                         }
                         self.func.push_node(
@@ -1676,15 +1886,17 @@ impl PyLowerCtx<'_> {
                             &self.path_conds,
                         );
                     }
-                    return self.func.push_node(
-                        RvsdgOp::ObjGet {
-                            base: recv,
-                            field: field.clone(),
-                            safe_default: true,
-                        },
-                        line,
-                        &self.path_conds,
-                    );
+                    if !(self.in_keyerror_try && default_node.is_none()) {
+                        return self.func.push_node(
+                            RvsdgOp::ObjGet {
+                                base: recv,
+                                field: field.clone(),
+                                safe_default: true,
+                            },
+                            line,
+                            &self.path_conds,
+                        );
+                    }
                 }
                 let call_id = self.func.push_node(
                     RvsdgOp::Call {
@@ -1896,7 +2108,13 @@ impl PyLowerCtx<'_> {
                     &self.path_conds,
                 )
             }
-            Expr::NamedExpr(ne) => self.lower_expr(&ne.value, env),
+            Expr::NamedExpr(ne) => {
+                let val = self.lower_expr(&ne.value, env);
+                if let Expr::Name(n) = ne.target.as_ref() {
+                    env.insert(n.id.to_string(), val);
+                }
+                val
+            }
             Expr::Starred(st) => self.lower_expr(&st.value, env),
             _ => self
                 .func

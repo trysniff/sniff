@@ -359,7 +359,11 @@ pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
                                     .get(&r.file_path)
                                     .map(String::as_str)
                                     .unwrap_or("");
-                                let mut extra = String::new();
+                                let mut extra = if func.is_exported {
+                                    "Visibility: exported / public\n".to_string()
+                                } else {
+                                    "Visibility: private (non-exported) helper\n".to_string()
+                                };
                                 if let Some(cidx) = &caller_index {
                                     extra.push_str(&format_caller_context(
                                         cidx,
@@ -368,10 +372,17 @@ pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
                                         None,
                                     ));
                                 }
-                                let premise = format!(
-                                    "{witness}. In JS/Python, slicing with `-1` as the end index silently drops the last element/character rather than raising an error. Can a realistic runtime input reach line {} without the searched delimiter/item (vs. being guaranteed present by an upstream check, regex, or type invariant)?",
-                                    r.line
-                                );
+                                let premise = if func.is_exported {
+                                    format!(
+                                        "{witness}. In JS/Python, slicing with `-1` as the end index silently drops the last element/character rather than raising an error. Can a realistic runtime input reach line {} without the searched delimiter/item (vs. being guaranteed present by an upstream check, regex, or type invariant)?",
+                                        r.line
+                                    )
+                                } else {
+                                    format!(
+                                        "{witness}. In JS/Python, slicing with `-1` as the end index silently drops the last element/character rather than raising an error. This function is a private (non-exported) helper: set `can_violate: false` if its callers only pass internally constructed formatted identifiers (e.g. `<app>/<id>`, `<owner>/<repo>`, structured keys) expected to contain the delimiter by internal convention, and set `can_violate: true` ONLY if a caller can realistically pass user input, config strings, external API data, or an unvalidated string lacking the delimiter to line {}.",
+                                        r.line
+                                    )
+                                };
                                 let routed = ResolvedAssumption {
                                     verdict: ResolutionVerdict::AbductivelyOpen {
                                         minimal_premise: premise,
@@ -399,11 +410,20 @@ pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
                             if boundary_symbol.starts_with("silent_catch:") {
                                 continue;
                             }
-                            if seen_bug.insert((
-                                r.file_path.clone(),
-                                r.function.clone(),
-                                boundary_symbol.clone(),
-                            )) {
+                            let dedup_key = if r.predicate.contains(" in ") {
+                                (
+                                    r.file_path.clone(),
+                                    String::new(),
+                                    format!("dict_key:{}", r.predicate),
+                                )
+                            } else {
+                                (
+                                    r.file_path.clone(),
+                                    r.function.clone(),
+                                    boundary_symbol.clone(),
+                                )
+                            };
+                            if seen_bug.insert(dedup_key) {
                                 let src = ctx
                                     .sources
                                     .get(&r.file_path)
@@ -2117,7 +2137,7 @@ fn git_changed_files(repo_root: &Path, base_rev: &str) -> Result<HashSet<String>
 }
 
 #[derive(Debug, Clone)]
-struct CallerSnippetEntry {
+pub(crate) struct CallerSnippetEntry {
     file: String,
     line: usize,
     has_receiver: bool,
@@ -2126,7 +2146,9 @@ struct CallerSnippetEntry {
     kwarg_nulls: Vec<(String, bool)>,
 }
 
-fn build_caller_snippet_index(cone: &LocalConeIndex) -> HashMap<String, Vec<CallerSnippetEntry>> {
+pub(crate) fn build_caller_snippet_index(
+    cone: &LocalConeIndex,
+) -> HashMap<String, Vec<CallerSnippetEntry>> {
     let mut map: HashMap<String, Vec<CallerSnippetEntry>> = HashMap::new();
     for (rel, ir) in &cone.files {
         for func in &ir.functions {
@@ -2183,7 +2205,7 @@ fn build_caller_snippet_index(cone: &LocalConeIndex) -> HashMap<String, Vec<Call
     map
 }
 
-fn format_caller_context(
+pub(crate) fn format_caller_context(
     caller_index: &HashMap<String, Vec<CallerSnippetEntry>>,
     sources: &HashMap<String, String>,
     func: &super::RvsdgFunction,
@@ -2208,9 +2230,11 @@ fn format_caller_context(
     let Some(all_callers) = caller_index.get(lookup_name) else {
         return String::new();
     };
+    let is_file_private_fn = !func.is_exported && func.qual_name == func.name;
     let matching: Vec<&CallerSnippetEntry> = all_callers
         .iter()
         .filter(|c| !expect_receiver || c.has_receiver)
+        .filter(|c| !is_file_private_fn || c.file == func.file_path)
         .filter(|c| {
             !(c.file == func.file_path && c.line >= func.start_line && c.line <= func.end_line)
         })
