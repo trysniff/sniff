@@ -19,8 +19,8 @@ use super::slop::{
     DriftedCloneCandidate, SlopKind, StructuralSlopCandidate, analyze_cross_file_slop_with_sources,
     detect_drifted_clone_guards, detect_s4_dead_internal_helpers, detect_s5_ceremony_compression,
     detect_s7_single_impl_abstractions, detect_s8_duplicated_knowledge,
-    detect_s9_scattered_helpers, find_cluster_site_in_cone, is_generated_source,
-    same_monorepo_package,
+    detect_s9_scattered_helpers_with_sources, detect_s11_repeated_inline_blocks,
+    find_cluster_site_in_cone, is_generated_source, same_monorepo_package,
 };
 use super::summaries::{FunctionSummary, LocalConeIndex};
 use clap::ValueEnum;
@@ -526,7 +526,9 @@ pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
                     Some(base_files)
                         if matches!(
                             cand.kind,
-                            SlopKind::DuplicatedKnowledge | SlopKind::ScatteredHelper
+                            SlopKind::DuplicatedKnowledge
+                                | SlopKind::ScatteredHelper
+                                | SlopKind::RepeatedInlineBlock
                         ) && cand.related_files.len() > base_files.len() =>
                     {
                         let mut added: Vec<String> = cand
@@ -1100,7 +1102,10 @@ pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
                         Ok(v) if v.fact_verified && v.is_slop => {
                             let is_cross_pkg =
                                 o.query.candidate.proof_fact.contains("cross-package");
-                            let tier = if v.confidence.eq_ignore_ascii_case("high") && !is_cross_pkg
+                            let has_drift = o.query.candidate.proof_fact.contains("drift")
+                                || o.query.candidate.proof_fact.contains("Diverged");
+                            let tier = if v.confidence.eq_ignore_ascii_case("high")
+                                && (!is_cross_pkg || has_drift)
                             {
                                 FindingTier::High
                             } else if v.confidence.eq_ignore_ascii_case("low") {
@@ -1446,6 +1451,7 @@ fn slop_kind_label(kind: SlopKind) -> &'static str {
         SlopKind::WheelReinvention => "b3-wheel-reinvention",
         SlopKind::DuplicatedKnowledge => "s8-duplicated-knowledge",
         SlopKind::ScatteredHelper => "s9-scattered-helper",
+        SlopKind::RepeatedInlineBlock => "s11-repeated-inline-block",
     }
 }
 
@@ -1615,31 +1621,35 @@ fn select_balanced_slop(
     candidates: Vec<StructuralSlopCandidate>,
     limit: usize,
 ) -> Vec<StructuralSlopCandidate> {
-    let mut by_kind: [Vec<StructuralSlopCandidate>; 12] = std::array::from_fn(|_| Vec::new());
+    let mut by_kind: [Vec<StructuralSlopCandidate>; 13] = std::array::from_fn(|_| Vec::new());
     for c in candidates {
         let idx = match c.kind {
             SlopKind::ScatteredHelper => 0,
-            SlopKind::DuplicatedKnowledge => 1,
-            SlopKind::PassThroughWrapper => 2,
-            SlopKind::ConstantPlumbedParam => 3,
-            SlopKind::SemanticClonePair => 4,
-            SlopKind::DeadInternalHelper => 5,
-            SlopKind::CeremonyCompression => 6,
-            SlopKind::DeadDefensiveBranch => 7,
-            SlopKind::SingleImplAbstraction => 8,
-            SlopKind::ControlFlagSpaghetti => 9,
-            SlopKind::MixedConcerns => 10,
-            SlopKind::WheelReinvention => 11,
+            SlopKind::SemanticClonePair => 1,
+            SlopKind::RepeatedInlineBlock => 2,
+            SlopKind::DuplicatedKnowledge => 3,
+            SlopKind::PassThroughWrapper => 4,
+            SlopKind::ConstantPlumbedParam => 5,
+            SlopKind::DeadInternalHelper => 6,
+            SlopKind::CeremonyCompression => 7,
+            SlopKind::DeadDefensiveBranch => 8,
+            SlopKind::SingleImplAbstraction => 9,
+            SlopKind::ControlFlagSpaghetti => 10,
+            SlopKind::MixedConcerns => 11,
+            SlopKind::WheelReinvention => 12,
         };
         by_kind[idx].push(c);
     }
-    // Same-package higher-score candidates first within each bucket.
+    // Drift-first, same-package, higher-score candidates first within each bucket.
     for bucket in &mut by_kind {
         bucket.sort_by(|a, b| {
+            let a_drift = a.proof_fact.contains("drift") || a.proof_fact.contains("Diverged");
+            let b_drift = b.proof_fact.contains("drift") || b.proof_fact.contains("Diverged");
             let a_cross = a.proof_fact.contains("cross-package");
             let b_cross = b.proof_fact.contains("cross-package");
-            a_cross
-                .cmp(&b_cross)
+            b_drift
+                .cmp(&a_drift)
+                .then_with(|| a_cross.cmp(&b_cross))
                 .then_with(|| {
                     b.score
                         .partial_cmp(&a.score)
@@ -2301,7 +2311,14 @@ fn finding_kind_priority(kind: &str, proof_fact: &str) -> u8 {
                 1
             }
         }
-        "s3-semantic-clone" => 2,
+        "s3-semantic-clone" => {
+            if proof_fact.contains("[drift:") {
+                1
+            } else {
+                2
+            }
+        }
+        "s11-repeated-inline-block" => 3,
         "s8-duplicated-knowledge" => {
             if proof_fact.starts_with("[Grew ") {
                 2
@@ -2379,7 +2396,15 @@ fn collect_slop_candidates_scoped(
             slop_candidates.push(cand);
         }
     }
-    for cand in detect_s9_scattered_helpers(&ctx.cone) {
+    for cand in detect_s9_scattered_helpers_with_sources(&ctx.cone, Some(&ctx.sources)) {
+        let primary_match = is_in_scope(&cand.primary_file);
+        let secondary_match = cand.secondary_file.as_deref().is_some_and(is_in_scope);
+        let related_match = cand.related_files.iter().any(|f| is_in_scope(f));
+        if primary_match || secondary_match || related_match {
+            slop_candidates.push(cand);
+        }
+    }
+    for cand in detect_s11_repeated_inline_blocks(&ctx.cone, &ctx.sources) {
         let primary_match = is_in_scope(&cand.primary_file);
         let secondary_match = cand.secondary_file.as_deref().is_some_and(is_in_scope);
         let related_match = cand.related_files.iter().any(|f| is_in_scope(f));

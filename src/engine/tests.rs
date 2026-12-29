@@ -6502,3 +6502,247 @@ class Client {
         "S2 must not fire when an unlowered callback passes a different argument: {s2_hits:?}"
     );
 }
+
+fn build_v06_test_cone(
+    items: &[(&str, &str)],
+) -> (
+    super::summaries::LocalConeIndex,
+    std::collections::HashMap<String, String>,
+) {
+    use super::lower_source_file;
+    use super::summaries::{FunctionSummary, LocalConeIndex};
+    use std::collections::{BTreeMap, HashMap};
+
+    let mut files = BTreeMap::new();
+    let mut sums = HashMap::new();
+    let mut sources = HashMap::new();
+    for &(path, src) in items {
+        let ir = lower_source_file(path, src).expect("lower fixture");
+        for f in &ir.functions {
+            sums.insert(
+                (ir.file_path.clone(), f.qual_name.clone(), f.start_line),
+                FunctionSummary::from_rvsdg(f),
+            );
+        }
+        files.insert(path.to_string(), ir);
+        sources.insert(path.to_string(), src.to_string());
+    }
+    (
+        LocalConeIndex {
+            repo_root: std::path::PathBuf::from("__nonexistent_test_root__"),
+            files_indexed: files.len(),
+            files,
+            summaries: sums,
+            call_edges: Vec::new(),
+            elapsed_ms: 0,
+        },
+        sources,
+    )
+}
+
+#[test]
+fn s9_drift_catches_two_copy_diverged_helper_and_skips_identical_copies() {
+    // 1. Real-world pattern: two copies of `parseMarkdownFrontmatter` in the same folder where
+    //    one wraps `YAML.parse` in `try/catch` and the other omits it (missed by classic S9 >= 3).
+    let unguarded = r#"
+export function parseMarkdownFrontmatter(content: string) {
+    const normalized = stripUtf8Bom(content);
+    const match = normalized.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n?([\s\S]*)$/);
+    if (!match) {
+        return { data: {}, body: normalized, hadFrontmatter: false };
+    }
+    const [, yamlContent, body] = match;
+    const parsed = YAML.parse(yamlContent);
+    const data = parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+    return { data, body, hadFrontmatter: true };
+}
+"#;
+    let guarded = r#"
+export function parseMarkdownFrontmatter(content: string) {
+    const normalized = stripUtf8Bom(content);
+    const match = normalized.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n?([\s\S]*)$/);
+    if (!match) {
+        return { data: {}, body: normalized, hadFrontmatter: false };
+    }
+    const [, yamlContent, body] = match;
+    try {
+        const parsed = YAML.parse(yamlContent);
+        const data = parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+        return { data, body, hadFrontmatter: true };
+    } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        return { data: {}, body: normalized, hadFrontmatter: true, parseError: message };
+    }
+}
+"#;
+    // 2. Identical 2-copy helper should NOT fire S9-Drift (no behavioral drift).
+    let ident = r#"
+export function formatTelemetryTag(prefix: string, name: string) {
+    const clean = name.trim().toLowerCase();
+    if (!clean) {
+        return prefix;
+    }
+    return `${prefix}:${clean}`;
+}
+"#;
+    let (cone, sources) = build_v06_test_cone(&[
+        ("src/config/toggle.ts", unguarded),
+        ("src/config/loader.ts", guarded),
+        ("src/a/tag.ts", ident),
+        ("src/b/tag.ts", ident),
+    ]);
+    let hits = super::slop::detect_s9_scattered_helpers_with_sources(&cone, Some(&sources));
+    let fm_hit = hits
+        .iter()
+        .find(|c| c.proof_fact.contains("parseMarkdownFrontmatter"));
+    assert!(
+        fm_hit.is_some(),
+        "S9-Drift must catch 2-copy diverged `parseMarkdownFrontmatter`: {hits:?}"
+    );
+    let fm_hit = fm_hit.unwrap();
+    assert!(
+        fm_hit.proof_fact.contains("Diverged 2-copy helper")
+            && fm_hit.proof_fact.contains("try/catch"),
+        "S9-Drift proof_fact should report try/catch drift: {}",
+        fm_hit.proof_fact
+    );
+    assert_eq!(
+        fm_hit.primary_file, "src/config/toggle.ts",
+        "unguarded copy should be primary"
+    );
+    assert!(
+        !hits
+            .iter()
+            .any(|c| c.proof_fact.contains("formatTelemetryTag")),
+        "identical 2-copy helper without drift must not fire S9-Drift: {hits:?}"
+    );
+}
+
+#[test]
+fn s11_catches_same_package_repeated_inline_block_and_respects_exclusions() {
+    use super::slop::SlopKind;
+    let block = r#"
+export async function fetchModelData(endpoint: string, apiKey: string) {
+    return await postJsonToApi({
+        url: endpoint,
+        headers: combineHeaders({ Authorization: `Bearer ${apiKey}` }),
+        failedResponseHandler: createJsonErrorResponseHandler({
+            errorSchema: gatewayErrorResponseSchema,
+            errorToMessage: data => data.error.message,
+            isRetryable: response => response.status >= 500,
+        }),
+        successfulResponseHandler: createJsonResponseHandler(resultSchema),
+    });
+}
+"#;
+    let (cone, sources) = build_v06_test_cone(&[
+        ("packages/gateway/src/batch.ts", block),
+        ("packages/gateway/src/embed.ts", block),
+        ("packages/gateway/src/image.ts", block),
+        // Excluded paths must NOT trigger S11
+        ("cookbook/demo1.ts", block),
+        ("cookbook/demo2.ts", block),
+        ("cookbook/demo3.ts", block),
+        ("packages/a/only_one.ts", block),
+        ("packages/b/only_one.ts", block),
+    ]);
+    let hits = super::slop::detect_s11_repeated_inline_blocks(&cone, &sources);
+    assert_eq!(
+        hits.len(),
+        1,
+        "Expected exactly 1 deduplicated S11 hit in packages/gateway (not cookbook or cross-package): {hits:?}"
+    );
+    assert_eq!(hits[0].kind, SlopKind::RepeatedInlineBlock);
+    assert_eq!(hits[0].related_files.len(), 3);
+    assert!(hits[0].proof_fact.contains("packages/gateway"));
+}
+
+#[test]
+fn s3_idf_bucketing_finds_clones_sharing_rare_callees_despite_common_alphabetical_builtins() {
+    use super::slop::{SlopKind, analyze_cross_file_slop_with_sources};
+    // 50 noise functions call `alphaCommon`, `betaCommon`, `deltaCommon`, `gammaCommon`
+    // (which sort alphabetically BEFORE `zRareDomainSync` and `zRareDomainVerify` and exceed
+    // the 45-entry bucket cap). IDF bucketing must pick the rare `zRare*` callees!
+    let mut files_owned: Vec<(String, String)> = Vec::new();
+    for i in 0..48 {
+        let src = format!(
+            r#"
+export function noise_{i}(x: any) {{
+    const a = alphaCommon(x);
+    const b = betaCommon(a);
+    const c = deltaCommon(b);
+    const d = gammaCommon(c);
+    if (d) {{
+        return d + {i};
+    }}
+    return a;
+}}
+"#
+        );
+        files_owned.push((format!("src/noise/n_{i}.ts"), src));
+    }
+    let twin_a = r#"
+export function syncSessionStateA(input: any, flags: any) {
+    const a = alphaCommon(input);
+    const b = betaCommon(a);
+    const c = deltaCommon(b);
+    const d = gammaCommon(c);
+    const verified = zRareDomainVerify(d, flags);
+    if (!verified || verified.expired) {
+        return null;
+    }
+    const normalized = zRareDomainNormalize(verified.payload, verified.version);
+    const synced = zRareDomainSync(normalized, flags.force);
+    if (synced.count > 0 && synced.dirty) {
+        const snapshot = zRareDomainSnapshot(synced.items, synced.count);
+        return zRareDomainCommit(synced, snapshot);
+    }
+    if (synced.retryable) {
+        return zRareDomainRetry(synced, flags.retries + 1);
+    }
+    return synced;
+}
+"#;
+    let twin_b = r#"
+export function syncSessionStateB(input: any, flags: any) {
+    const a = alphaCommon(input);
+    const b = betaCommon(a);
+    const c = deltaCommon(b);
+    const d = gammaCommon(c);
+    const verified = zRareDomainVerify(d, flags);
+    if (!verified || verified.expired) {
+        return null;
+    }
+    const normalized = zRareDomainNormalize(verified.payload, verified.version);
+    const synced = zRareDomainSync(normalized, flags.force);
+    if (synced.count > 0 && synced.dirty) {
+        const snapshot = zRareDomainSnapshot(synced.items, synced.count);
+        return zRareDomainCommit(synced, snapshot);
+    }
+    if (synced.retryable) {
+        return zRareDomainRetry(synced, flags.retries + 1);
+    }
+    return synced;
+}
+"#;
+    files_owned.push(("src/sync/a.ts".to_string(), twin_a.to_string()));
+    files_owned.push(("src/sync/b.ts".to_string(), twin_b.to_string()));
+    let refs: Vec<(&str, &str)> = files_owned
+        .iter()
+        .map(|(p, s)| (p.as_str(), s.as_str()))
+        .collect();
+    let (cone, sources) = build_v06_test_cone(&refs);
+    let s3_hits: Vec<_> = analyze_cross_file_slop_with_sources(&cone, Some(&sources))
+        .into_iter()
+        .filter(|c| c.kind == SlopKind::SemanticClonePair)
+        .collect();
+    assert!(
+        s3_hits.iter().any(|c| {
+            (c.primary_function == "syncSessionStateA"
+                && c.secondary_function.as_deref() == Some("syncSessionStateB"))
+                || (c.primary_function == "syncSessionStateB"
+                    && c.secondary_function.as_deref() == Some("syncSessionStateA"))
+        }),
+        "IDF clone bucketing must pair twins sharing rare zRare* callees even when 4 alphabetical builtins overflow: {s3_hits:?}"
+    );
+}

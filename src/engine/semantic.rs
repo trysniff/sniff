@@ -18,8 +18,10 @@
 //! 4. **Hallucination-Hardened Source Verification:** Feeds full source code of candidate clusters
 //!    to the configured oracle with strict code-grounded drift rules.
 
+use super::RvsdgOp;
 use super::oracle::{OracleConfig, post_oracle_json_with_retry};
 use super::report::{Finding, FindingCategory, FindingTier, VerificationMode};
+use super::slop::extract_source_drift_markers;
 use super::summaries::LocalConeIndex;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -28,9 +30,126 @@ use std::time::Duration;
 
 const CACHE_SCHEMA_VERSION: u32 = 1;
 const MAX_FUNCS_PER_REPO: usize = 240;
+/// Repos above this function count skip expensive LLM Job-Card distillation and use $0 whole-repo
+/// Rare-Callee IDF retrieval across 100% of functions before running the 3-gate verification cascade.
+const IDF_HYBRID_THRESHOLD: usize = 300;
 const DISTILL_BATCH_SIZE: usize = 25;
 const MAX_CARDS_FOR_LLM_MATCH: usize = 200;
 const MAX_CLUSTERS_TO_VERIFY: usize = 12;
+
+const UBIQUITOUS_CALLEES: &[&str] = &[
+    "len",
+    "str",
+    "int",
+    "float",
+    "bool",
+    "list",
+    "dict",
+    "set",
+    "tuple",
+    "print",
+    "push",
+    "pop",
+    "append",
+    "extend",
+    "insert",
+    "join",
+    "split",
+    "strip",
+    "trim",
+    "lower",
+    "upper",
+    "replace",
+    "slice",
+    "map",
+    "filter",
+    "forEach",
+    "keys",
+    "values",
+    "entries",
+    "items",
+    "get",
+    "has",
+    "log",
+    "debug",
+    "info",
+    "warn",
+    "error",
+    "format",
+    "to_string",
+    "toString",
+    "clone",
+    "iter",
+    "collect",
+    "unwrap",
+    "expect",
+    "ok",
+    "err",
+    "some",
+    "none",
+    "from",
+    "into",
+    "new",
+    "default",
+    "String",
+    "Number",
+    "Boolean",
+    "Object",
+    "Array",
+    "Date",
+    "Error",
+    "Promise",
+    "resolve",
+    "reject",
+    "then",
+    "catch",
+    "stringify",
+    "parse",
+    "assign",
+    "isArray",
+    "includes",
+    "indexOf",
+    "startsWith",
+    "endsWith",
+    "match",
+    "test",
+    "exec",
+    "find",
+    "some",
+    "every",
+    "reduce",
+    "sort",
+    "concat",
+    "flatMap",
+    "add",
+    "delete",
+    "clear",
+    "size",
+    "length",
+    "typeof",
+    "isinstance",
+    "getattr",
+    "setattr",
+    "hasattr",
+    "range",
+    "enumerate",
+    "zip",
+    "min",
+    "max",
+    "sum",
+    "abs",
+    "round",
+    "any",
+    "all",
+    "sorted",
+    "reversed",
+    "next",
+    "super",
+    "type",
+    "repr",
+    "ord",
+    "chr",
+];
 
 const SKIP_FUNC_NAMES: &[&str] = &[
     "main",
@@ -140,9 +259,14 @@ duplicate the same substantial shared algorithm (>= 20 LOC) with an obvious bugf
 append vs RFC urljoin, browser vs Node runtime behavior, sync vs async intentional dual API, strict vs permissive \
 variant required by different callers, or separate public API surfaces).
 3. Distinct domain entities or independent plugins/packages where sharing a helper would create awkward coupling for \
-small boilerplate logic.
+small boilerplate logic — ONLY when there is NO concrete bug/guard/security drift between copies.
 4. One function directly/indirectly delegates to the other, or the pair does NOT actually do the same job once imports \
 and callers are considered.
+
+IMPORTANT DRIFT RULE: If `edge_case_drift` describes a concrete, visible bugfix, missing validation guard \
+(e.g. `None`/dimension/`isfinite` check, `Array.isArray`, `try/finally`, deferred `revokeObjectURL`, `sanitize`, \
+`flag: 'wx'`, `abortSignal`, or `.filter()`), or security gap present in one copy and omitted in the other, you MUST \
+set `keep_separate: false` EVEN IF the two functions live in different workspace packages.
 
 Set `keep_separate: false` (ALLOW) ONLY if a real maintainer would genuinely want to consolidate them or reconcile \
 accidental behavioral drift between them.
@@ -194,6 +318,8 @@ struct SemanticFunc {
     code: String,
     body_hash: String,
     tokens: HashSet<String>,
+    callees: HashSet<String>,
+    drift_markers: BTreeSet<&'static str>,
     in_scope: bool,
 }
 
@@ -204,6 +330,8 @@ struct CandidateCluster {
     secondary_idx: usize,
     /// Additional files/functions in the same connected component (for 3+ copy clusters).
     extra_members: Vec<usize>,
+    /// Rare callees shared by this pair when discovered via $0 IDF retrieval.
+    shared_callees: Vec<String>,
     token_overlap: f64,
     score: f64,
 }
@@ -332,19 +460,6 @@ pub(crate) fn run_semantic_reinvention_pass(
         return res;
     }
 
-    let cache_path = resolve_cache_path(repo_root);
-    let mut cache = load_cache(&cache_path, &cfg.model);
-
-    let mut cards: HashMap<usize, JobCard> = HashMap::new();
-    let mut uncached_indices: Vec<usize> = Vec::new();
-    for f in &funcs {
-        if let Some(card) = cache.get(&f.body_hash) {
-            cards.insert(f.idx, card.clone());
-        } else {
-            uncached_indices.push(f.idx);
-        }
-    }
-
     let client = match reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(75))
         .build()
@@ -363,110 +478,184 @@ pub(crate) fn run_semantic_reinvention_pass(
         budget_usd.is_some_and(|limit| current_cost(r) >= limit)
     };
 
-    // Stage 2: Concurrent batched Job-Card distillation for cache misses
-    if !uncached_indices.is_empty() {
-        let batches: Vec<Vec<usize>> = uncached_indices
-            .chunks(DISTILL_BATCH_SIZE)
-            .map(|c| c.to_vec())
-            .collect();
-
-        // Process in waves of 4 concurrent batches so `--budget-usd` can pause cleanly between waves.
-        for wave in batches.chunks(4) {
-            if budget_hit(&res) {
-                res.budget_paused = true;
-                break;
-            }
-            let wave_outcomes = std::thread::scope(|s| {
-                let mut handles = Vec::with_capacity(wave.len());
-                for batch in wave {
-                    let client_ref = &client;
-                    let funcs_ref = &funcs;
-                    handles.push(
-                        s.spawn(move || distill_one_batch(client_ref, cfg, funcs_ref, batch)),
-                    );
-                }
-                let mut out = Vec::with_capacity(handles.len());
-                for h in handles {
-                    if let Ok(item) = h.join() {
-                        out.push(item);
-                    }
-                }
-                out
-            });
-
-            for (parsed, pt, ct) in wave_outcomes {
-                res.queries_sent += 1;
-                res.prompt_tokens += pt;
-                res.completion_tokens += ct;
-                match parsed {
-                    Ok(items) => {
-                        for item in items {
-                            if let Some(f) = funcs.get(item.id)
-                                && !item.job.trim().is_empty()
-                            {
-                                let card = JobCard {
-                                    job: item.job.trim().to_string(),
-                                    category: item.category.trim().to_ascii_lowercase(),
-                                    reusable_job: item.reusable_job,
-                                };
-                                cache.insert(f.body_hash.clone(), card.clone());
-                                cards.insert(item.id, card);
-                            }
-                        }
-                    }
-                    Err(_) => res.errors += 1,
-                }
-            }
-        }
-        save_cache(&cache_path, &cfg.model, &cache);
-    }
-
-    if res.budget_paused || budget_hit(&res) {
-        res.budget_paused = true;
-        return res;
-    }
-
-    // Filter to reusable Job Cards
-    let reusable_ids: Vec<usize> = funcs
-        .iter()
-        .filter_map(|f| {
-            let card = cards.get(&f.idx)?;
-            if card.reusable_job && !NON_REUSABLE_CATEGORIES.contains(&card.category.as_str()) {
-                Some(f.idx)
-            } else {
-                None
-            }
-        })
-        .collect();
-
-    if reusable_ids.len() < 2 {
-        return res;
-    }
-
-    // Stage 3A: Single whole-repo LLM semantic matching call (~$0.001)
-    let mut llm_pairs: Vec<(usize, usize)> = Vec::new();
-    if !budget_hit(&res) {
-        let (matched, pt, ct) = match_cards_via_llm(&client, cfg, &funcs, &cards, &reusable_ids);
-        res.queries_sent += 1;
-        res.prompt_tokens += pt;
-        res.completion_tokens += ct;
-        match matched {
-            Ok(pairs) => llm_pairs = pairs,
-            Err(_) => res.errors += 1,
-        }
-    }
-
-    // Stage 3B: Hybrid TF-IDF cosine + connected-component cluster collapse
     let verify_cap = max_verify_queries.min(MAX_CLUSTERS_TO_VERIFY);
-    let clusters = build_candidate_clusters(
+
+    // Stage 2A ($0, 100% of repo): Rare-Callee IDF retrieval catches Type-4 parallel reinventions
+    // across arbitrarily large repositories without paying Job-Card distillation tokens.
+    let idf_clusters = retrieve_rare_callee_idf_clusters(
         &funcs,
-        &cards,
-        &reusable_ids,
-        &llm_pairs,
         since_changed_files,
         already_emitted_pairs,
         verify_cap,
     );
+
+    let mut cards: HashMap<usize, JobCard> = HashMap::new();
+    let clusters: Vec<CandidateCluster> = if funcs.len() > IDF_HYBRID_THRESHOLD {
+        // Large repo fast path: skip LLM Job-Card distillation entirely ($0 retrieval across 100%
+        // of functions) and send Rare-Callee IDF candidates directly to the 3-gate cascade.
+        idf_clusters
+    } else {
+        // Small/medium repo hybrid path: run cached Job-Card distillation (catching zero-shared-callee
+        // synonyms like `pattern_matches` <-> `domain_matches`) and merge with Rare-Callee IDF pairs.
+        let cache_path = resolve_cache_path(repo_root);
+        let mut cache = load_cache(&cache_path, &cfg.model);
+
+        // Pick up to MAX_FUNCS_PER_REPO prioritized functions for Job-Card distillation
+        let mut distill_order: Vec<usize> = (0..funcs.len()).collect();
+        if distill_order.len() > MAX_FUNCS_PER_REPO {
+            distill_order.sort_by(|&ia, &ib| {
+                let a = &funcs[ia];
+                let b = &funcs[ib];
+                (!a.in_scope)
+                    .cmp(&(!b.in_scope))
+                    .then_with(|| {
+                        (!is_priority_module(&a.file)).cmp(&(!is_priority_module(&b.file)))
+                    })
+                    .then_with(|| b.loc.cmp(&a.loc))
+                    .then_with(|| a.file.cmp(&b.file))
+                    .then_with(|| a.line.cmp(&b.line))
+            });
+            distill_order.truncate(MAX_FUNCS_PER_REPO);
+        }
+
+        let mut uncached_indices: Vec<usize> = Vec::new();
+        for idx in distill_order {
+            let f = &funcs[idx];
+            if let Some(card) = cache.get(&f.body_hash) {
+                cards.insert(f.idx, card.clone());
+            } else {
+                uncached_indices.push(f.idx);
+            }
+        }
+
+        // Stage 2B: Concurrent batched Job-Card distillation for cache misses
+        if !uncached_indices.is_empty() {
+            let batches: Vec<Vec<usize>> = uncached_indices
+                .chunks(DISTILL_BATCH_SIZE)
+                .map(|c| c.to_vec())
+                .collect();
+
+            // Process in waves of 4 concurrent batches so `--budget-usd` can pause cleanly between waves.
+            for wave in batches.chunks(4) {
+                if budget_hit(&res) {
+                    res.budget_paused = true;
+                    break;
+                }
+                let wave_outcomes = std::thread::scope(|s| {
+                    let mut handles = Vec::with_capacity(wave.len());
+                    for batch in wave {
+                        let client_ref = &client;
+                        let funcs_ref = &funcs;
+                        handles.push(
+                            s.spawn(move || distill_one_batch(client_ref, cfg, funcs_ref, batch)),
+                        );
+                    }
+                    let mut out = Vec::with_capacity(handles.len());
+                    for h in handles {
+                        if let Ok(item) = h.join() {
+                            out.push(item);
+                        }
+                    }
+                    out
+                });
+
+                for (parsed, pt, ct) in wave_outcomes {
+                    res.queries_sent += 1;
+                    res.prompt_tokens += pt;
+                    res.completion_tokens += ct;
+                    match parsed {
+                        Ok(items) => {
+                            for item in items {
+                                if let Some(f) = funcs.get(item.id)
+                                    && !item.job.trim().is_empty()
+                                {
+                                    let card = JobCard {
+                                        job: item.job.trim().to_string(),
+                                        category: item.category.trim().to_ascii_lowercase(),
+                                        reusable_job: item.reusable_job,
+                                    };
+                                    cache.insert(f.body_hash.clone(), card.clone());
+                                    cards.insert(item.id, card);
+                                }
+                            }
+                        }
+                        Err(_) => res.errors += 1,
+                    }
+                }
+            }
+            save_cache(&cache_path, &cfg.model, &cache);
+        }
+
+        if res.budget_paused || budget_hit(&res) {
+            res.budget_paused = true;
+            return res;
+        }
+
+        // Filter to reusable Job Cards
+        let reusable_ids: Vec<usize> = funcs
+            .iter()
+            .filter_map(|f| {
+                let card = cards.get(&f.idx)?;
+                if card.reusable_job && !NON_REUSABLE_CATEGORIES.contains(&card.category.as_str()) {
+                    Some(f.idx)
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        let mut merged = if reusable_ids.len() >= 2 {
+            // Stage 3A: Single whole-repo LLM semantic matching call (~$0.001)
+            let mut llm_pairs: Vec<(usize, usize)> = Vec::new();
+            if !budget_hit(&res) {
+                let (matched, pt, ct) =
+                    match_cards_via_llm(&client, cfg, &funcs, &cards, &reusable_ids);
+                res.queries_sent += 1;
+                res.prompt_tokens += pt;
+                res.completion_tokens += ct;
+                match matched {
+                    Ok(pairs) => llm_pairs = pairs,
+                    Err(_) => res.errors += 1,
+                }
+            }
+            // Stage 3B: Hybrid TF-IDF cosine + connected-component cluster collapse
+            build_candidate_clusters(
+                &funcs,
+                &cards,
+                &reusable_ids,
+                &llm_pairs,
+                since_changed_files,
+                already_emitted_pairs,
+                verify_cap,
+            )
+        } else {
+            Vec::new()
+        };
+
+        // Append non-overlapping Rare-Callee IDF clusters up to `verify_cap`.
+        let mut seen_pairs: HashSet<(usize, usize)> = merged
+            .iter()
+            .map(|c| {
+                (
+                    c.primary_idx.min(c.secondary_idx),
+                    c.primary_idx.max(c.secondary_idx),
+                )
+            })
+            .collect();
+        for c in idf_clusters {
+            if merged.len() >= verify_cap {
+                break;
+            }
+            let pk = (
+                c.primary_idx.min(c.secondary_idx),
+                c.primary_idx.max(c.secondary_idx),
+            );
+            if seen_pairs.insert(pk) {
+                merged.push(c);
+            }
+        }
+        merged
+    };
 
     if clusters.is_empty() || budget_hit(&res) {
         if budget_hit(&res) {
@@ -524,10 +713,23 @@ pub(crate) fn run_semantic_reinvention_pass(
             next_idx += 1;
             let f_a = &funcs[cluster.primary_idx];
             let f_b = &funcs[cluster.secondary_idx];
-            let job_label = cards
-                .get(&f_a.idx)
-                .map(|c| c.job.as_str())
-                .unwrap_or("duplicated job");
+            let job_label_owned: String = if let Some(card) = cards.get(&f_a.idx) {
+                card.job.clone()
+            } else if !cluster.shared_callees.is_empty() {
+                format!(
+                    "shared rare callees ({})",
+                    cluster
+                        .shared_callees
+                        .iter()
+                        .take(4)
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            } else {
+                "duplicated job".to_string()
+            };
+            let job_label = job_label_owned.as_str();
             let total_files = 2 + cluster.extra_members.len();
             let cross_pkg = package_bucket(&f_a.file) != package_bucket(&f_b.file);
             let diff_names = !f_a.name.eq_ignore_ascii_case(&f_b.name);
@@ -667,6 +869,18 @@ fn extract_semantic_functions(
             }
             let code = clip_utf8(&raw_code, 2600).to_string();
             let body_hash = hash_normalized_body(&ir.language, &raw_code);
+            let mut callees: HashSet<String> = HashSet::new();
+            for node in &func.nodes {
+                if let RvsdgOp::Call { callee, .. } = &node.op
+                    && callee.len() >= 4
+                    && callee != short_name
+                    && !callee.starts_with("set")
+                    && !UBIQUITOUS_CALLEES.contains(&callee.as_str())
+                {
+                    callees.insert(callee.clone());
+                }
+            }
+            let drift_markers = extract_source_drift_markers(&raw_code);
             out.push(SemanticFunc {
                 idx: 0,
                 file: ir.file_path.clone(),
@@ -678,25 +892,16 @@ fn extract_semantic_functions(
                 code,
                 body_hash,
                 tokens,
+                callees,
+                drift_markers,
                 in_scope: file_in_scope,
             });
         }
     }
 
-    // Prioritize in-scope functions and utility/core/parser/auth/security modules when capping large repos.
-    if out.len() > MAX_FUNCS_PER_REPO {
-        out.sort_by(|a, b| {
-            (!a.in_scope)
-                .cmp(&(!b.in_scope))
-                .then_with(|| (!is_priority_module(&a.file)).cmp(&(!is_priority_module(&b.file))))
-                .then_with(|| b.loc.cmp(&a.loc))
-                .then_with(|| a.file.cmp(&b.file))
-                .then_with(|| a.line.cmp(&b.line))
-        });
-        out.truncate(MAX_FUNCS_PER_REPO);
-    } else {
-        out.sort_by(|a, b| a.file.cmp(&b.file).then_with(|| a.line.cmp(&b.line)));
-    }
+    // Keep deterministic ordering across 100% of extracted functions (no 240-cap truncation here
+    // so $0 Rare-Callee IDF retrieval can index the entire repository).
+    out.sort_by(|a, b| a.file.cmp(&b.file).then_with(|| a.line.cmp(&b.line)));
     for (idx, f) in out.iter_mut().enumerate() {
         f.idx = idx;
     }
@@ -1044,6 +1249,180 @@ fn pair_already_emitted(
     ))
 }
 
+/// Stage 2A ($0, whole-repo): Rare-Callee IDF retrieval.
+/// Finds cross-file parallel reinventions across 100% of indexed functions by building an inverted
+/// index over rare callees (`df in [2..=12]`), scoring pairs by IDF cosine similarity + asymmetric
+/// drift-marker boost (`+0.28`) + same-package boost (`+0.12`).
+fn retrieve_rare_callee_idf_clusters(
+    funcs: &[SemanticFunc],
+    since_changed_files: Option<&HashSet<String>>,
+    already_emitted_pairs: &HashSet<(String, String, String, String)>,
+    limit: usize,
+) -> Vec<CandidateCluster> {
+    if funcs.len() < 2 || limit == 0 {
+        return Vec::new();
+    }
+
+    let mut df: BTreeMap<&str, usize> = BTreeMap::new();
+    for f in funcs {
+        for c in &f.callees {
+            *df.entry(c.as_str()).or_insert(0) += 1;
+        }
+    }
+
+    let n_docs = funcs.len().max(1) as f64;
+    let mut idf: HashMap<&str, f64> = HashMap::new();
+    let mut inv: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+    for (&callee, &cnt) in &df {
+        if (2..=12).contains(&cnt) {
+            idf.insert(callee, ((n_docs + 1.0) / (cnt as f64 + 1.0)).ln() + 1.0);
+        }
+    }
+    if idf.is_empty() {
+        return Vec::new();
+    }
+
+    let mut func_rare: Vec<Vec<&str>> = Vec::with_capacity(funcs.len());
+    for (idx, f) in funcs.iter().enumerate() {
+        let mut rc: Vec<&str> = f
+            .callees
+            .iter()
+            .map(String::as_str)
+            .filter(|c| idf.contains_key(c))
+            .collect();
+        rc.sort_unstable();
+        for &c in &rc {
+            inv.entry(c).or_default().push(idx);
+        }
+        func_rare.push(rc);
+    }
+
+    let mut pair_shared: BTreeMap<(usize, usize), BTreeSet<&str>> = BTreeMap::new();
+    for (&callee, idxs) in &inv {
+        if idxs.len() < 2 || idxs.len() > 12 {
+            continue;
+        }
+        for i in 0..idxs.len() {
+            for j in (i + 1)..idxs.len() {
+                let u = idxs[i].min(idxs[j]);
+                let v = idxs[i].max(idxs[j]);
+                if funcs[u].file == funcs[v].file {
+                    continue;
+                }
+                pair_shared.entry((u, v)).or_default().insert(callee);
+            }
+        }
+    }
+
+    let mut scored: Vec<CandidateCluster> = Vec::new();
+    for ((u, v), shared) in pair_shared {
+        if shared.len() < 3 {
+            continue;
+        }
+        let fa = &funcs[u];
+        let fb = &funcs[v];
+        if !fa.in_scope && !fb.in_scope {
+            continue;
+        }
+        if let Some(changed) = since_changed_files
+            && !changed.contains(&fa.file)
+            && !changed.contains(&fb.file)
+        {
+            continue;
+        }
+        if fa.name.eq_ignore_ascii_case(&fb.name) {
+            continue;
+        }
+        if direct_call_between(fa, fb) || pair_already_emitted(fa, fb, already_emitted_pairs) {
+            continue;
+        }
+        // Skip thin provider factory boilerplate pairs (`createFoo` vs `createBar` in provider dirs)
+        if fa.name.starts_with("create")
+            && fb.name.starts_with("create")
+            && fa.file.contains("provider")
+            && fb.file.contains("provider")
+        {
+            continue;
+        }
+        let tok_jac = token_jaccard(&fa.tokens, &fb.tokens);
+        if tok_jac >= 0.72 {
+            continue;
+        }
+        let num: f64 = shared
+            .iter()
+            .map(|c| {
+                let w = idf.get(c).copied().unwrap_or(1.0);
+                w * w
+            })
+            .sum();
+        let d1: f64 = func_rare[u]
+            .iter()
+            .map(|c| {
+                let w = idf.get(c).copied().unwrap_or(1.0);
+                w * w
+            })
+            .sum::<f64>()
+            .sqrt();
+        let d2: f64 = func_rare[v]
+            .iter()
+            .map(|c| {
+                let w = idf.get(c).copied().unwrap_or(1.0);
+                w * w
+            })
+            .sum::<f64>()
+            .sqrt();
+        let cos = if d1 > 0.0 && d2 > 0.0 {
+            num / (d1 * d2)
+        } else {
+            0.0
+        };
+        if cos < 0.46 {
+            continue;
+        }
+        let has_asym_drift = fa.drift_markers != fb.drift_markers;
+        let same_pkg = package_bucket(&fa.file) == package_bucket(&fb.file);
+        let score = cos * (1.0 + 0.08 * shared.len() as f64)
+            + if has_asym_drift { 0.28 } else { 0.0 }
+            + if same_pkg { 0.12 } else { 0.0 };
+        scored.push(CandidateCluster {
+            primary_idx: u,
+            secondary_idx: v,
+            extra_members: Vec::new(),
+            shared_callees: shared.into_iter().take(8).map(str::to_string).collect(),
+            token_overlap: tok_jac,
+            score,
+        });
+    }
+
+    scored.sort_by(|a, b| {
+        b.score
+            .partial_cmp(&a.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| funcs[a.primary_idx].file.cmp(&funcs[b.primary_idx].file))
+            .then_with(|| {
+                funcs[a.secondary_idx]
+                    .file
+                    .cmp(&funcs[b.secondary_idx].file)
+            })
+    });
+
+    // Deduplicate so one prolific function does not dominate all verification slots
+    let mut used: HashSet<usize> = HashSet::new();
+    let mut out = Vec::new();
+    for c in scored {
+        if used.contains(&c.primary_idx) || used.contains(&c.secondary_idx) {
+            continue;
+        }
+        used.insert(c.primary_idx);
+        used.insert(c.secondary_idx);
+        out.push(c);
+        if out.len() >= limit {
+            break;
+        }
+    }
+    out
+}
+
 fn build_candidate_clusters(
     funcs: &[SemanticFunc],
     cards: &HashMap<usize, JobCard>,
@@ -1237,6 +1616,7 @@ fn build_candidate_clusters(
             primary_idx: p,
             secondary_idx: s,
             extra_members,
+            shared_callees: Vec::new(),
             token_overlap: syn_ov,
             score,
         });
@@ -1436,13 +1816,14 @@ fn format_func_block(
     include_rich: bool,
 ) -> String {
     let mut out = format!(
-        "### Function {label}: `{}:{}` (`{}`, {} LOC)\nJob card: {}\n",
-        f.file,
-        f.line,
-        f.qual_name,
-        f.loc,
-        c.map(|x| x.job.as_str()).unwrap_or(""),
+        "### Function {label}: `{}:{}` (`{}`, {} LOC)\n",
+        f.file, f.line, f.qual_name, f.loc,
     );
+    if let Some(card) = c
+        && !card.job.is_empty()
+    {
+        out.push_str(&format!("Job card: {}\n", card.job));
+    }
     if include_rich {
         if !ctx.enclosing_scope.is_empty() {
             out.push_str(&format!("Enclosing scope: `{}`\n", ctx.enclosing_scope));
@@ -1660,6 +2041,8 @@ mod tests {
             code: code.to_string(),
             body_hash: hash_normalized_body("ts", code),
             tokens: tokenize_code(code),
+            callees: HashSet::new(),
+            drift_markers: extract_source_drift_markers(code),
             in_scope: true,
         }
     }
@@ -1813,5 +2196,64 @@ export function run(a: OpenAIAdapter, tok: string) {
             "}",
         ];
         assert_eq!(count_executable_loc("typescript", &ts), 3);
+    }
+
+    #[test]
+    fn rare_callee_idf_retrieves_drifted_type4_pair_at_zero_llm_cost() {
+        let mut redis = mk_func(
+            0,
+            "libs/agno/vectordb/redis/redisdb.py",
+            "_parse_redis_hash",
+            "def _parse_redis_hash(self, doc, user_id):\n    base_id = doc.id or hash_string_sha256(doc.content)\n    doc_dict['id'] = self._scoped_doc_id(base_id, user_id)\n    if not doc.embedding:\n        doc.embed(self.embedder)\n    doc_dict['embedding'] = array_to_buffer(doc.embedding, 'float32')\n    return doc_dict",
+        );
+        redis.callees = [
+            "hash_string_sha256",
+            "_scoped_doc_id",
+            "embed",
+            "array_to_buffer",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+
+        let mut valkey = mk_func(
+            1,
+            "libs/agno/vectordb/valkey/valkeydb.py",
+            "_parse_hash",
+            "def _parse_hash(self, doc, user_id):\n    base_id = doc.id or hash_string_sha256(doc.content)\n    doc_dict['id'] = self._scoped_doc_id(base_id, user_id)\n    if not doc.embedding:\n        doc.embed(self.embedder)\n    if not all(math.isfinite(v) for v in doc.embedding):\n        raise ValueError('non-finite')\n    doc_dict['embedding'] = _float_list_to_bytes(doc.embedding)\n    return doc_dict",
+        );
+        valkey.callees = [
+            "hash_string_sha256",
+            "_scoped_doc_id",
+            "embed",
+            "_float_list_to_bytes",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        valkey.drift_markers = extract_source_drift_markers(&valkey.code);
+
+        let unrelated = mk_func(
+            2,
+            "libs/agno/utils/misc.py",
+            "unrelated_helper",
+            "def unrelated_helper(x):\n    return format_other(x)",
+        );
+
+        let funcs = vec![redis, valkey, unrelated];
+        let clusters = retrieve_rare_callee_idf_clusters(&funcs, None, &HashSet::new(), 10);
+        assert_eq!(clusters.len(), 1);
+        assert_eq!(clusters[0].primary_idx, 0);
+        assert_eq!(clusters[0].secondary_idx, 1);
+        assert!(
+            clusters[0]
+                .shared_callees
+                .contains(&"_scoped_doc_id".to_string())
+        );
+        assert!(
+            clusters[0]
+                .shared_callees
+                .contains(&"hash_string_sha256".to_string())
+        );
     }
 }

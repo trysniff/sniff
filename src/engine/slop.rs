@@ -31,6 +31,7 @@ pub(crate) enum SlopKind {
     WheelReinvention,
     DuplicatedKnowledge,
     ScatteredHelper,
+    RepeatedInlineBlock,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -758,6 +759,8 @@ struct CloneFingerprint<'a> {
     func: &'a RvsdgFunction,
     loc: usize,
     op_count: usize,
+    has_try: bool,
+    gamma_count: usize,
     bag: BTreeMap<String, usize>,
     total_weight: usize,
     bucket_keys: Vec<String>,
@@ -768,6 +771,27 @@ fn build_clone_fingerprints<'a>(
     min_loc: usize,
     min_ops: usize,
 ) -> Vec<CloneFingerprint<'a>> {
+    // Pre-pass: compute repo-wide callee document frequency so bucketing prioritizes the
+    // RAREST domain callees (IDF) rather than the first 4 alphabetically (which often hit
+    // ubiquitous builtins like `Array`, `Error`, `Object` and overflow the 45-entry bucket cap).
+    let mut callee_df: HashMap<&str, usize> = HashMap::new();
+    for &(_, func) in all_funcs {
+        let loc = func.end_line.saturating_sub(func.start_line) + 1;
+        if loc < min_loc || is_ignored_wrapper_name(&func.name) {
+            continue;
+        }
+        let mut seen_in_func: HashSet<&str> = HashSet::new();
+        for n in &func.nodes {
+            if let RvsdgOp::Call { callee, .. } = &n.op
+                && callee.len() >= 4
+                && !is_trivial_shared_callee(callee)
+                && seen_in_func.insert(callee.as_str())
+            {
+                *callee_df.entry(callee.as_str()).or_insert(0) += 1;
+            }
+        }
+    }
+
     let mut fps = Vec::new();
     for &(file, func) in all_funcs {
         let loc = func.end_line.saturating_sub(func.start_line) + 1;
@@ -776,9 +800,18 @@ fn build_clone_fingerprints<'a>(
         }
         let mut bag = BTreeMap::<String, usize>::new();
         let mut op_count = 0usize;
+        let mut has_try = false;
+        let mut gamma_count = 0usize;
         let mut callees = BTreeSet::<String>::new();
 
         for n in &func.nodes {
+            if !has_try
+                && n.path_conds.iter().any(
+                    |pc| matches!(&func.node(pc.cond).op, RvsdgOp::Unknown(s) if s == "try_body"),
+                )
+            {
+                has_try = true;
+            }
             let tag = op_kind_tag(&n.op);
             if tag.is_empty() {
                 continue;
@@ -806,6 +839,7 @@ fn build_clone_fingerprints<'a>(
                     else_val,
                     ..
                 } => {
+                    gamma_count += 1;
                     let ct = op_kind_tag(&func.node(*cond).op);
                     let tt = op_kind_tag(&func.node(*then_val).op);
                     let et = op_kind_tag(&func.node(*else_val).op);
@@ -824,11 +858,27 @@ fn build_clone_fingerprints<'a>(
             continue;
         }
         let total_weight: usize = bag.values().sum();
-        let mut bucket_keys: Vec<String> = callees
-            .into_iter()
-            .filter(|c| c.len() >= 5)
-            .take(4)
+        // Pick up to 8 rarest non-trivial callees (IDF-ordered, df in [2..=45]) with fallback
+        // to any non-trivial callee >= 5 chars so small synthetic test fixtures still bucket.
+        let mut ranked_callees: Vec<(usize, String)> = callees
+            .iter()
+            .filter(|c| c.len() >= 4 && !is_trivial_shared_callee(c))
+            .map(|c| {
+                let df = callee_df.get(c.as_str()).copied().unwrap_or(usize::MAX);
+                (df, c.clone())
+            })
+            .filter(|&(df, _)| (2..=45).contains(&df))
             .collect();
+        ranked_callees.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let mut bucket_keys: Vec<String> =
+            ranked_callees.into_iter().take(8).map(|(_, c)| c).collect();
+        if bucket_keys.is_empty() {
+            bucket_keys = callees
+                .into_iter()
+                .filter(|c| c.len() >= 5)
+                .take(4)
+                .collect();
+        }
         if bucket_keys.is_empty() {
             continue;
         }
@@ -838,6 +888,8 @@ fn build_clone_fingerprints<'a>(
             func,
             loc,
             op_count,
+            has_try,
+            gamma_count,
             bag,
             total_weight,
             bucket_keys,
@@ -1195,7 +1247,7 @@ fn detect_s3_semantic_clone_pairs(
     }
 
     let mut checked_pairs = HashSet::<(usize, usize)>::new();
-    let mut scored_pairs: Vec<(f64, usize, usize)> = Vec::new();
+    let mut scored_pairs: Vec<(f64, f64, bool, usize, usize)> = Vec::new();
 
     for indices in buckets.values() {
         if indices.len() < 2 || indices.len() > 45 {
@@ -1222,26 +1274,43 @@ fn detect_s3_semantic_clone_pairs(
                 ) {
                     continue;
                 }
-                // Quick size ratio filter.
+                // Quick size ratio filter: relax slightly for drifted twins in the same package/file
+                // so a missing guard block (`try/catch`, validation branch) does not hide the pair.
                 let min_ops = fa.op_count.min(fb.op_count);
                 let max_ops = fa.op_count.max(fb.op_count);
-                if min_ops * 5 < max_ops * 4 {
-                    continue;
-                }
+                let same_pkg = same_monorepo_package(fa.file, fb.file);
+                let asym_try = fa.has_try != fb.has_try;
+                let asym_throw = fa.func.throw_nodes.is_empty() != fb.func.throw_nodes.is_empty();
+                let asym_gamma = fa.gamma_count.abs_diff(fb.gamma_count) >= 2;
+                let has_structural_drift = asym_try || asym_throw || asym_gamma;
                 let sim = weighted_jaccard(&fa.bag, fa.total_weight, &fb.bag, fb.total_weight);
-                if sim < 0.85 {
+                let qualifies_verbatim = min_ops * 5 >= max_ops * 4 && sim >= 0.85;
+                let qualifies_drifted_twin = same_pkg
+                    && has_structural_drift
+                    && min_ops * 10 >= max_ops * 6
+                    && (0.72..0.97).contains(&sim);
+                if !qualifies_verbatim && !qualifies_drifted_twin {
                     continue;
                 }
-                scored_pairs.push((sim, a, b));
+                let rank_score = sim
+                    + if has_structural_drift && sim < 0.98 {
+                        0.20
+                    } else {
+                        0.0
+                    };
+                scored_pairs.push((rank_score, sim, has_structural_drift, a, b));
             }
         }
     }
 
     // Sort candidate pairs deterministically BEFORE greedy clique deduplication so `--since`
     // base and head scans always pair multi-copy clones identically (no HashMap-order refires).
-    scored_pairs.sort_by(|&(sim1, a1, b1), &(sim2, a2, b2)| {
-        sim2.partial_cmp(&sim1)
+    // Drift-First ranking prioritizes 72-97% drifted twins with asymmetric guards/branches above
+    // 100% identical boilerplate so real bug-drift is never starved by `select_balanced_slop`.
+    scored_pairs.sort_by(|&(r1, sim1, _, a1, b1), &(r2, sim2, _, a2, b2)| {
+        r2.partial_cmp(&r1)
             .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| sim2.partial_cmp(&sim1).unwrap_or(std::cmp::Ordering::Equal))
             .then_with(|| fps[a1].file.cmp(fps[a2].file))
             .then_with(|| fps[a1].func.qual_name.cmp(&fps[a2].func.qual_name))
             .then_with(|| fps[a1].func.start_line.cmp(&fps[a2].func.start_line))
@@ -1253,7 +1322,7 @@ fn detect_s3_semantic_clone_pairs(
     let mut results = Vec::new();
     let mut used_funcs = HashSet::<usize>::new();
 
-    for (sim, a, b) in scored_pairs {
+    for (rank_score, sim, has_structural_drift, a, b) in scored_pairs {
         // Deduplicate transitive clone cliques (only emit top pair per function).
         if used_funcs.contains(&a) || used_funcs.contains(&b) {
             continue;
@@ -1272,6 +1341,21 @@ fn detect_s3_semantic_clone_pairs(
             }
             _ => String::new(),
         };
+        let mut drift_tags: Vec<&str> = Vec::new();
+        if fa.has_try != fb.has_try {
+            drift_tags.push("asymmetric try/catch");
+        }
+        if fa.func.throw_nodes.is_empty() != fb.func.throw_nodes.is_empty() {
+            drift_tags.push("asymmetric throw/raise");
+        }
+        if fa.gamma_count.abs_diff(fb.gamma_count) >= 2 {
+            drift_tags.push("divergent guard branches");
+        }
+        let drift_note = if !drift_tags.is_empty() {
+            format!(" [drift: {}]", drift_tags.join(", "))
+        } else {
+            String::new()
+        };
         results.push(StructuralSlopCandidate {
             kind: SlopKind::SemanticClonePair,
             primary_file: fa.file.to_string(),
@@ -1285,7 +1369,7 @@ fn detect_s3_semantic_clone_pairs(
             related_files: Vec::new(),
             cluster_key: None,
             proof_fact: format!(
-                "{} RVSDG semantic clone ({:.0}% structural/dataflow overlap): `{}` ({} LOC) vs `{}` ({} LOC){cross_package_note}",
+                "{} RVSDG semantic clone ({:.0}% structural/dataflow overlap): `{}` ({} LOC) vs `{}` ({} LOC){drift_note}{cross_package_note}",
                 if cross_file { "Cross-file" } else { "Same-file" },
                 sim * 100.0,
                 fa.func.qual_name,
@@ -1294,7 +1378,7 @@ fn detect_s3_semantic_clone_pairs(
                 fb.loc
             ),
             binary_question: format!(
-                "`{}` ({}:{}, {} LOC) and `{}` ({}:{}, {} LOC) share {:.0}% identical normalized RVSDG dataflow/control-flow structure{cross_package_note}. Should these be unified into a shared helper, or is there a concrete engineering reason to keep them separate?",
+                "`{}` ({}:{}, {} LOC) and `{}` ({}:{}, {} LOC) share {:.0}% identical normalized RVSDG dataflow/control-flow structure{drift_note}{cross_package_note}. Should these be unified into a shared helper (or their missing guard/branch drift reconciled), or is there a concrete engineering reason to keep them separate?",
                 fa.func.qual_name,
                 fa.file,
                 fa.func.start_line,
@@ -1305,9 +1389,8 @@ fn detect_s3_semantic_clone_pairs(
                 fb.loc,
                 sim * 100.0
             ),
-            score: sim
-                + if cross_file { 0.05 } else { 0.0 }
-                - if !cross_package_note.is_empty() {
+            score: rank_score
+                - if !cross_package_note.is_empty() && !has_structural_drift {
                     0.08
                 } else {
                     0.0
@@ -3544,6 +3627,180 @@ fn func_returns_empty_or_false(func: &RvsdgFunction) -> bool {
 /// language family, gated by RVSDG body similarity (preventing name-only collisions) and enriched
 /// with behavioral-divergence analysis and canonical-copy selection.
 pub(crate) fn detect_s9_scattered_helpers(cone: &LocalConeIndex) -> Vec<StructuralSlopCandidate> {
+    detect_s9_scattered_helpers_with_sources(cone, None)
+}
+
+fn is_example_or_cookbook_path(rel: &str) -> bool {
+    rel.split('/').any(|seg| {
+        let lower = seg.to_ascii_lowercase();
+        matches!(
+            lower.as_str(),
+            "examples"
+                | "example"
+                | "cookbook"
+                | "cookbooks"
+                | "fixtures"
+                | "fixture"
+                | "benchmarks"
+                | "benchmark"
+                | "evals"
+                | "eval"
+                | "test-utils"
+                | "testing"
+                | "tests"
+                | "__mocks__"
+        ) || lower.ends_with("_tests")
+            || lower.ends_with("_test")
+    })
+}
+
+fn is_extra_generic_drift_helper_name(norm: &str) -> bool {
+    matches!(
+        norm,
+        "setup"
+            | "reset"
+            | "cleanup"
+            | "dispose"
+            | "destroy"
+            | "flush"
+            | "connect"
+            | "disconnect"
+            | "subscribe"
+            | "publish"
+            | "emit"
+            | "retry"
+            | "compare"
+            | "serialize"
+            | "deserialize"
+            | "tojson"
+            | "fromjson"
+            | "tostring"
+            | "fromstring"
+            | "tostruct"
+            | "default"
+            | "options"
+            | "client"
+            | "handle"
+            | "execute"
+            | "process"
+            | "convert"
+            | "transform"
+            | "normalize"
+            | "resolve"
+            | "validate"
+            | "create"
+            | "update"
+            | "delete"
+            | "remove"
+    )
+}
+
+fn extract_func_source_slice(
+    sources: Option<&HashMap<String, String>>,
+    rel: &str,
+    func: &RvsdgFunction,
+) -> Option<String> {
+    let src = sources?.get(rel)?;
+    let lines: Vec<&str> = src.lines().collect();
+    if lines.is_empty() || func.start_line == 0 {
+        return None;
+    }
+    let lo = func.start_line.saturating_sub(1).min(lines.len());
+    let hi = func.end_line.min(lines.len());
+    if lo >= hi {
+        return None;
+    }
+    Some(lines[lo..hi].join("\n"))
+}
+
+fn extract_ident_token_set(code: &str) -> HashSet<String> {
+    let mut out = HashSet::new();
+    let bytes = code.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            if i - start >= 3 {
+                out.insert(code[start..i].to_ascii_lowercase());
+            }
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+fn token_set_jaccard(a: &HashSet<String>, b: &HashSet<String>) -> f64 {
+    if a.is_empty() && b.is_empty() {
+        return 0.0;
+    }
+    let inter = a.intersection(b).count();
+    let union = a.len() + b.len() - inter;
+    if union == 0 {
+        0.0
+    } else {
+        inter as f64 / union as f64
+    }
+}
+
+/// Detect concrete defensive/guard constructs in source code so `S9-Drift` can spot when one
+/// copy of a duplicated helper has a fix/guard the other copy omits.
+pub(crate) fn extract_source_drift_markers(code: &str) -> BTreeSet<&'static str> {
+    let mut m = BTreeSet::new();
+    if code.contains("try {") || code.contains("try{") || code.contains("try:") {
+        m.insert("try/catch");
+    }
+    if code.contains("finally {") || code.contains("finally{") || code.contains("finally:") {
+        m.insert("try/finally");
+    }
+    if code.contains("Array.isArray") || code.contains("isinstance(") {
+        m.insert("type/array-guard");
+    }
+    if code.contains("abortSignal")
+        || code.contains("AbortController")
+        || code.contains("signal?.aborted")
+    {
+        m.insert("abort-signal");
+    }
+    if code.contains("setTimeout(") {
+        m.insert("deferred-timeout");
+    }
+    if code.contains("flag: 'wx'") || code.contains("flag: \"wx\"") || code.contains("O_EXCL") {
+        m.insert("exclusive-wx-flag");
+    }
+    if code.contains(".filter(") {
+        m.insert("filter-guard");
+    }
+    if code.contains("throw new ") || code.contains("raise ") {
+        m.insert("throw/raise");
+    }
+    if code.contains("exit(") || code.contains("process.exit(") || code.contains("sys.exit(") {
+        m.insert("process-exit");
+    }
+    if code.contains(".cause") || code.contains("\"cause\" in") || code.contains("'cause' in") {
+        m.insert("error-cause-check");
+    }
+    if code.contains("isfinite(") || code.contains("Number.isFinite(") {
+        m.insert("finite-guard");
+    }
+    if code.contains("sanitize") {
+        m.insert("sanitization");
+    }
+    m
+}
+
+/// S9 + S9-Drift: Detect both (a) scattered helpers across `>= 3` files (3–35 LOC) and
+/// (b) diverged 2-copy same-name helpers (4–70 LOC) where one copy has a concrete guard/fix
+/// or structural divergence the other copy omits ("Find the copy you forgot to fix").
+pub(crate) fn detect_s9_scattered_helpers_with_sources(
+    cone: &LocalConeIndex,
+    sources: Option<&HashMap<String, String>>,
+) -> Vec<StructuralSlopCandidate> {
     // Count repo-wide call-site fan-in per short callee name to help rank the canonical copy.
     let mut caller_counts: HashMap<&str, usize> = HashMap::new();
     for ir in cone.files.values() {
@@ -3556,14 +3813,19 @@ pub(crate) fn detect_s9_scattered_helpers(cone: &LocalConeIndex) -> Vec<Structur
         }
     }
 
-    // Group candidate top-level helpers by (lang_family, normalized_name).
+    // Group candidate top-level helpers by (lang_family, normalized_name):
+    // - `groups`: 3-35 LOC for classic 3+ file S9 scattered clusters
+    // - `drift_groups`: 4-70 LOC for 2-copy (or 3-4 copy >35L) diverged helper detection
     let mut groups: BTreeMap<(&'static str, String), BTreeMap<&str, &RvsdgFunction>> =
+        BTreeMap::new();
+    let mut drift_groups: BTreeMap<(&'static str, String), BTreeMap<&str, &RvsdgFunction>> =
         BTreeMap::new();
     for (rel, ir) in &cone.files {
         if is_version_snapshot_path(rel) {
             continue;
         }
         let lf = lang_family(&ir.language);
+        let is_example = is_example_or_cookbook_path(rel);
         for func in &ir.functions {
             // Top-level module helpers only (skip methods on classes/impls).
             if func.qual_name != func.name {
@@ -3583,22 +3845,33 @@ pub(crate) fn detect_s9_scattered_helpers(cone: &LocalConeIndex) -> Vec<Structur
                 continue;
             }
             let loc = func.loc();
-            if !(3..=35).contains(&loc) {
-                continue;
-            }
             let norm = normalize_helper_name(&func.name);
             if norm.len() < 5 || is_generic_scattered_helper_name(&norm) {
                 continue;
             }
-            groups
-                .entry((lf, norm))
-                .or_default()
-                .entry(rel.as_str())
-                .or_insert(func);
+            if (3..=35).contains(&loc) {
+                groups
+                    .entry((lf, norm.clone()))
+                    .or_default()
+                    .entry(rel.as_str())
+                    .or_insert(func);
+            }
+            if !is_example
+                && (4..=70).contains(&loc)
+                && norm.len() >= 7
+                && !is_extra_generic_drift_helper_name(&norm)
+            {
+                drift_groups
+                    .entry((lf, norm))
+                    .or_default()
+                    .entry(rel.as_str())
+                    .or_insert(func);
+            }
         }
     }
 
     let mut results = Vec::new();
+    let mut emitted_keys: HashSet<(&'static str, String)> = HashSet::new();
     for ((lf, norm), by_file) in groups {
         if by_file.len() < 3 {
             continue;
@@ -3751,6 +4024,7 @@ pub(crate) fn detect_s9_scattered_helpers(cone: &LocalConeIndex) -> Vec<Structur
         };
         let other_files: Vec<&str> = files.iter().copied().filter(|f| *f != canon_file).collect();
 
+        emitted_keys.insert((lf, norm.clone()));
         results.push(StructuralSlopCandidate {
             kind: SlopKind::ScatteredHelper,
             primary_file: prim_file.to_string(),
@@ -3786,7 +4060,432 @@ pub(crate) fn detect_s9_scattered_helpers(cone: &LocalConeIndex) -> Vec<Structur
         });
     }
 
+    // S9-Drift: 2-copy (or 3-4 copy >35L) diverged same-name helpers that fell through the gap
+    // between S9 (`>= 3` files, `<= 35` LOC) and S3 (`>= 15` LOC, `>= 85%` similarity).
+    for ((lf, norm), by_file) in drift_groups {
+        if emitted_keys.contains(&(lf, norm.clone())) {
+            continue;
+        }
+        let entries: Vec<(&str, &RvsdgFunction)> = by_file.into_iter().collect();
+        let qualifies_count = entries.len() == 2
+            || ((3..=4).contains(&entries.len()) && entries.iter().any(|(_, f)| f.loc() > 35));
+        if !qualifies_count {
+            continue;
+        }
+        let files: Vec<&str> = entries.iter().map(|(f, _)| *f).collect();
+        if is_cross_sdk_mirror_cluster(&files) {
+            continue;
+        }
+
+        // Select the pair to compare (for 2 copies, the only pair; for 3-4 copies, shortest vs longest).
+        let (file_a, fn_a, file_b, fn_b) = if entries.len() == 2 {
+            (entries[0].0, entries[0].1, entries[1].0, entries[1].1)
+        } else {
+            let mut sorted = entries.clone();
+            sorted.sort_by(|a, b| a.1.loc().cmp(&b.1.loc()).then_with(|| a.0.cmp(b.0)));
+            let first = sorted[0];
+            let last = sorted[sorted.len() - 1];
+            (first.0, first.1, last.0, last.1)
+        };
+
+        let src_a = extract_func_source_slice(sources, file_a, fn_a);
+        let src_b = extract_func_source_slice(sources, file_b, fn_b);
+
+        let (sim, asym_markers): (f64, Vec<&'static str>) = match (&src_a, &src_b) {
+            (Some(sa), Some(sb)) => {
+                let norm_a: String = sa.split_whitespace().collect::<Vec<_>>().join(" ");
+                let norm_b: String = sb.split_whitespace().collect::<Vec<_>>().join(" ");
+                if norm_a == norm_b {
+                    continue;
+                }
+                let tok_a = extract_ident_token_set(sa);
+                let tok_b = extract_ident_token_set(sb);
+                let jac = token_set_jaccard(&tok_a, &tok_b);
+                if !(0.35..=0.94).contains(&jac) {
+                    continue;
+                }
+                let ma = extract_source_drift_markers(sa);
+                let mb = extract_source_drift_markers(sb);
+                let asym: Vec<&'static str> = ma.symmetric_difference(&mb).copied().collect();
+                (jac, asym)
+            }
+            _ => {
+                let bag_a = build_short_helper_bag(fn_a);
+                let bag_b = build_short_helper_bag(fn_b);
+                let jac = bag_weighted_jaccard(&bag_a, &bag_b);
+                if !(0.25..0.99).contains(&jac) {
+                    continue;
+                }
+                (jac, Vec::new())
+            }
+        };
+
+        let throw_diff = fn_a.throw_nodes.is_empty() != fn_b.throw_nodes.is_empty();
+        let async_diff = fn_a.is_async != fn_b.is_async;
+        let arity_diff = fn_a.params.len() != fn_b.params.len();
+        let loc_diff = fn_a.loc().abs_diff(fn_b.loc());
+        let has_concrete_drift = !asym_markers.is_empty() || throw_diff || async_diff || arity_diff;
+        if !(has_concrete_drift || (loc_diff >= 2 && sim >= 0.45)) {
+            continue;
+        }
+
+        // Order so the shorter / less-guarded copy is `primary` (the likely copy missing the fix)
+        // and the longer / guarded copy is `secondary` (the reference copy).
+        let a_guard_score = usize::from(!fn_a.throw_nodes.is_empty()) * 2
+            + src_a
+                .as_deref()
+                .map(|s| extract_source_drift_markers(s).len())
+                .unwrap_or(0);
+        let b_guard_score = usize::from(!fn_b.throw_nodes.is_empty()) * 2
+            + src_b
+                .as_deref()
+                .map(|s| extract_source_drift_markers(s).len())
+                .unwrap_or(0);
+        let ((prim_file, prim_fn), (sec_file, sec_fn)) =
+            if (a_guard_score, fn_a.loc()) <= (b_guard_score, fn_b.loc()) {
+                ((file_a, fn_a), (file_b, fn_b))
+            } else {
+                ((file_b, fn_b), (file_a, fn_a))
+            };
+
+        let mut drift_notes: Vec<String> = Vec::new();
+        if !asym_markers.is_empty() {
+            drift_notes.push(format!("asymmetric guards: {}", asym_markers.join(", ")));
+        }
+        if throw_diff {
+            drift_notes
+                .push("error-handling drift: one throws/raises, the other does not".to_string());
+        }
+        if async_diff {
+            drift_notes.push("async vs sync drift".to_string());
+        }
+        if arity_diff {
+            drift_notes.push(format!(
+                "arity {} vs {}",
+                prim_fn.params.len(),
+                sec_fn.params.len()
+            ));
+        }
+        drift_notes.push(format!("LOC {} vs {}", prim_fn.loc(), sec_fn.loc()));
+
+        let same_pkg = same_monorepo_package(prim_file, sec_file);
+        let cross_pkg = if !same_pkg { " (cross-package)" } else { "" };
+
+        results.push(StructuralSlopCandidate {
+            kind: SlopKind::ScatteredHelper,
+            primary_file: prim_file.to_string(),
+            primary_function: prim_fn.qual_name.clone(),
+            primary_line: prim_fn.start_line,
+            primary_end_line: prim_fn.end_line,
+            secondary_file: Some(sec_file.to_string()),
+            secondary_function: Some(sec_fn.qual_name.clone()),
+            secondary_line: Some(sec_fn.start_line),
+            secondary_end_line: Some(sec_fn.end_line),
+            related_files: files.iter().map(|f| (*f).to_string()).collect(),
+            cluster_key: Some(format!("s9:drift:{lf}:{norm}")),
+            proof_fact: format!(
+                "Diverged {}-copy helper `{}` across {} files{cross_pkg} (behavioral drift: {}; {:.0}% overlap). Copy A: `{prim_file}:{}` ({}L) vs Copy B: `{sec_file}:{}` ({}L)",
+                entries.len(),
+                sec_fn.name,
+                entries.len(),
+                drift_notes.join("; "),
+                sim * 100.0,
+                prim_fn.start_line,
+                prim_fn.loc(),
+                sec_fn.start_line,
+                sec_fn.loc(),
+            ),
+            binary_question: format!(
+                "Helper `{}` is defined in {} files with concrete behavioral drift ({}). Compare `{prim_file}:{}` against `{sec_file}:{}`: is one copy missing a guard/fix/edge-case present in the other (or are these drifted copies of the same helper worth reconciling) (YES), or are they intentionally distinct helpers (NO)?",
+                sec_fn.name,
+                entries.len(),
+                drift_notes.join("; "),
+                prim_fn.start_line,
+                sec_fn.start_line,
+            ),
+            score: 0.94
+                + if !asym_markers.is_empty() { 0.05 } else { 0.0 }
+                + if same_pkg { 0.02 } else { 0.0 },
+        });
+    }
+
     results
+}
+
+fn is_s11_excluded_path(rel: &str) -> bool {
+    let lower = rel.to_ascii_lowercase();
+    if is_version_snapshot_path(rel) || is_example_or_cookbook_path(rel) {
+        return true;
+    }
+    if lower.contains(".config.")
+        || lower.ends_with(".d.ts")
+        || lower.ends_with("/types.ts")
+        || lower == "types.ts"
+        || lower.ends_with("/index.ts")
+        || lower == "index.ts"
+        || lower.ends_with("/__init__.py")
+        || lower == "__init__.py"
+        || lower.ends_with("/mod.rs")
+        || lower == "mod.rs"
+        || lower.ends_with("/lib.rs")
+        || lower == "lib.rs"
+        || lower.contains("generated")
+        || lower.contains("schema.")
+        || lower.contains("smoketest")
+    {
+        return true;
+    }
+    rel.split('/').any(|seg| {
+        let s = seg.to_ascii_lowercase();
+        s.ends_with("_tests") || s.ends_with("_test") || s == "tests" || s == "__mocks__"
+    })
+}
+
+fn s11_package_bucket(rel: &str) -> String {
+    if let Some(pkg) = monorepo_package_id(rel) {
+        let first = rel.split('/').next().unwrap_or("");
+        return format!("{first}/{pkg}");
+    }
+    let mut parts = rel.split('/');
+    let first = parts.next().unwrap_or(".");
+    if parts.next().is_some() {
+        first.to_string()
+    } else {
+        ".".to_string()
+    }
+}
+
+fn normalize_inline_line(line: &str) -> Option<String> {
+    let s = line.trim();
+    if s.is_empty()
+        || s.starts_with("//")
+        || s.starts_with('#')
+        || s.starts_with('*')
+        || s.starts_with("/*")
+        || s.starts_with("import ")
+        || s.starts_with("export type ")
+        || s.starts_with("from ")
+        || s.starts_with("use ")
+    {
+        return None;
+    }
+    if s.bytes().all(|b| {
+        matches!(
+            b,
+            b'{' | b'}' | b'[' | b']' | b'(' | b')' | b',' | b';' | b' '
+        )
+    }) {
+        return None;
+    }
+    let collapsed = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        None
+    } else {
+        Some(collapsed)
+    }
+}
+
+fn fnv1a_64(data: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in data {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+/// S11: Detect multi-line inline code blocks and anonymous callbacks (`>= 7` normalized non-trivial
+/// lines) repeated verbatim across `>= 3` files inside the SAME package (invisible to function-level
+/// clone detectors `S3`/`S9`/`S10`). Deduplicates overlapping windows within `+-20` lines.
+pub(crate) fn detect_s11_repeated_inline_blocks(
+    cone: &LocalConeIndex,
+    sources: &HashMap<String, String>,
+) -> Vec<StructuralSlopCandidate> {
+    const WINDOW: usize = 7;
+    const MIN_FILES: usize = 3;
+    const MAX_RESULTS: usize = 6;
+
+    type InlineWindowMap = BTreeMap<String, (usize, usize, String)>;
+    // Key: (package_bucket, window_hash) -> BTreeMap<rel_path, (start_line, end_line, snippet)>
+    let mut buckets: BTreeMap<(String, u64), InlineWindowMap> = BTreeMap::new();
+
+    for rel in cone.files.keys() {
+        if is_s11_excluded_path(rel) {
+            continue;
+        }
+        let Some(src) = sources.get(rel) else {
+            continue;
+        };
+        if is_generated_source(src) {
+            continue;
+        }
+        let pkg = s11_package_bucket(rel);
+        let raw_lines: Vec<&str> = src.lines().collect();
+        let mut norm_items: Vec<(usize, String)> = Vec::new();
+        for (idx, line) in raw_lines.iter().enumerate() {
+            if let Some(nl) = normalize_inline_line(line) {
+                norm_items.push((idx + 1, nl));
+            }
+        }
+        if norm_items.len() < WINDOW {
+            continue;
+        }
+        for i in 0..=(norm_items.len() - WINDOW) {
+            let chunk = &norm_items[i..i + WINDOW];
+            let mut joined = String::with_capacity(256);
+            for (k, (_, nl)) in chunk.iter().enumerate() {
+                if k > 0 {
+                    joined.push('\n');
+                }
+                joined.push_str(nl);
+            }
+            if joined.len() < 180 || !joined.contains('(') {
+                continue;
+            }
+            if joined.contains("interface ") || joined.matches("type ").count() > 2 {
+                continue;
+            }
+            let h = fnv1a_64(joined.as_bytes());
+            let entry = buckets.entry((pkg.clone(), h)).or_default();
+            entry.entry(rel.clone()).or_insert_with(|| {
+                let start_l = chunk[0].0;
+                let end_l = chunk[WINDOW - 1].0;
+                let snip_hi = (end_l + 1).min(raw_lines.len());
+                let raw_snip = raw_lines[start_l.saturating_sub(1)..snip_hi].join("\n");
+                let trunc = truncate_utf8_prefix(&raw_snip, 700).to_string();
+                (start_l, end_l, trunc)
+            });
+        }
+    }
+
+    struct InlineCluster {
+        pkg: String,
+        hash: u64,
+        files: Vec<(String, usize, usize)>,
+        snippet: String,
+        score: usize,
+    }
+
+    // Collapse multiple windows that hit the exact same (pkg, file_set), keeping the richest snippet.
+    let mut by_fileset: BTreeMap<(String, Vec<String>), InlineCluster> = BTreeMap::new();
+    for ((pkg, hash), file_map) in buckets {
+        if file_map.len() < MIN_FILES {
+            continue;
+        }
+        let file_names: Vec<String> = file_map.keys().cloned().collect();
+        let files: Vec<(String, usize, usize)> = file_map
+            .iter()
+            .map(|(f, (s, e, _))| (f.clone(), *s, *e))
+            .collect();
+        let snippet = file_map
+            .values()
+            .next()
+            .map(|(_, _, sn)| sn.clone())
+            .unwrap_or_default();
+        let score = file_map.len() * snippet.len();
+        let fkey = (pkg.clone(), file_names);
+        let replace = by_fileset.get(&fkey).is_none_or(|prev| score > prev.score);
+        if replace {
+            by_fileset.insert(
+                fkey,
+                InlineCluster {
+                    pkg,
+                    hash,
+                    files,
+                    snippet,
+                    score,
+                },
+            );
+        }
+    }
+
+    let mut ranked: Vec<InlineCluster> = by_fileset.into_values().collect();
+    ranked.sort_by(|a, b| {
+        b.files
+            .len()
+            .cmp(&a.files.len())
+            .then_with(|| b.snippet.len().cmp(&a.snippet.len()))
+            .then_with(|| a.pkg.cmp(&b.pkg))
+            .then_with(|| a.files[0].0.cmp(&b.files[0].0))
+    });
+
+    // Deduplicate overlapping windows touching >= 50% of the same files within +-20 lines.
+    let mut kept: Vec<InlineCluster> = Vec::new();
+    for cand in ranked {
+        let c_map: HashMap<&str, usize> = cand
+            .files
+            .iter()
+            .map(|(f, s, _)| (f.as_str(), *s))
+            .collect();
+        let overlaps = kept.iter().any(|k| {
+            if k.pkg != cand.pkg {
+                return false;
+            }
+            let k_map: HashMap<&str, usize> =
+                k.files.iter().map(|(f, s, _)| (f.as_str(), *s)).collect();
+            let min_files = c_map.len().min(k_map.len());
+            let shared: Vec<&str> = c_map
+                .keys()
+                .copied()
+                .filter(|f| k_map.contains_key(f))
+                .collect();
+            if shared.len() < (min_files / 2).max(2) {
+                return false;
+            }
+            let close = shared
+                .iter()
+                .filter(|&&f| c_map[f].abs_diff(k_map[f]) <= 20)
+                .count();
+            close >= (shared.len() / 2).max(2)
+        });
+        if overlaps {
+            continue;
+        }
+        kept.push(cand);
+        if kept.len() >= MAX_RESULTS {
+            break;
+        }
+    }
+
+    kept.into_iter()
+        .map(|c| {
+            let (ref prim_file, prim_start, prim_end) = c.files[0];
+            let (ref sec_file, sec_start, sec_end) = c.files[1];
+            let file_strs: Vec<&str> = c.files.iter().map(|(f, _, _)| f.as_str()).collect();
+            let other_files: Vec<&str> = file_strs[1..].to_vec();
+            let head_line = c
+                .snippet
+                .lines()
+                .next()
+                .map(|l| truncate_utf8_prefix(l.trim(), 72))
+                .unwrap_or("inline block");
+            let count = c.files.len();
+            StructuralSlopCandidate {
+                kind: SlopKind::RepeatedInlineBlock,
+                primary_file: prim_file.clone(),
+                primary_function: format!("inline_block:L{prim_start}"),
+                primary_line: prim_start,
+                primary_end_line: prim_end.max(prim_start),
+                secondary_file: Some(sec_file.clone()),
+                secondary_function: Some(format!("inline_block:L{sec_start}")),
+                secondary_line: Some(sec_start),
+                secondary_end_line: Some(sec_end.max(sec_start)),
+                related_files: c.files.iter().map(|(f, _, _)| f.clone()).collect(),
+                cluster_key: Some(format!("s11:inline:{}:{:016x}", c.pkg, c.hash)),
+                proof_fact: format!(
+                    "Repeated multi-line inline block (`{head_line}`) copied verbatim across {count} files in `{}`: {}, {}",
+                    c.pkg,
+                    prim_file,
+                    format_file_preview(&other_files, 4)
+                ),
+                binary_question: format!(
+                    "This multi-line inline code block (`{head_line}`) is repeated verbatim across {count} files in package `{}` (e.g. `{prim_file}:{prim_start}` and `{sec_file}:{sec_start}`). Is extracting a shared helper/hook inside `{}` a genuine maintainability win (YES), or unavoidable framework/type/constructor boilerplate (NO)?",
+                    c.pkg, c.pkg
+                ),
+                score: 0.78 + (count.min(12) as f64 * 0.015),
+            }
+        })
+        .collect()
 }
 
 /// Detect explicit deprecation markers in leading comments/attributes (e.g. `@deprecated`,
@@ -3829,7 +4528,10 @@ pub(crate) fn find_cluster_site_in_cone(
 ) -> Option<(String, usize, usize)> {
     let ir = cone.files.get(target_file)?;
     let key = cand.cluster_key.as_deref()?;
-    if let Some(rest) = key.strip_prefix("s9:helper:") {
+    if let Some(rest) = key
+        .strip_prefix("s9:helper:")
+        .or_else(|| key.strip_prefix("s9:drift:"))
+    {
         let (_, norm) = rest.split_once(':')?;
         let f = ir
             .functions

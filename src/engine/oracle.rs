@@ -510,11 +510,12 @@ Step 1 (`fact_verified`): Check the provided code directly. Is the static observ
 - Set `fact_verified: false` (and `is_slop: false`) if the code contradicts the static claim (e.g., a parameter claimed to be unused is actually read, mutated, or indexed into an object).
 
 Step 2 (`is_slop`): If `fact_verified` is true, judge neutrally whether refactoring/simplifying/unifying this would be a genuine maintenance win a senior engineer would approve in PR review.
-- Set `is_slop: true` when it removes genuinely dead flag/branch plumbing, copy-pasted business/persistence/config logic in the same package that risks silent drift, duplicated domain value-sets/regexes/schemas where changing one copy forces changing the others, scattered re-implementations of the same utility helper across 3+ files, or pointless multi-hop wrapper ceremony with no domain value.
+- Set `is_slop: true` when it removes genuinely dead flag/branch plumbing, copy-pasted business/persistence/config logic in the same package that risks silent drift, duplicated domain value-sets/regexes/schemas where changing one copy forces changing the others, scattered re-implementations of the same utility helper across 3+ files, a diverged 2-copy helper where one copy omits a concrete guard/try-finally/error-check/filter/security-flag present in the other (EVEN across separate workspace packages — cross-package bug drift is high-value!), a repeated multi-line inline code block across 3+ files in the same package that cleanly extracts to a shared helper/hook, or pointless multi-hop wrapper ceremony with no domain value.
 - Set `is_slop: false` when there is a concrete engineering reason to keep it as-is:
   * public API / backwards-compatibility alias or framework/callback protocol signature;
   * auto-generated SDK/schema code or intentionally versioned API snapshots;
-  * intentionally decoupled separately-published monorepo packages where unifying would force unwanted cross-package coupling;
+  * intentionally decoupled separately-published monorepo packages where unifying would force unwanted cross-package coupling (ONLY when there is NO concrete bug/guard/security drift between copies);
+  * unavoidable language/framework boilerplate for `RepeatedInlineBlock` (standard constructor wiring, CLI option declarations, trivial re-exports);
   * two value lists, regexes, or types that only happen to share literals/fields coincidentally and represent independent concepts;
   * deliberate hot-path performance micro-optimization (e.g. specialized inlined ASCII char-code loops in a parser/renderer);
   * a readability helper that genuinely clarifies complex logic rather than echoing a callee.
