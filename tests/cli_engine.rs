@@ -1218,6 +1218,143 @@ export function readJsonBody(req: any, maxBytes: number) {
         !df["proof_fact"].as_str().unwrap_or("").contains("Drift:"),
         "ungrounded drift must be stripped from proof_fact: {df:?}"
     );
+
+    // Gate 3 invalid JSON error must record error + clear unverified drift (never keep unverified drift!).
+    let (g3_err_url, g3_err_hits) = spawn_mock_oracle(vec![
+        r#"{"pairs":[{"id_a":0,"id_b":1,"shared_job":"read and parse JSON HTTP request body"}]}"#.to_string(),
+        r#"{"same_job":true,"confidence":"high","severity":"critical_drift","edge_case_drift":"unverified drift","actionable_fix":"merge","reason":"same job"}"#.to_string(),
+        r#"{"keep_separate":false,"veto_reason":"ok"}"#.to_string(),
+        "not valid json".to_string(),
+    ]);
+    let g3_err = run_sniff(
+        tmp.path(),
+        &[
+            "--skip-dotenv",
+            "--semantic",
+            "--check",
+            "slop",
+            "--format",
+            "json",
+            ".",
+        ],
+        &[
+            ("SNIFF_API_KEY", "test-key"),
+            ("SNIFF_ENDPOINT", &g3_err_url),
+            ("SNIFF_MODEL", "mock-model"),
+        ],
+    );
+    assert_eq!(g3_err.status.code(), Some(1));
+    assert_eq!(g3_err_hits.load(Ordering::SeqCst), 4);
+    let g3_json: serde_json::Value = serde_json::from_slice(&g3_err.stdout).unwrap();
+    assert_eq!(g3_json["stats"]["oracle_errors"], 1);
+    assert_eq!(g3_json["findings"][0]["tier"], "medium");
+    assert!(
+        !g3_json["findings"][0]["proof_fact"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Drift:"),
+        "Gate 3 error must clear unverified Gate 1 drift: {g3_json}"
+    );
+
+    // Strict `--max-queries` cap with `--semantic`: `--max-queries 2` must NEVER send > 2 HTTP requests!
+    let (cap_url, cap_hits) = spawn_mock_oracle(vec![
+        r#"{"pairs":[{"id_a":0,"id_b":1,"shared_job":"read and parse JSON HTTP request body"}]}"#.to_string(),
+        r#"{"same_job":true,"confidence":"high","severity":"critical_drift","edge_case_drift":"drift","actionable_fix":"merge","reason":"same job"}"#.to_string(),
+        r#"{"keep_separate":false,"veto_reason":"ok"}"#.to_string(),
+        r#"{"drift_verified":true,"grounded_drift":"drift"}"#.to_string(),
+    ]);
+    let cap_run = run_sniff(
+        tmp.path(),
+        &[
+            "--skip-dotenv",
+            "--semantic",
+            "--check",
+            "slop",
+            "--max-queries",
+            "2",
+            "--format",
+            "json",
+            ".",
+        ],
+        &[
+            ("SNIFF_API_KEY", "test-key"),
+            ("SNIFF_ENDPOINT", &cap_url),
+            ("SNIFF_MODEL", "mock-model"),
+        ],
+    );
+    assert!(
+        cap_hits.load(Ordering::SeqCst) <= 2,
+        "expected <= 2 HTTP queries with --max-queries 2, got {} (stderr={})",
+        cap_hits.load(Ordering::SeqCst),
+        String::from_utf8_lossy(&cap_run.stderr)
+    );
+}
+
+#[test]
+fn cts_files_are_indexed_and_since_tags_new_contract_findings() {
+    let tmp = TempDir::with_prefix("sniff-cts-since-").unwrap();
+    std::fs::write(
+        tmp.path().join("base.cts"),
+        "export function existingBad(s: string): string {\n  const i = s.indexOf(':');\n  return s.slice(0, i);\n}\n",
+    )
+    .unwrap();
+    init_git(tmp.path());
+
+    // Modify existing `.cts` file (exercises `build_base_repo_context` `eligible_fetch` for `.cts`
+    // so the pre-existing finding is suppressed while a newly added one in the same `.cts` file surfaces!)
+    std::fs::write(
+        tmp.path().join("base.cts"),
+        "export function existingBad(s: string): string {\n  const i = s.indexOf(':');\n  return s.slice(0, i);\n}\nexport function newBad(s: string): string {\n  const j = s.indexOf('/');\n  return s.slice(0, j);\n}\n",
+    )
+    .unwrap();
+    // Also introduce a brand-new `.cts` file after HEAD.
+    std::fs::write(
+        tmp.path().join("added.cts"),
+        "export function badSlice(s: string): string {\n  const i = s.indexOf(':');\n  return s.slice(0, i);\n}\n",
+    )
+    .unwrap();
+
+    let out = run_sniff(
+        tmp.path(),
+        &[
+            "--skip-dotenv",
+            "--offline",
+            "--check",
+            "contracts",
+            "--since",
+            "HEAD",
+            "--format",
+            "json",
+            ".",
+        ],
+        &[],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(parsed["stats"]["files_indexed"], 2);
+    let findings = parsed["findings"].as_array().unwrap();
+    let fns: Vec<&str> = findings
+        .iter()
+        .map(|f| f["function"].as_str().unwrap_or(""))
+        .collect();
+    assert!(
+        !fns.contains(&"existingBad") && fns.contains(&"newBad") && fns.contains(&"badSlice"),
+        "pre-existing .cts bug must be filtered by base context while new .cts bugs surface: {findings:?}"
+    );
+    assert!(
+        findings.iter().all(|f| {
+            f["proof_fact"]
+                .as_str()
+                .unwrap_or("")
+                .starts_with("[New since HEAD] ")
+        }),
+        "all new contract findings in --since mode must start with `[New since HEAD] `: {findings:?}"
+    );
 }
 
 #[test]

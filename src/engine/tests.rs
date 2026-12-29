@@ -7599,4 +7599,50 @@ class Daemon:
     let emoji_err = "🔥".repeat(60); // 4-byte UTF-8 chars
     let clipped_emoji = super::oracle::clip_utf8_prefix(&emoji_err, 200);
     assert_eq!(clipped_emoji.len(), 200);
+
+    // 13. Localhost endpoints must report $0.00 estimated cost; cloud providers use model rates.
+    use super::pipeline::estimate_usd_for_provider;
+    assert_eq!(
+        estimate_usd_for_provider(
+            "http://localhost:11434/v1/chat/completions",
+            "llama3",
+            100_000,
+            50_000
+        ),
+        0.0
+    );
+    assert_eq!(
+        estimate_usd_for_provider(
+            "http://127.0.0.1:8080/v1/chat/completions",
+            "deepseek-flash",
+            100_000,
+            50_000
+        ),
+        0.0
+    );
+    assert_eq!(
+        estimate_usd_for_provider(
+            "http://[::1]:11434/v1/chat/completions",
+            "qwen",
+            100_000,
+            50_000
+        ),
+        0.0
+    );
+    assert!(
+        estimate_usd_for_provider(
+            "https://api.deepseek.com/v1/chat/completions",
+            "deepseek-flash",
+            1_000_000,
+            0
+        ) > 0.25
+    );
+    assert!(
+        estimate_usd_for_provider(
+            "https://api.openai.com/v1/chat/completions",
+            "gpt-4o",
+            1_000_000,
+            0
+        ) > 2.0
+    );
 }
