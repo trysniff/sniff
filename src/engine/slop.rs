@@ -1443,10 +1443,10 @@ fn is_sync_async_mirror_pair(file_a: &str, qual_a: &str, file_b: &str, qual_b: &
         s.to_ascii_lowercase()
             .replace("async_", "")
             .replace("sync_", "")
-            .replace("async", "")
-            .replace("sync", "")
             .replace("_async", "")
             .replace("_sync", "")
+            .replace("async", "")
+            .replace("sync", "")
     };
     let na = norm(qual_a);
     let nb = norm(qual_b);
@@ -3639,6 +3639,10 @@ fn is_example_or_cookbook_path(rel: &str) -> bool {
                 | "example"
                 | "cookbook"
                 | "cookbooks"
+                | "demo"
+                | "demos"
+                | "vendor"
+                | "_vendor"
                 | "fixtures"
                 | "fixture"
                 | "benchmarks"
@@ -3748,6 +3752,86 @@ fn token_set_jaccard(a: &HashSet<String>, b: &HashSet<String>) -> f64 {
     }
 }
 
+/// Strip line/block comments, `use` imports, and leading visibility/export modifiers so
+/// comment-only or `export`/`pub`-only copies are not misreported by `S9-Drift` as diverged logic.
+fn normalize_logic_for_drift_eq(src: &str) -> String {
+    let mut out = String::with_capacity(src.len());
+    let mut in_block_comment = false;
+    for raw_line in src.lines() {
+        let mut s = raw_line.trim();
+        if in_block_comment {
+            if let Some(idx) = s.find("*/") {
+                s = s[idx + 2..].trim();
+                in_block_comment = false;
+            } else {
+                continue;
+            }
+        }
+        if let Some(idx) = s.find("/*") {
+            if let Some(end) = s[idx + 2..].find("*/") {
+                let before = s[..idx].trim();
+                let after = s[idx + 2 + end + 2..].trim();
+                if before.is_empty() && after.is_empty() {
+                    continue;
+                }
+            } else {
+                s = s[..idx].trim();
+                in_block_comment = true;
+            }
+        }
+        if s.is_empty() || s.starts_with("//") || s.starts_with('#') || s.starts_with('*') {
+            continue;
+        }
+        // Strip trailing `//` comment outside string literals (conservative: only when no quotes follow)
+        if let Some(idx) = s.find("//")
+            && !s[..idx].contains("://")
+            && !s[idx..].contains('"')
+            && !s[idx..].contains('\'')
+        {
+            s = s[..idx].trim_end();
+        }
+        if s.is_empty() || s.starts_with("use ") {
+            continue;
+        }
+        // Strip leading export/pub visibility prefixes on function signatures
+        for prefix in [
+            "export default ",
+            "export ",
+            "pub(crate) ",
+            "pub(super) ",
+            "pub ",
+        ] {
+            if let Some(rest) = s.strip_prefix(prefix) {
+                s = rest.trim_start();
+            }
+        }
+        for tok in s.split_whitespace() {
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            out.push_str(tok);
+        }
+    }
+    out
+}
+
+/// Detect intentional platform/environment no-op stubs (e.g., edge/browser `detectSystemInfo`
+/// returning `{ os: null, ... }` with zero calls and zero control branches) so `S9-Drift` does
+/// not flag a deliberate stub alongside a real Node/OS implementation.
+fn is_intentional_null_stub(func: &RvsdgFunction, src: &str) -> bool {
+    let has_call_or_branch = func.nodes.iter().any(|n| {
+        matches!(
+            n.op,
+            RvsdgOp::Call { .. } | RvsdgOp::Gamma { .. } | RvsdgOp::Theta { .. }
+        )
+    });
+    if has_call_or_branch {
+        return false;
+    }
+    let lower = src.to_ascii_lowercase();
+    lower.contains("null") || lower.contains("none") || lower.contains("undefined")
+}
+
 /// Detect concrete defensive/guard constructs in source code so `S9-Drift` can spot when one
 /// copy of a duplicated helper has a fix/guard the other copy omits.
 pub(crate) fn extract_source_drift_markers(code: &str) -> BTreeSet<&'static str> {
@@ -3821,11 +3905,10 @@ pub(crate) fn detect_s9_scattered_helpers_with_sources(
     let mut drift_groups: BTreeMap<(&'static str, String), BTreeMap<&str, &RvsdgFunction>> =
         BTreeMap::new();
     for (rel, ir) in &cone.files {
-        if is_version_snapshot_path(rel) {
+        if is_version_snapshot_path(rel) || is_example_or_cookbook_path(rel) {
             continue;
         }
         let lf = lang_family(&ir.language);
-        let is_example = is_example_or_cookbook_path(rel);
         for func in &ir.functions {
             // Top-level module helpers only (skip methods on classes/impls).
             if func.qual_name != func.name {
@@ -3856,8 +3939,7 @@ pub(crate) fn detect_s9_scattered_helpers_with_sources(
                     .entry(rel.as_str())
                     .or_insert(func);
             }
-            if !is_example
-                && (4..=70).contains(&loc)
+            if (4..=70).contains(&loc)
                 && norm.len() >= 7
                 && !is_extra_generic_drift_helper_name(&norm)
             {
@@ -4093,8 +4175,11 @@ pub(crate) fn detect_s9_scattered_helpers_with_sources(
 
         let (sim, asym_markers): (f64, Vec<&'static str>) = match (&src_a, &src_b) {
             (Some(sa), Some(sb)) => {
-                let norm_a: String = sa.split_whitespace().collect::<Vec<_>>().join(" ");
-                let norm_b: String = sb.split_whitespace().collect::<Vec<_>>().join(" ");
+                if is_intentional_null_stub(fn_a, sa) || is_intentional_null_stub(fn_b, sb) {
+                    continue;
+                }
+                let norm_a = normalize_logic_for_drift_eq(sa);
+                let norm_b = normalize_logic_for_drift_eq(sb);
                 if norm_a == norm_b {
                     continue;
                 }
@@ -4343,6 +4428,18 @@ pub(crate) fn detect_s11_repeated_inline_blocks(
                 continue;
             }
             if joined.contains("interface ") || joined.matches("type ").count() > 2 {
+                continue;
+            }
+            // Skip JSX/TSX layout markup blocks (e.g. Tailwind `<div ...>` / `<span>` / `/>`) so
+            // S11 focuses on duplicated executable logic rather than presentational UI markup.
+            let first_line = chunk[0].1.as_str();
+            let jsx_tags = joined.matches("</").count() + joined.matches("/>").count();
+            if jsx_tags >= 2
+                || joined.contains("className=")
+                || first_line.starts_with('<')
+                || first_line.starts_with("/>")
+                || first_line.starts_with("{show")
+            {
                 continue;
             }
             let h = fnv1a_64(joined.as_bytes());

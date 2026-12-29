@@ -6746,3 +6746,152 @@ export function syncSessionStateB(input: any, flags: any) {
         "IDF clone bucketing must pair twins sharing rare zRare* callees even when 4 alphabetical builtins overflow: {s3_hits:?}"
     );
 }
+
+#[test]
+fn v06_precision_fixes_skip_comment_only_drift_null_stubs_async_suffix_and_jsx_blocks() {
+    use super::slop::{
+        SlopKind, analyze_cross_file_slop_with_sources, detect_s9_scattered_helpers_with_sources,
+        detect_s11_repeated_inline_blocks,
+    };
+
+    // 1. S9-Drift must NOT fire on comment-only / `export`-only diffs (e.g. `getAffectedRowCount`).
+    let logic_a = r#"
+function getAffectedRowCount(result: any): number {
+    if (typeof result?.count === "number") {
+        return result.count;
+    }
+    if (Array.isArray(result)) {
+        return result.length;
+    }
+    return 0;
+}
+"#;
+    let logic_b = r#"
+export function getAffectedRowCount(result: any): number {
+    // Check count before Array.isArray because pg drivers attach count on row arrays.
+    // Keep this ordering intact.
+    if (typeof result?.count === "number") {
+        return result.count;
+    }
+    if (Array.isArray(result)) {
+        return result.length;
+    }
+    return 0;
+}
+"#;
+
+    // 2. S9-Drift must NOT fire when one copy is an intentional zero-call null stub (`detectSystemInfo`).
+    let stub = r#"
+export function detectSystemInfo() {
+    return {
+        os: null,
+        arch: null,
+        nodeVersion: null,
+        isCI: false,
+    };
+}
+"#;
+    let real_probe = r#"
+export function detectSystemInfo() {
+    try {
+        return {
+            os: process.platform,
+            arch: process.arch,
+            nodeVersion: process.version,
+            isCI: Boolean(process.env.CI),
+        };
+    } catch {
+        return { os: null, arch: null, nodeVersion: null, isCI: false };
+    }
+}
+"#;
+
+    // 3. S3 must skip Python `_async` suffix mirrors (`Memory._compute_entity_boosts` vs
+    //    `AsyncMemory._compute_entity_boosts_async`).
+    let py_sync_async = r#"
+class Memory:
+    def _compute_entity_boosts(self, items, filters, threshold):
+        seen = dedupe_items(items)
+        extracted = extract_filter_keys(filters)
+        if len(seen) == 0:
+            return {}
+        vectors = embed_batch(seen, extracted)
+        if len(vectors) != len(seen):
+            return {}
+        boosts = {}
+        for item, vec in zip(seen, vectors):
+            score = compute_cosine(vec, threshold)
+            if score >= threshold:
+                boosts[item] = apply_boost_weight(score, item)
+        return boosts
+
+class AsyncMemory:
+    async def _compute_entity_boosts_async(self, items, filters, threshold):
+        seen = dedupe_items(items)
+        extracted = extract_filter_keys(filters)
+        if len(seen) == 0:
+            return {}
+        vectors = await embed_batch(seen, extracted)
+        if len(vectors) != len(seen):
+            return {}
+        boosts = {}
+        for item, vec in zip(seen, vectors):
+            score = compute_cosine(vec, threshold)
+            if score >= threshold:
+                boosts[item] = apply_boost_weight(score, item)
+        return boosts
+"#;
+
+    // 4. S11 must skip repeated JSX markup blocks (`<div ...>` / `</...>`).
+    let jsx_markup = r#"
+export function PanelA(props: any) {
+    return (
+        <div className="h-auto max-w-full overflow-x-hidden p-3 flex flex-col gap-2">
+            <span className="text-xs font-medium text-text-secondary" aria-hidden="true">
+                {localize('com_ui_default_label')}
+            </span>
+            <ChevronDown className="h-4 w-4 transition-transform duration-200" />
+        </div>
+    );
+}
+"#;
+
+    let (cone, sources) = build_v06_test_cone(&[
+        ("packages/drizzle/src/a.ts", logic_a),
+        ("packages/drizzle/src/b.ts", logic_b),
+        ("packages/telemetry/src/stub.ts", stub),
+        ("packages/telemetry/src/node.ts", real_probe),
+        ("demo/nextjs/src/a.ts", logic_a),
+        ("mem0/memory/main.py", py_sync_async),
+        ("client/src/components/A.tsx", jsx_markup),
+        ("client/src/components/B.tsx", jsx_markup),
+        ("client/src/components/C.tsx", jsx_markup),
+    ]);
+
+    let s9 = detect_s9_scattered_helpers_with_sources(&cone, Some(&sources));
+    assert!(
+        !s9.iter()
+            .any(|c| c.proof_fact.contains("getAffectedRowCount")),
+        "comment-only/export-only copies must not trigger S9-Drift: {s9:?}"
+    );
+    assert!(
+        !s9.iter().any(|c| c.proof_fact.contains("detectSystemInfo")),
+        "intentional zero-call null stub must not trigger S9-Drift: {s9:?}"
+    );
+
+    let s3: Vec<_> = analyze_cross_file_slop_with_sources(&cone, Some(&sources))
+        .into_iter()
+        .filter(|c| c.kind == SlopKind::SemanticClonePair)
+        .collect();
+    assert!(
+        !s3.iter()
+            .any(|c| c.primary_function.contains("_compute_entity_boosts")),
+        "sync/async `_async` suffix mirrors must not trigger S3: {s3:?}"
+    );
+
+    let s11 = detect_s11_repeated_inline_blocks(&cone, &sources);
+    assert!(
+        s11.is_empty(),
+        "JSX layout markup must not trigger S11: {s11:?}"
+    );
+}
