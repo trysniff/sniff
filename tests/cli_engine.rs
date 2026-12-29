@@ -238,6 +238,32 @@ def safe_split(text: str) -> str:
     );
     let md = std::fs::read_to_string(tmp.path().join("sniff-report.md")).expect("report written");
     assert!(md.contains("No verified contract violations or structural slop findings detected."));
+
+    // A broken or mis-nested sniff.config.toml MUST fail scans with exit 2 instead of silently
+    // falling back to defaults (both --offline and online).
+    std::fs::write(
+        tmp.path().join("sniff.config.toml"),
+        "[thresholds]\nignore = [\"dist\"]\n",
+    )
+    .unwrap();
+    let bad_off = run_sniff(tmp.path(), &["--skip-dotenv", "--offline", "."], &[]);
+    assert_eq!(bad_off.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&bad_off.stderr).contains("failed to parse config"),
+        "stderr: {}",
+        String::from_utf8_lossy(&bad_off.stderr)
+    );
+    let bad_on = run_sniff(
+        tmp.path(),
+        &["--skip-dotenv", "."],
+        &[("SNIFF_API_KEY", "test-key")],
+    );
+    assert_eq!(bad_on.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&bad_on.stderr).contains("failed to parse config"),
+        "stderr: {}",
+        String::from_utf8_lossy(&bad_on.stderr)
+    );
 }
 
 #[test]

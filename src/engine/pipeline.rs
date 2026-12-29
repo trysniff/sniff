@@ -102,6 +102,8 @@ pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
         only_list.push(single_file);
     }
 
+    let config = crate::config_loader::resolve_config(&repo_root)?;
+
     // Validate provider credentials upfront when running online so misconfigured runs fail fast.
     let oracle_cfg = if opts.offline {
         None
@@ -109,7 +111,6 @@ pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
         Some(OracleConfig::resolve(&repo_root, opts.skip_dotenv)?)
     };
 
-    let config = crate::config_loader::resolve_config(&repo_root).unwrap_or_default();
     let explicit_targets = collect_explicit_targets(&repo_root, &only_list);
     let ctx = index_repository(&repo_root, &config.ignore, &explicit_targets)?;
 

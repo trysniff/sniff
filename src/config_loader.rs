@@ -57,6 +57,36 @@ mod tests {
         let err = resolve_config(&root).expect_err("invalid config should fail explicitly");
         assert!(err.contains("failed to parse config"), "{err}");
 
+        // Mis-nested or unknown fields (e.g. legacy `[thresholds]` table) must fail instead of
+        // being silently dropped.
+        fs::write(
+            root.join("sniff.config.toml"),
+            "[thresholds]\nignore = [\"dist\"]\n",
+        )
+        .unwrap();
+        let unknown_err =
+            resolve_config(&root).expect_err("unknown/mis-nested config fields must fail");
+        assert!(
+            unknown_err.contains("failed to parse config"),
+            "{unknown_err}"
+        );
+
+        // Valid root-level config resolves its exact ignore list.
+        fs::write(
+            root.join("sniff.config.toml"),
+            "ignore = [\"custom_dir\"]\nmodel = \"test-model\"\n\n[llm]\nendpoint = \"http://localhost:11434/v1\"\n",
+        )
+        .unwrap();
+        let ok = resolve_config(&root).expect("valid config should parse");
+        assert_eq!(ok.ignore, vec!["custom_dir"]);
+        assert_eq!(ok.model, "test-model");
+        assert_eq!(ok.llm.endpoint, "http://localhost:11434/v1");
+
+        // The repository's own sniff.config.toml must parse cleanly with its 9 entries (not default 15).
+        let repo_cfg = resolve_config(std::path::Path::new(env!("CARGO_MANIFEST_DIR")))
+            .expect("repo sniff.config.toml must parse");
+        assert_eq!(repo_cfg.ignore.len(), 9);
+
         let _ = fs::remove_dir_all(&root);
     }
 }
