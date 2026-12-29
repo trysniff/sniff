@@ -1696,7 +1696,28 @@ fn write_baseline_entries(path: &Path, findings: &[Finding]) -> Result<usize, St
     Ok(count)
 }
 
-fn line_has_sniff_ignore(line_text: &str, kind: &str) -> bool {
+fn is_sniff_rule_id_token(tok: &str) -> bool {
+    if tok.is_empty()
+        || !tok
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_alphanumeric())
+        || !tok
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return false;
+    }
+    if tok.contains('-') || tok.contains('_') {
+        return true;
+    }
+    let bytes = tok.as_bytes();
+    matches!(bytes[0], b's' | b'b' | b'd' | b'a')
+        && bytes.len() >= 2
+        && bytes[1..].iter().all(u8::is_ascii_digit)
+}
+
+pub(crate) fn line_has_sniff_ignore(line_text: &str, kind: &str) -> bool {
     let lower = line_text.to_ascii_lowercase();
     let Some(idx) = lower.find("sniff-ignore") else {
         return false;
@@ -1706,16 +1727,76 @@ fn line_has_sniff_ignore(line_text: &str, kind: &str) -> bool {
     if !prefix.contains("//") && !prefix.contains('#') && !prefix.contains("/*") {
         return false;
     }
-    let after = lower[idx + "sniff-ignore".len()..].trim_start();
-    if let Some(bracketed) = after.strip_prefix('[')
-        && let Some(end) = bracketed.find(']')
+    let raw_after = &lower[idx + "sniff-ignore".len()..];
+    // Reject identifier continuations like `sniff-ignored`.
+    if raw_after
+        .bytes()
+        .next()
+        .is_some_and(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
     {
-        let target_kind = kind.to_ascii_lowercase();
+        return false;
+    }
+    // If inside a block comment (`/* ... */`), truncate strictly at the first closing `*/`
+    // before trimming or bracket scanning so trailing code on the same line never interferes.
+    let in_block_comment = match (prefix.rfind("/*"), prefix.rfind("*/")) {
+        (Some(open), Some(close)) => open > close,
+        (Some(_), None) => true,
+        _ => false,
+    };
+    let scoped_after = if in_block_comment && let Some(close_pos) = raw_after.find("*/") {
+        &raw_after[..close_pos]
+    } else {
+        raw_after
+    };
+    // Strip optional leading `:` BEFORE checking `[...]` so `sniff-ignore: [rule]` works too.
+    let after = scoped_after.trim();
+    let after = after.strip_prefix(':').unwrap_or(after).trim_start();
+    let target_kind = kind.to_ascii_lowercase();
+
+    // 1. Bracketed list: `sniff-ignore[rule1, rule2]`, `sniff-ignore [rule1, rule2]`, or `sniff-ignore: [rule1]`
+    if let Some(bracketed) = after.strip_prefix('[') {
+        let Some(end) = bracketed.find(']') else {
+            return false;
+        };
         return bracketed[..end]
             .split(',')
-            .map(str::trim)
+            .map(|t| t.trim().trim_end_matches(['.', ';', ':']))
             .any(|tok| !tok.is_empty() && (tok == "*" || tok == target_kind));
     }
+
+    // 2. Empty after directive (`sniff-ignore` / `sniff-ignore:`) -> wildcard.
+    if after.is_empty() {
+        return true;
+    }
+
+    // 3. Space/comma-separated rule list (USAGE.md syntax):
+    //    `sniff-ignore s8-duplicated-knowledge` or `sniff-ignore: rule1, rule2 -- reason`
+    let mut tokens = after
+        .split(|c: char| c.is_ascii_whitespace() || c == ',')
+        .map(|t| t.trim_end_matches(['.', ';', ':']))
+        .filter(|t| !t.is_empty())
+        .peekable();
+    let Some(&first) = tokens.peek() else {
+        return true;
+    };
+    if first == "*" {
+        return true;
+    }
+    if is_sniff_rule_id_token(first) {
+        let mut matched = false;
+        for tok in tokens {
+            if tok == "*" || tok == target_kind {
+                matched = true;
+                break;
+            }
+            if !is_sniff_rule_id_token(tok) {
+                break;
+            }
+        }
+        return matched;
+    }
+
+    // 4. Bare `sniff-ignore` followed only by a human prose note (e.g. `-- intentional`).
     true
 }
 

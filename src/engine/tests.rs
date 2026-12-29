@@ -1038,6 +1038,16 @@ def ignored_wrong_kind(text: str) -> str:
     idx = text.find(":")
     # sniff-ignore[s3-semantic-clone]
     return text[:idx]
+
+def ignored_space_scoped_match(text: str) -> str:
+    idx = text.find(":")
+    # sniff-ignore sat-sentinel-violation
+    return text[:idx]
+
+def ignored_space_scoped_wrong_kind(text: str) -> str:
+    idx = text.find(":")
+    # sniff-ignore s8-duplicated-knowledge
+    return text[:idx]
 "#,
     )
     .unwrap();
@@ -1049,14 +1059,127 @@ def ignored_wrong_kind(text: str) -> str:
         ..ScanOptions::default()
     })
     .unwrap();
+    let fns: Vec<&str> = report
+        .findings
+        .iter()
+        .map(|f| f.function.as_str())
+        .collect();
     assert_eq!(
-        report.findings.len(),
-        1,
-        "expected only `ignored_wrong_kind` to survive inline suppressions: {:?}",
+        fns,
+        vec!["ignored_wrong_kind", "ignored_space_scoped_wrong_kind"],
+        "expected only mismatched scoped suppressions to survive: {:?}",
         report.findings
     );
-    assert_eq!(report.findings[0].function, "ignored_wrong_kind");
-    assert_eq!(report.stats.suppressed, 2);
+    assert_eq!(report.stats.suppressed, 3);
+
+    // Direct unit checks for all `line_has_sniff_ignore` syntax variants (bracketed, space/colon, block comments).
+    use super::pipeline::line_has_sniff_ignore;
+    assert!(line_has_sniff_ignore(
+        "// sniff-ignore",
+        "sat-sentinel-violation"
+    ));
+    assert!(line_has_sniff_ignore(
+        "/* sniff-ignore */",
+        "sat-sentinel-violation"
+    ));
+    assert!(line_has_sniff_ignore(
+        "// sniff-ignore *",
+        "sat-sentinel-violation"
+    ));
+    assert!(line_has_sniff_ignore(
+        "// sniff-ignore s8-duplicated-knowledge",
+        "s8-duplicated-knowledge"
+    ));
+    assert!(!line_has_sniff_ignore(
+        "// sniff-ignore s8-duplicated-knowledge",
+        "sat-sentinel-violation"
+    ));
+    assert!(line_has_sniff_ignore(
+        "/* sniff-ignore: s8-duplicated-knowledge, s9-scattered-helper -- intentional */",
+        "s9-scattered-helper"
+    ));
+    assert!(!line_has_sniff_ignore(
+        "// sniff-ignore: s8-duplicated-knowledge -- intentional",
+        "resource-leak"
+    ));
+    assert!(!line_has_sniff_ignore(
+        "// sniff-ignore[unclosed",
+        "sat-sentinel-violation"
+    ));
+    assert!(!line_has_sniff_ignore(
+        "// sniff-ignored",
+        "sat-sentinel-violation"
+    ));
+    assert!(line_has_sniff_ignore(
+        "// sniff-ignore -- intentional",
+        "sat-sentinel-violation"
+    ));
+    // Block comments followed by code / trailing spaces / tight `*/` / unclosed `[`
+    assert!(line_has_sniff_ignore(
+        "/* sniff-ignore s8-duplicated-knowledge */ code()",
+        "s8-duplicated-knowledge"
+    ));
+    assert!(!line_has_sniff_ignore(
+        "/* sniff-ignore s8-duplicated-knowledge*/ code()",
+        "sat-sentinel-violation"
+    ));
+    assert!(line_has_sniff_ignore(
+        "/* sniff-ignore s8-duplicated-knowledge*/ ",
+        "s8-duplicated-knowledge"
+    ));
+    assert!(!line_has_sniff_ignore(
+        "/* sniff-ignore s8-duplicated-knowledge*/ ",
+        "sat-sentinel-violation"
+    ));
+    assert!(line_has_sniff_ignore(
+        "/* sniff-ignore s8-duplicated-knowledge, s9-scattered-helper*/ code()",
+        "s9-scattered-helper"
+    ));
+    assert!(!line_has_sniff_ignore(
+        "/* sniff-ignore[s8-duplicated-knowledge, */ arr[0]",
+        "s8-duplicated-knowledge"
+    ));
+    // Trailing punctuation, colon + brackets, mixed case, and typoed rule IDs must NOT fail open!
+    assert!(line_has_sniff_ignore(
+        "// sniff-ignore: s8-duplicated-knowledge.",
+        "s8-duplicated-knowledge"
+    ));
+    assert!(!line_has_sniff_ignore(
+        "// sniff-ignore: s8-duplicated-knowledge.",
+        "sat-sentinel-violation"
+    ));
+    assert!(line_has_sniff_ignore(
+        "// sniff-ignore: s8-duplicated-knowledge: intentional",
+        "s8-duplicated-knowledge"
+    ));
+    assert!(!line_has_sniff_ignore(
+        "// sniff-ignore: s8-duplicated-knowledge; intentional",
+        "resource-leak"
+    ));
+    assert!(line_has_sniff_ignore(
+        "// sniff-ignore: [s8-duplicated-knowledge, s9-scattered-helper]",
+        "s9-scattered-helper"
+    ));
+    assert!(!line_has_sniff_ignore(
+        "// sniff-ignore: [s8-duplicated-knowledge]",
+        "sat-sentinel-violation"
+    ));
+    assert!(line_has_sniff_ignore(
+        "// SNIFF-IGNORE: S8-Duplicated-Knowledge",
+        "s8-duplicated-knowledge"
+    ));
+    assert!(!line_has_sniff_ignore(
+        "// sniff-ignore foo-bar",
+        "sat-sentinel-violation"
+    ));
+    assert!(!line_has_sniff_ignore(
+        "// sniff-ignore: s8_duplicated_knowledge",
+        "sat-sentinel-violation"
+    ));
+    assert!(!line_has_sniff_ignore(
+        "// sniff-ignore: s8",
+        "sat-sentinel-violation"
+    ));
 }
 
 #[test]
