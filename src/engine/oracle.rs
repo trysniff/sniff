@@ -613,7 +613,7 @@ Respond ONLY with valid JSON:
 
 /// Post a JSON payload to the oracle endpoint with one automatic retry on transient transport
 /// errors or 429/5xx HTTP statuses so isolated network blips do not silently drop findings.
-fn post_oracle_json_with_retry(
+pub(crate) fn post_oracle_json_with_retry(
     client: &reqwest::blocking::Client,
     cfg: &OracleConfig,
     body: &serde_json::Value,

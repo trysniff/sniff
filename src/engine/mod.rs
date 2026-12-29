@@ -17,6 +17,7 @@ pub(crate) mod lower_ts;
 pub(crate) mod oracle;
 pub(crate) mod pipeline;
 pub(crate) mod report;
+pub(crate) mod semantic;
 pub(crate) mod slop;
 pub(crate) mod summaries;
 
