@@ -7269,4 +7269,200 @@ def raw_lookup(scheme: str):
         }),
         "untyped str indexing DURATION_VALUES must still emit OPEN DictKeyPresent: {raw_res:?}"
     );
+
+    // 9. A3 must NOT treat `try { ... } finally { ... }` (no catch) as error handling, and must
+    // skip 1-line pure `is*`/`has*` type-predicate helpers like `isNodeString`.
+    let a3_try_finally_ts = r#"
+const isNodeString = (node: any): boolean => 't' in node;
+
+function renderA(n: any) {
+  try {
+    if (isNodeString(n)) return 1;
+    if (parsePayload(n)) return 2;
+  } finally {
+    cleanup();
+  }
+}
+function renderB(n: any) {
+  try {
+    if (isNodeString(n)) return 1;
+    if (parsePayload(n)) return 2;
+  } finally {
+    cleanup();
+  }
+}
+function renderC(n: any) {
+  try {
+    if (isNodeString(n)) return 1;
+    if (parsePayload(n)) return 2;
+  } finally {
+    cleanup();
+  }
+}
+function renderD(n: any) {
+  try {
+    if (isNodeString(n)) return 1;
+    if (parsePayload(n)) return 2;
+  } finally {
+    cleanup();
+  }
+}
+function renderE(n: any) {
+  try {
+    if (isNodeString(n)) return 1;
+    if (parsePayload(n)) return 2;
+  } finally {
+    cleanup();
+  }
+}
+function removeNode(n: any) {
+  const checked = isNodeString(n);
+  if (!checked) {
+    const p = parsePayload(n);
+    const q = doExtra(p);
+    const r = finalize(q);
+    return r;
+  }
+  return null;
+}
+function parsePayload(n: any) {
+  if (!n) throw new Error("bad");
+  return n.data;
+}
+"#;
+    let (a3_cone, _) = build_v06_test_cone(&[("src/render.ts", a3_try_finally_ts)]);
+    let a3_outliers = super::aar::mine_may_belief_outliers(&a3_cone);
+    assert!(
+        a3_outliers.is_empty(),
+        "try..finally (no catch) must not fire A3: {a3_outliers:?}"
+    );
+    // With real `try..catch`, `parsePayload` MUST fire A3 while 1-line pure `isNodeString` is skipped!
+    let a3_try_catch_ts = a3_try_finally_ts.replace("} finally {", "} catch (e) {");
+    let (a3_tc_cone, _) = build_v06_test_cone(&[("src/render.ts", &a3_try_catch_ts)]);
+    let a3_tc_outliers = super::aar::mine_may_belief_outliers(&a3_tc_cone);
+    assert!(
+        a3_tc_outliers
+            .iter()
+            .any(|o| o.predicate.contains("parsePayload")),
+        "real try..catch callers must still trigger A3 on parsePayload: {a3_tc_outliers:?}"
+    );
+    assert!(
+        !a3_tc_outliers
+            .iter()
+            .any(|o| o.predicate.contains("isNodeString")),
+        "1-line pure isNodeString predicate must not trigger A3 even under try..catch: {a3_tc_outliers:?}"
+    );
+    // Python bare `try: ... finally:` (no except) must also NOT trigger A3.
+    let a3_try_finally_py = r#"
+def parse_payload(x):
+    if not x:
+        raise ValueError("bad")
+    return x
+
+def call_a(x):
+    try:
+        return parse_payload(x)
+    finally:
+        cleanup()
+
+def call_b(x):
+    try:
+        return parse_payload(x)
+    finally:
+        cleanup()
+
+def call_c(x):
+    try:
+        return parse_payload(x)
+    finally:
+        cleanup()
+
+def unguarded_caller(x):
+    v = parse_payload(x)
+    return v + 1
+"#;
+    let (py_tf_cone, _) = build_v06_test_cone(&[("app/render.py", a3_try_finally_py)]);
+    assert!(
+        super::aar::mine_may_belief_outliers(&py_tf_cone).is_empty(),
+        "Python try..finally without except must not trigger A3"
+    );
+
+    // 10. Negated string equality (`elif color_system == "auto": ... else: COLOR_SYSTEMS[color_system]`)
+    // must subtract `"auto"` from `str_tags` so it does NOT emit a false SAT DictKeyPresent violation.
+    let rich_py = r#"
+COLOR_SYSTEMS = {"standard": 1, "256": 2, "truecolor": 3}
+
+class Console:
+    def __init__(self, color_system="auto"):
+        if color_system is None:
+            self._color = None
+        elif color_system == "auto":
+            self._color = self._detect()
+        else:
+            self._color = COLOR_SYSTEMS[color_system]
+"#;
+    let rich_ir = lower_source_file("console.py", rich_py).unwrap();
+    let rich_fn = rich_ir
+        .functions
+        .iter()
+        .find(|f| f.name == "__init__")
+        .unwrap();
+    let rich_res = resolve_function_assumptions(rich_fn, &rich_ir, None);
+    assert!(
+        !rich_res
+            .iter()
+            .any(|r| matches!(r.verdict, ResolutionVerdict::ProvenViolated { .. })),
+        "elif x == 'auto': ... else: MAP[x] must not emit SAT key 'auto' violation: {rich_res:?}"
+    );
+
+    // 11. `resource_is_safely_managed` must recognize unconditional process exit (`raise SystemExit(1)`)
+    // and ownership transfer stored onto `self` (`self.add(name, FileStorage(file_obj))`).
+    let leak_safe_py = r#"
+import os, sys
+
+class Console:
+    def on_broken_pipe(self):
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        os.dup2(devnull, sys.stdout.fileno())
+        raise SystemExit(1)
+
+class FileMultiDict:
+    def add_file(self, name, path):
+        file_obj = open(path, "rb")
+        self.add(name, FileStorage(file_obj, name))
+
+class Daemon:
+    def redirect_with_cond_exit(self, fd, bad):
+        if bad:
+            sys.exit(1)
+        dest = os.open(os.devnull, os.O_RDWR)
+        os.dup2(dest, fd)
+"#;
+    let leak_ir = lower_source_file("resources.py", leak_safe_py).unwrap();
+    for fn_name in ["on_broken_pipe", "add_file"] {
+        let f = leak_ir
+            .functions
+            .iter()
+            .find(|f| f.name == fn_name)
+            .unwrap();
+        let res = resolve_function_assumptions(f, &leak_ir, None);
+        assert!(
+            !res.iter().any(|r| {
+                matches!(r.verdict, ResolutionVerdict::AbductivelyOpen { ref boundary_symbol, .. } if boundary_symbol.starts_with("resource:"))
+            }),
+            "{fn_name} must not emit resource-leak: {res:?}"
+        );
+    }
+    let daemon_fn = leak_ir
+        .functions
+        .iter()
+        .find(|f| f.name == "redirect_with_cond_exit")
+        .unwrap();
+    let daemon_res = resolve_function_assumptions(daemon_fn, &leak_ir, None);
+    assert!(
+        daemon_res.iter().any(|r| {
+            matches!(r.verdict, ResolutionVerdict::AbductivelyOpen { ref boundary_symbol, .. } if boundary_symbol.starts_with("resource:"))
+        }),
+        "conditional sys.exit before open() in a void function must STILL emit resource-leak: {daemon_res:?}"
+    );
 }

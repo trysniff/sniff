@@ -1131,12 +1131,17 @@ impl PyLowerCtx<'_> {
                 let pre_eff = self.effect;
 
                 // Isolate `try` body under a synthetic scope guard so derefs inside `try`
-                // never falsely dominate null-checks in `except`/`finally`!
-                let try_guard = self.func.push_node(
-                    RvsdgOp::Unknown("try_body".into()),
-                    line,
-                    &self.path_conds,
-                );
+                // never falsely dominate null-checks in `except`/`finally`! Only mark
+                // `try_body` (caught) when at least one `except` handler exists — a bare
+                // `try..finally` does not catch exceptions.
+                let try_tag = if !t.handlers.is_empty() {
+                    "try_body"
+                } else {
+                    "try_finally_body"
+                };
+                let try_guard =
+                    self.func
+                        .push_node(RvsdgOp::Unknown(try_tag.into()), line, &self.path_conds);
                 self.path_conds.push(PathCond {
                     cond: try_guard,
                     negated: false,

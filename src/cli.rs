@@ -68,7 +68,7 @@ pub struct CliArgs {
 
     #[arg(
         long,
-        help = "also include exploratory heuristics (S5, S7, B1-B3) and, in --offline mode, unverified abductive contract probes (A3, D1, D3, ResourceLeak)"
+        help = "also include exploratory heuristics (S5, S7, B1-B3), online open-boundary contract probes (OPEN), and in --offline mode unverified contract probes (A3, D1, D3, ResourceLeak)"
     )]
     pub include_open: bool,
 

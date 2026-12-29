@@ -1133,11 +1133,14 @@ impl TsLowerCtx<'_> {
                 let pre_env = env.clone();
                 let pre_eff = self.effect;
 
-                let try_guard = self.func.push_node(
-                    RvsdgOp::Unknown("try_body".into()),
-                    line,
-                    &self.path_conds,
-                );
+                let try_tag = if t.handler.is_some() {
+                    "try_body"
+                } else {
+                    "try_finally_body"
+                };
+                let try_guard =
+                    self.func
+                        .push_node(RvsdgOp::Unknown(try_tag.into()), line, &self.path_conds);
                 self.path_conds.push(PathCond {
                     cond: try_guard,
                     negated: false,
