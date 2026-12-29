@@ -9,8 +9,10 @@ events posts/updates a single PR comment ONLY when findings exist.
 
 from __future__ import annotations
 
+import html
 import json
 import os
+import re
 import subprocess
 import sys
 import urllib.parse
@@ -34,6 +36,27 @@ def _git(repo: Path, args: list[str], check: bool = True) -> str:
     return res.stdout.strip()
 
 
+_HEX_SHA_RE = re.compile(r"^[0-9a-fA-F]{40,64}$")
+
+
+def _validate_rev_token(rev: str) -> str:
+    cleaned = rev.strip()
+    if not cleaned or cleaned.startswith("-") or any(ord(ch) < 32 for ch in cleaned):
+        raise ValueError(f"Invalid git revision {rev!r}: must not be empty or start with '-'.")
+    return cleaned
+
+
+def _resolve_commit_sha(repo: Path, rev: str, *, check: bool = True) -> str:
+    cleaned = _validate_rev_token(rev)
+    args = ["rev-parse", "--verify", "--end-of-options", f"{cleaned}^{{commit}}"]
+    if not check:
+        args.insert(2, "--quiet")
+    resolved = _git(repo, args, check=check)
+    if resolved and not _HEX_SHA_RE.match(resolved):
+        raise ValueError(f"Unexpected git commit SHA {resolved!r} for revision {rev!r}.")
+    return resolved
+
+
 def resolve_since_rev(
     repo: Path,
     explicit_since: str,
@@ -47,8 +70,8 @@ def resolve_since_rev(
     or when a pull request base commit is unavailable in the local checkout.
     """
     if explicit_since.strip():
-        rev = explicit_since.strip()
-        resolved = _git(repo, ["rev-parse", "--verify", f"{rev}^{{commit}}"])
+        rev = _validate_rev_token(explicit_since)
+        resolved = _resolve_commit_sha(repo, rev, check=True)
         return resolved, rev
 
     if event_name in ("pull_request", "pull_request_target"):
@@ -57,9 +80,9 @@ def resolve_since_rev(
         base_sha = base.get("sha") or ""
         base_ref = base.get("ref") or ""
         for cand in [base_sha, f"origin/{base_ref}" if base_ref else ""]:
-            if not cand:
+            if not cand or cand.strip().startswith("-"):
                 continue
-            verified = _git(repo, ["rev-parse", "--verify", "--quiet", f"{cand}^{{commit}}"], check=False)
+            verified = _resolve_commit_sha(repo, cand, check=False)
             if verified:
                 return verified, base_ref or verified[:7]
         raise ValueError(
@@ -72,7 +95,7 @@ def resolve_since_rev(
         prev_tag = _git(repo, ["describe", "--tags", "--abbrev=0", "HEAD^"], check=False)
         if not prev_tag:
             return None, "no previous git tag found before HEAD"
-        resolved = _git(repo, ["rev-parse", "--verify", f"{prev_tag}^{{commit}}"])
+        resolved = _resolve_commit_sha(repo, prev_tag, check=True)
         return resolved, prev_tag
 
     raise ValueError(
@@ -82,7 +105,7 @@ def resolve_since_rev(
 
 
 def count_commits_between(repo: Path, base_sha: str, head_sha: str) -> int:
-    out = _git(repo, ["rev-list", "--count", f"{base_sha}..{head_sha}"], check=False)
+    out = _git(repo, ["rev-list", "--count", f"{base_sha}..{head_sha}", "--"], check=False)
     try:
         return int(out)
     except ValueError:
@@ -157,12 +180,12 @@ def render_digest_markdown(
 
     lines.append("")
     for f in findings:
-        fid = f.get("id", "SNF")
-        tier = str(f.get("tier", "medium")).upper()
-        kind = f.get("kind", "")
-        file_path = str(f.get("file", ""))
+        fid = html.escape(str(f.get("id", "SNF")), quote=True)
+        tier = html.escape(str(f.get("tier", "medium")).upper(), quote=True)
+        kind = html.escape(str(f.get("kind", "")), quote=True)
+        file_path = html.escape(str(f.get("file", "")), quote=True)
         line = int(f.get("line", 1))
-        func = str(f.get("function", ""))
+        func = html.escape(str(f.get("function", "")), quote=True)
         lines.append(
             f"<details><summary><strong>{fid} [{tier}]</strong> <code>{kind}</code> — "
             f"<code>{file_path}:{line}</code> (<code>{func}</code>)</summary>"

@@ -314,6 +314,30 @@ fn diff_and_only_scoping_keeps_full_repo_context_while_filtering_findings() {
             .iter()
             .all(|f| f["file"] == "changed.py")
     );
+
+    // Leading `-` git revisions must be rejected cleanly (preventing git option injection).
+    let inj_diff = run_sniff(
+        tmp.path(),
+        &["--skip-dotenv", "--offline", "--diff=--output=pwn", "."],
+        &[],
+    );
+    assert_eq!(inj_diff.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&inj_diff.stderr).contains("invalid git revision"),
+        "stderr: {}",
+        String::from_utf8_lossy(&inj_diff.stderr)
+    );
+    let inj_since = run_sniff(
+        tmp.path(),
+        &["--skip-dotenv", "--offline", "--since=--output=pwn", "."],
+        &[],
+    );
+    assert_eq!(inj_since.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&inj_since.stderr).contains("invalid git revision"),
+        "stderr: {}",
+        String::from_utf8_lossy(&inj_since.stderr)
+    );
 }
 
 #[test]

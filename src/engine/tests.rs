@@ -7588,4 +7588,15 @@ class Daemon:
         }),
         "conditional sys.exit before open() in a void function must STILL emit resource-leak: {daemon_res:?}"
     );
+
+    // 12. UTF-8 multi-byte boundary clipping in oracle HTTP error truncation must never panic.
+    let mut multibyte_err = "x".repeat(199);
+    multibyte_err.push('é'); // 2-byte UTF-8 char straddling byte 200
+    multibyte_err.push_str("tail");
+    let clipped = super::oracle::clip_utf8_prefix(&multibyte_err, 200);
+    assert_eq!(clipped.len(), 199);
+    assert!(clipped.is_ascii());
+    let emoji_err = "🔥".repeat(60); // 4-byte UTF-8 chars
+    let clipped_emoji = super::oracle::clip_utf8_prefix(&emoji_err, 200);
+    assert_eq!(clipped_emoji.len(), 200);
 }

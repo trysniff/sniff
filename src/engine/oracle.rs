@@ -641,6 +641,14 @@ Respond ONLY with valid JSON:
     }
 }
 
+pub(crate) fn clip_utf8_prefix(s: &str, max_bytes: usize) -> &str {
+    let mut end = s.len().min(max_bytes);
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
 /// Post a JSON payload to the oracle endpoint with one automatic retry on transient transport
 /// errors or 429/5xx HTTP statuses so isolated network blips do not silently drop findings.
 pub(crate) fn post_oracle_json_with_retry(
@@ -676,7 +684,7 @@ pub(crate) fn post_oracle_json_with_retry(
         if status.is_success() {
             return Ok(text);
         }
-        last_err = format!("HTTP {status}: {}", &text[..text.len().min(200)]);
+        last_err = format!("HTTP {status}: {}", clip_utf8_prefix(&text, 200));
         if status.as_u16() == 429 || status.is_server_error() {
             continue;
         }

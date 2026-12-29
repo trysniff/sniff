@@ -69,6 +69,43 @@ class TestRunDigest(unittest.TestCase):
         with self.assertRaises(ValueError):
             run_digest.resolve_since_rev(root, "", "workflow_dispatch", {})
 
+        # Leading `-` revisions must be rejected to prevent git option injection
+        with self.assertRaises(ValueError):
+            run_digest.resolve_since_rev(root, "--output=pwn", "workflow_dispatch", {})
+        with self.assertRaises(ValueError):
+            run_digest.resolve_since_rev(root, "-n1", "workflow_dispatch", {})
+        with self.assertRaises(ValueError):
+            run_digest.resolve_since_rev(
+                root, "", "pull_request", {"pull_request": {"base": {"sha": "--all", "ref": ""}}}
+            )
+
+    def test_render_digest_markdown_escapes_html_in_summary(self):
+        report = {
+            "stats": {"offline": True},
+            "findings": [
+                {
+                    "id": "SNF-001",
+                    "tier": "high",
+                    "kind": "s8-duplicated-knowledge",
+                    "file": "src/<evil>/a.ts",
+                    "line": 10,
+                    "function": "<module><img src=x onerror=alert(1)>",
+                    "proof_fact": "[New since 1111111] Duplicated value set",
+                }
+            ],
+        }
+        md = run_digest.render_digest_markdown(
+            report,
+            since_sha="11111112222222",
+            since_label="v0.1.0",
+            head_sha="aaaaaaa9999999",
+            commit_count=1,
+            repo_slug="org/repo",
+        )
+        self.assertIn("&lt;module&gt;&lt;img src=x onerror=alert(1)&gt;", md)
+        self.assertIn("src/&lt;evil&gt;/a.ts:10", md)
+        self.assertNotIn("<img src=x onerror=alert(1)>", md)
+
     def test_render_digest_markdown_for_findings_and_clean(self):
         clean_md = run_digest.render_digest_markdown(
             {"findings": [], "stats": {"offline": False}},
