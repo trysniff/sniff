@@ -274,6 +274,18 @@ pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
                     }
                 }
             }
+            if let Some(cidx) = &caller_index
+                && let Some(u_ir) = ctx.cone.files.get(&dc.unguarded_file)
+                && let Some(u_func) = u_ir.functions.iter().find(|f| {
+                    f.qual_name == dc.unguarded_function && f.start_line == dc.unguarded_start_line
+                })
+            {
+                let caller_ctx = format_caller_context(cidx, &ctx.sources, u_func, None);
+                if !caller_ctx.is_empty() {
+                    twin_code.push('\n');
+                    twin_code.push_str(&caller_ctx);
+                }
+            }
             let ra = ResolvedAssumption {
                 file_path: dc.unguarded_file.clone(),
                 function: dc.unguarded_function.clone(),
@@ -410,6 +422,14 @@ pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
                                             None,
                                         ));
                                     }
+                                    if let Some((_, map_name)) = r.predicate.rsplit_once(" in ") {
+                                        extra.push_str(&format_map_context(
+                                            src,
+                                            map_name.trim(),
+                                            func.start_line,
+                                            func.end_line,
+                                        ));
+                                    }
                                     let (premise, bsym) = if is_neg1_slice {
                                         let p = if func.is_exported {
                                             format!(
@@ -486,6 +506,17 @@ pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
                                 let is_leak = boundary_symbol.starts_with("resource:");
                                 if is_leak && is_packaging_or_build_script(&r.file_path) {
                                     continue;
+                                }
+                                if is_leak {
+                                    extra.push_str(&format_class_cleanup_context(ir, src, func));
+                                }
+                                if let Some((_, map_name)) = r.predicate.rsplit_once(" in ") {
+                                    extra.push_str(&format_map_context(
+                                        src,
+                                        map_name.trim(),
+                                        func.start_line,
+                                        func.end_line,
+                                    ));
                                 }
                                 let is_mut_swallow =
                                     boundary_symbol.starts_with("mutation_swallow:");
@@ -2590,8 +2621,12 @@ fn git_changed_files(repo_root: &Path, base_rev: &str) -> Result<HashSet<String>
 #[derive(Debug, Clone)]
 pub(crate) struct CallerSnippetEntry {
     file: String,
+    caller_qual: String,
+    caller_start_line: usize,
+    caller_end_line: usize,
     line: usize,
     has_receiver: bool,
+    receiver_is_self: bool,
     arg_count: usize,
     null_arg_positions: Vec<usize>,
     kwarg_nulls: Vec<(String, bool)>,
@@ -2640,12 +2675,18 @@ pub(crate) fn build_caller_snippet_index(
                         )
                     })
                     .collect();
+                let receiver_is_self =
+                    receiver.is_some_and(|r| super::aar::is_self_or_this_op(&func.node(r).op));
                 map.entry(callee.clone())
                     .or_default()
                     .push(CallerSnippetEntry {
                         file: rel.clone(),
+                        caller_qual: func.qual_name.clone(),
+                        caller_start_line: func.start_line,
+                        caller_end_line: func.end_line,
                         line: node.line,
                         has_receiver: receiver.is_some(),
+                        receiver_is_self,
                         arg_count: args.len(),
                         null_arg_positions,
                         kwarg_nulls,
@@ -2656,35 +2697,86 @@ pub(crate) fn build_caller_snippet_index(
     map
 }
 
+fn clip_line_utf8(line: &str, max_bytes: usize) -> String {
+    if line.len() <= max_bytes {
+        return line.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !line.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...", &line[..end])
+}
+
 pub(crate) fn format_caller_context(
     caller_index: &HashMap<String, Vec<CallerSnippetEntry>>,
     sources: &HashMap<String, String>,
     func: &super::RvsdgFunction,
     boundary_param: Option<&str>,
 ) -> String {
+    // Distinguish whether `self`/`cls` sits in `func.params` (Rust `&self`) vs being lowered as a
+    // leading `Unknown("self"|"cls")` node (Python methods) so positional argument indices stay
+    // aligned while method receiver filtering works across all languages.
+    let raw_has_self_param = func.params.first().is_some_and(|&pid| {
+        matches!(
+            &func.node(pid).op,
+            super::RvsdgOp::Param { name, .. } if name == "self" || name == "cls"
+        )
+    });
+    let target_cls: Option<&str> = func.qual_name.split_once('.').and_then(|(cls, rest)| {
+        // Nested functions (`Worker.run.inner`, `outer.inner`) are never direct class methods.
+        if rest.contains('.') {
+            return None;
+        }
+        let has_self_node = func
+            .nodes
+            .iter()
+            .take(4)
+            .any(|n| super::aar::is_self_or_this_op(&n.op));
+        if raw_has_self_param
+            || has_self_node
+            || cls.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+        {
+            Some(cls)
+        } else {
+            None
+        }
+    });
+    // Standalone functions taking a regular `cls`/`self` parameter (`def build_handler(cls, cfg)`)
+    // receive `cls` at positional arg 0, so only offset `pos_idx` for actual class/impl methods.
+    let has_self_in_params = raw_has_self_param && target_cls.is_some();
+
     // Resolve the call target name: constructors (`__init__` / `constructor`) are called by class name.
+    // For Rust associated functions (`MyStruct::new`), `lower_rust` emits `receiver: None`, so only
+    // require a receiver in Rust when the method actually takes `self`.
     let (lookup_name, expect_receiver) = if matches!(func.name.as_str(), "__init__" | "constructor")
     {
         let Some((cls, _)) = func.qual_name.rsplit_once('.') else {
             return String::new();
         };
         (cls, false)
+    } else if func.language == "rust" {
+        (func.name.as_str(), has_self_in_params)
     } else {
-        let has_self = func.params.first().is_some_and(|&pid| {
-            matches!(
-                &func.node(pid).op,
-                super::RvsdgOp::Param { name, .. } if name == "self" || name == "cls"
-            )
-        });
-        (func.name.as_str(), has_self)
+        (func.name.as_str(), target_cls.is_some())
     };
     let Some(all_callers) = caller_index.get(lookup_name) else {
         return String::new();
     };
-    let is_file_private_fn = !func.is_exported && func.qual_name == func.name;
+    let is_file_private_fn =
+        !func.is_exported && (func.qual_name == func.name || target_cls.is_none());
     let matching: Vec<&CallerSnippetEntry> = all_callers
         .iter()
         .filter(|c| !expect_receiver || c.has_receiver)
+        .filter(|c| {
+            // Never attribute `self.foo()` / `this.foo()` inside a different class or file to `func`.
+            if c.receiver_is_self {
+                let caller_cls = c.caller_qual.split_once('.').map(|(cls, _)| cls);
+                c.file == func.file_path && target_cls.is_some() && caller_cls == target_cls
+            } else {
+                true
+            }
+        })
         .filter(|c| !is_file_private_fn || c.file == func.file_path)
         .filter(|c| {
             !(c.file == func.file_path && c.line >= func.start_line && c.line <= func.end_line)
@@ -2696,12 +2788,6 @@ pub(crate) fn format_caller_context(
 
     // If `boundary_param` matches one of `func`'s formal parameters, identify callers that
     // explicitly pass `None`/`null` or omit a defaulted parameter so they surface first!
-    let has_self = func.params.first().is_some_and(|&pid| {
-        matches!(
-            &func.node(pid).op,
-            super::RvsdgOp::Param { name, .. } if name == "self" || name == "cls"
-        )
-    });
     let param_info: Option<(usize, &str, bool)> = boundary_param.and_then(|bp| {
         func.params.iter().enumerate().find_map(|(idx, &pid)| {
             if let super::RvsdgOp::Param {
@@ -2709,7 +2795,11 @@ pub(crate) fn format_caller_context(
             } = &func.node(pid).op
                 && name == bp
             {
-                let pos_idx = if has_self { idx.saturating_sub(1) } else { idx };
+                let pos_idx = if has_self_in_params {
+                    idx.saturating_sub(1)
+                } else {
+                    idx
+                };
                 Some((pos_idx, name.as_str(), *has_default))
             } else {
                 None
@@ -2717,7 +2807,7 @@ pub(crate) fn format_caller_context(
         })
     });
 
-    let mut ranked: Vec<(bool, &CallerSnippetEntry)> = matching
+    let mut ranked: Vec<(bool, bool, bool, &CallerSnippetEntry)> = matching
         .iter()
         .map(|&c| {
             let passes_null_or_omits = match param_info {
@@ -2732,14 +2822,20 @@ pub(crate) fn format_caller_context(
                 }
                 None => false,
             };
-            (passes_null_or_omits, c)
+            let same_file = c.file == func.file_path;
+            let same_class = same_file
+                && target_cls.is_some()
+                && c.caller_qual.split_once('.').map(|(cls, _)| cls) == target_cls;
+            (passes_null_or_omits, same_class, same_file, c)
         })
         .collect();
 
-    let null_or_omitted_count = ranked.iter().filter(|(flag, _)| *flag).count();
-    ranked.sort_by(|(a_null, a), (b_null, b)| {
+    let null_or_omitted_count = ranked.iter().filter(|(flag, _, _, _)| *flag).count();
+    ranked.sort_by(|(a_null, a_cls, a_file, a), (b_null, b_cls, b_file, b)| {
         b_null
             .cmp(a_null)
+            .then_with(|| b_cls.cmp(a_cls))
+            .then_with(|| b_file.cmp(a_file))
             .then_with(|| a.file.cmp(&b.file))
             .then_with(|| a.line.cmp(&b.line))
     });
@@ -2759,32 +2855,153 @@ pub(crate) fn format_caller_context(
     };
     let mut emitted = 0usize;
     let mut seen_loc = HashSet::new();
-    for (_, c) in ranked {
+    for (_, _, _, c) in ranked {
         if emitted >= 3 {
             break;
         }
         if !seen_loc.insert((c.file.as_str(), c.line)) {
             continue;
         }
-        if let Some(src) = sources.get(&c.file)
-            && let Some(line_txt) = src.lines().nth(c.line.saturating_sub(1))
-        {
-            let trimmed = line_txt.trim();
-            let clipped = if trimmed.len() > 140 {
-                let mut end = 140;
-                while end > 0 && !trimmed.is_char_boundary(end) {
-                    end -= 1;
-                }
-                format!("{}...", &trimmed[..end])
-            } else {
-                trimmed.to_string()
-            };
-            out.push_str(&format!("  {}:{} | {clipped}\n", c.file, c.line));
+        if let Some(src) = sources.get(&c.file) {
+            let lines: Vec<&str> = src.lines().collect();
+            if c.line == 0 || c.line > lines.len() {
+                continue;
+            }
+            let fn_start = c.caller_start_line.min(c.line).max(1);
+            let fn_end = c.caller_end_line.max(c.line).min(lines.len());
+            let win_start = c.line.saturating_sub(10).max(fn_start);
+            let win_end = (c.line + 4).min(fn_end);
+            out.push_str(&format!(
+                "  Caller `{}` at {}:{}:\n",
+                c.caller_qual, c.file, c.line
+            ));
+            for ln in win_start..=win_end {
+                let marker = if ln == c.line { ">" } else { " " };
+                let clipped = clip_line_utf8(lines[ln - 1], 140);
+                out.push_str(&format!("  {marker} {ln:>4} | {clipped}\n"));
+            }
             emitted += 1;
         }
     }
     if emitted == 0 {
         return String::new();
+    }
+    out
+}
+
+pub(crate) fn format_map_context(
+    src: &str,
+    map_name: &str,
+    exclude_start: usize,
+    exclude_end: usize,
+) -> String {
+    if map_name.is_empty()
+        || !map_name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        return String::new();
+    }
+    let lines: Vec<&str> = src.lines().collect();
+    let mut included = std::collections::BTreeSet::new();
+    for (idx, line) in lines.iter().enumerate() {
+        let ln = idx + 1;
+        if ln >= exclude_start && ln <= exclude_end {
+            continue;
+        }
+        if !super::slop::contains_exact_ident_token(line, map_name) {
+            continue;
+        }
+        included.insert(ln);
+        let trimmed = line.trim_end();
+        if trimmed.ends_with('{') || trimmed.ends_with('(') || trimmed.ends_with('[') {
+            for extra_ln in (ln + 1)..=(ln + 4).min(lines.len()) {
+                if extra_ln < exclude_start || extra_ln > exclude_end {
+                    included.insert(extra_ln);
+                }
+            }
+        }
+        if included.len() >= 20 {
+            break;
+        }
+    }
+    if included.is_empty() {
+        return String::new();
+    }
+    let mut out = format!("Same-file references to map `{map_name}`:\n");
+    for ln in included.into_iter().take(20) {
+        let clipped = clip_line_utf8(lines[ln - 1], 140);
+        out.push_str(&format!("  {ln:>4} | {clipped}\n"));
+    }
+    out
+}
+
+pub(crate) fn format_class_cleanup_context(
+    ir: &super::FileIr,
+    src: &str,
+    func: &super::RvsdgFunction,
+) -> String {
+    let Some((cls, rest)) = func.qual_name.split_once('.') else {
+        return String::new();
+    };
+    if rest.contains('.') {
+        return String::new();
+    }
+    let is_class_method = cls.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+        || func
+            .nodes
+            .iter()
+            .take(4)
+            .any(|n| super::aar::is_self_or_this_op(&n.op))
+        || func
+            .params
+            .first()
+            .is_some_and(|&pid| super::aar::is_self_or_this_op(&func.node(pid).op));
+    if !is_class_method {
+        return String::new();
+    }
+    let prefix = format!("{cls}.");
+    let mut out = String::new();
+    let mut emitted = 0usize;
+    for m in &ir.functions {
+        if emitted >= 2 {
+            break;
+        }
+        if m.qual_name == func.qual_name {
+            continue;
+        }
+        let Some(m_rest) = m.qual_name.strip_prefix(&prefix) else {
+            continue;
+        };
+        if m_rest.contains('.') {
+            continue;
+        }
+        if matches!(
+            m.name.as_str(),
+            "close"
+                | "aclose"
+                | "__exit__"
+                | "__aexit__"
+                | "dispose"
+                | "shutdown"
+                | "cleanup"
+                | "release"
+                | "destroy"
+                | "end"
+                | "stop"
+        ) {
+            out.push_str(&format!(
+                "Enclosing class `{cls}` cleanup method `{}` ({}-{}):\n",
+                m.qual_name, m.start_line, m.end_line
+            ));
+            out.push_str(&extract_function_excerpt(
+                src,
+                m.start_line,
+                m.end_line,
+                None,
+            ));
+            emitted += 1;
+        }
     }
     out
 }

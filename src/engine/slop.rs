@@ -1088,6 +1088,218 @@ fn same_file_callee_always_non_null(
             .all(|&(ret_id, _, _)| node_always_non_null(func, ret_id, 0))
 }
 
+fn target_module_stem(target_file: &str) -> String {
+    let norm = target_file.replace('\\', "/");
+    let no_ext = norm
+        .rsplit_once('.')
+        .map(|(stem, _)| stem)
+        .unwrap_or(norm.as_str());
+    match no_ext.rsplit_once('/') {
+        Some((parent, "__init__" | "index" | "mod")) => {
+            parent.rsplit('/').next().unwrap_or(parent).to_string()
+        }
+        Some((_, base)) => base.to_string(),
+        None => no_ext.to_string(),
+    }
+}
+
+fn module_spec_leaf_stem(spec: &str) -> &str {
+    let mut s = spec.trim();
+    for ext in [
+        ".tsx", ".jsx", ".mts", ".cts", ".mjs", ".cjs", ".pyi", ".ts", ".js", ".py", ".rs",
+    ] {
+        if let Some(stripped) = s.strip_suffix(ext) {
+            s = stripped;
+            break;
+        }
+    }
+    for tail in ["/__init__", "/index", "/mod", ".__init__"] {
+        if let Some(stripped) = s.strip_suffix(tail) {
+            s = stripped;
+            break;
+        }
+    }
+    s.split(['/', '.', ':'])
+        .rfind(|seg| !seg.is_empty())
+        .unwrap_or("")
+}
+
+fn dotted_receiver_path(func: &RvsdgFunction, mut nid: super::NodeId) -> Option<String> {
+    let mut parts = Vec::new();
+    for _ in 0..8 {
+        match &func.node(nid).op {
+            RvsdgOp::Unknown(name) => {
+                parts.push(name.as_str());
+                parts.reverse();
+                return Some(parts.join("."));
+            }
+            RvsdgOp::ObjGet { base, field, .. } => {
+                parts.push(field.as_str());
+                nid = *base;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn file_imports_target_module(ir: &super::FileIr, target_mod: &str, symbol: &str) -> bool {
+    if target_mod.is_empty() {
+        return false;
+    }
+    ir.imports.iter().any(|imp| {
+        imp.imported_name == target_mod
+            || module_spec_leaf_stem(&imp.module_spec) == target_mod
+            || ((imp.imported_name == symbol || imp.local_name == symbol)
+                && imp
+                    .module_spec
+                    .split(['/', '.', ':'])
+                    .any(|seg| seg == target_mod))
+    })
+}
+
+/// Returns true iff `target_func` has at least one verified in-repo call site and EVERY
+/// matching in-repo call site already invokes it inside a `try/catch` (`try_body`).
+/// Avoids false positives when a class method (e.g. `ZttpProtocol.handle_events`) intentionally
+/// delegates exception handling to its callers instead of catching inside the callee, without
+/// letting unrelated cross-file calls suppress real D1 bugs.
+fn all_in_repo_callers_wrap_in_try(
+    cone: &LocalConeIndex,
+    target_file: &str,
+    target_func: &RvsdgFunction,
+) -> bool {
+    let target_mod = target_module_stem(target_file);
+    let target_cls = target_func
+        .qual_name
+        .split_once('.')
+        .and_then(|(cls, rest)| {
+            if rest.contains('.') {
+                return None;
+            }
+            let has_self = target_func
+                .nodes
+                .iter()
+                .take(4)
+                .any(|n| super::aar::is_self_or_this_op(&n.op))
+                || target_func
+                    .params
+                    .first()
+                    .is_some_and(|&pid| super::aar::is_self_or_this_op(&target_func.node(pid).op));
+            if has_self || cls.chars().next().is_some_and(|c| c.is_ascii_uppercase()) {
+                Some(cls)
+            } else {
+                None
+            }
+        });
+    let mut verified_callers = 0usize;
+    for (rel, ir) in &cone.files {
+        let is_same_file = rel == target_file;
+        let imports_target = if is_same_file {
+            true
+        } else {
+            let sym = target_cls.unwrap_or(target_func.name.as_str());
+            file_imports_target_module(ir, &target_mod, sym)
+        };
+        let imports_free_symbol_from_target = !is_same_file
+            && !target_mod.is_empty()
+            && ir.imports.iter().any(|imp| {
+                let binds_symbol = (imp.local_name == target_func.name
+                    && imp.imported_name == target_func.name)
+                    || (imp.local_name == "*" && imp.imported_name == "*");
+                binds_symbol && module_spec_leaf_stem(&imp.module_spec) == target_mod
+            });
+        for caller_fn in &ir.functions {
+            if is_same_file
+                && caller_fn.qual_name == target_func.qual_name
+                && caller_fn.start_line == target_func.start_line
+            {
+                continue;
+            }
+            let caller_cls = caller_fn.qual_name.split_once('.').map(|(c, _)| c);
+            for node in &caller_fn.nodes {
+                let RvsdgOp::Call {
+                    callee, receiver, ..
+                } = &node.op
+                else {
+                    continue;
+                };
+                if callee != &target_func.name {
+                    continue;
+                }
+                let in_try = node.path_conds.iter().any(|pc| {
+                    matches!(&caller_fn.node(pc.cond).op, RvsdgOp::Unknown(s) if s == "try_body")
+                });
+                if let Some(tcls) = target_cls {
+                    let Some(recv) = receiver else {
+                        continue;
+                    };
+                    let recv_op = &caller_fn.node(*recv).op;
+                    if super::aar::is_self_or_this_op(recv_op) {
+                        if !is_same_file || caller_cls != Some(tcls) {
+                            continue;
+                        }
+                        if !in_try {
+                            return false;
+                        }
+                        verified_callers += 1;
+                    } else if is_same_file {
+                        if !in_try {
+                            return false;
+                        }
+                        // Only count same-file non-self `try` calls as verified callers when
+                        // the receiver is explicitly tied to `tcls` (e.g. `Tcls.method()` or
+                        // `Tcls(...).method()`), never an unrelated attribute `self.conn.method()`.
+                        let recv_is_target_cls = matches!(recv_op, RvsdgOp::Unknown(r) if r == tcls)
+                            || matches!(recv_op, RvsdgOp::Call { callee: c, .. } if c == tcls);
+                        if recv_is_target_cls {
+                            verified_callers += 1;
+                        }
+                    } else if imports_target && !in_try {
+                        // A cross-file caller that imports the target class/module calls this
+                        // method unguarded — never suppress D1. (Cross-file non-self `try` calls
+                        // alone do NOT increment `verified_callers` to avoid unrelated collisions.)
+                        return false;
+                    }
+                } else {
+                    if !target_func.is_exported && !is_same_file {
+                        continue;
+                    }
+                    // For free functions:
+                    // - With a receiver (`mod.fn()` or `pkg.mod.fn()`), match ONLY when the
+                    //   dotted receiver path corresponds to an import whose leaf module is `target_mod`.
+                    // - Without a receiver (`fn()`), match same-file calls OR cross-file calls
+                    //   where `ir` explicitly imports `target_func.name` from `target_mod`.
+                    if let Some(recv) = receiver {
+                        let is_mod_recv = if target_mod.is_empty() {
+                            false
+                        } else if let Some(rpath) = dotted_receiver_path(caller_fn, *recv) {
+                            ir.imports.iter().any(|imp| {
+                                imp.local_name == rpath
+                                    && (imp.imported_name == target_mod
+                                        || (matches!(imp.imported_name.as_str(), "*" | "default")
+                                            && module_spec_leaf_stem(&imp.module_spec)
+                                                == target_mod))
+                            })
+                        } else {
+                            false
+                        };
+                        if !is_mod_recv {
+                            continue;
+                        }
+                    } else if !is_same_file && !imports_free_symbol_from_target {
+                        continue;
+                    }
+                    if !in_try {
+                        return false;
+                    }
+                    verified_callers += 1;
+                }
+            }
+        }
+    }
+    verified_callers > 0
+}
+
 fn compare_twin_guards(
     cone: &LocalConeIndex,
     guarded: &CloneFingerprint<'_>,
@@ -1129,29 +1341,35 @@ fn compare_twin_guards(
             }
         }
     }
-    for (&callee, &sink_line) in &u_untried {
-        if g_tried.contains(callee) && !g_untried.contains(callee) && !u_tried.contains(callee) {
-            return Some(DriftedCloneCandidate {
-                unguarded_file: unguarded.file.to_string(),
-                unguarded_function: unguarded.func.qual_name.clone(),
-                unguarded_start_line: unguarded.func.start_line,
-                unguarded_end_line: unguarded.func.end_line,
-                sink_line,
-                guarded_file: guarded.file.to_string(),
-                guarded_function: guarded.func.qual_name.clone(),
-                guarded_start_line: guarded.func.start_line,
-                guarded_end_line: guarded.func.end_line,
-                boundary_symbol: format!("drifted_try:{callee}"),
-                minimal_premise: format!(
-                    "Twin `{}` ({}:{}, {:.0}% RVSDG overlap) wraps `{callee}()` in `try/catch`, but `{}` calls `{callee}()` unguarded at line {sink_line}; is this missing error handling a drifted-clone bug?",
-                    guarded.func.qual_name,
-                    guarded.file,
-                    guarded.func.start_line,
-                    sim * 100.0,
-                    unguarded.func.qual_name,
-                ),
-                score: sim + 0.35,
-            });
+    let has_drifted_try = u_untried.keys().any(|&callee| {
+        g_tried.contains(callee) && !g_untried.contains(callee) && !u_tried.contains(callee)
+    });
+    if has_drifted_try && !all_in_repo_callers_wrap_in_try(cone, unguarded.file, unguarded.func) {
+        for (&callee, &sink_line) in &u_untried {
+            if g_tried.contains(callee) && !g_untried.contains(callee) && !u_tried.contains(callee)
+            {
+                return Some(DriftedCloneCandidate {
+                    unguarded_file: unguarded.file.to_string(),
+                    unguarded_function: unguarded.func.qual_name.clone(),
+                    unguarded_start_line: unguarded.func.start_line,
+                    unguarded_end_line: unguarded.func.end_line,
+                    sink_line,
+                    guarded_file: guarded.file.to_string(),
+                    guarded_function: guarded.func.qual_name.clone(),
+                    guarded_start_line: guarded.func.start_line,
+                    guarded_end_line: guarded.func.end_line,
+                    boundary_symbol: format!("drifted_try:{callee}"),
+                    minimal_premise: format!(
+                        "Twin `{}` ({}:{}, {:.0}% RVSDG overlap) wraps `{callee}()` in `try/catch`, but `{}` calls `{callee}()` unguarded at line {sink_line}; is this missing error handling a drifted-clone bug?",
+                        guarded.func.qual_name,
+                        guarded.file,
+                        guarded.func.start_line,
+                        sim * 100.0,
+                        unguarded.func.qual_name,
+                    ),
+                    score: sim + 0.35,
+                });
+            }
         }
     }
 
@@ -2632,7 +2850,7 @@ fn is_ident_byte(b: u8) -> bool {
 }
 
 /// Whole-token match supporting both regular identifiers and Rust raw identifiers (`r#move`).
-fn contains_exact_ident_token(text: &str, token: &str) -> bool {
+pub(crate) fn contains_exact_ident_token(text: &str, token: &str) -> bool {
     if token.is_empty() || !text.contains(token) {
         return false;
     }

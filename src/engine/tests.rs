@@ -7829,3 +7829,754 @@ export function run(input: any, ctx: any) {
         "find_cluster_site_in_cone must locate s11:inline: site in pkg/c.ts"
     );
 }
+
+#[test]
+fn test_contract_context_gaps_multi_line_callers_dict_mutations_and_wrapper_ownership() {
+    // 1. Multi-line caller excerpts include upstream `if` guards (e.g. `net.isIPv6` before `parseIPv6`).
+    let js_src = r#"
+function parseIPv6(address) {
+  const idx = address.indexOf(':');
+  return address.slice(0, idx);
+}
+
+export function parseAddress(raw) {
+  const normalized = raw.trim();
+  if (net.isIPv4(normalized)) {
+    return { type: 1, buf: parseIPv4(normalized) };
+  }
+  if (net.isIPv6(normalized)) {
+    return { type: 4, buf: parseIPv6(normalized) };
+  }
+  throw new Error('bad address');
+}
+"#;
+    let (js_cone, js_sources) = build_v06_test_cone(&[("lib/socks5.js", js_src)]);
+    let js_cidx = super::pipeline::build_caller_snippet_index(&js_cone);
+    let parse_v6 = js_cone.files["lib/socks5.js"]
+        .functions
+        .iter()
+        .find(|f| f.name == "parseIPv6")
+        .unwrap();
+    let v6_ctx = super::pipeline::format_caller_context(&js_cidx, &js_sources, parse_v6, None);
+    assert!(
+        v6_ctx.contains("net.isIPv6(normalized)") && v6_ctx.contains("parseIPv6(normalized)"),
+        "multi-line caller context must include preceding guard line:\n{v6_ctx}"
+    );
+
+    // 2. Sibling Python classes do not bleed `self.handle_events()` callers across classes, AND
+    // D1 `drifted_try` suppresses when ALL in-repo callers wrap the unguarded twin in `try/except`.
+    let py_h11 = r#"
+class H11Protocol:
+    def data_received(self, data):
+        self.conn.receive_data(data)
+        self.handle_events()
+
+    def handle_events(self):
+        while True:
+            try:
+                event = self.conn.next_event()
+            except RemoteProtocolError:
+                self.send_error(400)
+                return
+            if event is None:
+                return
+            if event.kind == "req":
+                self.parse_headers(event)
+                self.on_request(event)
+            elif event.kind == "body":
+                self.buffer_chunk(event)
+                self.on_body(event)
+            elif event.kind == "end":
+                self.finish_stream(event)
+                self.on_end(event)
+            else:
+                self.log_unknown(event)
+"#;
+    let py_zttp_guarded_callers = r#"
+class ZttpProtocol:
+    def data_received(self, data):
+        try:
+            self.conn.receive_data(data)
+            self.handle_events()
+        except RemoteProtocolError:
+            self.send_error(400)
+
+    def on_response_complete(self):
+        try:
+            self.handle_events()
+        except RemoteProtocolError:
+            self.send_error(400)
+
+    def handle_events(self):
+        while True:
+            event = self.conn.next_event()
+            if event is None:
+                return
+            if event.kind == "req":
+                self.parse_headers(event)
+                self.on_request(event)
+            elif event.kind == "body":
+                self.buffer_chunk(event)
+                self.on_body(event)
+            elif event.kind == "end":
+                self.finish_stream(event)
+                self.on_end(event)
+            else:
+                self.log_unknown(event)
+"#;
+    let (py_cone, py_sources) = build_v06_test_cone(&[
+        ("protocols/h11_impl.py", py_h11),
+        ("protocols/zttp_impl.py", py_zttp_guarded_callers),
+    ]);
+    let py_cidx = super::pipeline::build_caller_snippet_index(&py_cone);
+    let zttp_fn = py_cone.files["protocols/zttp_impl.py"]
+        .functions
+        .iter()
+        .find(|f| f.qual_name == "ZttpProtocol.handle_events")
+        .unwrap();
+    let zttp_ctx = super::pipeline::format_caller_context(&py_cidx, &py_sources, zttp_fn, None);
+    assert!(
+        zttp_ctx.contains("ZttpProtocol.data_received")
+            && zttp_ctx.contains("except RemoteProtocolError:")
+            && !zttp_ctx.contains("h11_impl.py"),
+        "caller context must isolate ZttpProtocol callers and show try/except:\n{zttp_ctx}"
+    );
+    let d1_suppressed = super::slop::detect_drifted_clone_guards(&py_cone);
+    assert!(
+        !d1_suppressed
+            .iter()
+            .any(|c| c.unguarded_function == "ZttpProtocol.handle_events"
+                && c.boundary_symbol == "drifted_try:next_event"),
+        "D1 must suppress drifted_try when all in-repo callers wrap the method in try/except: {d1_suppressed:?}"
+    );
+
+    // Negative control: if any caller calls `self.handle_events()` outside `try/except`, D1 still fires.
+    let py_zttp_unguarded_caller = py_zttp_guarded_callers.replace(
+        "    def on_response_complete(self):\n        try:\n            self.handle_events()\n        except RemoteProtocolError:\n            self.send_error(400)",
+        "    def on_response_complete(self):\n        self.handle_events()",
+    );
+    let (py_cone_un, _) = build_v06_test_cone(&[
+        ("protocols/h11_impl.py", py_h11),
+        ("protocols/zttp_impl.py", &py_zttp_unguarded_caller),
+    ]);
+    let d1_active = super::slop::detect_drifted_clone_guards(&py_cone_un);
+    assert!(
+        d1_active
+            .iter()
+            .any(|c| c.unguarded_function == "ZttpProtocol.handle_events"
+                && c.boundary_symbol == "drifted_try:next_event"),
+        "D1 must still fire when at least one caller invokes the unguarded twin outside try/except: {d1_active:?}"
+    );
+
+    // 3. Module-level dict mutations (`reloader_loops["auto"] = ...`) and mutable registries.
+    let py_reloader = r#"
+reloader_loops = {
+    "stat": StatReloaderLoop,
+    "watchdog": WatchdogReloaderLoop,
+}
+
+try:
+    __import__("watchdog.observers")
+except ImportError:
+    reloader_loops["auto"] = reloader_loops["stat"]
+else:
+    reloader_loops["auto"] = reloader_loops["watchdog"]
+
+HANDLERS = {"default": default_fn}
+
+def register_handler(name, fn):
+    HANDLERS[name] = fn
+
+SPREAD_MAP = {**OTHER_MAP, "known": 1}
+
+def run_with_reloader(reloader_type="auto"):
+    loop_cls = reloader_loops["auto"]
+    custom = HANDLERS["custom"]
+    spread = SPREAD_MAP["other"]
+    return loop_cls, custom, spread
+
+def bad_lookup():
+    return reloader_loops["nonexistent"]
+"#;
+    let rel_ir = lower_source_file("src/_reloader.py", py_reloader).unwrap();
+    let run_fn = rel_ir
+        .functions
+        .iter()
+        .find(|f| f.name == "run_with_reloader")
+        .unwrap();
+    let run_res = resolve_function_assumptions(run_fn, &rel_ir, None);
+    assert!(
+        !run_res
+            .iter()
+            .any(|r| matches!(r.verdict, ResolutionVerdict::ProvenViolated { .. })),
+        "module-mutated dict key, mutable registry, and spread dict must not trigger SAT violation: {run_res:?}"
+    );
+    let bad_fn = rel_ir
+        .functions
+        .iter()
+        .find(|f| f.name == "bad_lookup")
+        .unwrap();
+    let bad_res = resolve_function_assumptions(bad_fn, &rel_ir, None);
+    assert!(
+        bad_res
+            .iter()
+            .any(|r| matches!(r.verdict, ResolutionVerdict::ProvenViolated { .. })),
+        "truly missing key in module-mutated constant dict must still emit SAT violation: {bad_res:?}"
+    );
+    let map_ctx = super::pipeline::format_map_context(
+        py_reloader,
+        "reloader_loops",
+        run_fn.start_line,
+        run_fn.end_line,
+    );
+    assert!(
+        map_ctx.contains("reloader_loops[\"auto\"] ="),
+        "format_map_context must surface module-level mutation lines:\n{map_ctx}"
+    );
+
+    // 4. 2-hop Gamma -> wrapper constructor -> `self.add(...)` ownership + class cleanup context.
+    let py_storage = r#"
+class FileMultiDict:
+    def add_file(self, name, file, filename=None, content_type=None):
+        if isinstance(file, FileStorage):
+            value = file
+        else:
+            if isinstance(file, (str, PathLike)):
+                file_obj = open(file, "rb")
+            else:
+                file_obj = file
+            value = FileStorage(file_obj, filename, name, content_type)
+        self.add(name, value)
+
+    def close(self):
+        for value in self.values():
+            value.close()
+
+    def leaky_read(self, path):
+        f = open(path, "rb")
+        return json.load(f)
+"#;
+    let st_ir = lower_source_file("src/file_storage.py", py_storage).unwrap();
+    let add_fn = st_ir
+        .functions
+        .iter()
+        .find(|f| f.qual_name == "FileMultiDict.add_file")
+        .unwrap();
+    let add_res = resolve_function_assumptions(add_fn, &st_ir, None);
+    assert!(
+        !add_res.iter().any(|r| matches!(
+            &r.verdict,
+            ResolutionVerdict::AbductivelyOpen { boundary_symbol, .. }
+                if boundary_symbol.starts_with("resource:")
+        )),
+        "Gamma -> FileStorage(file_obj) -> self.add(name, value) must not emit ResourceLeak: {add_res:?}"
+    );
+    let leak_fn = st_ir
+        .functions
+        .iter()
+        .find(|f| f.qual_name == "FileMultiDict.leaky_read")
+        .unwrap();
+    let leak_res = resolve_function_assumptions(leak_fn, &st_ir, None);
+    assert!(
+        leak_res.iter().any(|r| matches!(
+            &r.verdict,
+            ResolutionVerdict::AbductivelyOpen { boundary_symbol, .. }
+                if boundary_symbol.starts_with("resource:")
+        )),
+        "open() passed to json.load() without closing must still emit ResourceLeak: {leak_res:?}"
+    );
+    let cleanup_ctx = super::pipeline::format_class_cleanup_context(&st_ir, py_storage, add_fn);
+    assert!(
+        cleanup_ctx.contains("FileMultiDict.close") && cleanup_ctx.contains("value.close()"),
+        "format_class_cleanup_context must attach same-class close() method:\n{cleanup_ctx}"
+    );
+
+    // 5. Additional edge-case regressions:
+    // 5a. Unrelated cross-file `try: bar.handle_events()` must NOT suppress D1 on `PublicProto.handle_events`.
+    let py_public_proto = r#"
+class PublicProto:
+    def handle_events(self):
+        while True:
+            event = self.conn.next_event()
+            if event is None:
+                return
+            if event.kind == "req":
+                self.parse_headers(event)
+                self.on_request(event)
+            elif event.kind == "body":
+                self.buffer_chunk(event)
+                self.on_body(event)
+            elif event.kind == "end":
+                self.finish_stream(event)
+                self.on_end(event)
+            else:
+                self.log_unknown(event)
+"#;
+    let py_unrelated_bar = r#"
+def run_other(bar):
+    try:
+        bar.handle_events()
+    except Exception:
+        pass
+"#;
+    let (unrel_cone, _) = build_v06_test_cone(&[
+        ("protocols/h11_impl.py", py_h11),
+        ("protocols/pub_impl.py", py_public_proto),
+        ("other/bar.py", py_unrelated_bar),
+    ]);
+    let d1_unrel = super::slop::detect_drifted_clone_guards(&unrel_cone);
+    assert!(
+        d1_unrel
+            .iter()
+            .any(|c| c.unguarded_function == "PublicProto.handle_events"
+                && c.boundary_symbol == "drifted_try:next_event"),
+        "unrelated cross-file `try: bar.handle_events()` must NOT suppress D1: {d1_unrel:?}"
+    );
+
+    // 5b. Unguarded module-qualified call (`parser.parse_packet(raw)`) must prevent D1 suppression.
+    let py_parser_a = r#"
+def parse_packet_v1(raw):
+    try:
+        header = decode_frame(raw)
+    except ValueError:
+        return None
+    if header is None:
+        return None
+    if header.kind == "a":
+        validate_alpha(header)
+        return build_alpha(header)
+    elif header.kind == "b":
+        validate_beta(header)
+        return build_beta(header)
+    else:
+        return build_default(header)
+"#;
+    let py_parser_b = r#"
+def parse_packet_v2(raw):
+    header = decode_frame(raw)
+    if header is None:
+        return None
+    if header.kind == "a":
+        validate_alpha(header)
+        return build_alpha(header)
+    elif header.kind == "b":
+        validate_beta(header)
+        return build_beta(header)
+    else:
+        return build_default(header)
+"#;
+    let py_mod_caller = r#"
+from parsers import parse_packet_v2
+import parsers
+
+def guarded_use(raw):
+    try:
+        return parse_packet_v2(raw)
+    except ValueError:
+        return None
+
+def unguarded_ns_use(raw):
+    return parsers.parse_packet_v2(raw)
+"#;
+    let (ns_cone, _) = build_v06_test_cone(&[
+        ("parsers/v1.py", py_parser_a),
+        ("parsers.py", py_parser_b),
+        ("app.py", py_mod_caller),
+    ]);
+    let d1_ns = super::slop::detect_drifted_clone_guards(&ns_cone);
+    assert!(
+        d1_ns
+            .iter()
+            .any(|c| c.unguarded_function == "parse_packet_v2"
+                && c.boundary_symbol == "drifted_try:decode_frame"),
+        "unguarded namespace-qualified `parsers.parse_packet_v2` must keep D1 active: {d1_ns:?}"
+    );
+
+    // 5c. Rust associated function (`MyStruct::new`) caller lookup, standalone `def helper(cls, cfg=None)`
+    // null-arg index alignment, nested function inside class method, and nested `cleanup` helper exclusion.
+    let rs_assoc = r#"
+pub struct MyStruct { pub x: Option<i32> }
+impl MyStruct {
+    pub fn new(x: Option<i32>) -> Self {
+        Self { x }
+    }
+}
+pub fn make_default() -> MyStruct {
+    MyStruct::new(None)
+}
+"#;
+    let (rs_cone, rs_srcs) = build_v06_test_cone(&[("src/lib.rs", rs_assoc)]);
+    let rs_cidx = super::pipeline::build_caller_snippet_index(&rs_cone);
+    let rs_new = rs_cone.files["src/lib.rs"]
+        .functions
+        .iter()
+        .find(|f| f.qual_name == "MyStruct.new")
+        .unwrap();
+    let rs_ctx = super::pipeline::format_caller_context(&rs_cidx, &rs_srcs, rs_new, Some("x"));
+    assert!(
+        rs_ctx.contains("MyStruct::new(None)"),
+        "Rust associated function callers must not be dropped:\n{rs_ctx}"
+    );
+
+    let py_edge_callers = r#"
+def build_handler(cls, config=None):
+    return config.name
+
+def call_with_null():
+    return build_handler(MyCls, None)
+
+class Worker:
+    def run(self):
+        def inner():
+            self.conn.ping()
+        inner()
+
+    def other_method(self):
+        def cleanup():
+            pass
+        cleanup()
+"#;
+    let (edge_cone, edge_srcs) = build_v06_test_cone(&[("src/worker.py", py_edge_callers)]);
+    let edge_cidx = super::pipeline::build_caller_snippet_index(&edge_cone);
+    let build_fn = edge_cone.files["src/worker.py"]
+        .functions
+        .iter()
+        .find(|f| f.name == "build_handler")
+        .unwrap();
+    let build_ctx =
+        super::pipeline::format_caller_context(&edge_cidx, &edge_srcs, build_fn, Some("config"));
+    assert!(
+        build_ctx.contains("1 pass None/null or omit `config`"),
+        "standalone `(cls, config=None)` must align positional arg 1 for `config`:\n{build_ctx}"
+    );
+    let inner_fn = edge_cone.files["src/worker.py"]
+        .functions
+        .iter()
+        .find(|f| f.qual_name == "Worker.run.inner")
+        .unwrap();
+    let inner_ctx = super::pipeline::format_caller_context(&edge_cidx, &edge_srcs, inner_fn, None);
+    assert!(
+        inner_ctx.contains("inner()"),
+        "nested function inside class method must match receiverless `inner()` calls:\n{inner_ctx}"
+    );
+    let run_method = edge_cone.files["src/worker.py"]
+        .functions
+        .iter()
+        .find(|f| f.qual_name == "Worker.run")
+        .unwrap();
+    let worker_cleanup = super::pipeline::format_class_cleanup_context(
+        &edge_cone.files["src/worker.py"],
+        py_edge_callers,
+        run_method,
+    );
+    assert!(
+        worker_cleanup.is_empty(),
+        "nested `Worker.other_method.cleanup` must not be attached as a class cleanup method:\n{worker_cleanup}"
+    );
+
+    // 5d. Python module-level loop reassignment, `global` reassignment, tuple unpacking, and deferred lambda.
+    let py_muts = r#"
+ROUTES = {"home": home_fn}
+for name, fn in plugins:
+    ROUTES = {**ROUTES, name: fn}
+
+CONFIG = {"default": 1}
+def reload_config(new_cfg):
+    global CONFIG
+    CONFIG = new_cfg
+
+REGS = {"a": 1}
+REGS["b"], REGS[dyn_key] = 2, 3
+
+DEFERRED = {"init": 1}
+add_later = lambda: DEFERRED.update({"admin": 2})
+
+def use_all():
+    return ROUTES["extra"], CONFIG["other"], REGS["other"], DEFERRED["other"]
+"#;
+    let mut_ir = lower_source_file("src/muts.py", py_muts).unwrap();
+    let use_all = mut_ir
+        .functions
+        .iter()
+        .find(|f| f.name == "use_all")
+        .unwrap();
+    let mut_res = resolve_function_assumptions(use_all, &mut_ir, None);
+    assert!(
+        !mut_res
+            .iter()
+            .any(|r| matches!(r.verdict, ResolutionVerdict::ProvenViolated { .. })),
+        "loop reassignment, global reassignment, unpacking, and lambda mutations must invalidate const_map_keys: {mut_res:?}"
+    );
+
+    // 5e. Non-wrapper lowercase helpers/builtins (`list(f)`, `yaml.safe_dump(obj, stream=f)`) must NOT hide leaks.
+    let py_leaks = r#"
+class Loader:
+    def leak_list_return(self, path):
+        f = open(path, "rb")
+        return list(f)
+
+    def leak_kwarg_dump(self, path, obj):
+        f = open(path, "w")
+        return yaml.safe_dump(obj, stream=f)
+
+    def leak_list_append(self, path):
+        f = open(path, "rb")
+        rows = list(f)
+        self.rows.append(rows)
+"#;
+    let leak_ir = lower_source_file("src/leaks.py", py_leaks).unwrap();
+    for mname in [
+        "Loader.leak_list_return",
+        "Loader.leak_kwarg_dump",
+        "Loader.leak_list_append",
+    ] {
+        let f = leak_ir
+            .functions
+            .iter()
+            .find(|f| f.qual_name == mname)
+            .unwrap();
+        let res = resolve_function_assumptions(f, &leak_ir, None);
+        assert!(
+            res.iter().any(|r| matches!(
+                &r.verdict,
+                ResolutionVerdict::AbductivelyOpen { boundary_symbol, .. }
+                    if boundary_symbol.starts_with("resource:")
+            )),
+            "{mname} must still emit ResourceLeak: {res:?}"
+        );
+    }
+
+    // 5f. Round 2 edge cases:
+    // - Unrelated imported module call (`try: ast.parse(code)`) must NOT suppress D1 on `my_parser.parse`.
+    // - `from . import parsers` + unguarded `parsers.parse_packet_v2(raw)` must keep D1 active.
+    // - Same-file attribute receiver (`try: self.conn.handle_events()`) must NOT suppress D1 on `UnrelatedProto.handle_events`.
+    // - Python `for` target, `with ... as` target, and walrus `:=` must invalidate `const_map_keys`.
+    let py_ast_collision = r#"
+import ast
+
+def parse(raw):
+    header = decode_frame(raw)
+    if header is None:
+        return None
+    if header.kind == "a":
+        validate_alpha(header)
+        return build_alpha(header)
+    elif header.kind == "b":
+        validate_beta(header)
+        return build_beta(header)
+    else:
+        return build_default(header)
+
+def check_syntax(code):
+    try:
+        return ast.parse(code)
+    except SyntaxError:
+        return None
+"#;
+    let (ast_cone, _) = build_v06_test_cone(&[
+        ("parsers/v1.py", py_parser_a),
+        ("my_parser.py", py_ast_collision),
+    ]);
+    let d1_ast = super::slop::detect_drifted_clone_guards(&ast_cone);
+    assert!(
+        d1_ast
+            .iter()
+            .any(|c| c.unguarded_function == "parse"
+                && c.boundary_symbol == "drifted_try:decode_frame"),
+        "unrelated `try: ast.parse(code)` must NOT suppress D1 on `my_parser.parse`: {d1_ast:?}"
+    );
+
+    let py_rel_import_caller = r#"
+from . import parsers
+
+def unguarded_rel(raw):
+    return parsers.parse_packet_v2(raw)
+"#;
+    let py_parser_b_with_try = format!(
+        "{py_parser_b}\ndef local_try(raw):\n    try:\n        return parse_packet_v2(raw)\n    except ValueError:\n        return None\n"
+    );
+    let (rel_imp_cone, _) = build_v06_test_cone(&[
+        ("pkg/v1.py", py_parser_a),
+        ("pkg/parsers.py", &py_parser_b_with_try),
+        ("pkg/app.py", py_rel_import_caller),
+    ]);
+    let d1_rel = super::slop::detect_drifted_clone_guards(&rel_imp_cone);
+    assert!(
+        d1_rel
+            .iter()
+            .any(|c| c.unguarded_function == "parse_packet_v2"
+                && c.boundary_symbol == "drifted_try:decode_frame"),
+        "`from . import parsers` + unguarded `parsers.parse_packet_v2` must keep D1 active: {d1_rel:?}"
+    );
+
+    let py_same_file_attr_recv = format!(
+        "{py_public_proto}\n    def pump(self):\n        try:\n            self.conn.handle_events()\n        except Exception:\n            pass\n"
+    );
+    let (attr_cone, _) = build_v06_test_cone(&[
+        ("protocols/h11_impl.py", py_h11),
+        ("protocols/pub_impl.py", &py_same_file_attr_recv),
+    ]);
+    let d1_attr = super::slop::detect_drifted_clone_guards(&attr_cone);
+    assert!(
+        d1_attr
+            .iter()
+            .any(|c| c.unguarded_function == "PublicProto.handle_events"
+                && c.boundary_symbol == "drifted_try:next_event"),
+        "same-file `try: self.conn.handle_events()` must NOT suppress D1 on `PublicProto.handle_events`: {d1_attr:?}"
+    );
+
+    let py_rebind_targets = r#"
+FOR_MAP = {"a": 1}
+for FOR_MAP in candidate_maps:
+    pass
+
+WITH_MAP = {"a": 1}
+with load_map() as WITH_MAP:
+    pass
+
+WALRUS_MAP = {"a": 1}
+if (WALRUS_MAP := load_override()):
+    pass
+
+def read_rebound():
+    return FOR_MAP["b"], WITH_MAP["b"], WALRUS_MAP["b"]
+"#;
+    let rebind_ir = lower_source_file("src/rebind.py", py_rebind_targets).unwrap();
+    let read_rebound = rebind_ir
+        .functions
+        .iter()
+        .find(|f| f.name == "read_rebound")
+        .unwrap();
+    let rebind_res = resolve_function_assumptions(read_rebound, &rebind_ir, None);
+    assert!(
+        !rebind_res
+            .iter()
+            .any(|r| matches!(r.verdict, ResolutionVerdict::ProvenViolated { .. })),
+        "`for`, `with ... as`, and walrus `:=` rebindings must invalidate const_map_keys: {rebind_res:?}"
+    );
+
+    // 5g. Round 3 edge cases:
+    // - `from ast import parse; try: parse(code)` and `from my_parser import helper; try: parse(code)`
+    //   must NOT suppress D1 on `my_parser.parse`.
+    // - `import parsers.xml as xml; try: xml.parse(raw)` must NOT suppress D1 on `parsers/__init__.py::parse`.
+    // - Dotted `import pkg.parsers; pkg.parsers.parse_packet_v2(raw)` unguarded must keep D1 active.
+    // - Conditional `from ext import HANDLERS`, `assert (ASSERT_MAP := load())`, and lambda default
+    //   walrus `lambda x=(LAM_MAP := load()): x` must invalidate `const_map_keys`.
+    let py_parse_bare = r#"
+def parse(raw):
+    header = decode_frame(raw)
+    if header is None:
+        return None
+    if header.kind == "a":
+        validate_alpha(header)
+        return build_alpha(header)
+    elif header.kind == "b":
+        validate_beta(header)
+        return build_beta(header)
+    else:
+        return build_default(header)
+"#;
+    let py_from_ast = r#"
+from ast import parse
+
+def check_syntax(code):
+    try:
+        return parse(code)
+    except SyntaxError:
+        return None
+"#;
+    let py_helper_only = r#"
+from my_parser import helper
+
+def check_local(code):
+    try:
+        return parse(code)
+    except Exception:
+        return None
+"#;
+    let (from_ast_cone, _) = build_v06_test_cone(&[
+        ("parsers/v1.py", py_parser_a),
+        ("my_parser.py", py_parse_bare),
+        ("other/ast_user.py", py_from_ast),
+        ("other/helper_user.py", py_helper_only),
+    ]);
+    let d1_from_ast = super::slop::detect_drifted_clone_guards(&from_ast_cone);
+    assert!(
+        d1_from_ast
+            .iter()
+            .any(|c| c.unguarded_function == "parse"
+                && c.boundary_symbol == "drifted_try:decode_frame"),
+        "`from ast import parse` or unrelated local `parse()` must NOT suppress D1: {d1_from_ast:?}"
+    );
+
+    let py_sibling_xml = r#"
+import parsers.xml as xml
+
+def run_xml(raw):
+    try:
+        return xml.parse(raw)
+    except Exception:
+        return None
+"#;
+    let (init_cone, _) = build_v06_test_cone(&[
+        ("other/v1.py", py_parser_a),
+        ("parsers/__init__.py", py_parse_bare),
+        ("other/app.py", py_sibling_xml),
+    ]);
+    let d1_init = super::slop::detect_drifted_clone_guards(&init_cone);
+    assert!(
+        d1_init
+            .iter()
+            .any(|c| c.unguarded_function == "parse"
+                && c.boundary_symbol == "drifted_try:decode_frame"),
+        "`import parsers.xml as xml; try: xml.parse(raw)` must NOT suppress D1 on `parsers/__init__.py::parse`: {d1_init:?}"
+    );
+
+    let py_dotted_import = r#"
+import pkg.parsers
+
+def unguarded_dotted(raw):
+    return pkg.parsers.parse_packet_v2(raw)
+"#;
+    let (dotted_cone, _) = build_v06_test_cone(&[
+        ("pkg/v1.py", py_parser_a),
+        ("pkg/parsers.py", &py_parser_b_with_try),
+        ("pkg/dotted_app.py", py_dotted_import),
+    ]);
+    let d1_dotted = super::slop::detect_drifted_clone_guards(&dotted_cone);
+    assert!(
+        d1_dotted
+            .iter()
+            .any(|c| c.unguarded_function == "parse_packet_v2"
+                && c.boundary_symbol == "drifted_try:decode_frame"),
+        "unguarded dotted `pkg.parsers.parse_packet_v2(raw)` must keep D1 active: {d1_dotted:?}"
+    );
+
+    let py_imp_assert_lam = r#"
+HANDLERS = {"a": 1}
+if use_custom:
+    from custom_handlers import HANDLERS
+
+ASSERT_MAP = {"a": 1}
+assert (ASSERT_MAP := load_override())
+
+LAM_MAP = {"a": 1}
+fn = lambda x=(LAM_MAP := load_override()): x
+
+def read_r3():
+    return HANDLERS["b"], ASSERT_MAP["b"], LAM_MAP["b"]
+"#;
+    let r3_ir = lower_source_file("src/r3_muts.py", py_imp_assert_lam).unwrap();
+    let read_r3 = r3_ir
+        .functions
+        .iter()
+        .find(|f| f.name == "read_r3")
+        .unwrap();
+    let r3_res = resolve_function_assumptions(read_r3, &r3_ir, None);
+    assert!(
+        !r3_res
+            .iter()
+            .any(|r| matches!(r.verdict, ResolutionVerdict::ProvenViolated { .. })),
+        "conditional import rebinding, assert walrus, and lambda default walrus must invalidate const_map_keys: {r3_res:?}"
+    );
+}
