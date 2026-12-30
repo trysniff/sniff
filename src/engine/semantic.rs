@@ -433,6 +433,23 @@ struct CascadeOutcome {
     completion_tokens: usize,
 }
 
+/// Collect `(file, qual_name, body_hash)` fingerprints for every eligible semantic function at a
+/// baseline commit (also mapping renamed `old -> new` file paths) so `--since` never re-emits
+/// unchanged pre-existing S10 pairs when only comments or unrelated functions in a file were edited.
+pub(crate) fn collect_base_semantic_hashes(
+    cone: &LocalConeIndex,
+    sources: &HashMap<String, String>,
+    rename_map: &HashMap<String, String>,
+) -> HashSet<(String, String, String)> {
+    let funcs = extract_semantic_functions(cone, sources, &|_| true);
+    let mut hashes = HashSet::with_capacity(funcs.len());
+    for f in funcs {
+        let mapped_file = rename_map.get(&f.file).cloned().unwrap_or(f.file);
+        hashes.insert((mapped_file, f.qual_name, f.body_hash));
+    }
+    hashes
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_semantic_reinvention_pass(
     repo_root: &Path,
@@ -442,6 +459,7 @@ pub(crate) fn run_semantic_reinvention_pass(
     is_in_scope: &dyn Fn(&str) -> bool,
     since_rev: Option<&str>,
     since_changed_files: Option<&HashSet<String>>,
+    base_semantic_hashes: Option<&HashSet<(String, String, String)>>,
     already_emitted_pairs: &HashSet<(String, String, String, String)>,
     max_verify_queries: usize,
     prior_cost_usd: f64,
@@ -462,6 +480,16 @@ pub(crate) fn run_semantic_reinvention_pass(
     let funcs = extract_semantic_functions(cone, sources, is_in_scope);
     let distinct_files: HashSet<&str> = funcs.iter().map(|f| f.file.as_str()).collect();
     if funcs.len() < 2 || distinct_files.len() < 2 {
+        return res;
+    }
+    // In `--since` mode, if every eligible function already existed in the baseline commit with an
+    // identical comment/whitespace-normalized `body_hash`, return early before spending any Stage
+    // 2B distillation or Stage 3A matching queries.
+    if let Some(base_hashes) = base_semantic_hashes
+        && funcs.iter().all(|f| {
+            base_hashes.contains(&(f.file.clone(), f.qual_name.clone(), f.body_hash.clone()))
+        })
+    {
         return res;
     }
 
@@ -492,6 +520,7 @@ pub(crate) fn run_semantic_reinvention_pass(
     let idf_clusters = retrieve_rare_callee_idf_clusters(
         &funcs,
         since_changed_files,
+        base_semantic_hashes,
         already_emitted_pairs,
         verify_cap,
     );
@@ -648,6 +677,7 @@ pub(crate) fn run_semantic_reinvention_pass(
                 &reusable_ids,
                 &llm_pairs,
                 since_changed_files,
+                base_semantic_hashes,
                 already_emitted_pairs,
                 verify_cap,
             )
@@ -678,6 +708,31 @@ pub(crate) fn run_semantic_reinvention_pass(
             }
         }
         merged
+    };
+
+    // In `--since` mode, drop any cluster where EVERY member function already existed in the
+    // baseline commit with an identical comment/whitespace-normalized `body_hash` so editing a
+    // comment or unrelated function in the same file never re-emits pre-existing S10 pairs.
+    let clusters: Vec<CandidateCluster> = if let Some(base_hashes) = base_semantic_hashes {
+        clusters
+            .into_iter()
+            .filter(|c| {
+                let all_unchanged = std::iter::once(c.primary_idx)
+                    .chain(std::iter::once(c.secondary_idx))
+                    .chain(c.extra_members.iter().copied())
+                    .all(|idx| {
+                        let f = &funcs[idx];
+                        base_hashes.contains(&(
+                            f.file.clone(),
+                            f.qual_name.clone(),
+                            f.body_hash.clone(),
+                        ))
+                    });
+                !all_unchanged
+            })
+            .collect()
+    } else {
+        clusters
     };
 
     if clusters.is_empty() || budget_hit(&res) {
@@ -1271,6 +1326,7 @@ fn pair_already_emitted(
 fn retrieve_rare_callee_idf_clusters(
     funcs: &[SemanticFunc],
     since_changed_files: Option<&HashSet<String>>,
+    base_semantic_hashes: Option<&HashSet<(String, String, String)>>,
     already_emitted_pairs: &HashSet<(String, String, String, String)>,
     limit: usize,
 ) -> Vec<CandidateCluster> {
@@ -1342,6 +1398,12 @@ fn retrieve_rare_callee_idf_clusters(
         if let Some(changed) = since_changed_files
             && !changed.contains(&fa.file)
             && !changed.contains(&fb.file)
+        {
+            continue;
+        }
+        if let Some(base_hashes) = base_semantic_hashes
+            && base_hashes.contains(&(fa.file.clone(), fa.qual_name.clone(), fa.body_hash.clone()))
+            && base_hashes.contains(&(fb.file.clone(), fb.qual_name.clone(), fb.body_hash.clone()))
         {
             continue;
         }
@@ -1438,12 +1500,14 @@ fn retrieve_rare_callee_idf_clusters(
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_candidate_clusters(
     funcs: &[SemanticFunc],
     cards: &HashMap<usize, JobCard>,
     reusable_ids: &[usize],
     llm_pairs: &[(usize, usize)],
     since_changed_files: Option<&HashSet<String>>,
+    base_semantic_hashes: Option<&HashSet<(String, String, String)>>,
     already_emitted_pairs: &HashSet<(String, String, String, String)>,
     limit: usize,
 ) -> Vec<CandidateCluster> {
@@ -1515,6 +1579,12 @@ fn build_candidate_clusters(
         if let Some(changed) = since_changed_files
             && !changed.contains(&f1.file)
             && !changed.contains(&f2.file)
+        {
+            return;
+        }
+        if let Some(base_hashes) = base_semantic_hashes
+            && base_hashes.contains(&(f1.file.clone(), f1.qual_name.clone(), f1.body_hash.clone()))
+            && base_hashes.contains(&(f2.file.clone(), f2.qual_name.clone(), f2.body_hash.clone()))
         {
             return;
         }
@@ -1942,10 +2012,19 @@ fn verify_one_cluster_cascaded(
     }
 
     // Gate 2: Devil's Advocate Veto with full module/import/enclosing/caller context
+    let drift_line = if verdict.edge_case_drift.trim().is_empty() {
+        String::new()
+    } else {
+        format!(
+            "\n- Claimed edge_case_drift: {}",
+            verdict.edge_case_drift.trim()
+        )
+    };
     let gate2_prompt = format!(
-        "Proposed deduplication claim:\n- Reason: {}\n- Suggested fix: {}\n\n{}\n{}",
+        "Proposed deduplication claim:\n- Reason: {}\n- Suggested fix: {}{}\n\n{}\n{}",
         verdict.reason.trim(),
         verdict.actionable_fix.trim(),
+        drift_line,
         format_func_block("A", f_a, c_a, &ctx_a, true),
         format_func_block("B", f_b, c_b, &ctx_b, true),
     );
@@ -2132,6 +2211,7 @@ mod tests {
             &[0, 1, 2, 3],
             &[(0, 1), (1, 2), (0, 2), (0, 3)],
             None,
+            None,
             &HashSet::new(),
             10,
         );
@@ -2276,8 +2356,24 @@ export function run(a: OpenAIAdapter, tok: string) {
         );
 
         let funcs = vec![redis, valkey, unrelated];
-        let clusters = retrieve_rare_callee_idf_clusters(&funcs, None, &HashSet::new(), 10);
+        let clusters = retrieve_rare_callee_idf_clusters(&funcs, None, None, &HashSet::new(), 10);
         assert_eq!(clusters.len(), 1);
+        // When both members already exist unchanged in base_semantic_hashes, `--since` skips them before truncation.
+        let mut base_hashes = HashSet::new();
+        for f in &funcs[..2] {
+            base_hashes.insert((f.file.clone(), f.qual_name.clone(), f.body_hash.clone()));
+        }
+        assert!(
+            retrieve_rare_callee_idf_clusters(
+                &funcs,
+                None,
+                Some(&base_hashes),
+                &HashSet::new(),
+                10
+            )
+            .is_empty(),
+            "unchanged pre-existing pair must be filtered before verify_cap truncation"
+        );
         assert_eq!(clusters[0].primary_idx, 0);
         assert_eq!(clusters[0].secondary_idx, 1);
         assert!(

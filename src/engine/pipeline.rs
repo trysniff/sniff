@@ -14,7 +14,7 @@ use super::report::{
     Finding, FindingCategory, FindingTier, ReportFormat, ScanReport, ScanStats, VerificationMode,
     is_minor_s8_proof, render_json, render_markdown, render_terminal,
 };
-use super::semantic::run_semantic_reinvention_pass;
+use super::semantic::{collect_base_semantic_hashes, run_semantic_reinvention_pass};
 use super::slop::{
     DriftedCloneCandidate, SlopKind, StructuralSlopCandidate, analyze_cross_file_slop_with_sources,
     detect_drifted_clone_guards, detect_s4_dead_internal_helpers, detect_s5_ceremony_compression,
@@ -534,6 +534,8 @@ pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
             collect_slop_candidates_scoped(&ctx, &aar_cache, &is_in_scope, opts.include_open);
     }
 
+    let mut base_semantic_hashes: Option<HashSet<(String, String, String)>> = None;
+
     // --- True delta filtering for `--since <rev>` (NEW findings + GREW multi-file clusters) ---
     if let Some(since_rev) = opts.since.as_deref() {
         let (base_ctx, rename_map) = build_base_repo_context(
@@ -543,6 +545,13 @@ pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
             &config.ignore,
             &explicit_targets,
         )?;
+        if opts.semantic && !opts.offline && opts.check != CheckMode::Contracts {
+            base_semantic_hashes = Some(collect_base_semantic_hashes(
+                &base_ctx.cone,
+                &base_ctx.sources,
+                &rename_map,
+            ));
+        }
         let base_aar_cache = RepoAarCache::build(&base_ctx.cone);
 
         if matches!(opts.check, CheckMode::All | CheckMode::Slop) && !slop_candidates.is_empty() {
@@ -647,8 +656,12 @@ pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
                                 .iter()
                                 .find(|f| f.as_str() != sec_file.as_str())
                                 .or_else(|| added.first())
-                                && let Some((sym, lno, end_lno)) =
-                                    find_cluster_site_in_cone(&ctx.cone, &cand, new_prim)
+                                && let Some((sym, lno, end_lno)) = find_cluster_site_in_cone(
+                                    &ctx.cone,
+                                    &ctx.sources,
+                                    &cand,
+                                    new_prim,
+                                )
                             {
                                 cand.primary_file = new_prim.clone();
                                 cand.primary_function = sym;
@@ -695,7 +708,7 @@ pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
                                         None
                                     }
                                 }) && let Some((ssym, slno, send_lno)) =
-                                    find_cluster_site_in_cone(&ctx.cone, &cand, peer)
+                                    find_cluster_site_in_cone(&ctx.cone, &ctx.sources, &cand, peer)
                                 {
                                     cand.secondary_file = Some(peer.clone());
                                     cand.secondary_function = Some(ssym);
@@ -1319,6 +1332,7 @@ pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
                         &is_in_scope,
                         opts.since.as_deref(),
                         since_changed,
+                        base_semantic_hashes.as_ref(),
                         &already_emitted_pairs,
                         semantic_query_budget,
                         stats.estimated_cost_usd,

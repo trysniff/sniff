@@ -50,7 +50,7 @@ pub(crate) fn detect_procedural_bloat(
     out
 }
 
-/// B1: Detect >= 3 non-escaping local boolean control-flag `Gamma` nodes in a function (>= 30 LOC)
+/// B1: Detect >= 3 non-escaping local boolean control-flag `Gamma` nodes in a function (>= 25 LOC)
 /// whose values never escape to any return/call/effect/object and only control distant branches.
 pub(crate) fn detect_b1_control_flag_spaghetti(
     file: &str,
@@ -175,8 +175,12 @@ pub(crate) fn detect_b1_control_flag_spaghetti(
                 ..
             } => {
                 control_use_lines.entry(*cond).or_default().push(n.line);
-                non_control_escape.insert(*init_val);
-                non_control_escape.insert(*body_val);
+                if *init_val != *cond {
+                    non_control_escape.insert(*init_val);
+                }
+                if *body_val != *cond {
+                    non_control_escape.insert(*body_val);
+                }
             }
             RvsdgOp::EffectToken
             | RvsdgOp::Param { .. }
