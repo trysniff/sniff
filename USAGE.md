@@ -121,18 +121,21 @@ SNIFF_MODEL=qwen2.5-coder:14b
 
 ## Repository Config (`sniff.config.toml`)
 
-Place an optional `sniff.config.toml` at your repository root to customize ignored paths or set a default model/endpoint:
+Place an optional `sniff.config.toml` at your repository root to customize ignored paths or set a default model/endpoint. `ignore` entries support single directory segments (`"dist"`), multi-segment paths (`"packages/legacy"`), and extension suffix globs (`"*.gen.ts"`):
 
 ```toml
 ignore = [
   "node_modules", "dist", "build", ".git", "coverage",
   "__pycache__", ".venv", "vendor", "target",
+  "packages/legacy", "*.gen.ts",
 ]
 
 # Optional overrides (env vars SNIFF_MODEL / SNIFF_ENDPOINT take precedence)
 # model = "deepseek-flash"
 
 [llm]
+# Custom repo-configured endpoints are blocked when using an environment API key
+# unless SNIFF_ENDPOINT is set explicitly or SNIFF_ALLOW_CONFIG_ENDPOINT=1.
 # endpoint = "https://api.deepseek.com/v1/chat/completions"
 ```
 
@@ -140,11 +143,12 @@ ignore = [
 
 ## Inline Suppressions
 
-Suppress individual findings on the same line or the line immediately above using either space/colon-separated or bracketed rule IDs (use bare `sniff-ignore` to suppress all rules on that line/function):
+Suppress individual findings on the same line or the line immediately above using either space/colon-separated or bracketed rule IDs — full slugs or short rule prefixes (`s8`, `s9`, `d1`, `a3`) — or use bare `sniff-ignore` to suppress all rules on that line/function:
 
 ```ts
 // sniff-ignore
 // sniff-ignore s8-duplicated-knowledge
+// sniff-ignore s9
 // sniff-ignore[s8-duplicated-knowledge, s9-scattered-helper]
 ```
 
@@ -153,3 +157,7 @@ Suppress individual findings on the same line or the line immediately above usin
 # sniff-ignore s9-scattered-helper
 # sniff-ignore[s9-scattered-helper]
 ```
+
+Common rule IDs:
+- **Slop:** `s1-passthrough-wrapper`, `s2-constant-plumbed-param`, `s3-semantic-clone`, `s4-dead-internal-helper`, `s5-ceremony-compression`, `s6-dead-defensive-branch`, `s7-single-impl-abstraction`, `s8-duplicated-knowledge`, `s9-scattered-helper`, `s10-semantic-reinvention`, `s11-repeated-inline-block`, `b1-control-flag-spaghetti`, `b2-mixed-concerns`, `b3-wheel-reinvention`
+- **Contracts:** `sat-sentinel-violation`, `sat-contract-violation`, `a2-must-belief-contradiction`, `a3-missing-error-handling`, `a3-null-contract-outlier`, `d1-drifted-clone-missing-guard`, `d2-unawaited-async`, `d3-mutation-silent-swallow`, `resource-leak`, `open-contract-boundary`

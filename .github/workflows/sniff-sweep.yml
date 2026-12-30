@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       since:
-        description: Baseline git commit SHA or tag to compare from (e.g. v0.5.0)
+        description: Baseline git commit SHA or tag to compare from (e.g. v0.5.3)
         required: true
         type: string
 

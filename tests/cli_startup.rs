@@ -180,6 +180,15 @@ fn refuses_repo_config_and_dotenv_endpoint_hijacking_for_env_api_key() {
     .unwrap();
     let target_str = target.path().to_str().unwrap();
 
+    // 0. Positional path before `doctor` must be rejected rather than silently checking `.`.
+    let bad_pos = command(&cwd, &["repo", "doctor"]).output().unwrap();
+    assert_eq!(bad_pos.status.code(), Some(2), "{}", stderr(&bad_pos));
+    assert!(
+        stderr(&bad_pos).contains("after `doctor`"),
+        "{}",
+        stderr(&bad_pos)
+    );
+
     // 1. Untrusted sniff.config.toml must NOT redirect an environment API key.
     let blocked = command(&cwd, &["--skip-dotenv", "doctor", target_str])
         .env("SNIFF_API_KEY", "secret-env-key")

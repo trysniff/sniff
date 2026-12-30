@@ -1566,6 +1566,9 @@ pub fn run_cli_scan(opts: &ScanOptions) -> Result<i32, Box<dyn std::error::Error
                 report.stats.oracle_errors
             );
         }
+        if report.stats.budget_paused {
+            eprintln!("Notice: oracle verification paused because --budget-usd limit was reached.");
+        }
     }
     if let Some(baseline_out) = opts.write_baseline.as_deref() {
         let count = write_baseline_entries(baseline_out, &report.findings)
@@ -1863,6 +1866,22 @@ fn write_baseline_entries(path: &Path, findings: &[Finding]) -> Result<usize, St
     Ok(count)
 }
 
+fn is_short_sniff_rule_id(tok: &str) -> bool {
+    let bytes = tok.as_bytes();
+    bytes.len() >= 2
+        && matches!(bytes[0], b's' | b'b' | b'd' | b'a')
+        && bytes[1..].iter().all(u8::is_ascii_digit)
+}
+
+fn sniff_rule_matches(tok: &str, target_kind: &str) -> bool {
+    if tok == "*" || tok == target_kind {
+        return true;
+    }
+    is_short_sniff_rule_id(tok)
+        && target_kind.starts_with(tok)
+        && target_kind.as_bytes().get(tok.len()) == Some(&b'-')
+}
+
 fn is_sniff_rule_id_token(tok: &str) -> bool {
     if tok.is_empty()
         || !tok
@@ -1878,10 +1897,7 @@ fn is_sniff_rule_id_token(tok: &str) -> bool {
     if tok.contains('-') || tok.contains('_') {
         return true;
     }
-    let bytes = tok.as_bytes();
-    matches!(bytes[0], b's' | b'b' | b'd' | b'a')
-        && bytes.len() >= 2
-        && bytes[1..].iter().all(u8::is_ascii_digit)
+    is_short_sniff_rule_id(tok)
 }
 
 pub(crate) fn line_has_sniff_ignore(line_text: &str, kind: &str) -> bool {
@@ -1928,7 +1944,7 @@ pub(crate) fn line_has_sniff_ignore(line_text: &str, kind: &str) -> bool {
         return bracketed[..end]
             .split(',')
             .map(|t| t.trim().trim_end_matches(['.', ';', ':']))
-            .any(|tok| !tok.is_empty() && (tok == "*" || tok == target_kind));
+            .any(|tok| !tok.is_empty() && sniff_rule_matches(tok, &target_kind));
     }
 
     // 2. Empty after directive (`sniff-ignore` / `sniff-ignore:`) -> wildcard.
@@ -1937,7 +1953,7 @@ pub(crate) fn line_has_sniff_ignore(line_text: &str, kind: &str) -> bool {
     }
 
     // 3. Space/comma-separated rule list (USAGE.md syntax):
-    //    `sniff-ignore s8-duplicated-knowledge` or `sniff-ignore: rule1, rule2 -- reason`
+    //    `sniff-ignore s8-duplicated-knowledge`, `sniff-ignore s9`, or `sniff-ignore: rule1, rule2 -- reason`
     let mut tokens = after
         .split(|c: char| c.is_ascii_whitespace() || c == ',')
         .map(|t| t.trim_end_matches(['.', ';', ':']))
@@ -1952,7 +1968,7 @@ pub(crate) fn line_has_sniff_ignore(line_text: &str, kind: &str) -> bool {
     if is_sniff_rule_id_token(first) {
         let mut matched = false;
         for tok in tokens {
-            if tok == "*" || tok == target_kind {
+            if sniff_rule_matches(tok, &target_kind) {
                 matched = true;
                 break;
             }
