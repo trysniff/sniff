@@ -34,6 +34,7 @@ pub struct CliArgs {
     #[arg(
         long,
         value_name = "REV",
+        conflicts_with = "since",
         help = "scope reported findings to files changed relative to this git revision (still indexes the full repository)"
     )]
     pub diff: Option<String>,
@@ -55,10 +56,9 @@ pub struct CliArgs {
     #[arg(
         long,
         value_enum,
-        default_value_t = CheckMode::All,
-        help = "which checks to run: all (broken contracts + structural slop), contracts, or slop"
+        help = "which checks to run: all (broken contracts + structural slop), contracts, or slop [default: all]"
     )]
-    pub check: CheckMode,
+    pub check: Option<CheckMode>,
 
     #[arg(
         long,
@@ -80,11 +80,10 @@ pub struct CliArgs {
 
     #[arg(
         long,
-        default_value_t = 60,
         value_name = "N",
-        help = "maximum number of binary oracle queries per scan"
+        help = "maximum number of binary oracle queries per scan [default: 60]"
     )]
-    pub max_queries: usize,
+    pub max_queries: Option<usize>,
 
     #[arg(
         long,
@@ -141,31 +140,50 @@ pub enum CliCommand {
 }
 
 pub fn run(args: CliArgs) -> Result<i32, Box<dyn std::error::Error>> {
-    if args.command.is_some() && (args.diff.is_some() || !args.only.is_empty()) {
-        return Err("--diff and --only are only valid for a scan".into());
-    }
-    if args.command.is_some() && args.since.is_some() {
-        return Err("--since is only valid for a scan".into());
-    }
-    if args.command.is_some() && args.budget_usd.is_some() {
-        return Err("--budget-usd is only valid for a scan".into());
-    }
-    if args.command.is_some() && (args.baseline.is_some() || args.write_baseline.is_some()) {
-        return Err("--baseline and --write-baseline are only valid for a scan".into());
-    }
-    if args.command.is_some() && args.semantic {
-        return Err("--semantic is only valid for a scan".into());
+    if args.command.is_some() {
+        if args.diff.is_some() || !args.only.is_empty() {
+            return Err("--diff and --only are only valid for a scan".into());
+        }
+        if args.since.is_some() {
+            return Err("--since is only valid for a scan".into());
+        }
+        if args.budget_usd.is_some() {
+            return Err("--budget-usd is only valid for a scan".into());
+        }
+        if args.baseline.is_some() || args.write_baseline.is_some() {
+            return Err("--baseline and --write-baseline are only valid for a scan".into());
+        }
+        if args.semantic {
+            return Err("--semantic is only valid for a scan".into());
+        }
+        if args.offline {
+            return Err("--offline is only valid for a scan".into());
+        }
+        if args.include_open {
+            return Err("--include-open is only valid for a scan".into());
+        }
+        if args.check.is_some() {
+            return Err("--check is only valid for a scan".into());
+        }
+        if args.max_queries.is_some() {
+            return Err("--max-queries is only valid for a scan".into());
+        }
+        if args.output.is_some() {
+            return Err("--output is only valid for a scan".into());
+        }
     }
 
     match args.command {
-        Some(CliCommand::Doctor { path }) => run_doctor(Path::new(&path), args.skip_dotenv),
+        Some(CliCommand::Doctor { path }) => {
+            run_doctor(Path::new(&path), args.skip_dotenv, args.format)
+        }
         None => {
             let opts = ScanOptions {
                 target_path: PathBuf::from(&args.path),
                 diff: args.diff,
                 since: args.since,
                 only: args.only,
-                check: args.check,
+                check: args.check.unwrap_or(CheckMode::All),
                 offline: args.offline,
                 include_open: args.include_open,
                 semantic: args.semantic,
@@ -173,7 +191,7 @@ pub fn run(args: CliArgs) -> Result<i32, Box<dyn std::error::Error>> {
                 output: args.output,
                 baseline: args.baseline,
                 write_baseline: args.write_baseline,
-                max_queries: args.max_queries,
+                max_queries: args.max_queries.unwrap_or(60),
                 budget_usd: args.budget_usd,
                 skip_dotenv: args.skip_dotenv,
             };
@@ -248,8 +266,8 @@ mod tests {
         .expect("scan flags");
 
         assert!(args.offline);
-        assert_eq!(args.check, CheckMode::Contracts);
-        assert_eq!(args.max_queries, 25);
+        assert_eq!(args.check, Some(CheckMode::Contracts));
+        assert_eq!(args.max_queries, Some(25));
         assert_eq!(args.output.as_deref(), Some(Path::new("out.json")));
         assert_eq!(args.format, ReportFormat::Json);
     }
@@ -280,7 +298,7 @@ mod tests {
             CliArgs::try_parse_from(["sniff", "--since", "HEAD~15", "--check", "slop", "repo"])
                 .expect("since args");
         assert_eq!(args.since.as_deref(), Some("HEAD~15"));
-        assert_eq!(args.check, CheckMode::Slop);
+        assert_eq!(args.check, Some(CheckMode::Slop));
         assert_eq!(args.path, "repo");
         assert!(!args.semantic);
     }
@@ -290,6 +308,32 @@ mod tests {
         let args = CliArgs::try_parse_from(["sniff", "--semantic", "--check", "slop", "repo"])
             .expect("semantic args");
         assert!(args.semantic);
-        assert_eq!(args.check, CheckMode::Slop);
+        assert_eq!(args.check, Some(CheckMode::Slop));
+    }
+
+    #[test]
+    fn rejects_combining_diff_and_since() {
+        let err = CliArgs::try_parse_from(["sniff", "--diff", "main", "--since", "HEAD~5", "repo"])
+            .expect_err("--diff and --since must conflict");
+        assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
+    }
+
+    #[test]
+    fn doctor_rejects_scan_only_flags() {
+        let cases: &[(&[&str], &str)] = &[
+            (&["sniff", "--offline", "doctor"], "--offline"),
+            (&["sniff", "--include-open", "doctor"], "--include-open"),
+            (&["sniff", "--check", "all", "doctor"], "--check"),
+            (&["sniff", "--max-queries", "60", "doctor"], "--max-queries"),
+            (&["sniff", "--output", "out.md", "doctor"], "--output"),
+        ];
+        for (argv, expected) in cases {
+            let args = CliArgs::try_parse_from(*argv).expect("clap parse");
+            let err = super::run(args).expect_err("doctor must reject scan-only flag");
+            assert!(
+                err.to_string().contains(expected),
+                "expected `{expected}` in error `{err}`"
+            );
+        }
     }
 }

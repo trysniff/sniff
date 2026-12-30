@@ -1382,25 +1382,64 @@ pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
 pub fn run_doctor(
     target_path: &Path,
     skip_dotenv: bool,
+    format: ReportFormat,
 ) -> Result<i32, Box<dyn std::error::Error>> {
     if !target_path.exists() {
         return Err(format!("target path does not exist: {}", target_path.display()).into());
     }
     let (repo_root, _) = resolve_repo_root(target_path);
     let config = crate::config_loader::resolve_config(&repo_root).map_err(std::io::Error::other)?;
+    let ctx = index_repository(&repo_root, &config.ignore, &HashSet::new())
+        .map_err(std::io::Error::other)?;
+    let oracle_res = OracleConfig::resolve(&repo_root, skip_dotenv);
+
+    if format == ReportFormat::Json {
+        let oracle_json = match oracle_res {
+            Ok(cfg) => serde_json::json!({
+                "status": "ok",
+                "configured": true,
+                "model": cfg.model,
+                "endpoint": cfg.endpoint,
+                "message": format!("configured (model=`{}`, endpoint=`{}`)", cfg.model, cfg.endpoint),
+            }),
+            Err(_) => serde_json::json!({
+                "status": "warn",
+                "configured": false,
+                "model": serde_json::Value::Null,
+                "endpoint": serde_json::Value::Null,
+                "message": "no API key configured (set SNIFF_API_KEY, or run with `--offline` for $0 deterministic scans)",
+            }),
+        };
+        let payload = serde_json::json!({
+            "schema_version": 1,
+            "tool_version": env!("CARGO_PKG_VERSION"),
+            "target": target_path.to_string_lossy().replace('\\', "/"),
+            "config": {
+                "status": "ok",
+                "ignore_entries": config.ignore.len(),
+            },
+            "discovery": {
+                "status": "ok",
+                "files_indexed": ctx.cone.files_indexed,
+                "functions_indexed": ctx.functions_indexed,
+                "elapsed_ms": ctx.cone.elapsed_ms,
+            },
+            "oracle": oracle_json,
+        });
+        println!("{}", serde_json::to_string_pretty(&payload)?);
+        return Ok(0);
+    }
+
     println!(
         "[ok] config: resolved ({} ignore entries)",
         config.ignore.len()
     );
-
-    let ctx = index_repository(&repo_root, &config.ignore, &HashSet::new())
-        .map_err(std::io::Error::other)?;
     println!(
         "[ok] discovery: {} supported files, {} functions indexed in {}ms",
         ctx.cone.files_indexed, ctx.functions_indexed, ctx.cone.elapsed_ms
     );
 
-    match OracleConfig::resolve(&repo_root, skip_dotenv) {
+    match oracle_res {
         Ok(cfg) => {
             println!(
                 "[ok] oracle: configured (model=`{}`, endpoint=`{}`)",
@@ -1422,6 +1461,11 @@ pub fn run_doctor(
 pub fn run_cli_scan(opts: &ScanOptions) -> Result<i32, Box<dyn std::error::Error>> {
     let report = run_scan(opts).map_err(std::io::Error::other)?;
     let report_path = resolve_report_path(&opts.target_path, opts.output.as_deref(), opts.format);
+    if let Some(parent) = report_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
 
     match opts.format {
         ReportFormat::Md => {
