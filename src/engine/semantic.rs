@@ -21,7 +21,7 @@
 use super::RvsdgOp;
 use super::oracle::{
     OracleConfig, build_chat_body, clip_utf8_prefix as clip_utf8, extract_content_and_usage,
-    post_oracle_json_with_retry,
+    parse_oracle_json, post_oracle_json_with_retry,
 };
 use super::report::{Finding, FindingCategory, FindingTier, VerificationMode};
 use super::slop::extract_source_drift_markers;
@@ -1190,7 +1190,7 @@ fn distill_one_batch(
         Ok(v) => v,
         Err(e) => return (Err(e), 0, 0),
     };
-    let parsed = serde_json::from_str::<DistillResponse>(&cleaned)
+    let parsed = parse_oracle_json::<DistillResponse>(&cleaned)
         .map(|r| r.cards)
         .map_err(|e| format!("parse distill JSON failed: {e}"));
     (parsed, pt, ct)
@@ -1238,7 +1238,7 @@ fn match_cards_via_llm(
         Ok(v) => v,
         Err(e) => return (Err(e), 0, 0),
     };
-    let parsed = serde_json::from_str::<MatchResponse>(&cleaned)
+    let parsed = parse_oracle_json::<MatchResponse>(&cleaned)
         .map(|r| {
             let _ = &r.pairs.first().map(|p| &p.shared_job);
             r.pairs
@@ -1993,7 +1993,7 @@ fn verify_one_cluster_cascaded(
     };
     out.prompt_tokens += pt1;
     out.completion_tokens += ct1;
-    let mut verdict = match serde_json::from_str::<VerifyVerdict>(&cleaned1) {
+    let mut verdict = match parse_oracle_json::<VerifyVerdict>(&cleaned1) {
         Ok(v) => v,
         Err(e) => {
             out.errors += 1;
@@ -2048,7 +2048,7 @@ fn verify_one_cluster_cascaded(
     };
     out.prompt_tokens += pt2;
     out.completion_tokens += ct2;
-    let veto = match serde_json::from_str::<VetoVerdict>(&cleaned2) {
+    let veto = match parse_oracle_json::<VetoVerdict>(&cleaned2) {
         Ok(v) => v,
         Err(e) => {
             out.errors += 1;
@@ -2086,7 +2086,7 @@ fn verify_one_cluster_cascaded(
                     Ok((cleaned3, pt3, ct3)) => {
                         out.prompt_tokens += pt3;
                         out.completion_tokens += ct3;
-                        match serde_json::from_str::<DriftAuditVerdict>(&cleaned3) {
+                        match parse_oracle_json::<DriftAuditVerdict>(&cleaned3) {
                             Ok(audit) => {
                                 if audit.drift_verified && !audit.grounded_drift.trim().is_empty() {
                                     verdict.edge_case_drift =
