@@ -2122,24 +2122,32 @@ pub(crate) fn detect_s7_single_impl_abstractions(
         }
     }
 
-    // Build fast concrete-implementation index across all indexed production sources.
+    // Build fast concrete-implementation index keyed by (lang, name) across all indexed sources.
     let target_names: HashSet<&str> = decls.iter().map(|d| d.name.as_str()).collect();
-    let mut impls_by_name: HashMap<&str, Vec<(&str, String, usize)>> = HashMap::new();
+    type LangImplMap<'a> = HashMap<(&'a str, &'a str), Vec<(&'a str, String, usize)>>;
+    let mut impls_by_lang_name: LangImplMap<'_> = HashMap::new();
     for (file, src) in sources {
         let lower = file.to_ascii_lowercase();
-        let lang = if lower.ends_with(".py") {
+        let lang = if lower.ends_with(".py") || lower.ends_with(".pyi") {
             "py"
         } else if lower.ends_with(".rs") {
             "rs"
         } else {
             "ts"
         };
-        collect_concrete_impls(src, file.as_str(), lang, &target_names, &mut impls_by_name);
+        let mut local_map: HashMap<&str, Vec<(&str, String, usize)>> = HashMap::new();
+        collect_concrete_impls(src, file.as_str(), lang, &target_names, &mut local_map);
+        for (name, items) in local_map {
+            impls_by_lang_name
+                .entry((lang, name))
+                .or_default()
+                .extend(items);
+        }
     }
 
     let mut preliminary = Vec::new();
     for d in &decls {
-        let Some(impls) = impls_by_name.get(d.name.as_str()) else {
+        let Some(impls) = impls_by_lang_name.get(&(d.lang, d.name.as_str())) else {
             continue;
         };
         if impls.len() != 1 {
@@ -2639,7 +2647,7 @@ fn contains_exact_ident_token(text: &str, token: &str) -> bool {
         if left_ok && right_ok {
             return true;
         }
-        offset = start + 1;
+        offset = start + text[start..].chars().next().map_or(1, char::len_utf8);
     }
     false
 }
@@ -2694,7 +2702,7 @@ fn count_syntactic_call_sites(
                         total += 1;
                     }
                 }
-                offset = start + 1;
+                offset = start + line[start..].chars().next().map_or(1, char::len_utf8);
             }
         }
     }
@@ -4448,6 +4456,54 @@ fn fnv1a_64(data: &[u8]) -> u64 {
 /// S11: Detect multi-line inline code blocks and anonymous callbacks (`>= 7` normalized non-trivial
 /// lines) repeated verbatim across `>= 3` files inside the SAME package (invisible to function-level
 /// clone detectors `S3`/`S9`/`S10`). Deduplicates overlapping windows within `+-20` lines.
+fn s11_effective_source<'a>(rel: &str, src: &'a str) -> &'a str {
+    if rel.ends_with(".rs") {
+        src.lines()
+            .position(|l| l.trim().starts_with("#[cfg(test)]"))
+            .and_then(|line_idx| {
+                if line_idx == 0 {
+                    Some("")
+                } else {
+                    src.match_indices('\n')
+                        .nth(line_idx - 1)
+                        .map(|(byte_idx, _)| &src[..byte_idx])
+                }
+            })
+            .unwrap_or(src)
+    } else {
+        src
+    }
+}
+
+fn s11_window_hash_for_chunk(chunk: &[(usize, String)], is_jsx_file: bool) -> Option<u64> {
+    let mut joined = String::with_capacity(256);
+    for (k, (_, nl)) in chunk.iter().enumerate() {
+        if k > 0 {
+            joined.push('\n');
+        }
+        joined.push_str(nl);
+    }
+    if joined.len() < 180 || !joined.contains('(') {
+        return None;
+    }
+    if joined.contains("interface ") || joined.matches("type ").count() > 2 {
+        return None;
+    }
+    let first_line = chunk[0].1.as_str();
+    let jsx_tags = joined.matches("</").count() + joined.matches("/>").count();
+    if jsx_tags >= 2
+        || (is_jsx_file && jsx_tags >= 1)
+        || joined.contains("className=")
+        || first_line.starts_with('<')
+        || first_line.starts_with("/>")
+        || first_line == ">"
+        || first_line.starts_with("{show")
+    {
+        return None;
+    }
+    Some(fnv1a_64(joined.as_bytes()))
+}
+
 pub(crate) fn detect_s11_repeated_inline_blocks(
     cone: &LocalConeIndex,
     sources: &HashMap<String, String>,
@@ -4456,9 +4512,13 @@ pub(crate) fn detect_s11_repeated_inline_blocks(
     const MIN_FILES: usize = 3;
     const MAX_RESULTS: usize = 6;
 
-    type InlineWindowMap = BTreeMap<String, (usize, usize, String)>;
-    // Key: (package_bucket, window_hash) -> BTreeMap<rel_path, (start_line, end_line, snippet)>
-    let mut buckets: BTreeMap<(String, u64), InlineWindowMap> = BTreeMap::new();
+    // Compact indexing: store only `(file_idx, start_line, end_line)` during window hashing and
+    // slice raw snippets only for surviving clusters with >= MIN_FILES files (avoids >95% heap bloat).
+    let mut pkg_list: Vec<String> = Vec::new();
+    let mut pkg_ids: HashMap<String, usize> = HashMap::new();
+    let mut file_list: Vec<&str> = Vec::new();
+    type WindowHit = (usize, usize, usize);
+    let mut buckets: HashMap<(usize, u64), Vec<WindowHit>> = HashMap::new();
 
     for rel in cone.files.keys() {
         if is_s11_excluded_path(rel) {
@@ -4471,19 +4531,19 @@ pub(crate) fn detect_s11_repeated_inline_blocks(
             continue;
         }
         let pkg = s11_package_bucket(rel);
-        // Truncate Rust files at `#[cfg(test)]` so inline unit-test fixtures/arrays never leak into S11.
-        let effective_src: &str = if rel.ends_with(".rs") {
-            src.lines()
-                .position(|l| l.trim().starts_with("#[cfg(test)]"))
-                .and_then(|line_idx| {
-                    src.match_indices('\n')
-                        .nth(line_idx.saturating_sub(1))
-                        .map(|(byte_idx, _)| &src[..byte_idx])
-                })
-                .unwrap_or(src.as_str())
-        } else {
-            src.as_str()
+        let pkg_id = match pkg_ids.get(&pkg) {
+            Some(&id) => id,
+            None => {
+                let id = pkg_list.len();
+                pkg_list.push(pkg.clone());
+                pkg_ids.insert(pkg, id);
+                id
+            }
         };
+        let file_idx = file_list.len();
+        file_list.push(rel.as_str());
+
+        let effective_src = s11_effective_source(rel, src);
         let is_jsx_file = rel.ends_with(".tsx") || rel.ends_with(".jsx");
         let raw_lines: Vec<&str> = effective_src.lines().collect();
         let mut norm_items: Vec<(usize, String)> = Vec::new();
@@ -4497,43 +4557,13 @@ pub(crate) fn detect_s11_repeated_inline_blocks(
         }
         for i in 0..=(norm_items.len() - WINDOW) {
             let chunk = &norm_items[i..i + WINDOW];
-            let mut joined = String::with_capacity(256);
-            for (k, (_, nl)) in chunk.iter().enumerate() {
-                if k > 0 {
-                    joined.push('\n');
-                }
-                joined.push_str(nl);
-            }
-            if joined.len() < 180 || !joined.contains('(') {
+            let Some(h) = s11_window_hash_for_chunk(chunk, is_jsx_file) else {
                 continue;
+            };
+            let entry = buckets.entry((pkg_id, h)).or_default();
+            if entry.last().is_none_or(|&(fidx, _, _)| fidx != file_idx) {
+                entry.push((file_idx, chunk[0].0, chunk[WINDOW - 1].0));
             }
-            if joined.contains("interface ") || joined.matches("type ").count() > 2 {
-                continue;
-            }
-            // Skip JSX/TSX layout markup blocks (e.g. Tailwind `<div ...>` / `<span>` / `/>` / `>`) so
-            // S11 focuses on duplicated executable logic rather than presentational UI markup.
-            let first_line = chunk[0].1.as_str();
-            let jsx_tags = joined.matches("</").count() + joined.matches("/>").count();
-            if jsx_tags >= 2
-                || (is_jsx_file && jsx_tags >= 1)
-                || joined.contains("className=")
-                || first_line.starts_with('<')
-                || first_line.starts_with("/>")
-                || first_line == ">"
-                || first_line.starts_with("{show")
-            {
-                continue;
-            }
-            let h = fnv1a_64(joined.as_bytes());
-            let entry = buckets.entry((pkg.clone(), h)).or_default();
-            entry.entry(rel.clone()).or_insert_with(|| {
-                let start_l = chunk[0].0;
-                let end_l = chunk[WINDOW - 1].0;
-                let snip_hi = (end_l + 1).min(raw_lines.len());
-                let raw_snip = raw_lines[start_l.saturating_sub(1)..snip_hi].join("\n");
-                let trunc = truncate_utf8_prefix(&raw_snip, 700).to_string();
-                (start_l, end_l, trunc)
-            });
         }
     }
 
@@ -4547,23 +4577,42 @@ pub(crate) fn detect_s11_repeated_inline_blocks(
 
     // Collapse multiple windows that hit the exact same (pkg, file_set), keeping the richest snippet.
     let mut by_fileset: BTreeMap<(String, Vec<String>), InlineCluster> = BTreeMap::new();
-    for ((pkg, hash), file_map) in buckets {
-        if file_map.len() < MIN_FILES {
+    for ((pkg_id, hash), hits) in buckets {
+        if hits.len() < MIN_FILES {
             continue;
         }
-        let file_names: Vec<String> = file_map.keys().cloned().collect();
-        let files: Vec<(String, usize, usize)> = file_map
-            .iter()
-            .map(|(f, (s, e, _))| (f.clone(), *s, *e))
+        let pkg = pkg_list[pkg_id].clone();
+        let mut files: Vec<(String, usize, usize)> = hits
+            .into_iter()
+            .map(|(fidx, s, e)| (file_list[fidx].to_string(), s, e))
             .collect();
-        let snippet = file_map
-            .values()
-            .next()
-            .map(|(_, _, sn)| sn.clone())
+        files.sort_by(|a, b| a.0.cmp(&b.0));
+        let file_names: Vec<String> = files.iter().map(|(f, _, _)| f.clone()).collect();
+        let (ref first_file, start_l, end_l) = files[0];
+        let snippet = sources
+            .get(first_file)
+            .map(|src| {
+                let eff = s11_effective_source(first_file, src);
+                let lines: Vec<&str> = eff.lines().collect();
+                let lo = start_l.saturating_sub(1).min(lines.len());
+                let hi = (end_l + 1).min(lines.len());
+                let raw_snip = lines[lo..hi].join("\n");
+                truncate_utf8_prefix(&raw_snip, 700).to_string()
+            })
             .unwrap_or_default();
-        let score = file_map.len() * snippet.len();
+        let score = files.len() * snippet.len();
         let fkey = (pkg.clone(), file_names);
-        let replace = by_fileset.get(&fkey).is_none_or(|prev| score > prev.score);
+        let replace = by_fileset.get(&fkey).is_none_or(|prev| {
+            (
+                score,
+                std::cmp::Reverse(files[0].1),
+                std::cmp::Reverse(hash),
+            ) > (
+                prev.score,
+                std::cmp::Reverse(prev.files[0].1),
+                std::cmp::Reverse(prev.hash),
+            )
+        });
         if replace {
             by_fileset.insert(
                 fkey,
@@ -4671,8 +4720,8 @@ pub(crate) fn detect_s11_repeated_inline_blocks(
 /// `#[deprecated]`, `// deprecated`) or in the opening body/docstring (e.g. Python `.. deprecated::`,
 /// `DeprecationWarning`) so intentionally retained compatibility shims are not flagged by `S4`.
 fn has_deprecation_marker(lines: &[&str], start_line: usize, end_line: usize) -> bool {
-    let before_lo = start_line.saturating_sub(5);
     let before_hi = start_line.saturating_sub(1).min(lines.len());
+    let before_lo = start_line.saturating_sub(5).min(before_hi);
     for line in &lines[before_lo..before_hi] {
         let lower = line.to_ascii_lowercase();
         if lower.contains("@deprecated")
@@ -4684,7 +4733,10 @@ fn has_deprecation_marker(lines: &[&str], start_line: usize, end_line: usize) ->
         }
     }
     let body_lo = start_line.saturating_sub(1).min(lines.len());
-    let body_hi = (start_line + 12).min(end_line).min(lines.len());
+    let body_hi = (start_line + 12)
+        .min(end_line)
+        .min(lines.len())
+        .max(body_lo);
     for line in &lines[body_lo..body_hi] {
         let lower = line.to_ascii_lowercase();
         if lower.contains(".. deprecated::")
@@ -4699,9 +4751,10 @@ fn has_deprecation_marker(lines: &[&str], start_line: usize, end_line: usize) ->
 }
 
 /// Look up the exact `(symbol, start_line, end_line)` for `target_file` inside a multi-file
-/// `S8` or `S9` cluster so `--since <rev>` can point `primary_*` directly at a newly added copy.
+/// `S8`, `S9`, or `S11` cluster so `--since <rev>` can point `primary_*` directly at a newly added copy.
 pub(crate) fn find_cluster_site_in_cone(
     cone: &LocalConeIndex,
+    sources: &HashMap<String, String>,
     cand: &StructuralSlopCandidate,
     target_file: &str,
 ) -> Option<(String, usize, usize)> {
@@ -4738,6 +4791,29 @@ pub(crate) fn find_cluster_site_in_cone(
             .iter()
             .find(|s| s.fields.join("|") == joined)?;
         return Some((sc.name.clone(), sc.line, sc.end_line));
+    }
+    if let Some(rest) = key.strip_prefix("s11:inline:") {
+        let (_, hash_hex) = rest.rsplit_once(':')?;
+        let target_hash = u64::from_str_radix(hash_hex, 16).ok()?;
+        let src = sources.get(target_file)?;
+        let eff = s11_effective_source(target_file, src);
+        let is_jsx_file = target_file.ends_with(".tsx") || target_file.ends_with(".jsx");
+        let norm_items: Vec<(usize, String)> = eff
+            .lines()
+            .enumerate()
+            .filter_map(|(idx, l)| normalize_inline_line(l).map(|nl| (idx + 1, nl)))
+            .collect();
+        const WINDOW: usize = 7;
+        if norm_items.len() >= WINDOW {
+            for i in 0..=(norm_items.len() - WINDOW) {
+                let chunk = &norm_items[i..i + WINDOW];
+                if s11_window_hash_for_chunk(chunk, is_jsx_file) == Some(target_hash) {
+                    let start_l = chunk[0].0;
+                    let end_l = chunk[WINDOW - 1].0;
+                    return Some((format!("inline_block:L{start_l}"), start_l, end_l));
+                }
+            }
+        }
     }
     None
 }

@@ -310,7 +310,10 @@ impl RepoAarCache {
         }
         for imp in &file_ir.imports {
             if !callee_outcomes.contains_key(&imp.local_name)
-                && let Some(outcomes) = self.unique_free_outcomes.get(&imp.local_name)
+                && let Some(outcomes) = self
+                    .unique_free_outcomes
+                    .get(&imp.imported_name)
+                    .or_else(|| self.unique_free_outcomes.get(&imp.local_name))
             {
                 callee_outcomes.insert(imp.local_name.clone(), outcomes.clone());
             }
@@ -1413,24 +1416,17 @@ pub(crate) fn mine_unawaited_async_calls(cone: &LocalConeIndex) -> Vec<ResolvedA
                             || (async_free >= 1 && imported_locals.contains(callee.as_str()))
                     }
                     Some(rid) => match &func.node(*rid).op {
-                        // Calling a callback parameter (`onFinish()`) or context-manager binding
-                        // (`with ... as destroy_binding: destroy_binding()`) is not a repo def.
-                        RvsdgOp::Param { name, .. } if name != "self" && name != "cls" => false,
-                        RvsdgOp::Unknown(s) if s.starts_with("ctx_entered_") => false,
                         // `self.foo()` / `this.foo()`: require `foo` to actually be an `async`
                         // method on the same class (avoids instance callable fields like `self._cb()`).
-                        RvsdgOp::Param { name, .. } if name == "self" || name == "cls" => {
-                            owner_class.is_some_and(|cls| {
-                                same_class_async_methods
-                                    .get(cls)
-                                    .is_some_and(|ms| ms.contains(callee.as_str()))
-                            })
-                        }
-                        RvsdgOp::Unknown(s) if s == "this" => owner_class.is_some_and(|cls| {
+                        op if is_self_or_this_op(op) => owner_class.is_some_and(|cls| {
                             same_class_async_methods
                                 .get(cls)
                                 .is_some_and(|ms| ms.contains(callee.as_str()))
                         }),
+                        // Calling a callback parameter (`onFinish()`) or context-manager binding
+                        // (`with ... as destroy_binding: destroy_binding()`) is not a repo def.
+                        RvsdgOp::Param { .. } => false,
+                        RvsdgOp::Unknown(s) if s.starts_with("ctx_entered_") => false,
                         // External receiver `obj.foo()`: require a unique repo-wide async method
                         // whose defining class or module is actually in this file or imported here.
                         _ => {
@@ -1989,10 +1985,7 @@ fn resource_is_safely_managed(
                 && !node_has_value_use(func, n.id)
                 && let Some(recv) = receiver
                 && let RvsdgOp::ObjGet { base, .. } = &func.node(*recv).op
-                && matches!(
-                    &func.node(*base).op,
-                    RvsdgOp::Param { name, .. } if name == "self" || name == "cls"
-                )
+                && is_self_or_this_op(&func.node(*base).op)
             {
                 is_persistent_attr_open = true;
             }
@@ -2166,20 +2159,21 @@ fn resource_is_safely_managed(
                 || callee.contains("register");
             let stored_on_self = matches!(
                 callee.as_str(),
-                "add" | "append" | "extend" | "insert" | "set" | "push" | "put" | "store"
+                "add"
+                    | "append"
+                    | "extend"
+                    | "insert"
+                    | "set"
+                    | "push"
+                    | "put"
+                    | "store"
                     | "attach"
             ) && receiver.is_some_and(|r| {
-                matches!(
-                    &func.node(r).op,
-                    RvsdgOp::Param { name, .. } if name == "self" || name == "this" || name == "cls"
-                ) || matches!(
-                    &func.node(r).op,
-                    RvsdgOp::ObjGet { base, .. }
-                        if matches!(
-                            &func.node(*base).op,
-                            RvsdgOp::Param { name, .. } if name == "self" || name == "this" || name == "cls"
-                        )
-                )
+                is_self_or_this_op(&func.node(r).op)
+                    || matches!(
+                        &func.node(r).op,
+                        RvsdgOp::ObjGet { base, .. } if is_self_or_this_op(&func.node(*base).op)
+                    )
             });
             if is_ownership_helper || stored_on_self {
                 return true;
@@ -2263,17 +2257,19 @@ fn resource_is_safely_managed(
     false
 }
 
+fn is_self_or_this_op(op: &RvsdgOp) -> bool {
+    matches!(
+        op,
+        RvsdgOp::Param { name, .. } if name == "self" || name == "this" || name == "cls"
+    ) || matches!(op, RvsdgOp::Unknown(s) if s == "self" || s == "this" || s == "cls")
+}
+
 fn build_scoped_callee_outcomes(
     file_ir: &FileIr,
     cone: Option<&LocalConeIndex>,
 ) -> HashMap<String, Vec<OutcomeFact>> {
     // Scoped callee outcome resolution: prefer same-file functions and explicitly imported symbols
-    // to prevent cross-class method name collisions (e.g. unrelated `.get()` methods).
-    let imported_names: BTreeSet<&str> = file_ir
-        .imports
-        .iter()
-        .map(|i| i.local_name.as_str())
-        .collect();
+    // (deterministically preferring `imported_name` before `local_name` so aliased imports resolve cleanly).
     let mut callee_outcomes: HashMap<String, Vec<OutcomeFact>> = HashMap::new();
     for f in &file_ir.functions {
         if f.qual_name == f.name {
@@ -2285,15 +2281,31 @@ fn build_scoped_callee_outcomes(
         }
     }
     if let Some(c) = cone {
+        let mut wanted: BTreeSet<&str> = BTreeSet::new();
+        for imp in &file_ir.imports {
+            wanted.insert(imp.imported_name.as_str());
+            wanted.insert(imp.local_name.as_str());
+        }
         let mut by_name: HashMap<&str, Vec<&super::summaries::FunctionSummary>> = HashMap::new();
         for sum in c.summaries.values() {
-            if sum.qual_name == sum.name && imported_names.contains(sum.name.as_str()) {
+            if sum.qual_name == sum.name && wanted.contains(sum.name.as_str()) {
                 by_name.entry(sum.name.as_str()).or_default().push(sum);
             }
         }
-        for (name, sums) in by_name {
-            if sums.len() == 1 && !callee_outcomes.contains_key(name) {
-                callee_outcomes.insert(name.to_string(), sums[0].outcomes.clone());
+        for imp in &file_ir.imports {
+            if callee_outcomes.contains_key(&imp.local_name) {
+                continue;
+            }
+            let resolved = by_name
+                .get(imp.imported_name.as_str())
+                .filter(|sums| sums.len() == 1)
+                .or_else(|| {
+                    by_name
+                        .get(imp.local_name.as_str())
+                        .filter(|sums| sums.len() == 1)
+                });
+            if let Some(sums) = resolved {
+                callee_outcomes.insert(imp.local_name.clone(), sums[0].outcomes.clone());
             }
         }
     }
@@ -2407,8 +2419,8 @@ fn compute_base_facts(
                 UnOp::Neg => {
                     let a = &facts[arg.0];
                     let interval = IntInterval {
-                        lo: a.interval.hi.map(|h| -h),
-                        hi: a.interval.lo.map(|l| -l),
+                        lo: a.interval.hi.map(i64::saturating_neg),
+                        hi: a.interval.lo.map(i64::saturating_neg),
                     };
                     ValueFact {
                         nullability: NullState::MustBeNonNull,
@@ -2667,13 +2679,13 @@ fn compute_base_facts(
                 }
 
                 if then_unsat && !else_unsat {
-                    resolve_fact_under_path(func, *else_val, &else_pcs, &else_env, 0).clone()
+                    resolve_fact_under_path(func, *else_val, &else_pcs, &else_env, 0).into_owned()
                 } else if else_unsat && !then_unsat {
-                    resolve_fact_under_path(func, *then_val, &then_pcs, &then_env, 0).clone()
+                    resolve_fact_under_path(func, *then_val, &then_pcs, &then_env, 0).into_owned()
                 } else {
                     let tf = resolve_fact_under_path(func, *then_val, &then_pcs, &then_env, 0);
                     let ef = resolve_fact_under_path(func, *else_val, &else_pcs, &else_env, 0);
-                    let mut joined = tf.join(ef);
+                    let mut joined = tf.join(&ef);
                     // A loop-populated nullable/Option (`let mut x = None; for ... { x = Some(...) }`)
                     // depends on unmodeled collection/iteration invariants; never promote its
                     // 0-iteration exit branch into an unconditional formal `SAT` crash proof!
@@ -2795,6 +2807,8 @@ fn refine_env_for_path<'a>(
     (env, unsat)
 }
 
+const MAX_COND_DEPTH: usize = 32;
+
 fn apply_cond(
     func: &RvsdgFunction,
     cond: NodeId,
@@ -2804,12 +2818,38 @@ fn apply_cond(
     callee_outcomes: &HashMap<String, Vec<OutcomeFact>>,
     search_by_recv: &HashMap<ValueStructKey, Vec<NodeId>>,
 ) {
-    if cond.0 >= env.len() {
+    let mut visited = HashSet::new();
+    apply_cond_rec(
+        func,
+        cond,
+        negated,
+        env,
+        unsat,
+        callee_outcomes,
+        search_by_recv,
+        0,
+        &mut visited,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_cond_rec(
+    func: &RvsdgFunction,
+    cond: NodeId,
+    negated: bool,
+    env: &mut RefinedFacts<'_>,
+    unsat: &mut bool,
+    callee_outcomes: &HashMap<String, Vec<OutcomeFact>>,
+    search_by_recv: &HashMap<ValueStructKey, Vec<NodeId>>,
+    depth: usize,
+    visited: &mut HashSet<(NodeId, bool)>,
+) {
+    if depth >= MAX_COND_DEPTH || cond.0 >= env.len() || !visited.insert((cond, negated)) {
         return;
     }
     match &func.node(cond).op {
         RvsdgOp::Unary { op: UnOp::Not, arg } => {
-            apply_cond(
+            apply_cond_rec(
                 func,
                 *arg,
                 !negated,
@@ -2817,6 +2857,8 @@ fn apply_cond(
                 unsat,
                 callee_outcomes,
                 search_by_recv,
+                depth + 1,
+                visited,
             );
         }
         RvsdgOp::Unary {
@@ -2879,7 +2921,7 @@ fn apply_cond(
                     fc.nullability = NullState::MustBeNonNull;
                     fc.non_empty = true;
                     fc.nonzero = true;
-                    apply_cond(
+                    apply_cond_rec(
                         func,
                         *lhs,
                         false,
@@ -2887,8 +2929,10 @@ fn apply_cond(
                         unsat,
                         callee_outcomes,
                         search_by_recv,
+                        depth + 1,
+                        visited,
                     );
-                    apply_cond(
+                    apply_cond_rec(
                         func,
                         *rhs,
                         false,
@@ -2896,10 +2940,12 @@ fn apply_cond(
                         unsat,
                         callee_outcomes,
                         search_by_recv,
+                        depth + 1,
+                        visited,
                     );
                 }
                 BinOp::Or if negated => {
-                    apply_cond(
+                    apply_cond_rec(
                         func,
                         *lhs,
                         true,
@@ -2907,8 +2953,10 @@ fn apply_cond(
                         unsat,
                         callee_outcomes,
                         search_by_recv,
+                        depth + 1,
+                        visited,
                     );
-                    apply_cond(
+                    apply_cond_rec(
                         func,
                         *rhs,
                         true,
@@ -2916,6 +2964,8 @@ fn apply_cond(
                         unsat,
                         callee_outcomes,
                         search_by_recv,
+                        depth + 1,
+                        visited,
                     );
                 }
                 BinOp::Or | BinOp::NullCoalesce if !negated => {
@@ -3215,7 +3265,7 @@ fn apply_cond(
                 RvsdgOp::Const(ConstVal::Bool(false) | ConstVal::Null)
             );
             if else_falsy && !then_falsy && *gcond != cond {
-                apply_cond(
+                apply_cond_rec(
                     func,
                     *gcond,
                     false,
@@ -3223,9 +3273,11 @@ fn apply_cond(
                     unsat,
                     callee_outcomes,
                     search_by_recv,
+                    depth + 1,
+                    visited,
                 );
             } else if then_falsy && !else_falsy && *gcond != cond {
-                apply_cond(
+                apply_cond_rec(
                     func,
                     *gcond,
                     true,
@@ -3233,6 +3285,8 @@ fn apply_cond(
                     unsat,
                     callee_outcomes,
                     search_by_recv,
+                    depth + 1,
+                    visited,
                 );
             }
         }
@@ -3293,10 +3347,40 @@ fn cond_guards_target_nonnull(
     target: NodeId,
     callee_outcomes: &HashMap<String, Vec<OutcomeFact>>,
 ) -> bool {
+    let mut visited = HashSet::new();
+    cond_guards_target_nonnull_rec(
+        func,
+        cond,
+        negated,
+        target,
+        callee_outcomes,
+        0,
+        &mut visited,
+    )
+}
+
+fn cond_guards_target_nonnull_rec(
+    func: &RvsdgFunction,
+    cond: NodeId,
+    negated: bool,
+    target: NodeId,
+    callee_outcomes: &HashMap<String, Vec<OutcomeFact>>,
+    depth: usize,
+    visited: &mut HashSet<(NodeId, bool)>,
+) -> bool {
+    if depth >= MAX_COND_DEPTH || cond.0 >= func.nodes.len() || !visited.insert((cond, negated)) {
+        return false;
+    }
     match &func.node(cond).op {
-        RvsdgOp::Unary { op: UnOp::Not, arg } => {
-            cond_guards_target_nonnull(func, *arg, !negated, target, callee_outcomes)
-        }
+        RvsdgOp::Unary { op: UnOp::Not, arg } => cond_guards_target_nonnull_rec(
+            func,
+            *arg,
+            !negated,
+            target,
+            callee_outcomes,
+            depth + 1,
+            visited,
+        ),
         RvsdgOp::Unary {
             op: UnOp::IsNull,
             arg,
@@ -3310,16 +3394,46 @@ fn cond_guards_target_nonnull(
             lhs,
             rhs,
         } if !negated => {
-            cond_guards_target_nonnull(func, *lhs, false, target, callee_outcomes)
-                || cond_guards_target_nonnull(func, *rhs, false, target, callee_outcomes)
+            cond_guards_target_nonnull_rec(
+                func,
+                *lhs,
+                false,
+                target,
+                callee_outcomes,
+                depth + 1,
+                visited,
+            ) || cond_guards_target_nonnull_rec(
+                func,
+                *rhs,
+                false,
+                target,
+                callee_outcomes,
+                depth + 1,
+                visited,
+            )
         }
         RvsdgOp::Binary {
             op: BinOp::Or,
             lhs,
             rhs,
         } if negated => {
-            cond_guards_target_nonnull(func, *lhs, true, target, callee_outcomes)
-                || cond_guards_target_nonnull(func, *rhs, true, target, callee_outcomes)
+            cond_guards_target_nonnull_rec(
+                func,
+                *lhs,
+                true,
+                target,
+                callee_outcomes,
+                depth + 1,
+                visited,
+            ) || cond_guards_target_nonnull_rec(
+                func,
+                *rhs,
+                true,
+                target,
+                callee_outcomes,
+                depth + 1,
+                visited,
+            )
         }
         RvsdgOp::Call { callee, args, .. } if !negated => {
             let builtin_guard = matches!(
@@ -3502,12 +3616,15 @@ fn resolve_fact_under_path<'a>(
     path_conds: &[PathCond],
     refined: &'a RefinedFacts<'a>,
     depth: u8,
-) -> &'a ValueFact {
-    if depth >= 4 || target.0 >= refined.len() {
-        return refined.get(target.0);
+) -> std::borrow::Cow<'a, ValueFact> {
+    if target.0 >= refined.len() || target.0 >= func.nodes.len() {
+        return std::borrow::Cow::Owned(ValueFact::unknown(None, true));
+    }
+    if depth >= 4 {
+        return std::borrow::Cow::Borrowed(refined.get(target.0));
     }
     if refined.overrides.contains_key(&target.0) {
-        return refined.get(target.0);
+        return std::borrow::Cow::Borrowed(refined.get(target.0));
     }
     if let RvsdgOp::Gamma {
         cond,
@@ -3522,7 +3639,7 @@ fn resolve_fact_under_path<'a>(
             return resolve_fact_under_path(func, chosen, path_conds, refined, depth + 1);
         }
     }
-    refined.get(target.0)
+    std::borrow::Cow::Borrowed(refined.get(target.0))
 }
 
 fn cond_truth_in_path(

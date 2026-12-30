@@ -7646,3 +7646,177 @@ class Daemon:
         ) > 2.0
     );
 }
+
+#[test]
+fn engine_safety_lowerers_and_s11_regressions() {
+    use super::summaries::OutcomeFact;
+    use super::{ConstVal, RvsdgOp};
+    use std::collections::{BTreeMap, HashMap};
+
+    // 1. Non-ASCII function name in S2 syntactic call counting must not panic on UTF-8 boundary.
+    let unicode_ts = r#"
+function über(flag: boolean) {
+    return flag ? 1 : 2;
+}
+export function caller() {
+    const a = xüber(true);
+    const b = über(true);
+    const c = über(true);
+    const d = über(true);
+    return a + b + c + d;
+}
+"#;
+    let u_ir = lower_source_file("src/unicode.ts", unicode_ts).unwrap();
+    let mut u_files = BTreeMap::new();
+    let mut u_sums = HashMap::new();
+    let mut u_srcs = HashMap::new();
+    for f in &u_ir.functions {
+        u_sums.insert(
+            (
+                "src/unicode.ts".to_string(),
+                f.qual_name.clone(),
+                f.start_line,
+            ),
+            FunctionSummary::from_rvsdg(f),
+        );
+    }
+    u_files.insert("src/unicode.ts".to_string(), u_ir);
+    u_srcs.insert("src/unicode.ts".to_string(), unicode_ts.to_string());
+    let u_cone = LocalConeIndex {
+        repo_root: std::path::PathBuf::from("."),
+        files_indexed: 1,
+        files: u_files,
+        summaries: u_sums,
+        call_edges: Vec::new(),
+        elapsed_ms: 0,
+    };
+    let _ = super::slop::analyze_cross_file_slop_with_sources(&u_cone, Some(&u_srcs));
+
+    // 2. Exponential diamond condition chain in AAR must terminate quickly without O(2^d) hang.
+    let mut diamond_py = String::from("def diamond(x, y):\n    c0 = x and x\n");
+    for i in 1..=32 {
+        diamond_py.push_str(&format!("    c{i} = c{} and c{}\n", i - 1, i - 1));
+    }
+    diamond_py.push_str("    if c32:\n        return y.foo()\n    return None\n");
+    let d_ir = lower_source_file("src/diamond.py", &diamond_py).unwrap();
+    let t0 = std::time::Instant::now();
+    for f in &d_ir.functions {
+        let _ = resolve_function_assumptions(f, &d_ir, None);
+    }
+    assert!(
+        t0.elapsed().as_secs() < 5,
+        "diamond path condition must not trigger exponential recursion"
+    );
+
+    // 3. Python `self` must not collide with Param(0) in summaries or CSC, and `{}` lowers to EmptyObj.
+    let py_self = r#"
+class Box:
+    def echo_self(self, x):
+        d = {}
+        return self
+"#;
+    let ps_ir = lower_source_file("src/box.py", py_self).unwrap();
+    let echo = ps_ir
+        .functions
+        .iter()
+        .find(|f| f.name == "echo_self")
+        .expect("echo_self");
+    let sum = FunctionSummary::from_rvsdg(echo);
+    assert!(
+        !sum.outcomes.contains(&OutcomeFact::ReturnsParam(0)),
+        "`return self` must not alias Param(0) (`x`): {:?}",
+        sum.outcomes
+    );
+    assert!(
+        echo.nodes
+            .iter()
+            .any(|n| matches!(n.op, RvsdgOp::Const(ConstVal::EmptyObj))),
+        "Python empty dict `{{}}` must lower to Const(EmptyObj)"
+    );
+
+    // 4. Rust `async fn` sets `func.is_async = true`.
+    let rs_async = "pub async fn fetch_item() -> u32 { 42 }\npub fn sync_item() -> u32 { 42 }\n";
+    let r_ir = lower_source_file("src/net.rs", rs_async).unwrap();
+    let f_async = r_ir
+        .functions
+        .iter()
+        .find(|f| f.name == "fetch_item")
+        .unwrap();
+    let f_sync = r_ir
+        .functions
+        .iter()
+        .find(|f| f.name == "sync_item")
+        .unwrap();
+    assert!(f_async.is_async, "Rust `async fn` must set is_async=true");
+    assert!(!f_sync.is_async, "Rust sync `fn` must set is_async=false");
+
+    // 5. JS/TS `this.handles.push(open(...))` ownership transfer must not trigger ResourceLeak.
+    let ts_this = r#"
+export class Pool {
+    handles: any[] = [];
+    acquire(p: string) {
+        const fd = openSync(p, "r");
+        this.handles.push(fd);
+    }
+}
+"#;
+    let tt_ir = lower_source_file("src/pool.ts", ts_this).unwrap();
+    let mut leak_hits = Vec::new();
+    for f in &tt_ir.functions {
+        for r in resolve_function_assumptions(f, &tt_ir, None) {
+            if matches!(&r.verdict, ResolutionVerdict::AbductivelyOpen { boundary_symbol, .. } if boundary_symbol.starts_with("resource:"))
+            {
+                leak_hits.push(r);
+            }
+        }
+    }
+    assert!(
+        leak_hits.is_empty(),
+        "storing acquired handle on `this.handles.push(fd)` must not emit ResourceLeak: {leak_hits:?}"
+    );
+
+    // 6. S11 retargeting (`find_cluster_site_in_cone`) handles `s11:inline:` keys and line-0 #[cfg(test)].
+    let block = "\
+export function run(input: any, ctx: any) {
+  const normalized = String(input.name ?? '').trim().toLowerCase();
+  const payload = Object.assign({ version: 2 }, input.meta || {});
+  const encoded = JSON.stringify({ normalized, payload, ts: ctx.now() });
+  const digest = computeHash(encoded, ctx.secretKey);
+  if (!digest || digest.length < 16) {
+    throw new Error('invalid digest payload for ' + normalized);
+  }
+  ctx.auditLog('checked', normalized, digest);
+  return { normalized, digest };
+}
+";
+    let mut s11_files = BTreeMap::new();
+    let mut s11_sums = HashMap::new();
+    let mut s11_srcs = HashMap::new();
+    for fname in ["pkg/a.ts", "pkg/b.ts", "pkg/c.ts"] {
+        let ir = lower_source_file(fname, block).unwrap();
+        for f in &ir.functions {
+            s11_sums.insert(
+                (fname.to_string(), f.qual_name.clone(), f.start_line),
+                FunctionSummary::from_rvsdg(f),
+            );
+        }
+        s11_files.insert(fname.to_string(), ir);
+        s11_srcs.insert(fname.to_string(), block.to_string());
+    }
+    let s11_cone = LocalConeIndex {
+        repo_root: std::path::PathBuf::from("."),
+        files_indexed: 3,
+        files: s11_files,
+        summaries: s11_sums,
+        call_edges: Vec::new(),
+        elapsed_ms: 0,
+    };
+    let s11_hits = super::slop::detect_s11_repeated_inline_blocks(&s11_cone, &s11_srcs);
+    assert_eq!(s11_hits.len(), 1, "expected 1 S11 hit: {s11_hits:?}");
+    let site =
+        super::slop::find_cluster_site_in_cone(&s11_cone, &s11_srcs, &s11_hits[0], "pkg/c.ts");
+    assert!(
+        site.is_some(),
+        "find_cluster_site_in_cone must locate s11:inline: site in pkg/c.ts"
+    );
+}

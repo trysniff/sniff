@@ -301,6 +301,7 @@ fn lower_rust_fn(
         end_line,
         is_exported,
     );
+    func.is_async = sig.asyncness.is_some();
 
     let mut env = HashMap::<String, NodeId>::new();
     for (idx, arg) in sig.inputs.iter().enumerate() {

@@ -635,17 +635,7 @@ fn lower_py_function(
     for arg in all_args {
         let pname = arg.def.arg.to_string();
         if owner_class.is_some() && param_index == 0 && (pname == "self" || pname == "cls") {
-            let id = func.push_node(
-                RvsdgOp::Param {
-                    index: 0,
-                    name: pname.clone(),
-                    has_default: false,
-                    default_val: None,
-                    type_nullable: false,
-                },
-                start_line,
-                &[],
-            );
+            let id = func.push_node(RvsdgOp::Unknown(pname.clone()), start_line, &[]);
             env.insert(pname, id);
             continue;
         }
@@ -1682,6 +1672,13 @@ impl PyLowerCtx<'_> {
                 )
             }
             Expr::Dict(d) => {
+                if d.keys.is_empty() {
+                    return self.func.push_node(
+                        RvsdgOp::Const(ConstVal::EmptyObj),
+                        line,
+                        &self.path_conds,
+                    );
+                }
                 let mut fields = Vec::new();
                 for (k, v) in d.keys.iter().zip(d.values.iter()) {
                     let vn = self.lower_expr(v, env);
