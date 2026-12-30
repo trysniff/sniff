@@ -29,8 +29,8 @@ gh attestation verify ARCHIVE.zip --repo trysniff/sniff \
   --deny-self-hosted-runners
 ```
 
-Candidate artifacts are available from the workflow run that built them.
-Build provenance is issued for trusted manual runs on `main`; pull request
-artifacts are unsigned previews.
+Candidate artifacts are available from the `workflow_dispatch` run that built
+them. Build provenance is issued for trusted manual runs on `main`; manual runs
+on other branches produce unsigned previews.
 
 Use the full source commit from the trusted workflow run for `SOURCE_COMMIT`.

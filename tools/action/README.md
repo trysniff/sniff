@@ -4,6 +4,8 @@ Run `sniff --since` in GitHub Actions to report only newly introduced findings a
 
 Pinned release tags (`trysniff/sniff@v0.5.3`) download and SHA-256-verify the prebuilt native binary automatically — no Rust toolchain setup needed.
 
+> **Pinning by commit SHA (`uses: trysniff/sniff@<40-char-sha>`):** Automatic prebuilt release download triggers when the action ref is a `v*` release tag. Pinning a raw commit SHA falls back to building `sniff` from source (which requires `cargo` on the runner, e.g. via `dtolnay/rust-toolchain`, or passing a prebuilt executable via `binary_path`).
+
 ## 1. Pull Request Check
 
 Compares the PR against its base commit and posts or updates one PR comment only when new or grown findings exist:
@@ -78,12 +80,25 @@ Trigger on tag pushes (`push: tags: ['v*']`) with `since` omitted to automatical
 
 | Input | Default | Description |
 | :--- | :--- | :--- |
+| `path` | `.` | Repository subdirectory to scan. |
 | `since` | *(auto)* | Baseline commit SHA or tag. Required for `workflow_dispatch`; auto-resolved to the PR base SHA on `pull_request` or previous tag on tag push. |
 | `check` | `slop` | `slop`, `contracts`, or `all`. |
 | `offline` | `false` | `$0` local static mode (used automatically when `api_key` is empty). |
 | `api_key` | `""` | API key for online verification (default provider: DeepSeek `deepseek-flash`). |
 | `endpoint` | `""` | Optional OpenAI-compatible chat completions URL override. |
 | `model` | `""` | Optional model name override. |
+| `max_queries` | `24` | Maximum number of online verification queries per sweep. |
 | `budget_usd` | `0.10` | Per-run spend cap in USD. |
 | `report_mode` | `auto` | `auto` (`pr-comment` on PRs, `summary-only` otherwise), `pr-comment`, or `summary-only`. |
 | `fail_on_findings` | `false` | Advisory by default; set `true` to fail the job when findings are reported. |
+| `binary_path` | `""` | Optional path to a prebuilt `sniff` binary (skips release download and source fallback). |
+| `github_token` | `${{ github.token }}` | GitHub token with `pull-requests: write` permission (for `pr-comment` mode). |
+
+## Outputs
+
+| Output | Description |
+| :--- | :--- |
+| `findings_count` | Number of verified new or grown findings reported. |
+| `since_rev` | Resolved baseline git SHA used for `--since`. |
+| `report_path` | Path to the JSON report file produced by `sniff`. |
+| `status` | Sweep outcome: `clean`, `findings`, or `skipped`. |

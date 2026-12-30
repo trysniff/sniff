@@ -1,12 +1,12 @@
 <div align="center">
-  <img src="assets/sniff-logo.svg" alt="Sniff logo" width="96" />
+  <img src="https://raw.githubusercontent.com/trysniff/sniff/main/assets/sniff-logo.svg" alt="Sniff logo" width="96" />
   <h1>Sniff</h1>
   <p><strong>Whole-repo structural slop and drift analyzer for TypeScript/JavaScript, Python, and Rust.</strong></p>
   <p>
     <a href="https://www.npmjs.com/package/@trysniff/sniff"><img src="https://img.shields.io/npm/v/%40trysniff%2Fsniff.svg" alt="npm version"></a>
     <a href="https://crates.io/crates/sniff-cli"><img src="https://img.shields.io/crates/v/sniff-cli.svg" alt="crates.io version"></a>
     <a href="https://github.com/trysniff/sniff/actions/workflows/ci.yml"><img src="https://github.com/trysniff/sniff/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI status"></a>
-    <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue.svg" alt="Apache-2.0 license"></a>
+    <a href="https://github.com/trysniff/sniff/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue.svg" alt="Apache-2.0 license"></a>
   </p>
 </div>
 
@@ -50,7 +50,7 @@ sniff --since HEAD~15 --check slop --budget-usd 0.05
 SNIFF_API_KEY=your-api-key sniff --check slop --budget-usd 0.10
 ```
 
-See [USAGE.md](USAGE.md) for baselines, JSON output, `--diff` / `--only` scoping, `sniff doctor`, other OpenAI-compatible providers (OpenAI, OpenRouter, local Ollama), `sniff.config.toml`, and inline `sniff-ignore` suppressions.
+See [USAGE.md](https://github.com/trysniff/sniff/blob/main/USAGE.md) for baselines, JSON output, `--diff` / `--only` scoping, `sniff doctor`, other OpenAI-compatible providers (OpenAI, OpenRouter, local Ollama), `sniff.config.toml`, and inline `sniff-ignore` suppressions.
 
 ---
 
@@ -69,13 +69,13 @@ See [USAGE.md](USAGE.md) for baselines, JSON output, `--diff` / `--only` scoping
 
 - **Offline (`--offline`):** Runs completely locally at `$0` — no API key required and no source code leaves your machine.
 - **Online:** Filters candidates statically first, then sends code slices to your configured OpenAI-compatible provider (default: DeepSeek `deepseek-flash`).
-- **Configuration:** Set `SNIFF_API_KEY`, `SNIFF_ENDPOINT`, and `SNIFF_MODEL` (via env vars or `.env`) to point at DeepSeek, OpenAI, OpenRouter, or a local Ollama/vLLM server — see [USAGE.md](USAGE.md).
+- **Configuration:** Set `SNIFF_API_KEY`, `SNIFF_ENDPOINT`, and `SNIFF_MODEL` (via env vars or `.env`) to point at DeepSeek, OpenAI, OpenRouter, or a local Ollama/vLLM server — see [USAGE.md](https://github.com/trysniff/sniff/blob/main/USAGE.md).
 
 ---
 
 ## GitHub Action
 
-Sniff ships a GitHub Action (`action.yml`) for running `--since` checks on pull requests and release tags. See [tools/action/README.md](tools/action/README.md) for workflow examples and inputs.
+Sniff ships a GitHub Action (`action.yml`) for running `--since` checks on pull requests and release tags. See [tools/action/README.md](https://github.com/trysniff/sniff/blob/main/tools/action/README.md) for workflow examples and inputs.
 
 ---
 
@@ -87,4 +87,4 @@ Across **50 unseen open-source repos** (20 TypeScript/JS, 20 Python, 10 Rust) an
 
 ## License
 
-Licensed under the [Apache License, Version 2.0](LICENSE). See [TRADEMARKS.md](TRADEMARKS.md) for name and logo guidelines.
+Licensed under the [Apache License, Version 2.0](https://github.com/trysniff/sniff/blob/main/LICENSE). See [TRADEMARKS.md](https://github.com/trysniff/sniff/blob/main/TRADEMARKS.md) for name and logo guidelines.
