@@ -25,8 +25,8 @@ pub struct CliArgs {
     #[command(subcommand)]
     pub command: Option<CliCommand>,
 
-    #[arg(default_value = ".")]
-    pub path: String,
+    #[arg(help = "target directory or file to scan [default: .]")]
+    pub path: Option<String>,
 
     #[arg(long, global = true, help = "do not load .env files")]
     pub skip_dotenv: bool,
@@ -98,7 +98,7 @@ pub struct CliArgs {
         global = true,
         value_enum,
         default_value_t = ReportFormat::Md,
-        help = "report output format (md writes sniff-report.md; json writes sniff-report.json and prints JSON to stdout)"
+        help = "output format: md (default; scans write sniff-report.md) or json (scans write sniff-report.json and print JSON; doctor prints JSON)"
     )]
     pub format: ReportFormat,
 
@@ -141,6 +141,11 @@ pub enum CliCommand {
 
 pub fn run(args: CliArgs) -> Result<i32, Box<dyn std::error::Error>> {
     if args.command.is_some() {
+        if args.path.is_some() {
+            return Err(
+                "positional path must be passed after `doctor` (e.g. `sniff doctor <path>`)".into(),
+            );
+        }
         if args.diff.is_some() || !args.only.is_empty() {
             return Err("--diff and --only are only valid for a scan".into());
         }
@@ -178,8 +183,9 @@ pub fn run(args: CliArgs) -> Result<i32, Box<dyn std::error::Error>> {
             run_doctor(Path::new(&path), args.skip_dotenv, args.format)
         }
         None => {
+            let target = args.path.as_deref().unwrap_or(".");
             let opts = ScanOptions {
-                target_path: PathBuf::from(&args.path),
+                target_path: PathBuf::from(target),
                 diff: args.diff,
                 since: args.since,
                 only: args.only,
@@ -244,7 +250,7 @@ mod tests {
 
         assert_eq!(args.diff.as_deref(), Some("main"));
         assert_eq!(args.only, vec!["src/api.ts", "src/core"]);
-        assert_eq!(args.path, "repo");
+        assert_eq!(args.path.as_deref(), Some("repo"));
         assert_eq!(args.format, ReportFormat::Md);
     }
 
@@ -299,7 +305,7 @@ mod tests {
                 .expect("since args");
         assert_eq!(args.since.as_deref(), Some("HEAD~15"));
         assert_eq!(args.check, Some(CheckMode::Slop));
-        assert_eq!(args.path, "repo");
+        assert_eq!(args.path.as_deref(), Some("repo"));
         assert!(!args.semantic);
     }
 
@@ -321,6 +327,7 @@ mod tests {
     #[test]
     fn doctor_rejects_scan_only_flags() {
         let cases: &[(&[&str], &str)] = &[
+            (&["sniff", "repo", "doctor"], "after `doctor`"),
             (&["sniff", "--offline", "doctor"], "--offline"),
             (&["sniff", "--include-open", "doctor"], "--include-open"),
             (&["sniff", "--check", "all", "doctor"], "--check"),

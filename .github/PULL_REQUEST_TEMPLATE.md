@@ -23,4 +23,4 @@
 
 - [ ] No secrets, `.env` files, private source, or generated reports are included.
 - [ ] Documentation is updated when user-visible behavior changes.
-- [ ] This PR does not weaken the no-partial-report failure policy.
+- [ ] Online oracle failures and budget caps surface clearly without silently reporting clean.

@@ -23,10 +23,10 @@ function resolveBinary() {
   const entry = PLATFORM_PACKAGES[key];
   if (!entry) {
     console.error(
-      `Unsupported platform for @trysniff/sniff: ${key}.\n` +
+      `Unsupported platform for @trysniff/sniff: ${key} (note: musl/Alpine Linux is not prebuilt).\n` +
         `Install from source instead: cargo install sniff-cli --locked`
     );
-    process.exit(1);
+    process.exit(2);
   }
 
   try {
@@ -35,11 +35,11 @@ function resolveBinary() {
   } catch (err) {
     console.error(
       `Could not find native Sniff binary package "${entry.pkg}" for ${key}.\n` +
-        `Make sure optional dependencies are enabled (do not pass --no-optional), ` +
+        `Make sure optional dependencies are enabled (do not pass --no-optional; note: musl/Alpine Linux is not prebuilt), ` +
         `or install via Cargo: cargo install sniff-cli --locked\n` +
         `Details: ${err && err.message ? err.message : err}`
     );
-    process.exit(1);
+    process.exit(2);
   }
 }
 
@@ -51,11 +51,11 @@ const result = spawnSync(binPath, process.argv.slice(2), {
 
 if (result.error) {
   console.error(`Failed to launch Sniff binary (${binPath}): ${result.error.message}`);
-  process.exit(1);
+  process.exit(2);
 }
 
 if (result.signal) {
   process.kill(process.pid, result.signal);
 }
 
-process.exit(result.status === null ? 1 : result.status);
+process.exit(result.status === null ? 2 : result.status);

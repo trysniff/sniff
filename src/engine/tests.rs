@@ -1176,10 +1176,19 @@ def ignored_space_scoped_wrong_kind(text: str) -> str:
         "// sniff-ignore: s8_duplicated_knowledge",
         "sat-sentinel-violation"
     ));
+    assert!(line_has_sniff_ignore(
+        "// sniff-ignore: s8",
+        "s8-duplicated-knowledge"
+    ));
+    assert!(line_has_sniff_ignore(
+        "// sniff-ignore[s9]",
+        "s9-scattered-helper"
+    ));
     assert!(!line_has_sniff_ignore(
         "// sniff-ignore: s8",
         "sat-sentinel-violation"
     ));
+    assert!(!line_has_sniff_ignore("// sniff-ignore: s8", "s80-foo"));
 }
 
 #[test]
