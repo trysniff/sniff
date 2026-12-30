@@ -6,6 +6,8 @@ from __future__ import annotations
 import argparse
 import hashlib
 import os
+import platform
+import re
 import stat
 import sys
 import tarfile
@@ -23,6 +25,40 @@ TARGET_MAP: dict[tuple[str, str], tuple[str, str, str]] = {
     ("Windows", "X64"): ("x86_64-pc-windows-msvc", "zip", "sniff.exe"),
     ("Windows", "ARM64"): ("aarch64-pc-windows-msvc", "zip", "sniff.exe"),
 }
+
+MAX_DOWNLOAD_BYTES = 128 * 1024 * 1024
+MAX_EXTRACTED_BYTES = 128 * 1024 * 1024
+_VALID_TAG_RE = re.compile(r"^v[0-9A-Za-z._+-]+$")
+_VALID_REPO_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
+
+
+def _is_musl_linux() -> bool:
+    """Detect Alpine/musl Linux containers where prebuilt glibc binaries cannot execute."""
+    if sys.platform != "linux":
+        return False
+    lib, _ = platform.libc_ver()
+    if lib.lower() == "glibc":
+        return False
+    if Path("/etc/alpine-release").is_file():
+        return True
+    try:
+        return any(Path("/lib").glob("ld-musl-*.so.*"))
+    except OSError:
+        return False
+
+
+def _read_bounded(stream, max_bytes: int, label: str) -> bytes:
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = stream.read(65536)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            raise ValueError(f"{label} exceeds maximum size limit ({max_bytes} bytes)")
+        chunks.append(chunk)
+    return b"".join(chunks)
 
 
 def resolve_target(runner_os: str, runner_arch: str) -> tuple[str, str, str] | None:
@@ -71,14 +107,23 @@ def verify_and_extract(
                     src = tf.extractfile(member)
                     if src is None:
                         continue
-                    dest_path.write_bytes(src.read())
+                    dest_path.write_bytes(
+                        _read_bounded(src, MAX_EXTRACTED_BYTES, f"Extracted {exe_name}")
+                    )
                     extracted = True
                     break
     elif archive_name.endswith(".zip"):
         with zipfile.ZipFile(archive_path, "r") as zf:
             for info in zf.infolist():
-                if not info.is_dir() and Path(info.filename).name == exe_name:
-                    dest_path.write_bytes(zf.read(info.filename))
+                if info.is_dir():
+                    continue
+                if stat.S_ISLNK(info.external_attr >> 16):
+                    continue
+                if Path(info.filename).name == exe_name:
+                    with zf.open(info, "r") as src:
+                        dest_path.write_bytes(
+                            _read_bounded(src, MAX_EXTRACTED_BYTES, f"Extracted {exe_name}")
+                        )
                     extracted = True
                     break
     else:
@@ -93,10 +138,10 @@ def verify_and_extract(
     return dest_path
 
 
-def _fetch_bytes(url: str) -> bytes:
+def _fetch_bytes(url: str, max_bytes: int = MAX_DOWNLOAD_BYTES) -> bytes:
     req = urllib.request.Request(url, headers={"User-Agent": "trysniff-action"})
     with urllib.request.urlopen(req, timeout=60) as resp:
-        return resp.read()
+        return _read_bounded(resp, max_bytes, f"Download {url}")
 
 
 def main() -> int:
@@ -112,21 +157,39 @@ def main() -> int:
     if not tag.startswith("v"):
         print(f"Action ref '{tag}' is not a release tag; falling back to source build.", file=sys.stderr)
         return 10
+    if not _VALID_TAG_RE.fullmatch(tag) or ".." in tag:
+        print(f"Invalid release tag '{tag}'; falling back to source build.", file=sys.stderr)
+        return 10
 
-    resolved = resolve_target(args.runner_os.strip(), args.runner_arch.strip())
+    repo = args.repo.strip()
+    if not _VALID_REPO_RE.fullmatch(repo) or ".." in repo:
+        print(f"Invalid repository slug '{repo}'.", file=sys.stderr)
+        return 1
+
+    runner_os = args.runner_os.strip()
+    runner_arch = args.runner_arch.strip()
+    if runner_os == "Linux" and _is_musl_linux():
+        print(
+            "Detected musl Linux environment; prebuilt glibc binary is incompatible — falling back to source build.",
+            file=sys.stderr,
+        )
+        return 10
+
+    resolved = resolve_target(runner_os, runner_arch)
     if resolved is None:
         print(
-            f"No prebuilt target mapping for {args.runner_os}/{args.runner_arch}; falling back to source build.",
+            f"No prebuilt target mapping for {runner_os}/{runner_arch}; falling back to source build.",
             file=sys.stderr,
         )
         return 10
 
     target, ext, exe_name = resolved
     archive_name = f"sniff-{tag}-{target}.{ext}"
-    base_url = f"https://github.com/{args.repo}/releases/download/{tag}"
+    server_url = (os.environ.get("GITHUB_SERVER_URL") or "https://github.com").rstrip("/")
+    base_url = f"{server_url}/{repo}/releases/download/{tag}"
 
     try:
-        sums_text = _fetch_bytes(f"{base_url}/SHA256SUMS").decode("utf-8")
+        sums_text = _fetch_bytes(f"{base_url}/SHA256SUMS", max_bytes=1024 * 1024).decode("utf-8")
         archive_bytes = _fetch_bytes(f"{base_url}/{archive_name}")
     except urllib.error.HTTPError as exc:
         if exc.code == 404:

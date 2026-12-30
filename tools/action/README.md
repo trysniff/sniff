@@ -8,6 +8,8 @@ Pinned release tags (`trysniff/sniff@v0.5.3`) download and SHA-256-verify the pr
 
 ## 1. Pull Request Check
 
+> **Security note:** Use `pull_request` (not `pull_request_target`). On `pull_request_target`, the default checkout stays on the base branch (skipping the diff), and checking out untrusted fork code with privileged tokens exposes secrets.
+
 Compares the PR against its base commit and posts or updates one PR comment only when new or grown findings exist:
 
 ```yaml
@@ -101,4 +103,4 @@ Trigger on tag pushes (`push: tags: ['v*']`) with `since` omitted to automatical
 | `findings_count` | Number of verified new or grown findings reported. |
 | `since_rev` | Resolved baseline git SHA used for `--since`. |
 | `report_path` | Path to the JSON report file produced by `sniff`. |
-| `status` | Sweep outcome: `clean`, `findings`, or `skipped`. |
+| `status` | Sweep outcome: `clean`, `findings`, `incomplete`, or `skipped`. |

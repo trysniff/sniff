@@ -83,7 +83,7 @@ sniff --baseline .sniff-baseline.json
 
 ## Provider Configuration
 
-Online mode works with any OpenAI-compatible chat completions endpoint via environment variables or a `.env` file (`<repo_root>/.env` is loaded first, falling back to the current working directory `.env`; pass `--skip-dotenv` to disable `.env` loading). API keys are resolved in order: `SNIFF_API_KEY`, then `DEEPSEEK_API_KEY`, then `OPENAI_API_KEY`.
+Online mode works with any OpenAI-compatible chat completions endpoint via environment variables or a `.env` file (`<repo_root>/.env` is loaded first, falling back to the current working directory `.env`; pass `--skip-dotenv` to disable `.env` loading). API keys are resolved in order: `SNIFF_API_KEY`, then `DEEPSEEK_API_KEY`, then `OPENAI_API_KEY`. When `OPENAI_API_KEY` is used without an explicit `SNIFF_ENDPOINT`, Sniff defaults to `https://api.openai.com/v1/chat/completions` (`gpt-4o-mini`) instead of DeepSeek.
 
 ### DeepSeek (default)
 

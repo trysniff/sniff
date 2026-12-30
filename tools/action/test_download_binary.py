@@ -66,6 +66,57 @@ class TestDownloadBinary(unittest.TestCase):
             self.assertIsNotNone(download_binary.resolve_target(*pair))
         self.assertIsNone(download_binary.resolve_target("FreeBSD", "X64"))
 
+    def test_rejects_zip_symlinks_oversized_entries_and_invalid_tag_or_repo(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            archive = root / "sniff-v0.5.3-x86_64-pc-windows-msvc.zip"
+            with zipfile.ZipFile(archive, "w") as zf:
+                info = zipfile.ZipInfo("sniff.exe")
+                info.external_attr = (0o120777) << 16  # symlink
+                zf.writestr(info, b"/etc/passwd")
+            digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+            sums = f"{digest}  {archive.name}\n"
+            with self.assertRaisesRegex(ValueError, "not found"):
+                download_binary.verify_and_extract(
+                    archive, archive.name, sums, "sniff.exe", root / "out" / "sniff.exe"
+                )
+
+            with self.assertRaisesRegex(ValueError, "exceeds maximum size limit"):
+                download_binary._read_bounded(io.BytesIO(b"A" * 20), 10, "test")
+
+            # Invalid tag (path traversal) falls back with exit 10; invalid repo exits 1.
+            old_argv = sys.argv[:]
+            try:
+                sys.argv = [
+                    "download_binary.py",
+                    "--tag",
+                    "v1/../../evil",
+                    "--runner-os",
+                    "Linux",
+                    "--runner-arch",
+                    "X64",
+                    "--dest-dir",
+                    str(root / "bin"),
+                ]
+                self.assertEqual(download_binary.main(), 10)
+
+                sys.argv = [
+                    "download_binary.py",
+                    "--tag",
+                    "v0.5.3",
+                    "--runner-os",
+                    "Linux",
+                    "--runner-arch",
+                    "X64",
+                    "--dest-dir",
+                    str(root / "bin"),
+                    "--repo",
+                    "bad/repo/extra",
+                ]
+                self.assertEqual(download_binary.main(), 1)
+            finally:
+                sys.argv = old_argv
+
 
 if __name__ == "__main__":
     unittest.main()

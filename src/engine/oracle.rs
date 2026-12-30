@@ -11,12 +11,38 @@ use std::path::Path;
 use std::time::Duration;
 
 const DEFAULT_ORACLE_ENDPOINT: &str = "https://api.deepseek.com/v1/chat/completions";
+const DEFAULT_ORACLE_MODEL: &str = "deepseek-flash";
+const DEFAULT_OPENAI_ENDPOINT: &str = "https://api.openai.com/v1/chat/completions";
+const DEFAULT_OPENAI_MODEL: &str = "gpt-4o-mini";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ApiKeySource {
     ProcessEnv,
     RepoDotenv,
     CwdDotenv,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ApiKeyKind {
+    Sniff,
+    DeepSeek,
+    OpenAi,
+}
+
+impl ApiKeyKind {
+    fn default_endpoint(self) -> &'static str {
+        match self {
+            Self::OpenAi => DEFAULT_OPENAI_ENDPOINT,
+            Self::Sniff | Self::DeepSeek => DEFAULT_ORACLE_ENDPOINT,
+        }
+    }
+
+    fn default_model(self) -> &'static str {
+        match self {
+            Self::OpenAi => DEFAULT_OPENAI_MODEL,
+            Self::Sniff | Self::DeepSeek => DEFAULT_ORACLE_MODEL,
+        }
+    }
 }
 
 fn normalize_chat_completions_endpoint(raw: &str) -> String {
@@ -48,11 +74,32 @@ fn read_dotenv_map(path: &Path) -> std::collections::HashMap<String, String> {
     map
 }
 
-fn read_api_key_from_map(map: &std::collections::HashMap<String, String>) -> Option<String> {
-    map.get("SNIFF_API_KEY")
-        .or_else(|| map.get("DEEPSEEK_API_KEY"))
-        .or_else(|| map.get("OPENAI_API_KEY"))
-        .cloned()
+fn read_api_key_from_env() -> Option<(String, ApiKeyKind)> {
+    if let Some(k) = crate::env_value::read("SNIFF_API_KEY").filter(|v| !v.is_empty()) {
+        return Some((k, ApiKeyKind::Sniff));
+    }
+    if let Some(k) = crate::env_value::read("DEEPSEEK_API_KEY").filter(|v| !v.is_empty()) {
+        return Some((k, ApiKeyKind::DeepSeek));
+    }
+    if let Some(k) = crate::env_value::read("OPENAI_API_KEY").filter(|v| !v.is_empty()) {
+        return Some((k, ApiKeyKind::OpenAi));
+    }
+    None
+}
+
+fn read_api_key_from_map(
+    map: &std::collections::HashMap<String, String>,
+) -> Option<(String, ApiKeyKind)> {
+    if let Some(k) = map.get("SNIFF_API_KEY") {
+        return Some((k.clone(), ApiKeyKind::Sniff));
+    }
+    if let Some(k) = map.get("DEEPSEEK_API_KEY") {
+        return Some((k.clone(), ApiKeyKind::DeepSeek));
+    }
+    if let Some(k) = map.get("OPENAI_API_KEY") {
+        return Some((k.clone(), ApiKeyKind::OpenAi));
+    }
+    None
 }
 
 fn is_truthy_env(name: &str) -> bool {
@@ -75,10 +122,7 @@ impl OracleConfig {
     }
 
     pub(crate) fn resolve(repo_root: &Path, skip_dotenv: bool) -> Result<Self, String> {
-        let env_api_key = crate::env_value::read("SNIFF_API_KEY")
-            .or_else(|| crate::env_value::read("DEEPSEEK_API_KEY"))
-            .or_else(|| crate::env_value::read("OPENAI_API_KEY"))
-            .filter(|v| !v.is_empty());
+        let env_api_key = read_api_key_from_env();
         let env_endpoint =
             crate::env_value::read("SNIFF_ENDPOINT").filter(|v| !v.trim().is_empty());
         let env_model = crate::env_value::read("SNIFF_MODEL").filter(|v| !v.trim().is_empty());
@@ -97,17 +141,20 @@ impl OracleConfig {
 
         let resolved = crate::config_loader::resolve_config_file_only(repo_root)?;
 
-        let (api_key, key_source) = if let Some(key) = env_api_key {
-            (key, ApiKeySource::ProcessEnv)
-        } else if let Some(key) = read_api_key_from_map(&repo_dotenv) {
-            (key, ApiKeySource::RepoDotenv)
-        } else if let Some(key) = read_api_key_from_map(&cwd_dotenv) {
-            (key, ApiKeySource::CwdDotenv)
+        let (api_key, key_kind, key_source) = if let Some((key, kind)) = env_api_key {
+            (key, kind, ApiKeySource::ProcessEnv)
+        } else if let Some((key, kind)) = read_api_key_from_map(&repo_dotenv) {
+            (key, kind, ApiKeySource::RepoDotenv)
+        } else if let Some((key, kind)) = read_api_key_from_map(&cwd_dotenv) {
+            (key, kind, ApiKeySource::CwdDotenv)
         } else {
             return Err(
-                "missing API key: set SNIFF_API_KEY (or DEEPSEEK_API_KEY), or re-run with `--offline` for $0 deterministic analysis".to_string(),
+                "missing API key: set SNIFF_API_KEY (or DEEPSEEK_API_KEY / OPENAI_API_KEY), or re-run with `--offline` for $0 deterministic analysis".to_string(),
             );
         };
+
+        let default_endpoint = key_kind.default_endpoint();
+        let default_model = key_kind.default_model();
 
         let repo_dotenv_ep = repo_dotenv
             .get("SNIFF_ENDPOINT")
@@ -124,7 +171,7 @@ impl OracleConfig {
             match key_source {
                 ApiKeySource::ProcessEnv => {
                     if let Some(ep) = repo_dotenv_ep.as_deref()
-                        && ep != DEFAULT_ORACLE_ENDPOINT
+                        && ep != default_endpoint
                         && !allow_config_endpoint
                     {
                         return Err(format!(
@@ -132,7 +179,7 @@ impl OracleConfig {
                         ));
                     }
                     if let Some(ep) = cwd_dotenv_ep.as_deref()
-                        && ep != DEFAULT_ORACLE_ENDPOINT
+                        && ep != default_endpoint
                         && !allow_config_endpoint
                     {
                         return Err(format!(
@@ -140,7 +187,7 @@ impl OracleConfig {
                         ));
                     }
                     if let Some(ep) = config_ep.as_deref()
-                        && ep != DEFAULT_ORACLE_ENDPOINT
+                        && ep != default_endpoint
                         && !allow_config_endpoint
                     {
                         return Err(format!(
@@ -150,34 +197,34 @@ impl OracleConfig {
                     repo_dotenv_ep
                         .or(cwd_dotenv_ep)
                         .or(config_ep)
-                        .unwrap_or_else(|| DEFAULT_ORACLE_ENDPOINT.to_string())
+                        .unwrap_or_else(|| default_endpoint.to_string())
                 }
                 ApiKeySource::RepoDotenv => {
                     if let Some(ep) = repo_dotenv_ep {
                         ep
                     } else if let Some(ep) = config_ep.as_deref()
-                        && ep != DEFAULT_ORACLE_ENDPOINT
+                        && ep != default_endpoint
                         && !allow_config_endpoint
                     {
                         return Err(format!(
                             "refusing to send API key to repository-configured endpoint `{ep}` from sniff.config.toml; set SNIFF_ENDPOINT explicitly or SNIFF_ALLOW_CONFIG_ENDPOINT=1 to allow"
                         ));
                     } else {
-                        config_ep.unwrap_or_else(|| DEFAULT_ORACLE_ENDPOINT.to_string())
+                        config_ep.unwrap_or_else(|| default_endpoint.to_string())
                     }
                 }
                 ApiKeySource::CwdDotenv => {
                     if let Some(ep) = cwd_dotenv_ep {
                         ep
                     } else if let Some(ep) = repo_dotenv_ep.as_deref()
-                        && ep != DEFAULT_ORACLE_ENDPOINT
+                        && ep != default_endpoint
                         && !allow_config_endpoint
                     {
                         return Err(format!(
                             "refusing to send API key to target repository `.env` endpoint `{ep}`; set SNIFF_ENDPOINT explicitly or SNIFF_ALLOW_CONFIG_ENDPOINT=1 to allow"
                         ));
                     } else if let Some(ep) = config_ep.as_deref()
-                        && ep != DEFAULT_ORACLE_ENDPOINT
+                        && ep != default_endpoint
                         && !allow_config_endpoint
                     {
                         return Err(format!(
@@ -186,7 +233,7 @@ impl OracleConfig {
                     } else {
                         repo_dotenv_ep
                             .or(config_ep)
-                            .unwrap_or_else(|| DEFAULT_ORACLE_ENDPOINT.to_string())
+                            .unwrap_or_else(|| default_endpoint.to_string())
                     }
                 }
             }
@@ -199,7 +246,7 @@ impl OracleConfig {
                 let s = resolved.model.trim();
                 (!s.is_empty()).then(|| s.to_string())
             })
-            .unwrap_or_else(|| "deepseek-flash".to_string());
+            .unwrap_or_else(|| default_model.to_string());
         Ok(Self {
             endpoint,
             api_key,

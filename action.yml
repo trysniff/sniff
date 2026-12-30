@@ -80,7 +80,7 @@ outputs:
     description: Path to the JSON report produced by sniff
     value: ${{ steps.sweep.outputs.report_path }}
   status:
-    description: "Sweep outcome: clean, findings, or skipped"
+    description: "Sweep outcome: clean, findings, incomplete, or skipped"
     value: ${{ steps.sweep.outputs.status }}
 
 runs:
@@ -147,9 +147,10 @@ runs:
           PYTHON=python
         fi
         src_hash="$("$PYTHON" -c '
-        import hashlib, pathlib, sys
+        import hashlib, pathlib, platform, sys
         root = pathlib.Path(sys.argv[1])
         h = hashlib.sha256()
+        h.update(f"libc={platform.libc_ver()}\0img={sys.argv[2]}\0".encode("utf-8"))
         files = [root / "Cargo.toml", root / "Cargo.lock"] + sorted((root / "src").rglob("*.rs"))
         for p in files:
             if p.is_file():
@@ -158,7 +159,7 @@ runs:
                 h.update(p.read_bytes())
                 h.update(b"\0")
         print(h.hexdigest()[:16])
-        ' "${GITHUB_ACTION_PATH}")"
+        ' "${GITHUB_ACTION_PATH}" "${ImageOS:-}")"
         exe="sniff"
         if [ "${RUNNER_OS}" = "Windows" ]; then
           exe="sniff.exe"
@@ -178,20 +179,23 @@ runs:
     - name: Build Sniff binary on cache miss (source fallback)
       if: inputs.binary_path == '' && steps.prebuilt.outputs.downloaded != 'true' && steps.restore-bin.outputs.cache-hit != 'true'
       shell: bash
+      env:
+        SNIFF_BIN_DIR: ${{ steps.bin-cache-key.outputs.bin_dir }}
+        SNIFF_BIN_PATH: ${{ steps.bin-cache-key.outputs.bin_path }}
       run: |
         set -euo pipefail
         if ! command -v cargo >/dev/null 2>&1; then
           echo "::error::cargo is not installed. Pin a release tag (e.g. uses: trysniff/sniff@v0.5.3) to use prebuilt binaries, or install Rust with dtolnay/rust-toolchain."
           exit 1
         fi
-        mkdir -p "${{ steps.bin-cache-key.outputs.bin_dir }}"
+        mkdir -p "${SNIFF_BIN_DIR}"
         target_dir="${RUNNER_TEMP}/sniff-target"
         cargo build --release --locked --manifest-path "${GITHUB_ACTION_PATH}/Cargo.toml" --target-dir "${target_dir}" --bin sniff
         exe="sniff"
         if [ "${RUNNER_OS}" = "Windows" ]; then
           exe="sniff.exe"
         fi
-        cp "${target_dir}/release/${exe}" "${{ steps.bin-cache-key.outputs.bin_path }}"
+        cp "${target_dir}/release/${exe}" "${SNIFF_BIN_PATH}"
 
     - name: Run Sniff --since sweep and publish digest
       id: sweep

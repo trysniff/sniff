@@ -112,7 +112,7 @@ def stage_packages(
     wrapper package last).
     """
     cargo_version = read_cargo_version(repo_root)
-    resolved_version = version.lstrip("v") if version else cargo_version
+    resolved_version = version.removeprefix("v") if version else cargo_version
     if resolved_version != cargo_version:
         raise ValueError(
             f"Requested npm version {resolved_version!r} does not match Cargo.toml version {cargo_version!r}"

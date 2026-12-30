@@ -342,12 +342,13 @@ class TestRunDigest(unittest.TestCase):
         self.assertEqual(res, "summary-only")
         self.assertEqual(api_manual.calls, [])
 
-        # Another bot quoting the marker must NOT be patched; only github-actions[bot] matches.
+        # Another GitHub App bot quoting the marker (even with performed_via_github_app) must NOT be patched.
         api_other_bot = FakeGitHubApi(
             existing_comments=[
                 {
                     "id": 88,
                     "user": {"login": "dependabot[bot]", "type": "Bot"},
+                    "performed_via_github_app": {"id": 29110, "slug": "dependabot"},
                     "body": f"{run_digest.DIGEST_MARKER}\nquoted",
                 }
             ]
@@ -421,6 +422,263 @@ class TestRunDigest(unittest.TestCase):
         self.assertEqual(res, "pr-comment-updated")
         self.assertEqual(paged.calls[-1][0], "PATCH")
         self.assertIn("/comments/555", paged.calls[-1][1])
+
+    def test_subprocess_env_isolation_incomplete_status_ghes_truncation_and_backticks(self):
+        # 1. Subprocess env strips GITHUB_TOKEN/GH_TOKEN/SNIFF_ACTION_* and pins model + endpoint online.
+        base = {
+            "PATH": "/usr/bin",
+            "GITHUB_TOKEN": "ghs_secret",
+            "GH_TOKEN": "ghp_secret",
+            "SNIFF_ACTION_PATH": ".",
+            "SNIFF_API_KEY": "sk-test",
+            "OPENAI_API_KEY": "sk-openai",
+        }
+        online_env = run_digest.build_sniff_subprocess_env(base, use_offline=False)
+        self.assertNotIn("GITHUB_TOKEN", online_env)
+        self.assertNotIn("GH_TOKEN", online_env)
+        self.assertNotIn("SNIFF_ACTION_PATH", online_env)
+        self.assertEqual(online_env["SNIFF_ENDPOINT"], run_digest.DEFAULT_ORACLE_ENDPOINT)
+        self.assertEqual(online_env["SNIFF_MODEL"], run_digest.DEFAULT_ORACLE_MODEL)
+
+        offline_env = run_digest.build_sniff_subprocess_env(base, use_offline=True)
+        self.assertNotIn("GITHUB_TOKEN", offline_env)
+        self.assertNotIn("SNIFF_API_KEY", offline_env)
+        self.assertNotIn("OPENAI_API_KEY", offline_env)
+
+        # 2. Never report Clean when budget_paused or oracle_errors > 0.
+        incomplete_md = run_digest.render_digest_markdown(
+            {"findings": [], "stats": {"offline": False, "budget_paused": True, "oracle_errors": 2}},
+            since_sha="11111112222222",
+            since_label="v0.1.0",
+            head_sha="aaaaaaa9999999",
+            commit_count=2,
+            repo_slug="org/repo",
+        )
+        self.assertIn("Incomplete", incomplete_md)
+        self.assertNotIn("Clean", incomplete_md)
+        self.assertIn("budget-usd", incomplete_md)
+        self.assertIn("2 oracle request(s) failed", incomplete_md)
+
+        # 3. GHES server_url, PR head link_sha, and clean `@pkg` inside inline backtick code spans.
+        ghes_md = run_digest.render_digest_markdown(
+            {
+                "stats": {"offline": False, "oracle_queries_sent": 1, "estimated_cost_usd": 0.0005},
+                "findings": [
+                    {
+                        "id": "SNF-010",
+                        "tier": "high",
+                        "kind": "s9-scattered-helper",
+                        "file": "src/a.ts",
+                        "line": 12,
+                        "function": "foo",
+                        "proof_fact": "Run `@trysniff/sniff` or ping user@evil.example",
+                    }
+                ],
+            },
+            since_sha="11111112222222",
+            since_label="v0.1.0",
+            head_sha="bbbbbbb8888888",
+            commit_count=1,
+            repo_slug="org/repo",
+            server_url="https://ghes.example.com",
+            link_sha="ccccccc7777777",
+        )
+        self.assertIn("https://ghes.example.com/org/repo/blob/ccccccc7777777/src/a.ts#L12", ghes_md)
+        self.assertIn("`@trysniff/sniff`", ghes_md)
+        self.assertNotIn("`<wbr>@trysniff/sniff`", ghes_md)
+        self.assertIn("user<wbr>@evil.example", ghes_md)
+
+        # 4. PR comment truncation stays safely under 60,000 chars.
+        big_findings = [
+            {
+                "id": f"SNF-{i:03d}",
+                "tier": "high",
+                "kind": "s3-semantic-clone",
+                "file": f"src/file_{i}.ts",
+                "line": i + 1,
+                "function": f"fn_{i}",
+                "proof_fact": "x" * 120,
+                "detail": "y" * 600,
+                "actionable_fix": "z" * 400,
+            }
+            for i in range(80)
+        ]
+        big_md = run_digest.render_digest_markdown(
+            {"findings": big_findings, "stats": {"offline": True}},
+            since_sha="11111112222222",
+            since_label="v0.1.0",
+            head_sha="aaaaaaa9999999",
+            commit_count=1,
+            repo_slug="org/repo",
+        )
+        self.assertGreater(len(big_md), run_digest.MAX_COMMENT_CHARS)
+        truncated = run_digest.truncate_pr_comment(big_md)
+        self.assertLessEqual(len(truncated), run_digest.MAX_COMMENT_CHARS)
+        self.assertIn("Digest truncated to fit GitHub's PR comment size limit", truncated)
+
+        # 5. Custom PAT viewer login matches only its own digest comment (not third-party bots),
+        # and HTTP 422 degrades cleanly to summary-only-rejected.
+        class PatApi:
+            def __init__(self):
+                self.calls = []
+
+            def viewer_login(self):
+                return "release-bot"
+
+            def request(self, method: str, path: str, payload=None):
+                self.calls.append((method, path, payload))
+                if method == "GET":
+                    return [
+                        {
+                            "id": 76,
+                            "user": {"login": "dependabot[bot]", "type": "Bot"},
+                            "performed_via_github_app": {"id": 29110, "slug": "dependabot"},
+                            "body": f"{run_digest.DIGEST_MARKER}\nquoted",
+                        },
+                        {
+                            "id": 77,
+                            "user": {"login": "release-bot", "type": "User"},
+                            "body": f"{run_digest.DIGEST_MARKER}\nold",
+                        },
+                    ]
+                return {"id": 77}
+
+        pat_api = PatApi()
+        res_pat = run_digest.deliver_report(
+            api=pat_api,
+            repo_slug="org/repo",
+            event_name="pull_request",
+            event_payload={"pull_request": {"number": 9}},
+            report_mode="auto",
+            findings_count=1,
+            markdown=f"{run_digest.DIGEST_MARKER}\nnew",
+        )
+        self.assertEqual(res_pat, "pr-comment-updated")
+        self.assertIn("/comments/77", pat_api.calls[-1][1])
+
+        class Rejected422Api:
+            def request(self, method: str, path: str, payload=None):
+                if method == "GET":
+                    return []
+                raise urllib.error.HTTPError(
+                    url=f"https://api.github.com{path}",
+                    code=422,
+                    msg="Unprocessable Entity",
+                    hdrs=None,
+                    fp=None,
+                )
+
+        res_422 = run_digest.deliver_report(
+            api=Rejected422Api(),
+            repo_slug="org/repo",
+            event_name="pull_request",
+            event_payload={"pull_request": {"number": 9}},
+            report_mode="auto",
+            findings_count=1,
+            markdown=f"{run_digest.DIGEST_MARKER}\nnew",
+        )
+        self.assertEqual(res_422, "summary-only-rejected")
+
+        # 6. Path traversal outside GITHUB_WORKSPACE is rejected.
+        tmp = _init_temp_git_repo()
+        self.addCleanup(tmp.cleanup)
+        with mock.patch.dict(
+            os.environ,
+            {"GITHUB_WORKSPACE": tmp.name, "SNIFF_ACTION_PATH": "../outside"},
+            clear=False,
+        ):
+            self.assertEqual(run_digest.main(), 2)
+
+        # 7. Backslash-escaped backticks (single and multi-backtick runs) cannot bypass GFM
+        # autolink neutralization in either _escape_prose or _escape_cell.
+        escaped_bypass = run_digest._escape_prose(r"\`https://evil.example` and \`user@evil.example`")
+        self.assertIn("https:<wbr>//evil.example", escaped_bypass)
+        self.assertIn("user<wbr>@evil.example", escaped_bypass)
+        escaped_multi = run_digest._escape_prose(r"\``foo`https://evil.example`")
+        self.assertEqual(escaped_multi, "&#96;`foo`https:<wbr>//evil.example`")
+        escaped_cell = run_digest._escape_cell(r"\`foo`https://evil.example`")
+        self.assertEqual(escaped_cell, "&#96;foo`https://evil.example`")
+        escaped_real = run_digest._escape_prose(r"\\`https://safe.example` and `@trysniff/sniff`")
+        self.assertIn("`https://safe.example`", escaped_real)
+        self.assertIn("`@trysniff/sniff`", escaped_real)
+
+        # 8. RFC 8288 Link pagination (quoted, unquoted, uppercase, quoted params with commas/semicolons,
+        # GHES relative) + default-port same-origin guard + retry.
+        self.assertEqual(
+            run_digest._parse_next_link('<https://api.github.com/r?page=2>; rel=next, <https://api.github.com/r?page=5>; rel=last'),
+            "https://api.github.com/r?page=2",
+        )
+        self.assertEqual(
+            run_digest._parse_next_link('</api/v3/repos/o/r/issues/1/comments?page=2>; REL="next prefetch"'),
+            "/api/v3/repos/o/r/issues/1/comments?page=2",
+        )
+        self.assertEqual(
+            run_digest._parse_next_link("<?per_page=100&page=2>; rel=NEXT"),
+            "?per_page=100&page=2",
+        )
+        self.assertEqual(
+            run_digest._parse_next_link(
+                '<https://api.github.com/r?page=1>; title="x; rel=next y", '
+                '<https://api.github.com/r?page=2>; title="a, b"; rel="next"'
+            ),
+            "https://api.github.com/r?page=2",
+        )
+        self.assertTrue(
+            run_digest._is_same_origin("https://api.github.com:443/repos/o/r", "https://api.github.com")
+        )
+
+        class GhesLinkApi:
+            api_base = "https://ghes.example.com/api/v3"
+
+            def __init__(self):
+                self.urls = []
+
+            def request_with_headers(self, method: str, url: str, payload=None):
+                self.urls.append(url)
+                if url.endswith("page=1"):
+                    return [], {"link": "</api/v3/repos/o/r/issues/3/comments?per_page=100&page=2>; rel=next"}
+                if url.endswith("page=2"):
+                    return [], {"link": "<https://evil.example.com/steal>; rel=\"next\""}
+                return [], {}
+
+        ghes_api = GhesLinkApi()
+        self.assertIsNone(run_digest._find_existing_bot_comment(ghes_api, "o/r", 3))
+        self.assertEqual(
+            ghes_api.urls,
+            [
+                "https://ghes.example.com/api/v3/repos/o/r/issues/3/comments?per_page=100&page=1",
+                "https://ghes.example.com/api/v3/repos/o/r/issues/3/comments?per_page=100&page=2",
+            ],
+        )
+
+        client = run_digest.GitHubApiClient("tok", api_base="https://api.github.com")
+        with self.assertRaisesRegex(ValueError, "cross-origin"):
+            client.request_with_headers("GET", "https://evil.example.com/repos/o/r")
+
+        class FakeResp:
+            headers = {"Link": ""}
+
+            def read(self):
+                return b'{"ok": true}'
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        attempts = {"n": 0}
+
+        def fake_urlopen(req, timeout=30):
+            attempts["n"] += 1
+            if attempts["n"] == 1:
+                raise urllib.error.HTTPError(req.full_url, 429, "Too Many Requests", hdrs=None, fp=None)
+            return FakeResp()
+
+        with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen), mock.patch("time.sleep"):
+            body, _ = client.request_with_headers("GET", "/repos/o/r")
+            self.assertEqual(body, {"ok": True})
+            self.assertEqual(attempts["n"], 2)
 
 
 if __name__ == "__main__":

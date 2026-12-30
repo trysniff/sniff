@@ -57,6 +57,21 @@ def validate_portable_paths(names):
                 raise ValueError("Unsafe archive file/directory conflict")
 
 
+def bounded_zip_read(bundle, name, max_bytes):
+    chunks = []
+    total = 0
+    with bundle.open(name, "r") as handle:
+        while True:
+            chunk = handle.read(65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise ValueError("Archive entry exceeds its size limit")
+            chunks.append(chunk)
+    return b"".join(chunks)
+
+
 def bounded_archive_bytes(archive):
     with archive.open("rb") as handle:
         data = handle.read(MAX_ARCHIVE_BYTES + 1)
@@ -136,9 +151,8 @@ def create(root, binary, metadata_path, rustc_path, output, target, commit, epoc
             ) << 16
             entry.compress_type = zipfile.ZIP_DEFLATED
             bundle.writestr(entry, data)
-    (output / "SHA256SUMS").write_text(
-        f"{digest(bounded_archive_bytes(archive))}  {archive.name}\n",
-        encoding="ascii",
+    (output / "SHA256SUMS").write_bytes(
+        f"{digest(bounded_archive_bytes(archive))}  {archive.name}\n".encode("ascii")
     )
     (output / "manifest.json").write_bytes(files["manifest.json"])
     (output / "sbom.spdx.json").write_bytes(files["sbom.spdx.json"])
@@ -146,8 +160,10 @@ def create(root, binary, metadata_path, rustc_path, output, target, commit, epoc
 
 
 def verify(archive, target, commit, extract):
-    expected = f"{digest(bounded_archive_bytes(archive))}  {archive.name}\n"
-    if (archive.parent / "SHA256SUMS").read_text(encoding="ascii") != expected:
+    expected = f"{digest(bounded_archive_bytes(archive))}  {archive.name}\n".encode(
+        "ascii"
+    )
+    if (archive.parent / "SHA256SUMS").read_bytes() != expected:
         raise ValueError("Archive checksum mismatch")
     with zipfile.ZipFile(archive) as bundle:
         entries = bundle.infolist()
@@ -171,7 +187,22 @@ def verify(archive, target, commit, extract):
                 raise ValueError("Archive contains unexpected file permissions")
             if entry.file_size > MAX_FILE_BYTES:
                 raise ValueError("Archive entry exceeds its size limit")
-        manifest_bytes = bundle.read("manifest.json")
+        # Stream-read every entry with enforced per-file and cumulative byte caps rather than
+        # trusting ZIP central-directory `file_size` headers alone.
+        extracted_data = {}
+        total_bytes = 0
+        for entry in entries:
+            remaining = MAX_ARCHIVE_BYTES - total_bytes
+            data = bounded_zip_read(
+                bundle, entry.filename, min(MAX_FILE_BYTES, remaining)
+            )
+            if len(data) != entry.file_size:
+                raise ValueError("Archive entry size header mismatch")
+            total_bytes += len(data)
+            extracted_data[entry.filename] = data
+        manifest_bytes = extracted_data.get("manifest.json")
+        if manifest_bytes is None:
+            raise ValueError("Archive missing manifest.json")
         manifest = json.loads(manifest_bytes)
         identity = {
             "schema": SCHEMA,
@@ -190,11 +221,11 @@ def verify(archive, target, commit, extract):
         if set(names) != set(manifest["files"]) | {"manifest.json"}:
             raise ValueError("Archive file census mismatch")
         for name, commitment in manifest["files"].items():
-            data = bundle.read(name)
+            data = extracted_data[name]
             if {"sha256": digest(data), "size_bytes": len(data)} != commitment:
                 raise ValueError("Candidate file commitment mismatch")
         sbom_bytes = (archive.parent / "sbom.spdx.json").read_bytes()
-        if bundle.read("sbom.spdx.json") != sbom_bytes:
+        if extracted_data.get("sbom.spdx.json") != sbom_bytes:
             raise ValueError("SBOM sidecar mismatch")
         if executable not in manifest["files"]:
             raise ValueError("Candidate executable missing")
@@ -203,7 +234,7 @@ def verify(archive, target, commit, extract):
             destination = extract / entry.filename
             destination.parent.mkdir(parents=True, exist_ok=True)
             with destination.open("xb") as handle:
-                handle.write(bundle.read(entry.filename))
+                handle.write(extracted_data[entry.filename])
             destination.chmod(stat.S_IMODE(entry.external_attr >> 16))
     return extract / executable
 

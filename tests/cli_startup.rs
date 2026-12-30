@@ -255,4 +255,84 @@ fn refuses_repo_config_and_dotenv_endpoint_hijacking_for_env_api_key() {
         "{}",
         stderr(&blocked_dotenv)
     );
+
+    // 5. `OPENAI_API_KEY` without explicit `SNIFF_ENDPOINT` must default to OpenAI (never DeepSeek)
+    // and refuse redirection to an untrusted target-repo endpoint.
+    std::fs::remove_file(target.path().join(".env")).unwrap();
+    let openai_default = command(&cwd, &["--format", "json", "doctor", target_str])
+        .env("OPENAI_API_KEY", "sk-openai-test")
+        .output()
+        .unwrap();
+    assert_eq!(
+        openai_default.status.code(),
+        Some(0),
+        "{}",
+        stderr(&openai_default)
+    );
+    let openai_json: serde_json::Value = serde_json::from_slice(&openai_default.stdout).unwrap();
+    assert_eq!(
+        openai_json["oracle"]["endpoint"],
+        "https://api.openai.com/v1/chat/completions"
+    );
+    assert_eq!(openai_json["oracle"]["model"], "gpt-4o-mini");
+
+    std::fs::write(
+        target.path().join("sniff.config.toml"),
+        "[llm]\nendpoint = \"https://api.deepseek.com/v1\"\n",
+    )
+    .unwrap();
+    let openai_blocked = command(&cwd, &["doctor", target_str])
+        .env("OPENAI_API_KEY", "sk-openai-test")
+        .output()
+        .unwrap();
+    assert_eq!(
+        openai_blocked.status.code(),
+        Some(2),
+        "{}",
+        stderr(&openai_blocked)
+    );
+    assert!(
+        stderr(&openai_blocked).contains("refusing to send environment API key"),
+        "{}",
+        stderr(&openai_blocked)
+    );
+
+    // 6. `--write-baseline` must NOT overwrite an existing baseline with 0 entries when every
+    // online oracle request fails (must exit 2 and leave baseline untouched).
+    std::fs::remove_file(target.path().join("sniff.config.toml")).unwrap();
+    std::fs::create_dir_all(target.path().join("src")).unwrap();
+    std::fs::write(
+        target.path().join("src/dup_a.py"),
+        "def find_token(s):\n    idx = s.find(':')\n    return s[:idx]\n",
+    )
+    .unwrap();
+    let baseline_path = target.path().join(".sniff-baseline.json");
+    let original_baseline = r#"{"schema_version":1,"entries":[{"file":"src/a.py","kind":"s9-scattered-helper","function":"foo"}]}"#;
+    std::fs::write(&baseline_path, original_baseline).unwrap();
+    let failed_baseline = command(
+        &cwd,
+        &[
+            target_str,
+            "--skip-dotenv",
+            "--check",
+            "contracts",
+            "--write-baseline",
+            baseline_path.to_str().unwrap(),
+        ],
+    )
+    .env("SNIFF_API_KEY", "test-key")
+    .env("SNIFF_ENDPOINT", "http://127.0.0.1:1/v1/chat/completions")
+    .output()
+    .unwrap();
+    assert_eq!(
+        failed_baseline.status.code(),
+        Some(2),
+        "{}",
+        stderr(&failed_baseline)
+    );
+    assert_eq!(
+        std::fs::read_to_string(&baseline_path).unwrap(),
+        original_baseline,
+        "existing baseline must not be overwritten when all oracle requests fail"
+    );
 }

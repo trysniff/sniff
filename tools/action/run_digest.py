@@ -15,6 +15,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -22,6 +23,11 @@ from pathlib import Path
 from typing import Any
 
 DIGEST_MARKER = "<!-- sniff-digest -->"
+DEFAULT_ORACLE_ENDPOINT = "https://api.deepseek.com/v1/chat/completions"
+DEFAULT_ORACLE_MODEL = "deepseek-flash"
+DEFAULT_OPENAI_ENDPOINT = "https://api.openai.com/v1/chat/completions"
+DEFAULT_OPENAI_MODEL = "gpt-4o-mini"
+MAX_COMMENT_CHARS = 60_000
 
 
 def _git(repo: Path, args: list[str], check: bool = True) -> str:
@@ -93,7 +99,11 @@ def resolve_since_rev(
 
     ref = github_ref or str(event_payload.get("ref") or "")
     if ref.startswith("refs/tags/"):
-        prev_tag = _git(repo, ["describe", "--tags", "--abbrev=0", "HEAD^"], check=False)
+        prev_tag = _git(
+            repo, ["describe", "--tags", "--match", "v*", "--abbrev=0", "HEAD^"], check=False
+        )
+        if not prev_tag:
+            prev_tag = _git(repo, ["describe", "--tags", "--abbrev=0", "HEAD^"], check=False)
         if not prev_tag:
             return None, "no previous git tag found before HEAD"
         resolved = _resolve_commit_sha(repo, prev_tag, check=True)
@@ -127,12 +137,70 @@ def _break_gfm_autolinks(text: str) -> str:
 
 
 def _escape_prose(text: str) -> str:
-    """Neutralize HTML tags, fenced code blocks, Markdown links/images, and GFM autolinks."""
+    """Neutralize HTML tags, fenced code blocks, Markdown links/images, and GFM autolinks.
+
+    Leaves valid CommonMark inline backtick code spans untouched by `<wbr>` injection because
+    GFM does not autolink inside code spans (and raw `<wbr>` inside backticks renders literally).
+    Backslash-escaped backticks are treated as plain prose so they cannot bypass autolink breaking.
+    """
     cleaned = _single_line(text)
     cleaned = html.escape(cleaned, quote=False)
     cleaned = cleaned.replace("```", "&#96;&#96;&#96;").replace("~~~", "&#126;&#126;&#126;")
     cleaned = cleaned.replace("![", "&#33;&#91;").replace("](", "&#93;&#40;").replace("][", "&#93;&#91;")
-    return _break_gfm_autolinks(cleaned)
+
+    out: list[str] = []
+    prose_start = 0
+    i = 0
+    n = len(cleaned)
+    while i < n:
+        if cleaned[i] != "`":
+            i += 1
+            continue
+        # Count preceding backslashes; an odd count escapes only cleaned[i] in CommonMark.
+        # Replace the escaped \` pair with &#96; so later backslash escaping (e.g. _escape_cell)
+        # cannot unescape it back into a code-span opener, and advance by 1 so any following
+        # backtick in a multi-backtick run (e.g. \``foo`) still opens a code span.
+        bs = 0
+        j = i - 1
+        while j >= 0 and cleaned[j] == "\\":
+            bs += 1
+            j -= 1
+        if bs % 2 == 1:
+            if i - 1 > prose_start:
+                out.append(_break_gfm_autolinks(cleaned[prose_start : i - 1]))
+            out.append("&#96;")
+            i += 1
+            prose_start = i
+            continue
+        run_end = i
+        while run_end < n and cleaned[run_end] == "`":
+            run_end += 1
+        tick_len = run_end - i
+        # Inside a CommonMark code span, backslashes are literal; find an exact-length closing run.
+        search = run_end
+        close_end = -1
+        while search < n:
+            if cleaned[search] != "`":
+                search += 1
+                continue
+            c_end = search
+            while c_end < n and cleaned[c_end] == "`":
+                c_end += 1
+            if c_end - search == tick_len:
+                close_end = c_end
+                break
+            search = c_end
+        if close_end != -1:
+            if i > prose_start:
+                out.append(_break_gfm_autolinks(cleaned[prose_start:i]))
+            out.append(cleaned[i:close_end])
+            i = close_end
+            prose_start = close_end
+        else:
+            i = run_end
+    if prose_start < n:
+        out.append(_break_gfm_autolinks(cleaned[prose_start:]))
+    return "".join(out)
 
 
 def _html_code(text: str) -> str:
@@ -160,19 +228,35 @@ def _escape_cell(text: str, limit: int = 120) -> str:
     return _escape_prose(cleaned).replace("\\", "&#92;").replace("*", "&#42;").replace("|", "&#124;")
 
 
-DEFAULT_ORACLE_ENDPOINT = "https://api.deepseek.com/v1/chat/completions"
-
-
-def _file_link(repo_slug: str, head_sha: str, file_path: str, line: int) -> str:
+def _file_link(
+    repo_slug: str,
+    head_sha: str,
+    file_path: str,
+    line: int,
+    server_url: str = "https://github.com",
+) -> str:
     display = _html_code(f"{file_path}:{line}")
     if repo_slug and head_sha:
         quoted = urllib.parse.quote(file_path, safe="/")
+        base = server_url.rstrip("/")
         href = html.escape(
-            f"https://github.com/{repo_slug}/blob/{head_sha}/{quoted}#L{line}",
+            f"{base}/{repo_slug}/blob/{head_sha}/{quoted}#L{line}",
             quote=True,
         )
         return f'<a href="{href}">{display}</a>'
     return display
+
+
+def _incomplete_reasons(stats: dict[str, Any]) -> list[str]:
+    if stats.get("offline"):
+        return []
+    reasons: list[str] = []
+    if stats.get("budget_paused"):
+        reasons.append("oracle verification paused because the `--budget-usd` limit was reached")
+    errs = int(stats.get("oracle_errors") or 0)
+    if errs > 0:
+        reasons.append(f"{errs} oracle request(s) failed")
+    return reasons
 
 
 def render_digest_markdown(
@@ -183,14 +267,26 @@ def render_digest_markdown(
     head_sha: str,
     commit_count: int,
     repo_slug: str = "",
+    server_url: str = "https://github.com",
+    link_sha: str = "",
 ) -> str:
     """Render a compact, scannable Markdown digest for PR comments and Job Summaries."""
     findings: list[dict[str, Any]] = report.get("findings") or []
     stats: dict[str, Any] = report.get("stats") or {}
     short_since = since_sha[:7]
     short_head = head_sha[:7]
+    blob_sha = link_sha or head_sha
+    incomplete = _incomplete_reasons(stats)
 
     if not findings:
+        if incomplete:
+            reason_str = "; ".join(incomplete)
+            return (
+                f"{DIGEST_MARKER}\n"
+                f"### Sniff Digest — Incomplete\n\n"
+                f"No verified findings were reported across `{short_since}..{short_head}` ({commit_count} commit(s)), "
+                f"but verification did not complete ({reason_str}).\n"
+            )
         return (
             f"{DIGEST_MARKER}\n"
             f"### Sniff Digest — Clean\n\n"
@@ -215,15 +311,21 @@ def render_digest_markdown(
             f"**Breakdown:** {new_cnt} new, {grew_cnt} grown · "
             f"**Mode:** {mode_desc}"
         ),
+    ]
+    if incomplete:
+        lines.extend(["", f"> **Warning:** Scan was incomplete ({'; '.join(incomplete)})."])
+    lines.extend([
         "",
         "| Tier | Kind | Location | Summary |",
         "| --- | --- | --- | --- |",
-    ]
+    ])
 
     for f in findings:
         tier = _escape_cell(str(f.get("tier", "medium")).upper(), 32)
         kind = _html_code(str(f.get("kind", "")))
-        loc = _file_link(repo_slug, head_sha, str(f.get("file", "")), int(f.get("line", 1)))
+        loc = _file_link(
+            repo_slug, blob_sha, str(f.get("file", "")), int(f.get("line", 1)), server_url
+        )
         summary = _escape_cell(str(f.get("proof_fact", "")), 130)
         lines.append(f"| **{tier}** | {kind} | {loc} | {summary} |")
 
@@ -244,9 +346,10 @@ def render_digest_markdown(
         if f.get("secondary_file"):
             sec_link = _file_link(
                 repo_slug,
-                head_sha,
+                blob_sha,
                 str(f["secondary_file"]),
                 int(f.get("secondary_line") or 1),
+                server_url,
             )
             sec_func = _html_code(str(f.get("secondary_function") or ""))
             lines.append(f"- **Related / Canonical:** {sec_link} ({sec_func})")
@@ -260,56 +363,263 @@ def render_digest_markdown(
     return "\n".join(lines) + "\n"
 
 
+def truncate_pr_comment(markdown: str, limit: int = MAX_COMMENT_CHARS) -> str:
+    """Ensure a PR comment body stays safely below GitHub's 65,536-character limit."""
+    if len(markdown) <= limit:
+        return markdown
+    footer = (
+        "\n\n> _Digest truncated to fit GitHub's PR comment size limit. "
+        "See the full report in the workflow Job Summary._\n"
+    )
+    budget = max(0, limit - len(footer))
+    marker_idx = markdown.find("\n<details>")
+    if marker_idx != -1 and marker_idx <= budget:
+        head = markdown[:marker_idx]
+        tail = markdown[marker_idx:]
+        blocks = tail.split("\n</details>")
+        kept = [head]
+        used = len(head)
+        for blk in blocks[:-1]:
+            chunk = blk + "\n</details>"
+            if used + len(chunk) > budget:
+                break
+            kept.append(chunk)
+            used += len(chunk)
+        return "".join(kept) + footer
+    # Even the header/table exceeded budget: truncate cleanly on a line boundary.
+    lines_out: list[str] = []
+    used = 0
+    for ln in markdown.splitlines(keepends=True):
+        if used + len(ln) > budget:
+            break
+        lines_out.append(ln)
+        used += len(ln)
+    return "".join(lines_out).rstrip() + footer
+
+
+def _parse_next_link(link_header: str) -> str | None:
+    """Parse RFC 8288 Link header respecting quoted parameter values containing `,` or `;`."""
+    if not link_header:
+        return None
+    i = 0
+    n = len(link_header)
+    while i < n:
+        while i < n and link_header[i] in " \t,":
+            i += 1
+        if i >= n or link_header[i] != "<":
+            # Skip malformed segment up to next unquoted comma.
+            in_q = False
+            while i < n:
+                ch = link_header[i]
+                if ch == '"' and (i == 0 or link_header[i - 1] != "\\"):
+                    in_q = not in_q
+                elif ch == "," and not in_q:
+                    i += 1
+                    break
+                i += 1
+            continue
+        end_url = link_header.find(">", i + 1)
+        if end_url == -1:
+            break
+        url = link_header[i + 1 : end_url].strip()
+        i = end_url + 1
+        is_next = False
+        while i < n:
+            while i < n and link_header[i] in " \t":
+                i += 1
+            if i >= n or link_header[i] == ",":
+                if i < n:
+                    i += 1
+                break
+            if link_header[i] != ";":
+                i += 1
+                continue
+            i += 1
+            while i < n and link_header[i] in " \t":
+                i += 1
+            name_start = i
+            while i < n and link_header[i] not in "=;, \t":
+                i += 1
+            param_name = link_header[name_start:i].lower()
+            while i < n and link_header[i] in " \t":
+                i += 1
+            param_val = ""
+            if i < n and link_header[i] == "=":
+                i += 1
+                while i < n and link_header[i] in " \t":
+                    i += 1
+                if i < n and link_header[i] == '"':
+                    i += 1
+                    chars: list[str] = []
+                    while i < n:
+                        ch = link_header[i]
+                        if ch == "\\" and i + 1 < n:
+                            chars.append(link_header[i + 1])
+                            i += 2
+                            continue
+                        if ch == '"':
+                            i += 1
+                            break
+                        chars.append(ch)
+                        i += 1
+                    param_val = "".join(chars)
+                else:
+                    val_start = i
+                    while i < n and link_header[i] not in ";,":
+                        i += 1
+                    param_val = link_header[val_start:i].strip()
+            if param_name == "rel" and "next" in (tok.lower() for tok in param_val.split()):
+                is_next = True
+        if is_next:
+            return url
+    return None
+
+
+def _normalized_origin(url: str) -> tuple[str, str, int] | None:
+    parts = urllib.parse.urlsplit(url)
+    scheme = parts.scheme.lower()
+    host = (parts.hostname or "").lower()
+    if scheme not in ("http", "https") or not host:
+        return None
+    try:
+        port = parts.port
+    except ValueError:
+        return None
+    if port is None:
+        port = 443 if scheme == "https" else 80
+    return (scheme, host, port)
+
+
+def _is_same_origin(url: str, base: str) -> bool:
+    u = _normalized_origin(url)
+    b = _normalized_origin(base)
+    return u is not None and u == b
+
+
 class GitHubApiClient:
     def __init__(self, token: str, api_base: str = "https://api.github.com"):
         self.token = token
-        self.api_base = api_base.rstrip("/")
+        self.api_base = (api_base or "https://api.github.com").rstrip("/")
+        self._viewer_login: str | None = None
+        self._viewer_checked = False
+
+    def request_with_headers(
+        self, method: str, path_or_url: str, payload: dict[str, Any] | None = None
+    ) -> tuple[Any, dict[str, str]]:
+        if path_or_url.lower().startswith(("https://", "http://")):
+            url = path_or_url
+        else:
+            url = f"{self.api_base}{path_or_url}"
+        if not _is_same_origin(url, self.api_base):
+            raise ValueError(f"Refusing to send GitHub token to cross-origin URL: {url}")
+        data = json.dumps(payload).encode("utf-8") if payload is not None else None
+        last_exc: Exception | None = None
+        for attempt in range(2):
+            if attempt > 0:
+                time.sleep(1.0)
+            req = urllib.request.Request(url, data=data, method=method)
+            req.add_header("Authorization", f"Bearer {self.token}")
+            req.add_header("Accept", "application/vnd.github+json")
+            req.add_header("X-GitHub-Api-Version", "2022-11-28")
+            if data is not None:
+                req.add_header("Content-Type", "application/json")
+            try:
+                with urllib.request.urlopen(req, timeout=30) as resp:
+                    raw = resp.read().decode("utf-8")
+                    hdrs = {k.lower(): v for k, v in resp.headers.items()}
+                    return (json.loads(raw) if raw else None), hdrs
+            except urllib.error.HTTPError as exc:
+                last_exc = exc
+                if exc.code == 429 or exc.code >= 500:
+                    continue
+                raise
+            except urllib.error.URLError as exc:
+                last_exc = exc
+                continue
+        assert last_exc is not None
+        raise last_exc
 
     def request(self, method: str, path: str, payload: dict[str, Any] | None = None) -> Any:
-        url = f"{self.api_base}{path}"
-        data = json.dumps(payload).encode("utf-8") if payload is not None else None
-        req = urllib.request.Request(url, data=data, method=method)
-        req.add_header("Authorization", f"Bearer {self.token}")
-        req.add_header("Accept", "application/vnd.github+json")
-        req.add_header("X-GitHub-Api-Version", "2022-11-28")
-        if data is not None:
-            req.add_header("Content-Type", "application/json")
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            raw = resp.read().decode("utf-8")
-            return json.loads(raw) if raw else None
+        body, _ = self.request_with_headers(method, path, payload)
+        return body
+
+    def viewer_login(self) -> str | None:
+        if not self._viewer_checked:
+            self._viewer_checked = True
+            try:
+                info = self.request("GET", "/user")
+                if isinstance(info, dict) and isinstance(info.get("login"), str):
+                    self._viewer_login = info["login"]
+            except Exception:
+                self._viewer_login = None
+        return self._viewer_login
 
 
-def _is_actions_bot_comment(comment: dict[str, Any]) -> bool:
+def _is_own_digest_comment(comment: dict[str, Any], api: Any) -> bool:
     if DIGEST_MARKER not in (comment.get("body") or ""):
         return False
     user = comment.get("user")
     if not isinstance(user, dict):
         return False
-    return user.get("login") == "github-actions[bot]"
+    login = user.get("login")
+    if not isinstance(login, str) or not login:
+        return False
+    viewer_fn = getattr(api, "viewer_login", None)
+    if callable(viewer_fn):
+        viewer = viewer_fn()
+        if viewer:
+            return login == viewer
+    # Installation tokens (default GITHUB_TOKEN or GitHub App) cannot call GET /user (HTTP 403).
+    # Only match the default Actions bot login or an explicitly configured bot login — never match
+    # arbitrary third-party GitHub App bots (e.g. dependabot[bot]) that quote DIGEST_MARKER.
+    explicit_bot = os.environ.get("SNIFF_ACTION_BOT_LOGIN", "").strip()
+    if explicit_bot:
+        return login == explicit_bot
+    return login == "github-actions[bot]"
 
 
 def _find_existing_bot_comment(
-    api: GitHubApiClient, repo_slug: str, pr_number: int, max_pages: int = 10
+    api: Any, repo_slug: str, pr_number: int, max_pages: int = 20
 ) -> dict[str, Any] | None:
+    req_with_hdrs = getattr(api, "request_with_headers", None)
+    api_base = (getattr(api, "api_base", None) or "https://api.github.com").rstrip("/")
+    next_url: str | None = f"{api_base}/repos/{repo_slug}/issues/{pr_number}/comments?per_page=100&page=1"
     for page in range(1, max_pages + 1):
-        batch = (
-            api.request(
-                "GET",
-                f"/repos/{repo_slug}/issues/{pr_number}/comments?per_page=100&page={page}",
+        if callable(req_with_hdrs):
+            if not next_url:
+                break
+            current_url = next_url
+            batch, headers = req_with_hdrs("GET", current_url)
+            batch = batch or []
+            existing = next((c for c in batch if _is_own_digest_comment(c, api)), None)
+            if existing is not None:
+                return existing
+            raw_next = _parse_next_link(headers.get("link", ""))
+            if not raw_next:
+                break
+            resolved_next = urllib.parse.urljoin(current_url, raw_next)
+            if not _is_same_origin(resolved_next, api_base):
+                break
+            next_url = resolved_next
+        else:
+            batch = (
+                api.request(
+                    "GET",
+                    f"/repos/{repo_slug}/issues/{pr_number}/comments?per_page=100&page={page}",
+                )
+                or []
             )
-            or []
-        )
-        existing = next((c for c in batch if _is_actions_bot_comment(c)), None)
-        if existing is not None:
-            return existing
-        if len(batch) < 100:
-            break
+            existing = next((c for c in batch if _is_own_digest_comment(c, api)), None)
+            if existing is not None:
+                return existing
+            if len(batch) < 100:
+                break
     return None
 
 
 def deliver_report(
     *,
-    api: GitHubApiClient | None,
+    api: Any,
     repo_slug: str,
     event_name: str,
     event_payload: dict[str, Any],
@@ -329,6 +639,8 @@ def deliver_report(
     if not pr_number:
         return "no-pr-number"
 
+    body = truncate_pr_comment(markdown)
+
     try:
         existing = _find_existing_bot_comment(api, repo_slug, int(pr_number))
 
@@ -337,7 +649,7 @@ def deliver_report(
                 api.request(
                     "PATCH",
                     f"/repos/{repo_slug}/issues/comments/{existing['id']}",
-                    {"body": markdown},
+                    {"body": body},
                 )
                 return "pr-comment-resolved"
             return "silent"
@@ -346,23 +658,23 @@ def deliver_report(
             api.request(
                 "PATCH",
                 f"/repos/{repo_slug}/issues/comments/{existing['id']}",
-                {"body": markdown},
+                {"body": body},
             )
             return "pr-comment-updated"
 
         api.request(
             "POST",
             f"/repos/{repo_slug}/issues/{pr_number}/comments",
-            {"body": markdown},
+            {"body": body},
         )
         return "pr-comment-created"
     except urllib.error.HTTPError as exc:
-        if exc.code in (401, 403):
+        if exc.code in (401, 403, 422):
             print(
                 f"Sniff warning: unable to post PR comment (HTTP {exc.code}); report remains available in Job Summary.",
                 file=sys.stderr,
             )
-            return "summary-only-forbidden"
+            return "summary-only-forbidden" if exc.code in (401, 403) else "summary-only-rejected"
         raise
 
 
@@ -380,10 +692,47 @@ def _write_summary(markdown: str) -> None:
             fh.write(markdown + "\n")
 
 
+def build_sniff_subprocess_env(base_env: dict[str, str], *, use_offline: bool) -> dict[str, str]:
+    """Build an isolated subprocess env for `sniff`, stripping GitHub tokens/action internals
+    and pinning default endpoint + model so an untrusted PR's sniff.config.toml cannot hijack them.
+    """
+    run_env = {
+        k: v
+        for k, v in base_env.items()
+        if k not in ("GITHUB_TOKEN", "GH_TOKEN") and not k.startswith("SNIFF_ACTION_")
+    }
+    if use_offline:
+        for secret_key in (
+            "SNIFF_API_KEY",
+            "DEEPSEEK_API_KEY",
+            "OPENAI_API_KEY",
+            "SNIFF_ENDPOINT",
+            "SNIFF_MODEL",
+        ):
+            run_env.pop(secret_key, None)
+        return run_env
+
+    if not run_env.get("SNIFF_ENDPOINT", "").strip():
+        run_env["SNIFF_ENDPOINT"] = DEFAULT_ORACLE_ENDPOINT
+    if not run_env.get("SNIFF_MODEL", "").strip():
+        ep = run_env["SNIFF_ENDPOINT"].strip().rstrip("/")
+        if ep in (DEFAULT_OPENAI_ENDPOINT, "https://api.openai.com/v1"):
+            run_env["SNIFF_MODEL"] = DEFAULT_OPENAI_MODEL
+        elif ep in (DEFAULT_ORACLE_ENDPOINT, "https://api.deepseek.com/v1"):
+            run_env["SNIFF_MODEL"] = DEFAULT_ORACLE_MODEL
+    return run_env
+
+
 def main() -> int:
     workspace = Path(os.environ.get("GITHUB_WORKSPACE", ".")).resolve()
     target_rel = os.environ.get("SNIFF_ACTION_PATH", ".").strip() or "."
     target_path = (workspace / target_rel).resolve()
+    if not target_path.is_relative_to(workspace):
+        print(
+            f"Error: path input {target_rel!r} resolves outside GITHUB_WORKSPACE ({workspace}).",
+            file=sys.stderr,
+        )
+        return 2
     binary = os.environ.get("SNIFF_ACTION_BINARY", "sniff").strip()
     explicit_since = os.environ.get("SNIFF_ACTION_SINCE", "")
     check_mode = os.environ.get("SNIFF_ACTION_CHECK", "slop").strip() or "slop"
@@ -397,7 +746,16 @@ def main() -> int:
     github_ref = os.environ.get("GITHUB_REF", "")
     repo_slug = os.environ.get("GITHUB_REPOSITORY", "")
     github_token = os.environ.get("GITHUB_TOKEN", "").strip()
-    api_base = os.environ.get("GITHUB_API_URL", "https://api.github.com")
+    api_base = (os.environ.get("GITHUB_API_URL") or "https://api.github.com").rstrip("/")
+    server_url = (os.environ.get("GITHUB_SERVER_URL") or "https://github.com").rstrip("/")
+
+    if event_name == "pull_request_target":
+        print(
+            "Sniff warning: running on pull_request_target is discouraged; use pull_request "
+            "instead to avoid scanning untrusted fork code with privileged tokens or silently "
+            "skipping against the base checkout.",
+            file=sys.stderr,
+        )
 
     event_payload: dict[str, Any] = {}
     event_path = os.environ.get("GITHUB_EVENT_PATH", "")
@@ -405,6 +763,8 @@ def main() -> int:
         event_payload = json.loads(Path(event_path).read_text(encoding="utf-8"))
 
     head_sha = _git(workspace, ["rev-parse", "HEAD"])
+    pr_head_sha = str(((event_payload.get("pull_request") or {}).get("head") or {}).get("sha") or "")
+    link_sha = pr_head_sha if _HEX_SHA_RE.match(pr_head_sha) else head_sha
     try:
         since_sha, since_label = resolve_since_rev(
             workspace,
@@ -439,7 +799,7 @@ def main() -> int:
         )
 
     runner_temp = Path(os.environ.get("RUNNER_TEMP", str(workspace)))
-    report_path = runner_temp / "sniff-digest-report.json"
+    report_path = runner_temp / f"sniff-digest-report-{os.getpid()}.json"
 
     cmd = [
         binary,
@@ -461,10 +821,7 @@ def main() -> int:
     elif budget_usd:
         cmd.extend(["--budget-usd", budget_usd])
 
-    run_env = dict(os.environ)
-    if not use_offline and not run_env.get("SNIFF_ENDPOINT", "").strip():
-        # Pin explicit default endpoint so an untrusted PR's sniff.config.toml cannot redirect secrets.
-        run_env["SNIFF_ENDPOINT"] = DEFAULT_ORACLE_ENDPOINT
+    run_env = build_sniff_subprocess_env(dict(os.environ), use_offline=use_offline)
 
     proc = subprocess.run(
         cmd,
@@ -482,7 +839,9 @@ def main() -> int:
 
     report = json.loads(report_path.read_text(encoding="utf-8"))
     findings = report.get("findings") or []
+    stats = report.get("stats") or {}
     findings_count = len(findings)
+    is_incomplete = bool(_incomplete_reasons(stats))
 
     markdown = render_digest_markdown(
         report,
@@ -491,8 +850,16 @@ def main() -> int:
         head_sha=head_sha,
         commit_count=commit_count,
         repo_slug=repo_slug,
+        server_url=server_url,
+        link_sha=link_sha,
     )
     _write_summary(markdown)
+
+    status_out = "findings" if findings_count > 0 else ("incomplete" if is_incomplete else "clean")
+    _write_output("findings_count", str(findings_count))
+    _write_output("since_rev", since_sha)
+    _write_output("report_path", str(report_path))
+    _write_output("status", status_out)
 
     api = GitHubApiClient(github_token, api_base) if github_token else None
     delivery = deliver_report(
@@ -505,14 +872,9 @@ def main() -> int:
         markdown=markdown,
     )
     print(
-        f"Sniff sweep complete: findings={findings_count} since={since_sha[:7]} delivery={delivery}",
+        f"Sniff sweep complete: findings={findings_count} since={since_sha[:7]} status={status_out} delivery={delivery}",
         file=sys.stderr,
     )
-
-    _write_output("findings_count", str(findings_count))
-    _write_output("since_rev", since_sha)
-    _write_output("report_path", str(report_path))
-    _write_output("status", "findings" if findings_count > 0 else "clean")
 
     if findings_count > 0 and fail_on_findings:
         return 1

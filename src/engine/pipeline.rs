@@ -1601,6 +1601,24 @@ pub fn run_cli_scan(opts: &ScanOptions) -> Result<i32, Box<dyn std::error::Error
             eprintln!("Notice: oracle verification paused because --budget-usd limit was reached.");
         }
     }
+    if !report.stats.offline
+        && report.stats.oracle_queries_sent > 0
+        && report.stats.oracle_errors == report.stats.oracle_queries_sent
+        && report.findings.is_empty()
+    {
+        let reason = report
+            .stats
+            .first_oracle_error
+            .as_deref()
+            .unwrap_or("unknown oracle error");
+        eprintln!(
+            "Error: all {} oracle request(s) failed ({reason}); scan could not verify candidates. Report written to {}",
+            report.stats.oracle_errors,
+            report_path.display()
+        );
+        return Ok(2);
+    }
+
     if let Some(baseline_out) = opts.write_baseline.as_deref() {
         let count = write_baseline_entries(baseline_out, &report.findings)
             .map_err(std::io::Error::other)?;
@@ -1622,24 +1640,6 @@ pub fn run_cli_scan(opts: &ScanOptions) -> Result<i32, Box<dyn std::error::Error
             "Skipped {} open-boundary check(s) (require caller/API context; re-run with --include-open to inspect)",
             report.stats.open_boundaries_skipped
         );
-    }
-
-    if !report.stats.offline
-        && report.stats.oracle_queries_sent > 0
-        && report.stats.oracle_errors == report.stats.oracle_queries_sent
-        && report.findings.is_empty()
-    {
-        let reason = report
-            .stats
-            .first_oracle_error
-            .as_deref()
-            .unwrap_or("unknown oracle error");
-        eprintln!(
-            "Error: all {} oracle request(s) failed ({reason}); scan could not verify candidates. Report written to {}",
-            report.stats.oracle_errors,
-            report_path.display()
-        );
-        return Ok(2);
     }
 
     if report.findings.is_empty() {
