@@ -96,11 +96,30 @@ pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
         ));
     }
 
-    let (repo_root, implicit_only) = resolve_repo_root(&opts.target_path);
-    let mut only_list = opts.only.clone();
-    if let Some(single_file) = implicit_only {
-        only_list.push(single_file);
-    }
+    let (repo_root, target_scope) = resolve_repo_root(&opts.target_path);
+    let canonical_target = strip_windows_verbatim(
+        std::fs::canonicalize(&opts.target_path).unwrap_or_else(|_| opts.target_path.clone()),
+    );
+    let resolved_only: Vec<String> = opts
+        .only
+        .iter()
+        .map(|raw| {
+            let p = Path::new(raw);
+            if !p.is_absolute() && canonical_target.is_dir() && canonical_target.join(p).exists() {
+                normalize_rel(&repo_root, &canonical_target.join(p))
+            } else {
+                normalize_rel(&repo_root, p)
+            }
+        })
+        .filter(|s| !s.is_empty())
+        .collect();
+    let only_list: Vec<String> = if !resolved_only.is_empty() {
+        resolved_only.clone()
+    } else if let Some(ref scope_rel) = target_scope {
+        vec![scope_rel.clone()]
+    } else {
+        Vec::new()
+    };
 
     let config = crate::config_loader::resolve_config(&repo_root)?;
 
@@ -111,11 +130,24 @@ pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
         Some(OracleConfig::resolve(&repo_root, opts.skip_dotenv)?)
     };
 
-    let explicit_targets = collect_explicit_targets(&repo_root, &only_list);
+    // Only explicit `--only` flags or a single-file target un-skip default ignored directories
+    // (like `types/` or `tests/`); scanning a directory keeps standard directory skips intact.
+    let mut explicit_targets = collect_explicit_targets(&repo_root, &resolved_only);
+    if opts.target_path.is_file()
+        && let Some(ref single_file) = target_scope
+    {
+        explicit_targets.insert(single_file.clone());
+    }
     let ctx = index_repository(&repo_root, &config.ignore, &explicit_targets)?;
 
     let effective_diff = opts.diff.as_deref().or(opts.since.as_deref());
-    let scoped_files = resolve_scope(&repo_root, &ctx.cone, effective_diff, &only_list)?;
+    let scoped_files = resolve_scope(
+        &repo_root,
+        &ctx.cone,
+        effective_diff,
+        target_scope.as_deref(),
+        &resolved_only,
+    )?;
     let files_in_scope = match &scoped_files {
         Some(set) => set.len(),
         None => ctx.cone.files_indexed,
@@ -2017,17 +2049,44 @@ fn resolve_repo_root(target: &Path) -> (PathBuf, Option<String>) {
     let canonical = strip_windows_verbatim(
         std::fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf()),
     );
+    let start_dir = if canonical.is_dir() {
+        canonical.clone()
+    } else {
+        canonical
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."))
+    };
+
+    // Always prefer the enclosing git repository root so `cone.files` keys stay git-root-relative
+    // and match `git diff` / `git cat-file` paths even when scanning a subdirectory or file.
+    let mut cursor = start_dir.clone();
+    loop {
+        if cursor.join(".git").exists() {
+            let rel = canonical
+                .strip_prefix(&cursor)
+                .ok()
+                .map(|p| p.to_string_lossy().replace('\\', "/"))
+                .filter(|s| !s.is_empty());
+            return (cursor, rel);
+        }
+        let Some(next) = cursor.parent() else {
+            break;
+        };
+        if next == cursor {
+            break;
+        }
+        cursor = next.to_path_buf();
+    }
+
     if canonical.is_dir() {
         return (canonical, None);
     }
-    let parent = canonical
-        .parent()
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| PathBuf::from("."));
-    let mut root = parent.clone();
-    let mut cursor = parent.clone();
+
+    let mut root = start_dir.clone();
+    let mut cursor = start_dir;
     loop {
-        if [".git", "Cargo.toml", "pyproject.toml", "package.json"]
+        if ["Cargo.toml", "pyproject.toml", "package.json"]
             .iter()
             .any(|m| cursor.join(m).exists())
         {
@@ -2048,6 +2107,63 @@ fn resolve_repo_root(target: &Path) -> (PathBuf, Option<String>) {
         .to_string_lossy()
         .replace('\\', "/");
     (root, Some(rel))
+}
+
+fn path_matches_prefix(rel: &str, prefix: &str) -> bool {
+    if prefix.is_empty() || rel == prefix || rel.starts_with(&format!("{prefix}/")) {
+        return true;
+    }
+    cfg!(windows)
+        && (rel.eq_ignore_ascii_case(prefix)
+            || rel
+                .to_ascii_lowercase()
+                .starts_with(&format!("{}/", prefix.to_ascii_lowercase())))
+}
+
+fn should_skip_for_targets(
+    rel: &str,
+    extra_ignores: &HashSet<String>,
+    explicit_targets: &HashSet<String>,
+) -> bool {
+    if !should_skip_path(rel, extra_ignores) {
+        return false;
+    }
+    let lower_rel = rel.to_ascii_lowercase();
+    for prefix in explicit_targets {
+        if prefix.is_empty() {
+            continue;
+        }
+        // Exact file target explicitly requested by the user always overrides skip rules.
+        if rel == prefix || (cfg!(windows) && rel.eq_ignore_ascii_case(prefix)) {
+            return false;
+        }
+        // Directory prefix target (e.g. `--only src/types`) exempts ONLY the prefix segments
+        // themselves; descendants still obey built-in skips (`tests/`, `*.test.ts`, etc.) and
+        // `sniff.config.toml` ignores that didn't already match the prefix itself.
+        let rest_opt = rel
+            .strip_prefix(prefix.as_str())
+            .and_then(|r| r.strip_prefix('/'))
+            .or_else(|| {
+                if cfg!(windows) {
+                    let lp = prefix.to_ascii_lowercase();
+                    let prefix_slash = format!("{lp}/");
+                    lower_rel
+                        .starts_with(&prefix_slash)
+                        .then(|| &rel[prefix.len() + 1..])
+                } else {
+                    None
+                }
+            });
+        if let Some(rest) = rest_opt {
+            let lower_prefix = prefix.to_ascii_lowercase();
+            let extra_blocked_below_prefix = matches_extra_ignore(&lower_rel, extra_ignores)
+                && !matches_extra_ignore(&lower_prefix, extra_ignores);
+            if !extra_blocked_below_prefix && !should_skip_path(rest, extra_ignores) {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 fn collect_explicit_targets(repo_root: &Path, only: &[String]) -> HashSet<String> {
@@ -2074,7 +2190,12 @@ fn index_repository(
 
     let extra_ignore_set: HashSet<String> = extra_ignores
         .iter()
-        .map(|s| s.trim_matches('/').to_ascii_lowercase())
+        .map(|s| {
+            let norm = s.replace('\\', "/");
+            norm.trim_start_matches("./")
+                .trim_matches('/')
+                .to_ascii_lowercase()
+        })
         .collect();
 
     let walker = ignore::WalkBuilder::new(repo_root)
@@ -2100,8 +2221,7 @@ fn index_repository(
             continue;
         };
         let rel = rel_os.to_string_lossy().replace('\\', "/");
-        let is_explicit = explicit_targets.contains(&rel);
-        if !is_explicit && should_skip_path(&rel, &extra_ignore_set) {
+        if should_skip_for_targets(&rel, &extra_ignore_set, explicit_targets) {
             continue;
         }
         let Ok(src) = std::fs::read_to_string(p) else {
@@ -2190,65 +2310,89 @@ fn index_repository(
     })
 }
 
+fn matches_extra_ignore(lower_rel: &str, extra_ignores: &HashSet<String>) -> bool {
+    for pat in extra_ignores {
+        if pat.is_empty() {
+            continue;
+        }
+        if let Some(suffix) = pat.strip_prefix("*.") {
+            if lower_rel.ends_with(&format!(".{suffix}")) {
+                return true;
+            }
+        } else if pat.contains('/') {
+            if lower_rel == pat
+                || lower_rel.starts_with(&format!("{pat}/"))
+                || lower_rel.contains(&format!("/{pat}/"))
+                || lower_rel.ends_with(&format!("/{pat}"))
+            {
+                return true;
+            }
+        } else if lower_rel.split('/').any(|s| s == pat) {
+            return true;
+        }
+    }
+    false
+}
+
 fn should_skip_path(rel: &str, extra_ignores: &HashSet<String>) -> bool {
     let lower = rel.to_ascii_lowercase();
-    let dir_skip = lower.split('/').any(|s| {
-        matches!(
-            s,
-            "node_modules"
-                | "dist"
-                | "build"
-                | "target"
-                | "vendor"
-                | "_vendor"
-                | "cookbook"
-                | "cookbooks"
-                | "demo"
-                | "demos"
-                | ".venv"
-                | "venv"
-                | "__pycache__"
-                | "docs"
-                | "docs_src"
-                | "docs_site"
-                | "tutorials"
-                | "guides"
-                | "storybook"
-                | "stories"
-                | "fixtures"
-                | "__fixtures__"
-                | "mocks"
-                | "__mocks__"
-                | "tests"
-                | "test"
-                | "testing"
-                | "__tests__"
-                | "__testfixtures__"
-                | "bench"
-                | "benches"
-                | "benchmarks"
-                | "examples"
-                | "sample"
-                | "samples"
-                | "scripts"
-                | "website"
-                | "types"
-                | "assets"
-                | "static"
-                | "coverage"
-                | "e2e"
-        ) || s.ends_with("_benchmark")
-            || s.ends_with("_benchmarks")
-            || s.ends_with("-benchmark")
-            || s.ends_with("-benchmarks")
-            || s.ends_with("-bench")
-            || s.ends_with("_bench")
-            || s.ends_with("-testkit")
-            || s.ends_with("_testkit")
-            || s.ends_with("-e2e")
-            || s.ends_with("_e2e")
-            || extra_ignores.contains(s)
-    });
+    let dir_skip = matches_extra_ignore(&lower, extra_ignores)
+        || lower.split('/').any(|s| {
+            matches!(
+                s,
+                "node_modules"
+                    | "dist"
+                    | "build"
+                    | "target"
+                    | "vendor"
+                    | "_vendor"
+                    | "cookbook"
+                    | "cookbooks"
+                    | "demo"
+                    | "demos"
+                    | ".venv"
+                    | "venv"
+                    | "__pycache__"
+                    | "docs"
+                    | "docs_src"
+                    | "docs_site"
+                    | "tutorials"
+                    | "guides"
+                    | "storybook"
+                    | "stories"
+                    | "fixtures"
+                    | "__fixtures__"
+                    | "mocks"
+                    | "__mocks__"
+                    | "tests"
+                    | "test"
+                    | "testing"
+                    | "__tests__"
+                    | "__testfixtures__"
+                    | "bench"
+                    | "benches"
+                    | "benchmarks"
+                    | "examples"
+                    | "sample"
+                    | "samples"
+                    | "scripts"
+                    | "website"
+                    | "types"
+                    | "assets"
+                    | "static"
+                    | "coverage"
+                    | "e2e"
+            ) || s.ends_with("_benchmark")
+                || s.ends_with("_benchmarks")
+                || s.ends_with("-benchmark")
+                || s.ends_with("-benchmarks")
+                || s.ends_with("-bench")
+                || s.ends_with("_bench")
+                || s.ends_with("-testkit")
+                || s.ends_with("_testkit")
+                || s.ends_with("-e2e")
+                || s.ends_with("_e2e")
+        });
     dir_skip
         || lower.contains(".test.")
         || lower.contains(".spec.")
@@ -2282,9 +2426,10 @@ fn resolve_scope(
     repo_root: &Path,
     cone: &LocalConeIndex,
     diff_rev: Option<&str>,
+    target_scope: Option<&str>,
     only: &[String],
 ) -> Result<Option<HashSet<String>>, String> {
-    if diff_rev.is_none() && only.is_empty() {
+    if diff_rev.is_none() && target_scope.is_none() && only.is_empty() {
         return Ok(None);
     }
     let diff_set = diff_rev
@@ -2303,17 +2448,15 @@ fn resolve_scope(
         {
             continue;
         }
+        if let Some(scope_prefix) = target_scope
+            && !path_matches_prefix(rel, scope_prefix)
+        {
+            continue;
+        }
         if !only_prefixes.is_empty()
-            && !only_prefixes.iter().any(|prefix| {
-                prefix.is_empty()
-                    || rel == prefix
-                    || rel.starts_with(&format!("{prefix}/"))
-                    || (cfg!(windows)
-                        && (rel.eq_ignore_ascii_case(prefix)
-                            || rel
-                                .to_ascii_lowercase()
-                                .starts_with(&format!("{}/", prefix.to_ascii_lowercase()))))
-            })
+            && !only_prefixes
+                .iter()
+                .any(|prefix| path_matches_prefix(rel, prefix))
         {
             continue;
         }
@@ -2364,6 +2507,18 @@ fn resolve_git_commit_sha(repo_root: &Path, raw_rev: &str) -> Result<String, Str
     Ok(sha)
 }
 
+fn parse_nul_delimited_paths(stdout: &[u8]) -> impl Iterator<Item = String> + '_ {
+    stdout
+        .split(|&b| b == 0)
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            String::from_utf8_lossy(s)
+                .replace('\\', "/")
+                .trim_start_matches("./")
+                .to_string()
+        })
+}
+
 fn git_changed_files(repo_root: &Path, base_rev: &str) -> Result<HashSet<String>, String> {
     let resolved_sha = resolve_git_commit_sha(repo_root, base_rev)?;
 
@@ -2373,6 +2528,7 @@ fn git_changed_files(repo_root: &Path, base_rev: &str) -> Result<HashSet<String>
         .args([
             "diff",
             "--name-only",
+            "-z",
             "--diff-filter=ACMRT",
             &resolved_sha,
             "--",
@@ -2385,26 +2541,17 @@ fn git_changed_files(repo_root: &Path, base_rev: &str) -> Result<HashSet<String>
             String::from_utf8_lossy(&diff.stderr).trim()
         ));
     }
-    let mut changed: HashSet<String> = String::from_utf8_lossy(&diff.stdout)
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .map(|l| l.replace('\\', "/").trim_start_matches("./").to_string())
-        .collect();
+    let mut changed: HashSet<String> = parse_nul_delimited_paths(&diff.stdout).collect();
 
     if let Ok(untracked) = std::process::Command::new("git")
         .arg("-C")
         .arg(repo_root)
-        .args(["ls-files", "--others", "--exclude-standard"])
+        .args(["ls-files", "-z", "--others", "--exclude-standard"])
         .output()
         && untracked.status.success()
     {
-        for line in String::from_utf8_lossy(&untracked.stdout)
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty())
-        {
-            changed.insert(line.replace('\\', "/").trim_start_matches("./").to_string());
+        for p in parse_nul_delimited_paths(&untracked.stdout) {
+            changed.insert(p);
         }
     }
     Ok(changed)
@@ -3042,12 +3189,22 @@ fn git_batch_read_at_rev(
     else {
         return out;
     };
-    if let Some(mut stdin) = child.stdin.take() {
-        for p in paths {
-            let _ = writeln!(stdin, "{base_rev}:{p}");
+    // Feed stdin on a scoped background thread while draining stdout concurrently so large
+    // diffs cannot deadlock when git's stdout pipe buffer fills (notably on Windows).
+    let stdin_pipe = child.stdin.take();
+    let output_res = std::thread::scope(|s| {
+        if let Some(mut stdin) = stdin_pipe {
+            s.spawn(move || {
+                for p in paths {
+                    if writeln!(stdin, "{base_rev}:{p}").is_err() {
+                        break;
+                    }
+                }
+            });
         }
-    }
-    let Ok(output) = child.wait_with_output() else {
+        child.wait_with_output()
+    });
+    let Ok(output) = output_res else {
         return out;
     };
     let bytes = &output.stdout;
@@ -3058,16 +3215,17 @@ fn git_batch_read_at_rev(
         };
         let header = String::from_utf8_lossy(&bytes[pos..pos + nl_rel]);
         pos += nl_rel + 1;
-        let mut hparts = header.split_whitespace();
-        let _sha = hparts.next();
-        let kind = hparts.next().unwrap_or("");
-        if kind == "blob"
-            && let Some(size) = hparts.next().and_then(|s| s.parse::<usize>().ok())
+        let hparts: Vec<&str> = header.split_whitespace().collect();
+        if let [sha, kind, size_str] = hparts.as_slice()
+            && sha.len() >= 40
+            && sha.bytes().all(|b| b.is_ascii_hexdigit())
+            && matches!(*kind, "blob" | "tree" | "commit" | "tag")
+            && let Ok(size) = size_str.parse::<usize>()
             && pos + size <= bytes.len()
         {
             let slice = &bytes[pos..pos + size];
             pos = (pos + size + 1).min(bytes.len());
-            if size <= 512_000 && !slice[..slice.len().min(2048)].contains(&0) {
+            if *kind == "blob" && size <= 512_000 && !slice[..slice.len().min(2048)].contains(&0) {
                 out.insert(path.clone(), String::from_utf8_lossy(slice).into_owned());
             }
         }
@@ -3088,7 +3246,12 @@ fn build_base_repo_context(
     let t0 = std::time::Instant::now();
     let extra_ignore_set: HashSet<String> = extra_ignores
         .iter()
-        .map(|s| s.trim_matches('/').to_ascii_lowercase())
+        .map(|s| {
+            let norm = s.replace('\\', "/");
+            norm.trim_start_matches("./")
+                .trim_matches('/')
+                .to_ascii_lowercase()
+        })
         .collect();
 
     let resolved_sha = resolve_git_commit_sha(repo_root, base_rev)?;
@@ -3121,16 +3284,12 @@ fn build_base_repo_context(
     if let Ok(untracked) = std::process::Command::new("git")
         .arg("-C")
         .arg(repo_root)
-        .args(["ls-files", "--others", "--exclude-standard"])
+        .args(["ls-files", "-z", "--others", "--exclude-standard"])
         .output()
         && untracked.status.success()
     {
-        for line in String::from_utf8_lossy(&untracked.stdout)
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty())
-        {
-            remove_from_base.insert(line.replace('\\', "/").trim_start_matches("./").to_string());
+        for p in parse_nul_delimited_paths(&untracked.stdout) {
+            remove_from_base.insert(p);
         }
     }
 
@@ -3159,8 +3318,7 @@ fn build_base_repo_context(
                         | "rs"
                 )
             );
-            supported
-                && (explicit_targets.contains(rel) || !should_skip_path(rel, &extra_ignore_set))
+            supported && !should_skip_for_targets(rel, &extra_ignore_set, explicit_targets)
         })
         .collect();
 
