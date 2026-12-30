@@ -1111,13 +1111,19 @@ export function readJsonBody(req: any, maxBytes: number) {
         }),
         "expected verified high-tier S10 finding: {findings:?}"
     );
-    // Cache must live inside .git/sniff-cache (zero untracked working-tree files!)
+    // Cache must live inside .git/sniff-cache with a model-scoped filename (zero untracked working-tree files!)
+    let cache_dir = tmp.path().join(".git").join("sniff-cache");
+    let has_model_cache = std::fs::read_dir(&cache_dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .any(|e| {
+            let name = e.file_name().to_string_lossy().to_string();
+            name.starts_with("job-cards-v1-") && name.ends_with(".json")
+        });
     assert!(
-        tmp.path()
-            .join(".git")
-            .join("sniff-cache")
-            .join("job-cards-v1.json")
-            .exists()
+        has_model_cache,
+        "expected model-scoped job-cards-v1-*.json in {}",
+        cache_dir.display()
     );
 
     // Warm run skips distillation (only 4 calls: card match + Gate 1 + Gate 2 + Gate 3)!
@@ -1765,4 +1771,65 @@ fn all_oracle_errors_exit_two_instead_of_reporting_clean() {
         !stderr.contains("Clean: 0 findings"),
         "all-error oracle run must never report Clean: {stderr}"
     );
+}
+
+#[test]
+fn since_suppresses_preexisting_contracts_across_git_renames() {
+    let tmp = TempDir::with_prefix("sniff-since-rename-contract-").unwrap();
+    let root = tmp.path();
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    git(&["init"]);
+    git(&["config", "user.email", "test@example.com"]);
+    git(&["config", "user.name", "Test"]);
+
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(
+        root.join("src/old_parser.py"),
+        "def split_pair(text: str) -> str:\n    idx = text.find(':')\n    return text[:idx]\n",
+    )
+    .unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-m", "initial"]);
+
+    // Rename the file without changing the pre-existing contract bug.
+    git(&["mv", "src/old_parser.py", "src/new_parser.py"]);
+    git(&["commit", "-m", "rename parser"]);
+
+    let out = run_sniff(
+        root,
+        &[
+            "--skip-dotenv",
+            "--offline",
+            "--check",
+            "contracts",
+            "--since",
+            "HEAD~1",
+            "--format",
+            "json",
+            ".",
+        ],
+        &[],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "renaming an unchanged file must not re-emit pre-existing contracts under --since: stdout={}, stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(json["findings"].as_array().unwrap().len(), 0);
 }

@@ -19,7 +19,7 @@ use super::slop::{
     DriftedCloneCandidate, SlopKind, StructuralSlopCandidate, analyze_cross_file_slop_with_sources,
     detect_drifted_clone_guards, detect_s4_dead_internal_helpers, detect_s5_ceremony_compression,
     detect_s7_single_impl_abstractions, detect_s8_duplicated_knowledge,
-    detect_s9_scattered_helpers_with_sources, detect_s11_repeated_inline_blocks,
+    detect_s9_scattered_helpers_with_sources, detect_s11_repeated_inline_blocks_capped,
     find_cluster_site_in_cone, is_generated_source, same_monorepo_package,
 };
 use super::summaries::{FunctionSummary, LocalConeIndex};
@@ -560,9 +560,15 @@ pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
 
     // --- Half 2: Cross-File & Repo-Wide Structural Slop ---
     let mut slop_candidates: Vec<StructuralSlopCandidate> = Vec::new();
+    let s11_limit = if opts.since.is_some() { None } else { Some(6) };
     if matches!(opts.check, CheckMode::All | CheckMode::Slop) {
-        slop_candidates =
-            collect_slop_candidates_scoped(&ctx, &aar_cache, &is_in_scope, opts.include_open);
+        slop_candidates = collect_slop_candidates_scoped(
+            &ctx,
+            &aar_cache,
+            &is_in_scope,
+            opts.include_open,
+            s11_limit,
+        );
     }
 
     let mut base_semantic_hashes: Option<HashSet<(String, String, String)>> = None;
@@ -591,6 +597,7 @@ pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
                 &base_aar_cache,
                 &|_| true,
                 opts.include_open,
+                None,
             );
             let mut base_slop_files: HashMap<String, HashSet<String>> = HashMap::new();
             // Track pre-existing `S3` pairs whose `(file, qual_name)` disappeared at HEAD (moved/renamed
@@ -772,7 +779,27 @@ pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
                     }
                 }
             }
-            slop_candidates = delta_slop;
+            // Apply S11 result cap AFTER `--since` delta filtering so pre-existing top-6 clusters
+            // neither hide newly added clusters nor promote #7 into a false `[New since]` hit.
+            let mut s11_delta: Vec<StructuralSlopCandidate> = Vec::new();
+            let mut other_delta: Vec<StructuralSlopCandidate> = Vec::new();
+            for c in delta_slop {
+                if c.kind == SlopKind::RepeatedInlineBlock {
+                    s11_delta.push(c);
+                } else {
+                    other_delta.push(c);
+                }
+            }
+            s11_delta.sort_by(|a, b| {
+                b.score
+                    .partial_cmp(&a.score)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| a.primary_file.cmp(&b.primary_file))
+                    .then_with(|| a.primary_line.cmp(&b.primary_line))
+            });
+            s11_delta.truncate(6);
+            other_delta.extend(s11_delta);
+            slop_candidates = other_delta;
         }
 
         if matches!(opts.check, CheckMode::All | CheckMode::Contracts)
@@ -786,7 +813,7 @@ pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
                 || !open_queries.is_empty())
         {
             let base_contract_keys =
-                collect_base_contract_keys(&base_ctx, &base_aar_cache, &is_in_scope);
+                collect_base_contract_keys(&base_ctx, &base_aar_cache, &rename_map, &is_in_scope);
             sat_findings.retain(|a| {
                 !base_contract_keys.contains(&(
                     a.file_path.clone(),
@@ -3218,6 +3245,7 @@ fn collect_slop_candidates_scoped(
     aar_cache: &RepoAarCache,
     is_in_scope: &dyn Fn(&str) -> bool,
     include_extended_slop: bool,
+    s11_max_results: Option<usize>,
 ) -> Vec<StructuralSlopCandidate> {
     let mut slop_candidates = Vec::new();
     let mut already_flagged = HashSet::<(String, String)>::new();
@@ -3278,7 +3306,7 @@ fn collect_slop_candidates_scoped(
             slop_candidates.push(cand);
         }
     }
-    for cand in detect_s11_repeated_inline_blocks(&ctx.cone, &ctx.sources) {
+    for cand in detect_s11_repeated_inline_blocks_capped(&ctx.cone, &ctx.sources, s11_max_results) {
         let primary_match = is_in_scope(&cand.primary_file);
         let secondary_match = cand.secondary_file.as_deref().is_some_and(is_in_scope);
         let related_match = cand.related_files.iter().any(|f| is_in_scope(f));
@@ -3299,52 +3327,65 @@ fn collect_slop_candidates_scoped(
 fn collect_base_contract_keys(
     base_ctx: &RepoContext,
     base_aar_cache: &RepoAarCache,
+    rename_map: &HashMap<String, String>,
     is_in_scope: &dyn Fn(&str) -> bool,
 ) -> HashSet<(String, String, String)> {
+    let map_path =
+        |p: &str| -> String { rename_map.get(p).cloned().unwrap_or_else(|| p.to_string()) };
     let mut keys = HashSet::new();
     for dc in detect_drifted_clone_guards(&base_ctx.cone) {
-        if is_in_scope(&dc.unguarded_file) || is_in_scope(&dc.guarded_file) {
-            keys.insert((dc.unguarded_file, dc.unguarded_function, dc.boundary_symbol));
+        let u_mapped = map_path(&dc.unguarded_file);
+        let g_mapped = map_path(&dc.guarded_file);
+        if is_in_scope(&u_mapped)
+            || is_in_scope(&g_mapped)
+            || is_in_scope(&dc.unguarded_file)
+            || is_in_scope(&dc.guarded_file)
+        {
+            keys.insert((u_mapped, dc.unguarded_function, dc.boundary_symbol));
         }
     }
     for a in mine_unawaited_async_calls(&base_ctx.cone) {
-        if is_in_scope(&a.file_path) {
-            keys.insert((a.file_path.clone(), a.function.clone(), a.predicate.clone()));
+        let mapped = map_path(&a.file_path);
+        if is_in_scope(&mapped) || is_in_scope(&a.file_path) {
+            keys.insert((mapped.clone(), a.function.clone(), a.predicate.clone()));
             if let ResolutionVerdict::AbductivelyOpen {
                 boundary_symbol, ..
             } = a.verdict
             {
-                keys.insert((a.file_path, a.function, boundary_symbol));
+                keys.insert((mapped, a.function, boundary_symbol));
             }
         }
     }
     for a in mine_may_belief_outliers(&base_ctx.cone) {
-        if is_in_scope(&a.file_path) {
-            keys.insert((a.file_path.clone(), a.function.clone(), a.predicate.clone()));
+        let mapped = map_path(&a.file_path);
+        if is_in_scope(&mapped) || is_in_scope(&a.file_path) {
+            keys.insert((mapped.clone(), a.function.clone(), a.predicate.clone()));
             if let ResolutionVerdict::AbductivelyOpen {
                 boundary_symbol, ..
             } = a.verdict
             {
-                keys.insert((a.file_path, a.function, boundary_symbol));
+                keys.insert((mapped, a.function, boundary_symbol));
             }
         }
     }
     for ir in base_ctx.cone.files.values() {
-        if !is_in_scope(&ir.file_path) {
+        let mapped = map_path(&ir.file_path);
+        if !is_in_scope(&mapped) && !is_in_scope(&ir.file_path) {
             continue;
         }
         let file_outcomes = base_aar_cache.file_callee_outcomes(ir, &base_ctx.cone);
         for func in &ir.functions {
             for a in resolve_function_assumptions_cached(func, ir, &file_outcomes, base_aar_cache) {
+                let a_mapped = map_path(&a.file_path);
                 match a.verdict {
                     ResolutionVerdict::ProvenViolated { .. } => {
-                        keys.insert((a.file_path, a.function, a.predicate));
+                        keys.insert((a_mapped, a.function, a.predicate));
                     }
                     ResolutionVerdict::AbductivelyOpen {
                         boundary_symbol, ..
                     } => {
-                        keys.insert((a.file_path.clone(), a.function.clone(), a.predicate));
-                        keys.insert((a.file_path, a.function, boundary_symbol));
+                        keys.insert((a_mapped.clone(), a.function.clone(), a.predicate));
+                        keys.insert((a_mapped, a.function, boundary_symbol));
                     }
                     _ => {}
                 }

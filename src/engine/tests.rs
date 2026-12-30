@@ -8700,3 +8700,402 @@ export function run() {
         "constant-plumbed flag with 3 identical calls must still trigger S2: {s2_const_hits:?}"
     );
 }
+
+#[test]
+fn slop_bloat_csc_and_delta_key_regressions() {
+    use super::aar::detect_s6_dead_defensive_branches;
+    use super::bloat::{detect_b1_control_flag_spaghetti, detect_procedural_bloat};
+    use super::csc::compress_subsystem;
+    use super::slop::{
+        SlopKind, analyze_cross_file_slop_with_sources, detect_s7_single_impl_abstractions,
+        detect_s9_scattered_helpers_with_sources, detect_s11_repeated_inline_blocks_capped,
+    };
+    use std::collections::HashSet;
+
+    // 1. B1: boolean flags escaping via `return flag_a || flag_b || flag_c` must NOT trigger B1.
+    let py_b1_return = r#"
+def should_refresh(items, force, cache_miss, stale):
+    a = False
+    b = False
+    c = False
+    for item in items:
+        if item > 10:
+            a = True
+        if item < 0:
+            b = True
+        if item == 42:
+            c = True
+    x1 = 1
+    x2 = 2
+    x3 = 3
+    x4 = 4
+    x5 = 5
+    x6 = 6
+    x7 = 7
+    x8 = 8
+    x9 = 9
+    x10 = 10
+    x11 = 11
+    x12 = 12
+    return a or b or c or force or cache_miss or stale
+"#;
+    let b1_ir = lower_source_file("src/b1.py", py_b1_return).unwrap();
+    assert!(
+        detect_b1_control_flag_spaghetti("src/b1.py", &b1_ir.functions[0]).is_none(),
+        "boolean flags returning via `a or b or c` escape as data and must not fire B1"
+    );
+
+    // 2. B3: a class method named `split` / `push` elsewhere in the repo must NOT mask stdlib
+    //    `split()` / `push()` calls inside a pure wheel-reinvention helper.
+    let ts_b3_method = r#"
+export class CustomBuffer {
+    split(n: number) { return n; }
+    push(x: number) { return x; }
+    trim() { return ""; }
+}
+"#;
+    let ts_b3_wheel = r#"
+function parseCsvRow(input: string): string[] {
+    const out: string[] = [];
+    let cur = "";
+    let inQuotes = false;
+    let i = 0;
+    while (i < input.length) {
+        const ch = input.charAt(i);
+        if (ch === "\"") {
+            if (inQuotes && input.charAt(i + 1) === "\"") {
+                cur = cur + "\"";
+                i = i + 2;
+                continue;
+            }
+            inQuotes = !inQuotes;
+            i = i + 1;
+            continue;
+        }
+        if (ch === "," && !inQuotes) {
+            out.push(cur.trim());
+            cur = "";
+            i = i + 1;
+            continue;
+        }
+        if (ch === "\r" && !inQuotes) {
+            i = i + 1;
+            continue;
+        }
+        if (ch === "\n" && !inQuotes) {
+            out.push(cur.trim());
+            cur = "";
+            i = i + 1;
+            continue;
+        }
+        cur = cur + ch;
+        i = i + 1;
+    }
+    const tail = cur.trim();
+    if (tail.length > 0) {
+        out.push(tail);
+    }
+    return out;
+}
+"#;
+    let (b3_cone, _) =
+        build_v06_test_cone(&[("src/buf.ts", ts_b3_method), ("src/csv.ts", ts_b3_wheel)]);
+    let b3_hits = detect_procedural_bloat(&b3_cone, &HashSet::new());
+    assert!(
+        b3_hits
+            .iter()
+            .any(|h| h.kind == SlopKind::WheelReinvention && h.primary_function == "parseCsvRow"),
+        "CustomBuffer.push/trim must not suppress B3 on pure stdlib calls: {b3_hits:?}"
+    );
+
+    // 3. S9-Drift: single-line missing guard with high token Jaccard (> 0.94) MUST still surface
+    //    when concrete asymmetric drift markers or throw_diff exist, AND shares `s9:helper:` key.
+    let ts_drift_a = r#"
+export function resolveSafePath(root: string, rel: string): string {
+    const cleaned = rel.replace(/\\/g, "/").trim();
+    const parts = cleaned.split("/").filter(Boolean);
+    const out: string[] = [];
+    for (const part of parts) {
+        if (part === ".") continue;
+        out.push(part);
+    }
+    const joined = out.join("/");
+    return `${root}/${joined}`;
+}
+"#;
+    let ts_drift_b = r#"
+export function resolveSafePath(root: string, rel: string): string {
+    const cleaned = rel.replace(/\\/g, "/").trim();
+    const parts = cleaned.split("/").filter(Boolean);
+    const out: string[] = [];
+    for (const part of parts) {
+        if (part === ".") continue;
+        if (part === "..") throw new Error("traversal");
+        out.push(part);
+    }
+    const joined = out.join("/");
+    return `${root}/${joined}`;
+}
+"#;
+    let (drift_cone, drift_srcs) =
+        build_v06_test_cone(&[("src/a/path.ts", ts_drift_a), ("src/b/path.ts", ts_drift_b)]);
+    let drift_hits = detect_s9_scattered_helpers_with_sources(&drift_cone, Some(&drift_srcs));
+    let drift_hit = drift_hits
+        .iter()
+        .find(|h| h.kind == SlopKind::ScatteredHelper)
+        .expect("high-overlap single-line missing guard must fire S9-Drift");
+    assert!(
+        drift_hit
+            .cluster_key
+            .as_deref()
+            .is_some_and(|k| k.starts_with("s9:helper:")),
+        "S9-Drift must share `s9:helper:` delta key prefix with 3+-copy S9: {:?}",
+        drift_hit.cluster_key
+    );
+
+    // 4. S7 & S11 lexing:
+    //    - `scan_brace_block_methods` counts `{`-opening method lines in abstract classes / traits.
+    //    - TS `class Impl extends BaseAbstract implements OnlyIface` counts BOTH `BaseAbstract` and `OnlyIface`.
+    //    - JS regex containing backtick `/\`/` does not mask subsequent declarations.
+    //    - Rust `#[cfg(test)] fn helper()` does NOT truncate later production traits or S11 blocks.
+    let ts_s7 = r#"
+const TICK_RE = /`/;
+
+abstract class BaseAbstract {
+    abstract alpha(): void;
+    beta(): number {
+        return 1;
+    }
+}
+interface OnlyIface {
+    gamma(): string;
+    delta(): number;
+}
+class ImplOne extends BaseAbstract implements OnlyIface {
+    alpha(): void {}
+    gamma(): string { return "a"; }
+    delta(): number { return 1; }
+}
+class ImplTwo extends BaseAbstract {
+    alpha(): void {}
+}
+"#;
+    let (s7_cone, s7_srcs) = build_v06_test_cone(&[("src/s7.ts", ts_s7)]);
+    let s7_hits = detect_s7_single_impl_abstractions(&s7_cone, &s7_srcs);
+    assert!(
+        !s7_hits.iter().any(|h| h.primary_function == "BaseAbstract"),
+        "BaseAbstract has 2 impls (including `extends BaseAbstract implements OnlyIface`): {s7_hits:?}"
+    );
+    assert!(
+        s7_hits.iter().any(|h| h.primary_function == "OnlyIface"),
+        "OnlyIface has 1 impl and must be detected even after `/\\`/` regex literal: {s7_hits:?}"
+    );
+
+    let rs_cfg_fn = r#"
+#[cfg(test)]
+fn make_fixture() -> i32 { 42 }
+
+pub(crate) trait InternalDriver {
+    fn open(&self) -> i32 {
+        1
+    }
+    fn close(&self) -> i32 {
+        2
+    }
+}
+
+struct RealDriver;
+impl InternalDriver for RealDriver {
+    fn open(&self) -> i32 { 1 }
+    fn close(&self) -> i32 { 2 }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    struct FakeDriver;
+    impl InternalDriver for FakeDriver {}
+}
+"#;
+    let (rs_s7_cone, rs_s7_srcs) = build_v06_test_cone(&[("src/driver.rs", rs_cfg_fn)]);
+    let rs_s7_hits = detect_s7_single_impl_abstractions(&rs_s7_cone, &rs_s7_srcs);
+    assert!(
+        rs_s7_hits.is_empty()
+            || rs_s7_hits
+                .iter()
+                .all(|h| h.primary_function != "InternalDriver" || h.primary_line > 4),
+        "production trait after `#[cfg(test)] fn` must be scanned: {rs_s7_hits:?}"
+    );
+    // Without the test impl, InternalDriver after `#[cfg(test)] fn` MUST be detected as single-impl!
+    let rs_cfg_fn_one = rs_cfg_fn.replace("impl InternalDriver for FakeDriver {}", "");
+    let (rs_one_cone, rs_one_srcs) = build_v06_test_cone(&[("src/driver.rs", &rs_cfg_fn_one)]);
+    let rs_one_hits = detect_s7_single_impl_abstractions(&rs_one_cone, &rs_one_srcs);
+    assert!(
+        rs_one_hits
+            .iter()
+            .any(|h| h.primary_function == "InternalDriver"),
+        "Rust trait with `{{` on method header after `#[cfg(test)] fn` must be detected by S7: {rs_one_hits:?}"
+    );
+
+    // 5. Distinct delta `cluster_key`s for S2 (two dead params in one fn) and S6 (two dead branches).
+    let ts_s2_multi = r#"
+function multiDead(x: number, deadA: boolean, deadB: boolean) {
+    return x + 1;
+}
+export function callers() {
+    multiDead(1, true, false);
+    multiDead(2, true, false);
+    multiDead(3, true, false);
+}
+"#;
+    let (s2m_cone, s2m_srcs) = build_v06_test_cone(&[("src/s2m.ts", ts_s2_multi)]);
+    let s2m_keys: HashSet<String> =
+        analyze_cross_file_slop_with_sources(&s2m_cone, Some(&s2m_srcs))
+            .into_iter()
+            .filter(|h| h.kind == SlopKind::ConstantPlumbedParam)
+            .map(|h| h.canonical_delta_key())
+            .collect();
+    assert_eq!(
+        s2m_keys.len(),
+        2,
+        "two dead params on one function must produce distinct delta keys: {s2m_keys:?}"
+    );
+
+    let py_s6_multi = r#"
+def two_dead(x):
+    a = {"k": 1}
+    if a is None:
+        v1 = 1
+        v2 = 2
+        return v1 + v2
+    b = {"m": 2}
+    if b is None:
+        w1 = 3
+        w2 = 4
+        return w1 + w2
+    return x
+"#;
+    let s6m_ir = lower_source_file("src/s6m.py", py_s6_multi).unwrap();
+    let s6m_hits = detect_s6_dead_defensive_branches(&s6m_ir.functions[0], &s6m_ir, None);
+    let s6m_keys: HashSet<String> = s6m_hits.iter().map(|h| h.canonical_delta_key()).collect();
+    assert_eq!(
+        s6m_keys.len(),
+        2,
+        "two distinct S6 dead branches in one function must produce distinct delta keys: {s6m_keys:?}"
+    );
+    // Remapping `primary_file` (as `--since` does on `git mv`) MUST update S2 & S6 delta keys,
+    // and inserting statements above an S6 branch MUST keep its `cluster_key` shift-invariant.
+    let mut s6_renamed = s6m_hits[0].clone();
+    s6_renamed.primary_file = "src/s6m_moved.py".to_string();
+    assert!(
+        s6_renamed
+            .canonical_delta_key()
+            .starts_with("src/s6m_moved.py::"),
+        "S6 canonical_delta_key must follow remapped primary_file: {}",
+        s6_renamed.canonical_delta_key()
+    );
+    let py_s6_shifted = py_s6_multi.replace(
+        "def two_dead(x):\n",
+        "def two_dead(x):\n    pad1 = 10\n    pad2 = pad1 + 1\n",
+    );
+    let s6s_ir = lower_source_file("src/s6m.py", &py_s6_shifted).unwrap();
+    let s6s_keys: HashSet<String> =
+        detect_s6_dead_defensive_branches(&s6s_ir.functions[0], &s6s_ir, None)
+            .into_iter()
+            .map(|h| h.canonical_delta_key())
+            .collect();
+    assert_eq!(
+        s6m_keys, s6s_keys,
+        "S6 canonical_delta_key must be invariant to statement/NodeId shifts above the branch"
+    );
+
+    // 6. S11 uncapped returns all matching clusters while default caps at 6.
+    let mut s11_files: Vec<(String, String)> = Vec::new();
+    for blk in 0..8 {
+        let block = format!(
+            "export function fn_{blk}(req_{blk}: any) {{\n\
+               const a_{blk} = validateHeader_{blk}(req_{blk}.headers, \"token_{blk}\");\n\
+               const b_{blk} = normalizePayload_{blk}(req_{blk}.body, a_{blk});\n\
+               const c_{blk} = parseMetadata_{blk}(b_{blk}, \"mode_{blk}\");\n\
+               const d_{blk} = enrichContext_{blk}(c_{blk}, req_{blk}.traceId);\n\
+               const e_{blk} = auditDispatch_{blk}(d_{blk}, \"target_{blk}\");\n\
+               const f_{blk} = serializeResult_{blk}(e_{blk}, true);\n\
+               return finalizeResponse_{blk}(f_{blk}, 200);\n\
+             }}\n"
+        );
+        for file_idx in 0..3 {
+            s11_files.push((format!("packages/pkg_{blk}/f{file_idx}.ts"), block.clone()));
+        }
+    }
+    let s11_refs: Vec<(&str, &str)> = s11_files
+        .iter()
+        .map(|(p, s)| (p.as_str(), s.as_str()))
+        .collect();
+    let (s11_cone, s11_srcs) = build_v06_test_cone(&s11_refs);
+    let s11_uncapped = detect_s11_repeated_inline_blocks_capped(&s11_cone, &s11_srcs, None);
+    let s11_capped = detect_s11_repeated_inline_blocks_capped(&s11_cone, &s11_srcs, Some(6));
+    assert!(
+        s11_uncapped.len() >= 7,
+        "uncapped S11 must return >6 clusters for accurate --since delta: got {}",
+        s11_uncapped.len()
+    );
+    assert_eq!(s11_capped.len(), 6);
+
+    // 7. CSC e-graph inlining:
+    //    (a) Preserves early guarded return before fallthrough return (`if cond: return A; return B`).
+    //    (b) Never inlines `OtherClass.compute` when caller calls free `compute()`.
+    let py_csc = r#"
+def guarded_helper(flag, val):
+    if flag:
+        return val + 100
+    return val + 1
+
+def caller_guarded(flag, val):
+    return guarded_helper(flag, val)
+
+class OtherClass:
+    def compute(self, x):
+        return x + 1
+
+def free_caller(x):
+    return compute(x)
+"#;
+    let csc_ir = lower_source_file("src/csc_reg.py", py_csc).unwrap();
+    let helper_fn = csc_ir
+        .functions
+        .iter()
+        .find(|f| f.qual_name == "guarded_helper")
+        .unwrap();
+    let caller_fn = csc_ir
+        .functions
+        .iter()
+        .find(|f| f.qual_name == "caller_guarded")
+        .unwrap();
+    let cert_guarded = compress_subsystem(caller_fn, &[helper_fn]);
+    assert!(
+        cert_guarded
+            .inlined_wrappers
+            .contains(&"guarded_helper".to_string()),
+        "guarded_helper should be inlined"
+    );
+    assert!(
+        cert_guarded.minimal_cost >= 6,
+        "inlining early-return helper must preserve both branches in minimal_cost, not collapse to fallthrough: {cert_guarded:?}"
+    );
+
+    let other_method = csc_ir
+        .functions
+        .iter()
+        .find(|f| f.qual_name == "OtherClass.compute")
+        .unwrap();
+    let free_caller = csc_ir
+        .functions
+        .iter()
+        .find(|f| f.qual_name == "free_caller")
+        .unwrap();
+    let cert_mismatch = compress_subsystem(free_caller, &[other_method]);
+    assert!(
+        cert_mismatch.inlined_wrappers.is_empty(),
+        "free call `compute(x)` must NOT inline `OtherClass.compute`: {cert_mismatch:?}"
+    );
+}

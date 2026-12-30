@@ -357,9 +357,9 @@ pub(crate) fn compress_subsystem(
     let mut collapsed_branches = 0usize;
     let mut merged_clones = 0usize;
 
-    let helper_map: HashMap<&str, &RvsdgFunction> = internal_helpers
+    let helper_map: HashMap<String, &RvsdgFunction> = internal_helpers
         .iter()
-        .map(|h| (h.name.as_str(), *h))
+        .map(|h| (h.qual_name.clone(), *h))
         .collect();
 
     // Lower root into e-graph, performing R1 (Turchin driving / beta-reduction) on internal helpers
@@ -825,7 +825,7 @@ fn lower_fn_into_egraph(
     func: &RvsdgFunction,
     param_subst: Option<&[EClassId]>,
     effect_subst: Option<EClassId>,
-    helper_map: &HashMap<&str, &RvsdgFunction>,
+    helper_map: &HashMap<String, &RvsdgFunction>,
     eg: &mut EGraph,
     node_map: &mut Vec<EClassId>,
     effect_map: &mut Vec<EClassId>,
@@ -927,117 +927,170 @@ fn lower_fn_into_egraph(
                 effect_in,
             } => {
                 // R1: Beta-reduce (inline) internal helper calls into the e-graph!
-                // Guard against huge helpers and preserve `self`/`cls` receiver binding cleanly.
+                // Require receiver/class qualification alignment so `foo()` never inlines an
+                // unrelated `OtherClass.foo`, and `obj.m()` only inlines `SameClass.m` when `obj`
+                // is `self`/`this`.
+                let resolved_helper = if let Some(recv_id) = receiver {
+                    let is_self_recv = super::aar::is_self_or_this_op(&func.node(*recv_id).op);
+                    let caller_cls = func.qual_name.rsplit_once('.').map(|(cls, _)| cls);
+                    if is_self_recv && let Some(cls) = caller_cls {
+                        helper_map.get(&format!("{cls}.{callee}")).copied()
+                    } else {
+                        None
+                    }
+                } else {
+                    helper_map
+                        .get(callee.as_str())
+                        .copied()
+                        .filter(|h| !h.qual_name.contains('.'))
+                };
                 if *inline_budget > 0
-                    && let Some(&helper) = helper_map.get(callee.as_str())
-                    && helper.name != func.name
+                    && let Some(helper) = resolved_helper
+                    && helper.qual_name != func.qual_name
                     && !helper.return_nodes.is_empty()
                     && helper.nodes.len() <= 200
                 {
-                    *inline_budget -= 1;
                     let has_self_param = helper.params.first().is_some_and(|&pid| {
                         matches!(
                             &helper.node(pid).op,
-                            RvsdgOp::Param { name, .. } if name == "self" || name == "cls"
+                            RvsdgOp::Param { name, .. }
+                                if matches!(name.as_str(), "self" | "cls" | "&self" | "&mut self")
                         )
                     });
-                    let bind_receiver_as_self = receiver.is_some() && has_self_param;
-                    let mut subst_args = Vec::with_capacity(helper.params.len());
-                    for (i, &hpid) in helper.params.iter().enumerate() {
-                        if i == 0 && bind_receiver_as_self {
-                            subst_args.push(node_map[receiver.unwrap().0]);
-                            continue;
-                        }
-                        let pos_idx = if bind_receiver_as_self { i - 1 } else { i };
-                        let RvsdgOp::Param {
-                            name, default_val, ..
-                        } = &helper.node(hpid).op
-                        else {
-                            subst_args.push(eg.add(ENode::Const(ConstVal::Null)).0);
-                            continue;
-                        };
-                        if let Some((_, kv)) = kwargs.iter().find(|(k, _)| k == name) {
-                            subst_args.push(node_map[kv.0]);
-                        } else if let Some(&a) = args.get(pos_idx) {
-                            subst_args.push(node_map[a.0]);
-                        } else if let Some(dv) = default_val {
-                            subst_args.push(eg.add(ENode::Const(dv.clone())).0);
-                        } else {
-                            subst_args.push(eg.add(ENode::Const(ConstVal::Null)).0);
-                        }
-                    }
-                    was_inlined_call = true;
-                    inlined_helper_costs
-                        .entry(format!("{}::{}", helper.file_path, helper.qual_name))
-                        .or_insert_with(|| function_raw_cost(helper));
-                    let mut helper_map_ids = Vec::new();
-                    let mut helper_eff_ids = Vec::new();
-                    lower_fn_into_egraph(
-                        helper,
-                        Some(&subst_args),
-                        Some(effect_map[effect_in.0]),
-                        helper_map,
-                        eg,
-                        &mut helper_map_ids,
-                        &mut helper_eff_ids,
-                        observable_roots,
-                        inlined_helper_costs,
-                        inline_budget,
-                        inlined_wrappers,
-                        collapsed_branches,
-                        merged_clones,
-                        proof_steps,
-                    );
-                    for &(thr, ref tpcs, _) in &helper.throw_nodes {
-                        if let Some(&tec) = helper_map_ids.get(thr.0) {
-                            observable_roots.insert(eg.find(tec));
-                        }
-                        for pc in tpcs {
-                            if let Some(&pec) = helper_map_ids.get(pc.cond.0) {
-                                observable_roots.insert(eg.find(pec));
+                    // Never inline a `self`-taking method without a receiver.
+                    if has_self_param && receiver.is_none() {
+                        eg.add(ENode::Call {
+                            callee: callee.clone(),
+                            receiver: None,
+                            args: args.iter().map(|a| node_map[a.0]).collect(),
+                            kwargs: kwargs
+                                .iter()
+                                .map(|(k, v)| (k.clone(), node_map[v.0]))
+                                .collect(),
+                            effect_in: effect_map[effect_in.0],
+                        })
+                        .0
+                    } else {
+                        *inline_budget -= 1;
+                        let bind_receiver_as_self = receiver.is_some() && has_self_param;
+                        let mut subst_args = Vec::with_capacity(helper.params.len());
+                        for (i, &hpid) in helper.params.iter().enumerate() {
+                            if i == 0 && bind_receiver_as_self {
+                                subst_args.push(node_map[receiver.unwrap().0]);
+                                continue;
+                            }
+                            let pos_idx = if bind_receiver_as_self { i - 1 } else { i };
+                            let RvsdgOp::Param {
+                                name, default_val, ..
+                            } = &helper.node(hpid).op
+                            else {
+                                subst_args.push(eg.add(ENode::Const(ConstVal::Null)).0);
+                                continue;
+                            };
+                            if let Some((_, kv)) = kwargs.iter().find(|(k, _)| k == name) {
+                                subst_args.push(node_map[kv.0]);
+                            } else if let Some(&a) = args.get(pos_idx) {
+                                subst_args.push(node_map[a.0]);
+                            } else if let Some(dv) = default_val {
+                                subst_args.push(eg.add(ENode::Const(dv.clone())).0);
+                            } else {
+                                subst_args.push(eg.add(ENode::Const(ConstVal::Null)).0);
                             }
                         }
-                    }
-                    eff_out = Some(helper_eff_ids[helper.final_effect.0]);
-                    if !inlined_wrappers.contains(callee) {
-                        inlined_wrappers.push(callee.clone());
-                        if proof_steps.len() < 24 {
-                            proof_steps.push(CompressionProofStep {
-                                rule: "R1_INLINE_INTERNAL".to_string(),
-                                detail: format!(
-                                    "beta-reduced internal helper `{}` ({} nodes) into caller",
-                                    helper.qual_name,
-                                    helper.nodes.len()
-                                ),
-                            });
+                        was_inlined_call = true;
+                        inlined_helper_costs
+                            .entry(format!("{}::{}", helper.file_path, helper.qual_name))
+                            .or_insert_with(|| function_raw_cost(helper));
+                        let mut helper_map_ids = Vec::new();
+                        let mut helper_eff_ids = Vec::new();
+                        lower_fn_into_egraph(
+                            helper,
+                            Some(&subst_args),
+                            Some(effect_map[effect_in.0]),
+                            helper_map,
+                            eg,
+                            &mut helper_map_ids,
+                            &mut helper_eff_ids,
+                            observable_roots,
+                            inlined_helper_costs,
+                            inline_budget,
+                            inlined_wrappers,
+                            collapsed_branches,
+                            merged_clones,
+                            proof_steps,
+                        );
+                        for &(thr, ref tpcs, _) in &helper.throw_nodes {
+                            if let Some(&tec) = helper_map_ids.get(thr.0) {
+                                observable_roots.insert(eg.find(tec));
+                            }
+                            for pc in tpcs {
+                                if let Some(&pec) = helper_map_ids.get(pc.cond.0) {
+                                    observable_roots.insert(eg.find(pec));
+                                }
+                            }
                         }
-                    }
-                    // Combine helper returns into a Gamma tree if multiple returns exist.
-                    let mut ret_ec = helper_map_ids[helper.return_nodes[0].0.0];
-                    for &(rnode, ref rpcs, _) in helper.return_nodes.iter().skip(1) {
-                        let r_ec = helper_map_ids[rnode.0];
-                        if let Some(last_pc) = rpcs.last() {
-                            let cond_ec = helper_map_ids[last_pc.cond.0];
-                            let (t_ec, e_ec) = if last_pc.negated {
-                                (ret_ec, r_ec)
+                        eff_out = Some(helper_eff_ids[helper.final_effect.0]);
+                        if !inlined_wrappers.contains(callee) {
+                            inlined_wrappers.push(callee.clone());
+                            if proof_steps.len() < 24 {
+                                proof_steps.push(CompressionProofStep {
+                                    rule: "R1_INLINE_INTERNAL".to_string(),
+                                    detail: format!(
+                                        "beta-reduced internal helper `{}` ({} nodes) into caller",
+                                        helper.qual_name,
+                                        helper.nodes.len()
+                                    ),
+                                });
+                            }
+                        }
+                        // Combine helper returns right-to-left so earlier guarded returns
+                        // (`if cond: return A; return B`) wrap the later fallthrough instead of
+                        // being overwritten when the fallthrough has empty `path_conds`.
+                        let h_eff = helper_eff_ids[helper.final_effect.0];
+                        let last = &helper.return_nodes[helper.return_nodes.len() - 1];
+                        let mut ret_ec = helper_map_ids[last.0.0];
+                        for &(rnode, ref rpcs, _) in helper.return_nodes.iter().rev().skip(1) {
+                            let r_ec = helper_map_ids[rnode.0];
+                            if rpcs.is_empty() {
+                                // Two unguarded returns: preserve both as observable roots and
+                                // merge behind an opaque branch so neither is silently dropped.
+                                observable_roots.insert(eg.find(r_ec));
+                                let opaque =
+                                    eg.add(ENode::Unknown(format!("ret_merge_{}", rnode.0))).0;
+                                ret_ec = eg
+                                    .add(ENode::Gamma {
+                                        cond: opaque,
+                                        then_val: r_ec,
+                                        else_val: ret_ec,
+                                        then_effect: h_eff,
+                                        else_effect: h_eff,
+                                    })
+                                    .0;
                             } else {
-                                (r_ec, ret_ec)
-                            };
-                            let h_eff = helper_eff_ids[helper.final_effect.0];
-                            ret_ec = eg
-                                .add(ENode::Gamma {
-                                    cond: cond_ec,
-                                    then_val: t_ec,
-                                    else_val: e_ec,
-                                    then_effect: h_eff,
-                                    else_effect: h_eff,
-                                })
-                                .0;
-                        } else {
-                            ret_ec = r_ec;
+                                // Fold all guards in `rpcs`: early return fires iff EVERY pc holds.
+                                let mut guarded = r_ec;
+                                for pc in rpcs.iter().rev() {
+                                    let cond_ec = helper_map_ids[pc.cond.0];
+                                    let (t_ec, e_ec) = if pc.negated {
+                                        (ret_ec, guarded)
+                                    } else {
+                                        (guarded, ret_ec)
+                                    };
+                                    guarded = eg
+                                        .add(ENode::Gamma {
+                                            cond: cond_ec,
+                                            then_val: t_ec,
+                                            else_val: e_ec,
+                                            then_effect: h_eff,
+                                            else_effect: h_eff,
+                                        })
+                                        .0;
+                                }
+                                ret_ec = guarded;
+                            }
                         }
+                        ret_ec
                     }
-                    ret_ec
                 } else {
                     eg.add(ENode::Call {
                         callee: callee.clone(),

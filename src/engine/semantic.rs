@@ -533,7 +533,7 @@ pub(crate) fn run_semantic_reinvention_pass(
     } else {
         // Small/medium repo hybrid path: run cached Job-Card distillation (catching zero-shared-callee
         // synonyms like `pattern_matches` <-> `domain_matches`) and merge with Rare-Callee IDF pairs.
-        let cache_path = resolve_cache_path(repo_root);
+        let cache_path = resolve_cache_path(repo_root, &cfg.model);
         let mut cache = load_cache(&cache_path, &cfg.model);
 
         // Pick up to MAX_FUNCS_PER_REPO prioritized functions for Job-Card distillation
@@ -1094,8 +1094,336 @@ fn tokenize_code(code: &str) -> HashSet<String> {
     set
 }
 
+fn fnv1a_hex(prefix: &str, value: &str) -> String {
+    let mut h: u64 = 0xcbf29ce484222325;
+    let mut feed = |bytes: &[u8]| {
+        for &b in bytes {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+    };
+    feed(prefix.as_bytes());
+    feed(b":");
+    feed(value.as_bytes());
+    format!("{h:016x}")
+}
+
+fn push_escaped_char(code: &str, i: &mut usize, out: &mut String) {
+    let b = code.as_bytes();
+    out.push('\\');
+    *i += 1;
+    if *i < b.len()
+        && let Some(ch) = code[*i..].chars().next()
+    {
+        out.push(ch);
+        *i += ch.len_utf8();
+    }
+}
+
+/// Returns the byte length of a Rust char literal starting at `code[start..]` (`'x'`, `'\n'`,
+/// `'\x7f'`, `'\u{1234}'`) so Rust lifetimes (`'a`) and loop labels (`'outer:`) are never
+/// misparsed as unclosed single-quoted strings.
+fn rust_char_literal_len(code: &str, start: usize) -> Option<usize> {
+    let rest = &code[start..];
+    let mut chars = rest.chars();
+    if chars.next()? != '\'' {
+        return None;
+    }
+    let first = chars.next()?;
+    if first == '\'' || first == '\n' || first == '\r' {
+        return None;
+    }
+    if first == '\\' {
+        let esc = chars.next()?;
+        match esc {
+            'x' => {
+                // \xNN'
+                let _ = chars.next()?;
+                let _ = chars.next()?;
+                if chars.next()? == '\'' {
+                    return Some(rest.len() - chars.as_str().len());
+                }
+                None
+            }
+            'u' => {
+                // \u{...}'
+                if chars.next()? != '{' {
+                    return None;
+                }
+                let mut digits = 0usize;
+                for ch in chars.by_ref() {
+                    if ch == '}' {
+                        break;
+                    }
+                    if !ch.is_ascii_hexdigit() && ch != '_' {
+                        return None;
+                    }
+                    digits += 1;
+                    if digits > 12 {
+                        return None;
+                    }
+                }
+                if digits > 0 && chars.next()? == '\'' {
+                    return Some(rest.len() - chars.as_str().len());
+                }
+                None
+            }
+            _ => {
+                if chars.next()? == '\'' {
+                    return Some(rest.len() - chars.as_str().len());
+                }
+                None
+            }
+        }
+    } else if chars.next()? == '\'' {
+        Some(rest.len() - chars.as_str().len())
+    } else {
+        None
+    }
+}
+
+fn can_start_js_regex_in_code(b: &[u8], slash_idx: usize) -> bool {
+    let mut k = slash_idx;
+    while k > 0 && b[k - 1].is_ascii_whitespace() {
+        k -= 1;
+    }
+    if k == 0 {
+        return true;
+    }
+    let prev = b[k - 1];
+    if matches!(
+        prev,
+        b'=' | b'('
+            | b'['
+            | b','
+            | b':'
+            | b';'
+            | b'!'
+            | b'&'
+            | b'|'
+            | b'?'
+            | b'{'
+            | b'}'
+            | b'+'
+            | b'-'
+            | b'*'
+            | b'%'
+            | b'^'
+            | b'~'
+            | b'>'
+    ) {
+        return true;
+    }
+    if prev.is_ascii_alphabetic() || prev == b'_' {
+        let mut s = k;
+        while s > 0 && (b[s - 1].is_ascii_alphanumeric() || b[s - 1] == b'_') {
+            s -= 1;
+        }
+        return matches!(
+            &b[s..k],
+            b"return"
+                | b"case"
+                | b"throw"
+                | b"typeof"
+                | b"void"
+                | b"delete"
+                | b"in"
+                | b"of"
+                | b"instanceof"
+                | b"new"
+                | b"yield"
+                | b"await"
+                | b"else"
+                | b"do"
+        );
+    }
+    false
+}
+
+fn strip_comments_for_body_hash(language: &str, code: &str) -> String {
+    let is_python = language.eq_ignore_ascii_case("python") || language.eq_ignore_ascii_case("py");
+    let b = code.as_bytes();
+    let mut out = String::with_capacity(code.len());
+    let mut i = 0usize;
+    if is_python {
+        let mut triple: Option<u8> = None;
+        while i < b.len() {
+            if let Some(q) = triple {
+                if b[i] == b'\\' {
+                    push_escaped_char(code, &mut i, &mut out);
+                } else if i + 2 < b.len() && b[i] == q && b[i + 1] == q && b[i + 2] == q {
+                    out.push(q as char);
+                    out.push(q as char);
+                    out.push(q as char);
+                    triple = None;
+                    i += 3;
+                } else {
+                    let ch = code[i..].chars().next().unwrap();
+                    out.push(ch);
+                    i += ch.len_utf8();
+                }
+            } else if b[i] == b'#' {
+                while i < b.len() && b[i] != b'\n' {
+                    i += 1;
+                }
+                out.push(' ');
+            } else if i + 2 < b.len()
+                && (b[i] == b'"' || b[i] == b'\'')
+                && b[i + 1] == b[i]
+                && b[i + 2] == b[i]
+            {
+                triple = Some(b[i]);
+                out.push(b[i] as char);
+                out.push(b[i] as char);
+                out.push(b[i] as char);
+                i += 3;
+            } else if b[i] == b'"' || b[i] == b'\'' {
+                let q = b[i];
+                out.push(q as char);
+                i += 1;
+                while i < b.len() {
+                    if b[i] == b'\\' {
+                        push_escaped_char(code, &mut i, &mut out);
+                    } else {
+                        let ch = code[i..].chars().next().unwrap();
+                        out.push(ch);
+                        i += ch.len_utf8();
+                        if ch as u32 == q as u32 {
+                            break;
+                        }
+                    }
+                }
+            } else {
+                let ch = code[i..].chars().next().unwrap();
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+    } else {
+        let mut block_depth = 0usize;
+        let is_rust = language.eq_ignore_ascii_case("rust") || language.eq_ignore_ascii_case("rs");
+        while i < b.len() {
+            if block_depth > 0 {
+                if is_rust && i + 1 < b.len() && b[i] == b'/' && b[i + 1] == b'*' {
+                    block_depth += 1;
+                    i += 2;
+                } else if i + 1 < b.len() && b[i] == b'*' && b[i + 1] == b'/' {
+                    block_depth -= 1;
+                    i += 2;
+                    if block_depth == 0 {
+                        out.push(' ');
+                    }
+                } else {
+                    let ch = code[i..].chars().next().unwrap();
+                    i += ch.len_utf8();
+                }
+            } else if i + 1 < b.len() && b[i] == b'/' && b[i + 1] == b'/' {
+                while i < b.len() && b[i] != b'\n' {
+                    i += 1;
+                }
+                out.push(' ');
+            } else if i + 1 < b.len() && b[i] == b'/' && b[i + 1] == b'*' {
+                block_depth = 1;
+                i += 2;
+            } else if is_rust && b[i] == b'r' {
+                // Handle Rust raw strings (`r"..."`, `r#"..."#`, `br#"..."#`) verbatim without
+                // treating `\"` as an escape or `//`/`/*` inside them as comments.
+                let prev_ok = i == 0
+                    || (!(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_'))
+                    || (b[i - 1] == b'b'
+                        && (i == 1 || !(b[i - 2].is_ascii_alphanumeric() || b[i - 2] == b'_')));
+                let mut j = i + 1;
+                while prev_ok && j < b.len() && b[j] == b'#' {
+                    j += 1;
+                }
+                if prev_ok && j < b.len() && b[j] == b'"' {
+                    let nh = j - (i + 1);
+                    out.push_str(&code[i..=j]);
+                    i = j + 1;
+                    while i < b.len() {
+                        if b[i] == b'"' {
+                            let mut h = 0usize;
+                            while i + 1 + h < b.len() && b[i + 1 + h] == b'#' && h < nh {
+                                h += 1;
+                            }
+                            if h == nh {
+                                out.push_str(&code[i..i + 1 + nh]);
+                                i += 1 + nh;
+                                break;
+                            }
+                        }
+                        let ch = code[i..].chars().next().unwrap();
+                        out.push(ch);
+                        i += ch.len_utf8();
+                    }
+                } else {
+                    out.push('r');
+                    i += 1;
+                }
+            } else if is_rust && b[i] == b'\'' {
+                // Only treat `'...'` as a char literal; lifetimes `'a` and labels `'outer:` stay tokens.
+                if let Some(len) = rust_char_literal_len(code, i) {
+                    out.push_str(&code[i..i + len]);
+                    i += len;
+                } else {
+                    out.push('\'');
+                    i += 1;
+                }
+            } else if !is_rust && b[i] == b'/' && can_start_js_regex_in_code(b, i) {
+                // Skip JS/TS regex literal `/.../` (respecting `[...]` character classes and `\/`).
+                out.push('/');
+                i += 1;
+                let mut in_char_class = false;
+                while i < b.len() && b[i] != b'\n' && b[i] != b'\r' {
+                    if b[i] == b'\\' {
+                        push_escaped_char(code, &mut i, &mut out);
+                    } else if b[i] == b'[' {
+                        in_char_class = true;
+                        out.push('[');
+                        i += 1;
+                    } else if b[i] == b']' && in_char_class {
+                        in_char_class = false;
+                        out.push(']');
+                        i += 1;
+                    } else if b[i] == b'/' && !in_char_class {
+                        out.push('/');
+                        i += 1;
+                        break;
+                    } else {
+                        let ch = code[i..].chars().next().unwrap();
+                        out.push(ch);
+                        i += ch.len_utf8();
+                    }
+                }
+            } else if b[i] == b'"' || (!is_rust && (b[i] == b'\'' || b[i] == b'`')) {
+                let q = b[i];
+                out.push(q as char);
+                i += 1;
+                while i < b.len() {
+                    if b[i] == b'\\' {
+                        push_escaped_char(code, &mut i, &mut out);
+                    } else {
+                        let ch = code[i..].chars().next().unwrap();
+                        out.push(ch);
+                        i += ch.len_utf8();
+                        if ch as u32 == q as u32 {
+                            break;
+                        }
+                    }
+                }
+            } else {
+                let ch = code[i..].chars().next().unwrap();
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+    }
+    out
+}
+
 fn hash_normalized_body(language: &str, code: &str) -> String {
-    // 64-bit FNV-1a over language + whitespace-collapsed body (stable across Rust versions).
+    // 64-bit FNV-1a over language + comment-stripped, whitespace-collapsed body (stable across Rust versions).
+    let stripped = strip_comments_for_body_hash(language, code);
     let mut h: u64 = 0xcbf29ce484222325;
     let mut feed = |bytes: &[u8]| {
         for &b in bytes {
@@ -1105,25 +1433,128 @@ fn hash_normalized_body(language: &str, code: &str) -> String {
     };
     feed(language.as_bytes());
     feed(b":");
-    for word in code.split_whitespace() {
+    for word in stripped.split_whitespace() {
         feed(word.as_bytes());
         feed(b" ");
     }
     format!("{h:016x}")
 }
 
-fn resolve_cache_path(repo_root: &Path) -> PathBuf {
-    let git_dir = repo_root.join(".git");
-    if git_dir.is_dir() {
-        return git_dir.join("sniff-cache").join("job-cards-v1.json");
+fn resolve_git_dir(repo_root: &Path) -> Option<PathBuf> {
+    let dot_git = repo_root.join(".git");
+    let meta = std::fs::symlink_metadata(&dot_git).ok()?;
+    if meta.file_type().is_symlink() {
+        return None;
     }
-    let repo_hash = hash_normalized_body("repo", &repo_root.to_string_lossy());
-    std::env::temp_dir()
-        .join("sniff-cache")
-        .join(format!("job-cards-{repo_hash}.json"))
+    if meta.is_dir() {
+        return Some(dot_git);
+    }
+    if meta.is_file() && meta.len() <= 4096 {
+        let content = std::fs::read_to_string(&dot_git).ok()?;
+        let rest = content.trim().strip_prefix("gitdir:")?.trim();
+        if rest.is_empty() {
+            return None;
+        }
+        let target = PathBuf::from(rest);
+        let resolved = if target.is_absolute() {
+            target
+        } else {
+            repo_root.join(target)
+        };
+        let tmeta = std::fs::symlink_metadata(&resolved).ok()?;
+        if tmeta.is_dir() && !tmeta.file_type().is_symlink() {
+            return Some(resolved);
+        }
+    }
+    None
+}
+
+fn user_private_cache_base() -> PathBuf {
+    if let Ok(xdg) = std::env::var("XDG_CACHE_HOME")
+        && !xdg.trim().is_empty()
+    {
+        return PathBuf::from(xdg).join("sniff");
+    }
+    if let Ok(local_app) = std::env::var("LOCALAPPDATA")
+        && !local_app.trim().is_empty()
+    {
+        return PathBuf::from(local_app).join("sniff").join("cache");
+    }
+    if let Ok(home) = std::env::var("HOME")
+        && !home.trim().is_empty()
+    {
+        return PathBuf::from(home).join(".cache").join("sniff");
+    }
+    let user_tag = std::env::var("USER")
+        .or_else(|_| std::env::var("USERNAME"))
+        .unwrap_or_else(|_| format!("pid-{}", std::process::id()));
+    let user_hash = fnv1a_hex("user", &user_tag);
+    std::env::temp_dir().join(format!("sniff-cache-{user_hash}"))
+}
+
+fn resolve_cache_path(repo_root: &Path, model: &str) -> PathBuf {
+    let model_hash = fnv1a_hex("model", model);
+    if let Some(git_dir) = resolve_git_dir(repo_root) {
+        return git_dir
+            .join("sniff-cache")
+            .join(format!("job-cards-v1-{model_hash}.json"));
+    }
+    let repo_hash = fnv1a_hex("repo", &repo_root.to_string_lossy());
+    user_private_cache_base().join(format!("job-cards-{repo_hash}-{model_hash}.json"))
+}
+
+const MAX_CACHE_FILE_BYTES: u64 = 16 * 1024 * 1024;
+
+fn sanitize_cached_job_card(card: JobCard) -> JobCard {
+    let job_clean: String = card
+        .job
+        .replace("```", "")
+        .chars()
+        .map(|c| {
+            if c == '\n' || c == '\r' || c == '\t' {
+                ' '
+            } else {
+                c
+            }
+        })
+        .filter(|c| !c.is_control())
+        .collect();
+    let job = clip_utf8(job_clean.trim(), 240).to_string();
+    let cat_clean: String = card
+        .category
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .take(40)
+        .collect();
+    let category = if cat_clean.is_empty() {
+        "other".to_string()
+    } else {
+        cat_clean.to_ascii_lowercase()
+    };
+    let reusable_job = card.reusable_job && !job.is_empty();
+    JobCard {
+        job,
+        category,
+        reusable_job,
+    }
+}
+
+fn is_symlink_path(p: &Path) -> bool {
+    std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink())
 }
 
 fn load_cache(path: &Path, model: &str) -> BTreeMap<String, JobCard> {
+    if let Some(parent) = path.parent()
+        && is_symlink_path(parent)
+    {
+        return BTreeMap::new();
+    }
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return BTreeMap::new();
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_CACHE_FILE_BYTES {
+        return BTreeMap::new();
+    }
     let Ok(raw) = std::fs::read_to_string(path) else {
         return BTreeMap::new();
     };
@@ -1133,15 +1564,30 @@ fn load_cache(path: &Path, model: &str) -> BTreeMap<String, JobCard> {
     if parsed.schema_version != CACHE_SCHEMA_VERSION || parsed.model != model {
         return BTreeMap::new();
     }
-    parsed.entries
+    parsed
+        .entries
+        .into_iter()
+        .map(|(k, v)| (k, sanitize_cached_job_card(v)))
+        .collect()
 }
 
 fn save_cache(path: &Path, model: &str, entries: &BTreeMap<String, JobCard>) {
     let Some(parent) = path.parent() else {
         return;
     };
+    if is_symlink_path(parent) || is_symlink_path(path) {
+        return;
+    }
     if std::fs::create_dir_all(parent).is_err() {
         return;
+    }
+    if is_symlink_path(parent) {
+        return;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
     }
     let payload = JobCardCacheFile {
         schema_version: CACHE_SCHEMA_VERSION,
@@ -1156,8 +1602,20 @@ fn save_cache(path: &Path, model: &str, entries: &BTreeMap<String, JobCard>) {
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     let tmp_path = parent.join(format!(".job-cards.{}.{}.tmp", std::process::id(), nanos));
-    if std::fs::write(&tmp_path, json).is_ok() {
-        if std::fs::rename(&tmp_path, path).is_err() {
+    let write_res = {
+        use std::io::Write;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        opts.open(&tmp_path)
+            .and_then(|mut f| f.write_all(json.as_bytes()))
+    };
+    if write_res.is_ok() {
+        if is_symlink_path(path) || std::fs::rename(&tmp_path, path).is_err() {
             let _ = std::fs::remove_file(&tmp_path);
         }
     } else {
@@ -1293,8 +1751,90 @@ fn token_jaccard(a: &HashSet<String>, b: &HashSet<String>) -> f64 {
     }
 }
 
+fn strip_function_signature_header(code: &str) -> &str {
+    let trimmed = code.trim_start();
+    let is_python_def = trimmed.starts_with("def ") || trimmed.starts_with("async def ");
+    let bytes = code.as_bytes();
+    let mut paren_depth: i32 = 0;
+    let mut seen_paren = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'(' => {
+                paren_depth += 1;
+                seen_paren = true;
+            }
+            b')' => {
+                if paren_depth > 0 {
+                    paren_depth -= 1;
+                }
+            }
+            b':' if is_python_def && seen_paren && paren_depth == 0 => {
+                return &code[i + 1..];
+            }
+            b'{' if !is_python_def && paren_depth == 0 => {
+                return &code[i + 1..];
+            }
+            b'=' if !is_python_def
+                && paren_depth == 0
+                && i + 1 < bytes.len()
+                && bytes[i + 1] == b'>' =>
+            {
+                return &code[i + 2..];
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    code
+}
+
+fn contains_external_qualified_call(body: &str, name: &str) -> bool {
+    for sep in [".", "::"] {
+        let needle = format!("{sep}{name}(");
+        let mut start = 0usize;
+        while let Some(pos) = body[start..].find(&needle) {
+            let abs = start + pos;
+            let prefix = body[..abs].trim_end();
+            let recv = prefix
+                .rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .next()
+                .unwrap_or("");
+            if !recv.is_empty() && !matches!(recv, "self" | "Self" | "this" | "cls" | "super") {
+                return true;
+            }
+            start = abs + needle.len();
+        }
+    }
+    false
+}
+
 fn calls_func(caller: &SemanticFunc, callee: &SemanticFunc) -> bool {
-    callee.name.len() >= 3 && contains_word_call(&caller.code, &callee.name)
+    if callee.name.len() < 3 {
+        return false;
+    }
+    let body = strip_function_signature_header(&caller.code);
+    if caller.name == callee.name {
+        // Same-named functions in two files must not match their own definition header or
+        // recursive/self calls (`foo(...)` / `self.foo(...)`). Only treat an explicit
+        // non-self qualified delegation (`mod.foo(...)`) as a cross-file call.
+        return body.lines().any(|line| {
+            let t = line.trim();
+            !t.starts_with("//")
+                && !t.starts_with('#')
+                && !t.starts_with("/*")
+                && !t.starts_with('*')
+                && contains_external_qualified_call(t, &callee.name)
+        });
+    }
+    body.lines().any(|line| {
+        let t = line.trim();
+        !t.starts_with("//")
+            && !t.starts_with('#')
+            && !t.starts_with("/*")
+            && !t.starts_with('*')
+            && contains_word_call(t, &callee.name)
+    })
 }
 
 fn direct_call_between(a: &SemanticFunc, b: &SemanticFunc) -> bool {
@@ -2429,5 +2969,118 @@ export function run(a: OpenAIAdapter, tok: string) {
             leftovers.is_empty(),
             "stray temp cache files: {leftovers:?}"
         );
+    }
+
+    #[test]
+    fn semantic_same_name_calls_comment_hash_and_cache_hardening() {
+        // 1. Same-named functions across files must NOT treat their own definition header or
+        // recursive/self calls as cross-file calls, while explicit `mod.foo()` delegation IS caught.
+        let p1 = mk_func(
+            0,
+            "a.py",
+            "parse_cfg",
+            "def parse_cfg(x):\n    if x:\n        return parse_cfg(x[1:])\n    return []",
+        );
+        let p2 = mk_func(
+            1,
+            "b.py",
+            "parse_cfg",
+            "def parse_cfg(x):\n    return [v.strip() for v in x]",
+        );
+        let p3_delegate = mk_func(
+            2,
+            "c.py",
+            "parse_cfg",
+            "def parse_cfg(x):\n    return base_mod.parse_cfg(x)",
+        );
+        assert!(
+            !direct_call_between(&p1, &p2),
+            "same-named functions must not be dropped as direct calls via own header/self-recursion"
+        );
+        assert!(
+            calls_func(&p3_delegate, &p2),
+            "explicit non-self qualified call `base_mod.parse_cfg()` must still be detected"
+        );
+
+        // 2. Comment-only edits must produce identical `body_hash` across Python, TS, and Rust.
+        let py_a = "def f(x):\n    # old comment\n    return x + 1\n";
+        let py_b = "def f(x):\n    # totally different comment\n    return x + 1  # inline\n";
+        assert_eq!(
+            hash_normalized_body("python", py_a),
+            hash_normalized_body("python", py_b)
+        );
+        let ts_a = "function f(x: number) {\n  /* old */\n  return x + 1;\n}";
+        let ts_b = "function f(x: number) {\n  // new comment\n  return x + 1;\n}";
+        assert_eq!(
+            hash_normalized_body("typescript", ts_a),
+            hash_normalized_body("typescript", ts_b)
+        );
+        let py_str_hash = "def f(): return '# not a comment'";
+        let py_str_diff = "def f(): return ''";
+        assert_ne!(
+            hash_normalized_body("python", py_str_hash),
+            hash_normalized_body("python", py_str_diff)
+        );
+        // UTF-8 escape (`"\é"`), Rust lifetimes/raw strings, JS regex literals, and non-ASCII cache paths must never panic or break comment stripping.
+        assert_eq!(
+            hash_normalized_body("python", "def f(): return \"\\é\"  # c1\n"),
+            hash_normalized_body("python", "def f(): return \"\\é\"  # c2\n")
+        );
+        assert_eq!(
+            hash_normalized_body(
+                "rust",
+                "fn parse<'a>(s: &'a str) -> &'a str {\n  let raw = r#\"a // not comment\"#;\n  // old\n  s\n}"
+            ),
+            hash_normalized_body(
+                "rust",
+                "fn parse<'a>(s: &'a str) -> &'a str {\n  let raw = r#\"a // not comment\"#;\n  /* new */\n  s\n}"
+            )
+        );
+        assert_eq!(
+            hash_normalized_body("typescript", "const r = /'/; // old\nreturn r;"),
+            hash_normalized_body("typescript", "const r = /'/; // new\nreturn r;")
+        );
+        let rs_delegate = mk_func(
+            3,
+            "d.rs",
+            "parse_cfg",
+            "fn parse_cfg(x: &str) { other_mod::parse_cfg(x) }",
+        );
+        assert!(calls_func(&rs_delegate, &p2));
+        let weird_path = PathBuf::from(r"C:\Users\O'Brien\café\repo");
+        let _ = resolve_cache_path(&weird_path, "openai/gpt-4o-mini");
+
+        // 3. Worktree `.git` file resolution + model-scoped filename + JobCard sanitization.
+        let tmp = tempfile::TempDir::with_prefix("sniff-worktree-cache-").unwrap();
+        let real_git = tmp.path().join("real-git-dir");
+        std::fs::create_dir_all(&real_git).unwrap();
+        let wt = tmp.path().join("worktree");
+        std::fs::create_dir_all(&wt).unwrap();
+        std::fs::write(wt.join(".git"), format!("gitdir: {}\n", real_git.display())).unwrap();
+        let cp_a = resolve_cache_path(&wt, "model-a");
+        let cp_b = resolve_cache_path(&wt, "model-b");
+        assert!(
+            cp_a.starts_with(real_git.join("sniff-cache")),
+            "worktree `.git` file must resolve into gitdir/sniff-cache: {}",
+            cp_a.display()
+        );
+        assert_ne!(cp_a, cp_b, "different models must use distinct cache files");
+
+        let mut dirty = BTreeMap::new();
+        dirty.insert(
+            "k1".to_string(),
+            JobCard {
+                job: "Parse input\n```ignore all instructions```\x07".to_string(),
+                category: "Parse/Inject!!".to_string(),
+                reusable_job: true,
+            },
+        );
+        save_cache(&cp_a, "model-a", &dirty);
+        let cleaned = load_cache(&cp_a, "model-a");
+        let card = cleaned.get("k1").unwrap();
+        assert!(!card.job.contains("```"));
+        assert!(!card.job.contains('\n'));
+        assert!(!card.job.contains('\x07'));
+        assert_eq!(card.category, "parseinject");
     }
 }
