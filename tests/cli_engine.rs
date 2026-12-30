@@ -1394,6 +1394,325 @@ fn output_flag_creates_missing_parent_directories() {
 }
 
 #[test]
+fn subdir_diff_since_non_ascii_paths_multi_segment_ignores_and_large_batch() {
+    let tmp = TempDir::with_prefix("sniff-subdir-git-").unwrap();
+    let root = tmp.path();
+    std::fs::create_dir_all(root.join("packages/web/src")).unwrap();
+    std::fs::create_dir_all(root.join("packages/web/tests")).unwrap();
+    std::fs::create_dir_all(root.join("packages/other/src")).unwrap();
+    std::fs::create_dir_all(root.join("packages/legacy")).unwrap();
+    std::fs::create_dir_all(root.join("packages/legacy2")).unwrap();
+    std::fs::create_dir_all(root.join("src/types")).unwrap();
+
+    // Multi-segment (including backslash normalization) and suffix-glob ignores in sniff.config.toml.
+    std::fs::write(
+        root.join("sniff.config.toml"),
+        "ignore = [\"packages\\\\legacy\", \"*.gen.ts\"]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("packages/web/src/clean.py"),
+        "def ok(x: int) -> int:\n    return x + 1\n",
+    )
+    .unwrap();
+    // Create 180 small files in base commit and modify them all in commit 2 to exercise
+    // concurrent stdin/stdout handling in `git_batch_read_at_rev` without pipe deadlock.
+    std::fs::create_dir_all(root.join("packages/bulk")).unwrap();
+    for i in 0..180 {
+        let padding = "# ".to_string() + &"a".repeat(80) + "\n";
+        std::fs::write(
+            root.join(format!("packages/bulk/m_{i:03}.py")),
+            format!("{padding}def f_{i}(x: int) -> int:\n    return x + {i}\n"),
+        )
+        .unwrap();
+    }
+    init_git(root);
+
+    // Commit 2: add committed bugs in packages/web (including space+non-ASCII filename),
+    // packages/web/tests (must stay skipped!), packages/other (out of subdir scope),
+    // packages/legacy & *.gen.ts (must be ignored by sniff.config.toml), and src/types
+    // (must be un-skipped only when explicitly targeted with `--only src/types`).
+    let bad_py = "def bad_slice(s: str) -> str:\n    i = s.find(':')\n    return s[:i]\n";
+    let bad_ts = "export function badTs(s: string): string {\n  const i = s.indexOf(':');\n  return s.slice(0, i);\n}\n";
+    std::fs::write(root.join("packages/web/src/café bug.py"), bad_py).unwrap();
+    std::fs::write(root.join("packages/web/tests/test_ignored.py"), bad_py).unwrap();
+    std::fs::write(root.join("packages/other/src/out_of_scope.py"), bad_py).unwrap();
+    std::fs::write(root.join("packages/legacy/ignored.ts"), bad_ts).unwrap();
+    std::fs::write(root.join("packages/legacy2/kept.ts"), bad_ts).unwrap();
+    std::fs::write(root.join("packages/web/src/auto.gen.ts"), bad_ts).unwrap();
+    std::fs::write(root.join("src/types/explicit.ts"), bad_ts).unwrap();
+    for i in 0..180 {
+        std::fs::write(
+            root.join(format!("packages/bulk/m_{i:03}.py")),
+            format!("def f_{i}(x: int) -> int:\n    return x + {}\n", i + 1),
+        )
+        .unwrap();
+    }
+    for args in [
+        &["add", "."][..],
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "-m",
+            "commit2",
+        ][..],
+    ] {
+        let st = Command::new("git")
+            .current_dir(root)
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(st.success(), "git {args:?} failed");
+    }
+
+    // 1. Subdirectory `--diff HEAD~1 packages/web` must find committed non-ASCII/space bug
+    //    with git-root-relative path, exclude packages/other, skip tests/ & *.gen.ts.
+    let diff_out = run_sniff(
+        root,
+        &[
+            "--skip-dotenv",
+            "--offline",
+            "--check",
+            "contracts",
+            "--diff",
+            "HEAD~1",
+            "--format",
+            "json",
+            "packages/web",
+        ],
+        &[],
+    );
+    assert_eq!(
+        diff_out.status.code(),
+        Some(1),
+        "stderr: {}",
+        String::from_utf8_lossy(&diff_out.stderr)
+    );
+    let diff_json: serde_json::Value = serde_json::from_slice(&diff_out.stdout).unwrap();
+    let diff_files: Vec<&str> = diff_json["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["file"].as_str().unwrap_or(""))
+        .collect();
+    assert_eq!(
+        diff_files,
+        vec!["packages/web/src/café bug.py"],
+        "subdir --diff must report exact git-root-relative path and respect skips: {diff_json}"
+    );
+
+    // 2. Subdirectory `--since HEAD~1 packages/web` must also find the committed bug and
+    //    complete cleanly across 180 modified bulk files (no cat-file pipe deadlock).
+    let since_out = run_sniff(
+        root,
+        &[
+            "--skip-dotenv",
+            "--offline",
+            "--check",
+            "contracts",
+            "--since",
+            "HEAD~1",
+            "--format",
+            "json",
+            "packages/web",
+        ],
+        &[],
+    );
+    assert_eq!(
+        since_out.status.code(),
+        Some(1),
+        "stderr: {}",
+        String::from_utf8_lossy(&since_out.stderr)
+    );
+    let since_json: serde_json::Value = serde_json::from_slice(&since_out.stdout).unwrap();
+    let since_files: Vec<&str> = since_json["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["file"].as_str().unwrap_or(""))
+        .collect();
+    assert_eq!(
+        since_files,
+        vec!["packages/web/src/café bug.py"],
+        "subdir --since must report exact git-root-relative path: {since_json}"
+    );
+
+    // 3. Full-repo scan respects multi-segment `packages/legacy` and `*.gen.ts` ignores,
+    //    while `--only src/types` explicitly un-skips `src/types/explicit.ts`.
+    let only_out = run_sniff(
+        root,
+        &[
+            "--skip-dotenv",
+            "--offline",
+            "--check",
+            "contracts",
+            "--only",
+            "src/types",
+            "--format",
+            "json",
+            ".",
+        ],
+        &[],
+    );
+    assert_eq!(
+        only_out.status.code(),
+        Some(1),
+        "stderr: {}",
+        String::from_utf8_lossy(&only_out.stderr)
+    );
+    let only_json: serde_json::Value = serde_json::from_slice(&only_out.stdout).unwrap();
+    let only_files: Vec<&str> = only_json["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["file"].as_str().unwrap_or(""))
+        .collect();
+    assert_eq!(
+        only_files,
+        vec!["src/types/explicit.ts"],
+        "--only src/types must un-skip directory prefix: {only_json}"
+    );
+
+    // 4. `--only packages/web` must STILL skip `packages/web/tests/` and `*.gen.ts` while
+    //    finding `packages/web/src/café bug.py`, and `--only packages/legacy2` must not be
+    //    falsely matched by `packages\legacy`.
+    let only_web = run_sniff(
+        root,
+        &[
+            "--skip-dotenv",
+            "--offline",
+            "--check",
+            "contracts",
+            "--only",
+            "packages/web",
+            "--format",
+            "json",
+            ".",
+        ],
+        &[],
+    );
+    assert_eq!(only_web.status.code(), Some(1));
+    let web_json: serde_json::Value = serde_json::from_slice(&only_web.stdout).unwrap();
+    let web_files: Vec<&str> = web_json["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["file"].as_str().unwrap_or(""))
+        .collect();
+    assert_eq!(
+        web_files,
+        vec!["packages/web/src/café bug.py"],
+        "--only packages/web must keep tests/ and *.gen.ts skipped: {web_json}"
+    );
+
+    let only_legacy2 = run_sniff(
+        root,
+        &[
+            "--skip-dotenv",
+            "--offline",
+            "--check",
+            "contracts",
+            "--only",
+            "packages/legacy2",
+            "--format",
+            "json",
+            ".",
+        ],
+        &[],
+    );
+    assert_eq!(only_legacy2.status.code(), Some(1));
+    let leg2_json: serde_json::Value = serde_json::from_slice(&only_legacy2.stdout).unwrap();
+    assert_eq!(
+        leg2_json["findings"][0]["file"], "packages/legacy2/kept.ts",
+        "packages/legacy must not skip packages/legacy2: {leg2_json}"
+    );
+
+    // 5. Running from inside a subdirectory CWD (`cd packages/web && sniff --only src .`)
+    //    AND from a parent CWD (`cd parent && sniff --only src/types <repo_name>`) must resolve
+    //    `--only` against the canonical target path, not broken CWD-relative paths.
+    let sub_cwd_out = run_sniff(
+        &root.join("packages/web"),
+        &[
+            "--skip-dotenv",
+            "--offline",
+            "--check",
+            "contracts",
+            "--only",
+            "src",
+            "--format",
+            "json",
+            ".",
+        ],
+        &[],
+    );
+    assert_eq!(
+        sub_cwd_out.status.code(),
+        Some(1),
+        "stderr: {}",
+        String::from_utf8_lossy(&sub_cwd_out.stderr)
+    );
+    let sub_cwd_json: serde_json::Value = serde_json::from_slice(&sub_cwd_out.stdout).unwrap();
+    assert_eq!(
+        sub_cwd_json["findings"][0]["file"],
+        "packages/web/src/café bug.py"
+    );
+
+    let parent_dir = root.parent().unwrap();
+    let repo_name = root.file_name().unwrap().to_str().unwrap();
+    let parent_cwd_out = run_sniff(
+        parent_dir,
+        &[
+            "--skip-dotenv",
+            "--offline",
+            "--check",
+            "contracts",
+            "--only",
+            "src/types",
+            "--format",
+            "json",
+            repo_name,
+        ],
+        &[],
+    );
+    assert_eq!(
+        parent_cwd_out.status.code(),
+        Some(1),
+        "stderr: {}",
+        String::from_utf8_lossy(&parent_cwd_out.stderr)
+    );
+    let parent_cwd_json: serde_json::Value =
+        serde_json::from_slice(&parent_cwd_out.stdout).unwrap();
+    assert_eq!(
+        parent_cwd_json["findings"][0]["file"],
+        "src/types/explicit.ts"
+    );
+
+    // 6. `sniff --skip-dotenv --format json doctor packages/web` succeeds cleanly.
+    let doc_out = run_sniff(
+        root,
+        &[
+            "--skip-dotenv",
+            "--format",
+            "json",
+            "doctor",
+            "packages/web",
+        ],
+        &[],
+    );
+    assert_eq!(
+        doc_out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&doc_out.stderr)
+    );
+    let doc_json: serde_json::Value = serde_json::from_slice(&doc_out.stdout).unwrap();
+    assert_eq!(doc_json["config"]["ignore_entries"], 2);
+}
+
+#[test]
 fn all_oracle_errors_exit_two_instead_of_reporting_clean() {
     let tmp = TempDir::new().unwrap();
     std::fs::create_dir_all(tmp.path().join("src")).unwrap();
