@@ -109,10 +109,15 @@ runs:
         ACTION_REPO: ${{ github.action_repository }}
       run: |
         set -euo pipefail
+        if command -v python3 >/dev/null 2>&1 && python3 --version >/dev/null 2>&1; then
+          PYTHON=python3
+        else
+          PYTHON=python
+        fi
         dest_dir="${RUNNER_TEMP}/sniff-prebuilt"
         repo="${ACTION_REPO:-trysniff/sniff}"
         set +e
-        bin_path="$(python3 "${GITHUB_ACTION_PATH}/tools/action/download_binary.py" \
+        bin_path="$("$PYTHON" "${GITHUB_ACTION_PATH}/tools/action/download_binary.py" \
           --tag "${ACTION_REF:-}" \
           --runner-os "${RUNNER_OS}" \
           --runner-arch "${RUNNER_ARCH}" \
@@ -136,7 +141,12 @@ runs:
       shell: bash
       run: |
         set -euo pipefail
-        lock_hash="$(python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest()[:12])' "${GITHUB_ACTION_PATH}/Cargo.lock")"
+        if command -v python3 >/dev/null 2>&1 && python3 --version >/dev/null 2>&1; then
+          PYTHON=python3
+        else
+          PYTHON=python
+        fi
+        lock_hash="$("$PYTHON" -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest()[:12])' "${GITHUB_ACTION_PATH}/Cargo.lock")"
         src_hash="$(git -C "${GITHUB_ACTION_PATH}" rev-parse --short HEAD 2>/dev/null || echo "local")"
         exe="sniff"
         if [ "${RUNNER_OS}" = "Windows" ]; then
@@ -190,4 +200,9 @@ runs:
         GITHUB_TOKEN: ${{ inputs.github_token }}
       run: |
         set -euo pipefail
-        python3 "${GITHUB_ACTION_PATH}/tools/action/run_digest.py"
+        if command -v python3 >/dev/null 2>&1 && python3 --version >/dev/null 2>&1; then
+          PYTHON=python3
+        else
+          PYTHON=python
+        fi
+        "$PYTHON" "${GITHUB_ACTION_PATH}/tools/action/run_digest.py"
