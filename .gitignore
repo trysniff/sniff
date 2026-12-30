@@ -16,6 +16,7 @@ temp_kotlin_*/
 *.err.txt
 *-mock-port.txt
 sniff-report*.md
+sniff-report*.json
 .sniff-checkpoint.json
 .sniff-checkpoint.json.tmp
 .sniff-checkpoint-*.json

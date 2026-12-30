@@ -119,18 +119,14 @@ class BundleTests(unittest.TestCase):
                 archive.writestr(
                     item, b"changed" if item.filename == "bin/sniff" else data
                 )
-        (self.archive.parent / "SHA256SUMS").write_text(
-            f"{digest(self.archive.read_bytes())}  {self.archive.name}\n"
-        )
+        self.refresh_archive_checksum()
         with self.assertRaisesRegex(ValueError, "commitment"):
             verify(self.archive, TARGET, COMMIT, self.root / "extracted")
 
     def test_unsafe_entry_rejected_even_with_rehashed_archive(self):
         with zipfile.ZipFile(self.archive, "a") as archive:
             archive.writestr("../escape", b"escape")
-        (self.archive.parent / "SHA256SUMS").write_text(
-            f"{digest(self.archive.read_bytes())}  {self.archive.name}\n"
-        )
+        self.refresh_archive_checksum()
         with self.assertRaisesRegex(ValueError, "Unsafe"):
             verify(self.archive, TARGET, COMMIT, self.root / "extracted")
         self.assertFalse((self.root.parent / "escape").exists())
@@ -142,9 +138,7 @@ class BundleTests(unittest.TestCase):
                 self.archive.write_bytes(original)
                 with zipfile.ZipFile(self.archive, "a") as archive:
                     archive.writestr(name, b"escape")
-                (self.archive.parent / "SHA256SUMS").write_text(
-                    f"{digest(self.archive.read_bytes())}  {self.archive.name}\n"
-                )
+                self.refresh_archive_checksum()
                 with self.assertRaisesRegex(ValueError, "Unsafe"):
                     verify(self.archive, TARGET, COMMIT, self.root / "extracted")
                 self.assertFalse((self.root / "extracted").exists())
@@ -187,8 +181,8 @@ class BundleTests(unittest.TestCase):
         self.refresh_archive_checksum()
 
     def refresh_archive_checksum(self):
-        (self.archive.parent / "SHA256SUMS").write_text(
-            f"{digest(self.archive.read_bytes())}  {self.archive.name}\n"
+        (self.archive.parent / "SHA256SUMS").write_bytes(
+            f"{digest(self.archive.read_bytes())}  {self.archive.name}\n".encode("ascii")
         )
 
     def test_portable_paths_rejected_before_any_extraction(self):
@@ -284,9 +278,7 @@ class BundleTests(unittest.TestCase):
                 if item.filename == "bin/sniff":
                     item.external_attr = (stat.S_IFREG | 0o4755) << 16
                 archive.writestr(item, data)
-        (self.archive.parent / "SHA256SUMS").write_text(
-            f"{digest(self.archive.read_bytes())}  {self.archive.name}\n"
-        )
+        self.refresh_archive_checksum()
         with self.assertRaisesRegex(ValueError, "permissions"):
             verify(self.archive, TARGET, COMMIT, self.root / "extracted")
         self.assertFalse((self.root / "extracted").exists())
@@ -324,6 +316,18 @@ class BundleTests(unittest.TestCase):
         self.assertNotEqual(first["documentNamespace"], rebuilt["documentNamespace"])
         repeated = source_sbom(METADATA, LOCK, COMMIT, TARGET, 0, "bin/sniff", "f" * 64)
         self.assertEqual(first, repeated)
+
+
+    def test_sha256sums_uses_lf_and_bounded_zip_read_enforces_cap(self):
+        sums_bytes = (self.archive.parent / "SHA256SUMS").read_bytes()
+        self.assertNotIn(b"\r\n", sums_bytes)
+        self.assertTrue(sums_bytes.endswith(b"\n"))
+
+        with zipfile.ZipFile(self.archive, "r") as zf:
+            with self.assertRaisesRegex(ValueError, "size limit"):
+                from bundle import bounded_zip_read
+
+                bounded_zip_read(zf, "manifest.json", 4)
 
 
 if __name__ == "__main__":
