@@ -1995,76 +1995,121 @@ fn resource_is_safely_managed(
         return true;
     }
     // Propagate through up to 4 hops of Gamma merges (`if opened: try: content = self.open(...)`),
-    // method-chaining transforms (`conn = conn.execution_options(...)`), and wrapper constructors
-    // (`return File(open(...))` transferring ownership to the caller).
-    for hop in 0..4 {
-        let mut derived_ids = Vec::new();
+    // method-chaining transforms (`conn = conn.execution_options(...)`), and at most one wrapper
+    // constructor hop (`file_obj = open(...)` -> Gamma -> `FileStorage(file_obj)` -> Gamma ->
+    // `self.add(name, value)` or `return File(open(...))`) without transitively tainting multi-hop
+    // arbitrary function calls.
+    let mut raw_ids: HashSet<NodeId> = tracked_ids;
+    let mut wrapped_ids: HashSet<NodeId> = HashSet::new();
+    let is_non_owning_receiver_method = |callee: &str| {
+        matches!(
+            callee,
+            "read"
+                | "write"
+                | "readline"
+                | "readlines"
+                | "writelines"
+                | "flush"
+                | "seek"
+                | "tell"
+                | "json"
+                | "text"
+                | "fetchall"
+                | "fetchone"
+                | "fetchmany"
+                | "execute"
+                | "executemany"
+                | "send"
+                | "recv"
+                | "load"
+                | "loads"
+                | "dump"
+                | "dumps"
+                | "decode"
+                | "encode"
+        )
+    };
+    let is_resource_wrapper_callee = |callee: &str| {
+        let is_pascal_ctor = callee
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_uppercase())
+            && !matches!(
+                callee,
+                "DictReader"
+                    | "DictWriter"
+                    | "Reader"
+                    | "Writer"
+                    | "Scanner"
+                    | "Parser"
+                    | "Loader"
+                    | "SafeLoader"
+                    | "FullLoader"
+                    | "Dumper"
+                    | "SafeDumper"
+                    | "Path"
+                    | "PurePath"
+            );
+        is_pascal_ctor
+            || matches!(
+                callee,
+                "new"
+                    | "from"
+                    | "from_file"
+                    | "from_raw_fd"
+                    | "fdopen"
+                    | "wrap_file"
+                    | "wrap_socket"
+                    | "make_response"
+                    | "open"
+            )
+    };
+    for _ in 0..4 {
+        let mut next_raw = Vec::new();
+        let mut next_wrapped = Vec::new();
         for n in &func.nodes {
             match &n.op {
                 RvsdgOp::Gamma {
                     then_val, else_val, ..
-                } if tracked_ids.contains(then_val) || tracked_ids.contains(else_val) => {
-                    derived_ids.push(n.id);
+                } => {
+                    if raw_ids.contains(then_val) || raw_ids.contains(else_val) {
+                        next_raw.push(n.id);
+                    } else if wrapped_ids.contains(then_val) || wrapped_ids.contains(else_val) {
+                        next_wrapped.push(n.id);
+                    }
                 }
                 RvsdgOp::Call {
                     callee,
                     receiver,
                     args,
+                    kwargs,
                     ..
-                } if (receiver.is_some_and(|r| tracked_ids.contains(&r))
-                    && !matches!(
-                        callee.as_str(),
-                        "read"
-                            | "write"
-                            | "readline"
-                            | "readlines"
-                            | "writelines"
-                            | "flush"
-                            | "seek"
-                            | "tell"
-                            | "json"
-                            | "text"
-                            | "fetchall"
-                            | "fetchone"
-                            | "fetchmany"
-                            | "execute"
-                            | "executemany"
-                            | "send"
-                            | "recv"
-                            | "load"
-                            | "loads"
-                            | "dump"
-                            | "dumps"
-                            | "decode"
-                            | "encode"
-                    ))
-                    || (hop == 0
-                        && !matches!(
-                            callee.as_str(),
-                            "load"
-                                | "loads"
-                                | "safe_load"
-                                | "read"
-                                | "readline"
-                                | "readlines"
-                                | "reader"
-                                | "parse"
-                                | "dump"
-                                | "dumps"
-                        )
-                        && args.iter().any(|a| tracked_ids.contains(a))) =>
-                {
-                    derived_ids.push(n.id);
+                } => {
+                    if receiver.is_some_and(|r| raw_ids.contains(&r))
+                        && !is_non_owning_receiver_method(callee.as_str())
+                    {
+                        next_raw.push(n.id);
+                    } else if (receiver.is_some_and(|r| wrapped_ids.contains(&r))
+                        && !is_non_owning_receiver_method(callee.as_str()))
+                        || (is_resource_wrapper_callee(callee.as_str())
+                            && (args.iter().any(|a| raw_ids.contains(a))
+                                || kwargs.iter().any(|(_, v)| raw_ids.contains(v))))
+                    {
+                        next_wrapped.push(n.id);
+                    }
                 }
                 _ => {}
             }
         }
-        let before_len = tracked_ids.len();
-        tracked_ids.extend(derived_ids);
-        if tracked_ids.len() == before_len {
+        let before = (raw_ids.len(), wrapped_ids.len());
+        raw_ids.extend(next_raw);
+        wrapped_ids.extend(next_wrapped);
+        if (raw_ids.len(), wrapped_ids.len()) == before {
             break;
         }
     }
+    let mut tracked_ids = raw_ids;
+    tracked_ids.extend(wrapped_ids);
 
     // 0. Consumed by a `with`/`async with` context manager (`func.awaited_nodes`)!
     if func.awaited_nodes.iter().any(|id| tracked_ids.contains(id)) {
@@ -2146,9 +2191,11 @@ fn resource_is_safely_managed(
             callee,
             receiver,
             args,
+            kwargs,
             ..
         } = &node.op
-            && args.iter().any(|a| tracked_ids.contains(a))
+            && (args.iter().any(|a| tracked_ids.contains(a))
+                || kwargs.iter().any(|(_, v)| tracked_ids.contains(v)))
         {
             let is_ownership_helper = callee == "fdopen"
                 || callee == "wrap_file"
@@ -2257,7 +2304,7 @@ fn resource_is_safely_managed(
     false
 }
 
-fn is_self_or_this_op(op: &RvsdgOp) -> bool {
+pub(crate) fn is_self_or_this_op(op: &RvsdgOp) -> bool {
     matches!(
         op,
         RvsdgOp::Param { name, .. } if name == "self" || name == "this" || name == "cls"

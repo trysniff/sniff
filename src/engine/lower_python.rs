@@ -63,6 +63,7 @@ pub(crate) fn lower_python_file(file_path: &str, source: &str) -> Option<FileIr>
             _ => {}
         }
     }
+    refine_py_const_map_keys(&module.body, &mut const_map_keys);
 
     let empty_literal_attrs: HashMap<String, Vec<String>> = HashMap::new();
     for stmt in &module.body {
@@ -441,12 +442,891 @@ fn extract_const_dict_keys(expr: &Expr) -> Option<Vec<String>> {
                     && let Constant::Str(s) = &c.value
                 {
                     keys.push(s.clone());
+                } else {
+                    // Spread (`{**other, ...}`) or dynamic key means key set is not closed.
+                    return None;
                 }
             }
             (!keys.is_empty()).then_some(keys)
         }
         _ => None,
     }
+}
+
+/// Refines module-level `const_map_keys` by walking the entire module AST for dict mutations:
+/// - Module-level literal key additions (`reloader_loops["auto"] = ...`, `d.setdefault("k", v)`,
+///   `d.update({"k": v})`, `d |= {"k": v}` — including inside module-level `if`/`try`/`with`)
+///   are merged into `const_map_keys`.
+/// - Dynamic key assignments, deletions, unanalyzable `.update(...)`/reassignments, or ANY
+///   mutation inside a loop/function/class invalidate the map from `const_map_keys` so mutable
+///   registries never produce false-positive `DictKeyPresent` violations.
+fn refine_py_const_map_keys(stmts: &[Stmt], const_map_keys: &mut HashMap<String, Vec<String>>) {
+    if const_map_keys.is_empty() {
+        return;
+    }
+
+    fn merge_keys(map: &mut HashMap<String, Vec<String>>, name: &str, new_keys: Vec<String>) {
+        if let Some(existing) = map.get_mut(name) {
+            for k in new_keys {
+                if !existing.contains(&k) {
+                    existing.push(k);
+                }
+            }
+        }
+    }
+
+    fn collect_global_names(stmts: &[Stmt], out: &mut HashSet<String>) {
+        for stmt in stmts {
+            match stmt {
+                Stmt::Global(g) => {
+                    for name in &g.names {
+                        out.insert(name.to_string());
+                    }
+                }
+                Stmt::If(i) => {
+                    collect_global_names(&i.body, out);
+                    collect_global_names(&i.orelse, out);
+                }
+                Stmt::Try(t) => {
+                    collect_global_names(&t.body, out);
+                    for h in &t.handlers {
+                        let rustpython_ast::ExceptHandler::ExceptHandler(eh) = h;
+                        collect_global_names(&eh.body, out);
+                    }
+                    collect_global_names(&t.orelse, out);
+                    collect_global_names(&t.finalbody, out);
+                }
+                Stmt::TryStar(t) => {
+                    collect_global_names(&t.body, out);
+                    for h in &t.handlers {
+                        let rustpython_ast::ExceptHandler::ExceptHandler(eh) = h;
+                        collect_global_names(&eh.body, out);
+                    }
+                    collect_global_names(&t.orelse, out);
+                    collect_global_names(&t.finalbody, out);
+                }
+                Stmt::With(w) => collect_global_names(&w.body, out),
+                Stmt::AsyncWith(w) => collect_global_names(&w.body, out),
+                Stmt::For(f) => {
+                    collect_global_names(&f.body, out);
+                    collect_global_names(&f.orelse, out);
+                }
+                Stmt::AsyncFor(f) => {
+                    collect_global_names(&f.body, out);
+                    collect_global_names(&f.orelse, out);
+                }
+                Stmt::While(w) => {
+                    collect_global_names(&w.body, out);
+                    collect_global_names(&w.orelse, out);
+                }
+                Stmt::Match(m) => {
+                    for c in &m.cases {
+                        collect_global_names(&c.body, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn scan_expr_for_mutations(
+        expr: &Expr,
+        in_lexical_scope: bool,
+        allow_literal_merge: bool,
+        shadowed: &HashSet<String>,
+        globals: &HashSet<String>,
+        map: &mut HashMap<String, Vec<String>>,
+    ) {
+        struct ExprMutScanner<'a> {
+            in_lexical_scope: bool,
+            allow_literal_merge: bool,
+            shadowed: &'a HashSet<String>,
+            globals: &'a HashSet<String>,
+            map: &'a mut HashMap<String, Vec<String>>,
+        }
+        impl rustpython_ast::Visitor for ExprMutScanner<'_> {
+            fn visit_expr_lambda(&mut self, node: rustpython_ast::ExprLambda) {
+                // Default argument expressions evaluate in the enclosing scope; only the body
+                // runs inside the deferred lambda scope.
+                let prev_scope = self.in_lexical_scope;
+                let prev_merge = self.allow_literal_merge;
+                self.allow_literal_merge = false;
+                for arg in node
+                    .args
+                    .posonlyargs
+                    .iter()
+                    .chain(node.args.args.iter())
+                    .chain(node.args.kwonlyargs.iter())
+                {
+                    if let Some(def) = &arg.default {
+                        self.visit_expr(def.as_ref().clone());
+                    }
+                }
+                self.in_lexical_scope = true;
+                self.visit_expr(*node.body);
+                self.in_lexical_scope = prev_scope;
+                self.allow_literal_merge = prev_merge;
+            }
+            fn visit_expr_named_expr(&mut self, node: rustpython_ast::ExprNamedExpr) {
+                handle_assign_target(
+                    node.target.as_ref(),
+                    None,
+                    self.in_lexical_scope,
+                    false,
+                    self.shadowed,
+                    self.globals,
+                    self.map,
+                );
+                self.generic_visit_expr_named_expr(node);
+            }
+            fn visit_expr_call(&mut self, node: rustpython_ast::ExprCall) {
+                if let Expr::Attribute(attr) = node.func.as_ref()
+                    && let Expr::Name(n) = attr.value.as_ref()
+                {
+                    let name = n.id.as_str();
+                    if !self.shadowed.contains(name) && self.map.contains_key(name) {
+                        match attr.attr.as_str() {
+                            "setdefault" if self.allow_literal_merge => {
+                                if let Some(Expr::Constant(c)) = node.args.first()
+                                    && let Constant::Str(k) = &c.value
+                                {
+                                    merge_keys(self.map, name, vec![k.clone()]);
+                                } else {
+                                    self.map.remove(name);
+                                }
+                            }
+                            "update" if self.allow_literal_merge => {
+                                if node.args.len() == 1
+                                    && node.keywords.is_empty()
+                                    && let Some(keys) = extract_const_dict_keys(&node.args[0])
+                                {
+                                    merge_keys(self.map, name, keys);
+                                } else if node.args.is_empty()
+                                    && !node.keywords.is_empty()
+                                    && node.keywords.iter().all(|kw| kw.arg.is_some())
+                                {
+                                    let keys = node
+                                        .keywords
+                                        .iter()
+                                        .filter_map(|kw| kw.arg.as_ref().map(|a| a.to_string()))
+                                        .collect();
+                                    merge_keys(self.map, name, keys);
+                                } else {
+                                    self.map.remove(name);
+                                }
+                            }
+                            "update" | "setdefault" | "pop" | "popitem" | "clear"
+                            | "__setitem__" | "__delitem__" => {
+                                self.map.remove(name);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                self.generic_visit_expr_call(node);
+            }
+        }
+        let mut scanner = ExprMutScanner {
+            in_lexical_scope,
+            allow_literal_merge,
+            shadowed,
+            globals,
+            map,
+        };
+        rustpython_ast::Visitor::visit_expr(&mut scanner, expr.clone());
+    }
+
+    fn handle_assign_target(
+        target: &Expr,
+        rhs: Option<&Expr>,
+        in_lexical_scope: bool,
+        allow_literal_merge: bool,
+        shadowed: &HashSet<String>,
+        globals: &HashSet<String>,
+        map: &mut HashMap<String, Vec<String>>,
+    ) {
+        match target {
+            Expr::Subscript(sub) => {
+                if let Expr::Name(n) = sub.value.as_ref() {
+                    let name = n.id.as_str();
+                    if !shadowed.contains(name) && map.contains_key(name) {
+                        if allow_literal_merge
+                            && let Expr::Constant(c) = sub.slice.as_ref()
+                            && let Constant::Str(k) = &c.value
+                        {
+                            merge_keys(map, name, vec![k.clone()]);
+                        } else {
+                            map.remove(name);
+                        }
+                    }
+                }
+            }
+            Expr::Name(n) => {
+                let name = n.id.as_str();
+                if (!in_lexical_scope || globals.contains(name))
+                    && !shadowed.contains(name)
+                    && map.contains_key(name)
+                {
+                    if allow_literal_merge
+                        && let Some(val) = rhs
+                        && let Some(keys) = extract_const_dict_keys(val)
+                    {
+                        merge_keys(map, name, keys);
+                    } else {
+                        map.remove(name);
+                    }
+                }
+            }
+            Expr::Tuple(t) => {
+                for elt in &t.elts {
+                    handle_assign_target(
+                        elt,
+                        None,
+                        in_lexical_scope,
+                        allow_literal_merge,
+                        shadowed,
+                        globals,
+                        map,
+                    );
+                }
+            }
+            Expr::List(l) => {
+                for elt in &l.elts {
+                    handle_assign_target(
+                        elt,
+                        None,
+                        in_lexical_scope,
+                        allow_literal_merge,
+                        shadowed,
+                        globals,
+                        map,
+                    );
+                }
+            }
+            Expr::Starred(s) => {
+                handle_assign_target(
+                    &s.value,
+                    None,
+                    in_lexical_scope,
+                    allow_literal_merge,
+                    shadowed,
+                    globals,
+                    map,
+                );
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_delete_target(
+        target: &Expr,
+        in_lexical_scope: bool,
+        shadowed: &HashSet<String>,
+        globals: &HashSet<String>,
+        map: &mut HashMap<String, Vec<String>>,
+    ) {
+        match target {
+            Expr::Subscript(sub) => {
+                if let Expr::Name(n) = sub.value.as_ref()
+                    && !shadowed.contains(n.id.as_str())
+                {
+                    map.remove(n.id.as_str());
+                }
+            }
+            Expr::Name(n)
+                if (!in_lexical_scope || globals.contains(n.id.as_str()))
+                    && !shadowed.contains(n.id.as_str()) =>
+            {
+                map.remove(n.id.as_str());
+            }
+            Expr::Tuple(t) => {
+                for elt in &t.elts {
+                    handle_delete_target(elt, in_lexical_scope, shadowed, globals, map);
+                }
+            }
+            Expr::List(l) => {
+                for elt in &l.elts {
+                    handle_delete_target(elt, in_lexical_scope, shadowed, globals, map);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn scan_stmts(
+        stmts: &[Stmt],
+        in_lexical_scope: bool,
+        allow_literal_merge: bool,
+        shadowed: &HashSet<String>,
+        globals: &HashSet<String>,
+        map: &mut HashMap<String, Vec<String>>,
+    ) {
+        if map.is_empty() {
+            return;
+        }
+        for stmt in stmts {
+            match stmt {
+                Stmt::Assign(a) => {
+                    scan_expr_for_mutations(
+                        &a.value,
+                        in_lexical_scope,
+                        allow_literal_merge,
+                        shadowed,
+                        globals,
+                        map,
+                    );
+                    for target in &a.targets {
+                        handle_assign_target(
+                            target,
+                            Some(&a.value),
+                            in_lexical_scope,
+                            allow_literal_merge,
+                            shadowed,
+                            globals,
+                            map,
+                        );
+                    }
+                }
+                Stmt::AnnAssign(a) => {
+                    if let Some(val) = a.value.as_deref() {
+                        scan_expr_for_mutations(
+                            val,
+                            in_lexical_scope,
+                            allow_literal_merge,
+                            shadowed,
+                            globals,
+                            map,
+                        );
+                        handle_assign_target(
+                            a.target.as_ref(),
+                            Some(val),
+                            in_lexical_scope,
+                            allow_literal_merge,
+                            shadowed,
+                            globals,
+                            map,
+                        );
+                    }
+                }
+                Stmt::AugAssign(aug) => {
+                    scan_expr_for_mutations(
+                        &aug.value,
+                        in_lexical_scope,
+                        allow_literal_merge,
+                        shadowed,
+                        globals,
+                        map,
+                    );
+                    match aug.target.as_ref() {
+                        Expr::Name(n) => {
+                            let name = n.id.as_str();
+                            if (!in_lexical_scope || globals.contains(name))
+                                && !shadowed.contains(name)
+                                && map.contains_key(name)
+                            {
+                                if allow_literal_merge
+                                    && matches!(aug.op, Operator::BitOr)
+                                    && let Some(keys) = extract_const_dict_keys(&aug.value)
+                                {
+                                    merge_keys(map, name, keys);
+                                } else {
+                                    map.remove(name);
+                                }
+                            }
+                        }
+                        Expr::Subscript(sub) => {
+                            if let Expr::Name(n) = sub.value.as_ref()
+                                && !shadowed.contains(n.id.as_str())
+                            {
+                                map.remove(n.id.as_str());
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                Stmt::Delete(d) => {
+                    for target in &d.targets {
+                        handle_delete_target(target, in_lexical_scope, shadowed, globals, map);
+                    }
+                }
+                Stmt::Expr(e) => {
+                    scan_expr_for_mutations(
+                        &e.value,
+                        in_lexical_scope,
+                        allow_literal_merge,
+                        shadowed,
+                        globals,
+                        map,
+                    );
+                }
+                Stmt::Return(r) => {
+                    if let Some(v) = &r.value {
+                        scan_expr_for_mutations(
+                            v,
+                            in_lexical_scope,
+                            allow_literal_merge,
+                            shadowed,
+                            globals,
+                            map,
+                        );
+                    }
+                }
+                Stmt::If(i) => {
+                    scan_expr_for_mutations(
+                        &i.test,
+                        in_lexical_scope,
+                        allow_literal_merge,
+                        shadowed,
+                        globals,
+                        map,
+                    );
+                    scan_stmts(
+                        &i.body,
+                        in_lexical_scope,
+                        allow_literal_merge,
+                        shadowed,
+                        globals,
+                        map,
+                    );
+                    scan_stmts(
+                        &i.orelse,
+                        in_lexical_scope,
+                        allow_literal_merge,
+                        shadowed,
+                        globals,
+                        map,
+                    );
+                }
+                Stmt::Try(t) => {
+                    scan_stmts(
+                        &t.body,
+                        in_lexical_scope,
+                        allow_literal_merge,
+                        shadowed,
+                        globals,
+                        map,
+                    );
+                    for h in &t.handlers {
+                        let rustpython_ast::ExceptHandler::ExceptHandler(eh) = h;
+                        scan_stmts(
+                            &eh.body,
+                            in_lexical_scope,
+                            allow_literal_merge,
+                            shadowed,
+                            globals,
+                            map,
+                        );
+                    }
+                    scan_stmts(
+                        &t.orelse,
+                        in_lexical_scope,
+                        allow_literal_merge,
+                        shadowed,
+                        globals,
+                        map,
+                    );
+                    scan_stmts(
+                        &t.finalbody,
+                        in_lexical_scope,
+                        allow_literal_merge,
+                        shadowed,
+                        globals,
+                        map,
+                    );
+                }
+                Stmt::TryStar(t) => {
+                    scan_stmts(
+                        &t.body,
+                        in_lexical_scope,
+                        allow_literal_merge,
+                        shadowed,
+                        globals,
+                        map,
+                    );
+                    for h in &t.handlers {
+                        let rustpython_ast::ExceptHandler::ExceptHandler(eh) = h;
+                        scan_stmts(
+                            &eh.body,
+                            in_lexical_scope,
+                            allow_literal_merge,
+                            shadowed,
+                            globals,
+                            map,
+                        );
+                    }
+                    scan_stmts(
+                        &t.orelse,
+                        in_lexical_scope,
+                        allow_literal_merge,
+                        shadowed,
+                        globals,
+                        map,
+                    );
+                    scan_stmts(
+                        &t.finalbody,
+                        in_lexical_scope,
+                        allow_literal_merge,
+                        shadowed,
+                        globals,
+                        map,
+                    );
+                }
+                Stmt::With(w) => {
+                    for item in &w.items {
+                        scan_expr_for_mutations(
+                            &item.context_expr,
+                            in_lexical_scope,
+                            allow_literal_merge,
+                            shadowed,
+                            globals,
+                            map,
+                        );
+                        if let Some(opt_vars) = item.optional_vars.as_deref() {
+                            handle_assign_target(
+                                opt_vars,
+                                None,
+                                in_lexical_scope,
+                                false,
+                                shadowed,
+                                globals,
+                                map,
+                            );
+                        }
+                    }
+                    scan_stmts(
+                        &w.body,
+                        in_lexical_scope,
+                        allow_literal_merge,
+                        shadowed,
+                        globals,
+                        map,
+                    );
+                }
+                Stmt::AsyncWith(w) => {
+                    for item in &w.items {
+                        scan_expr_for_mutations(
+                            &item.context_expr,
+                            in_lexical_scope,
+                            allow_literal_merge,
+                            shadowed,
+                            globals,
+                            map,
+                        );
+                        if let Some(opt_vars) = item.optional_vars.as_deref() {
+                            handle_assign_target(
+                                opt_vars,
+                                None,
+                                in_lexical_scope,
+                                false,
+                                shadowed,
+                                globals,
+                                map,
+                            );
+                        }
+                    }
+                    scan_stmts(
+                        &w.body,
+                        in_lexical_scope,
+                        allow_literal_merge,
+                        shadowed,
+                        globals,
+                        map,
+                    );
+                }
+                Stmt::Match(m) => {
+                    scan_expr_for_mutations(
+                        &m.subject,
+                        in_lexical_scope,
+                        allow_literal_merge,
+                        shadowed,
+                        globals,
+                        map,
+                    );
+                    for c in &m.cases {
+                        if let Some(g) = &c.guard {
+                            scan_expr_for_mutations(
+                                g,
+                                in_lexical_scope,
+                                allow_literal_merge,
+                                shadowed,
+                                globals,
+                                map,
+                            );
+                        }
+                        scan_stmts(
+                            &c.body,
+                            in_lexical_scope,
+                            allow_literal_merge,
+                            shadowed,
+                            globals,
+                            map,
+                        );
+                    }
+                }
+                // Python loops do not introduce a new lexical scope, so reassignments to a
+                // module-level dict inside a module-level loop still mutate the module binding.
+                Stmt::For(f) => {
+                    scan_expr_for_mutations(
+                        &f.iter,
+                        in_lexical_scope,
+                        false,
+                        shadowed,
+                        globals,
+                        map,
+                    );
+                    handle_assign_target(
+                        f.target.as_ref(),
+                        None,
+                        in_lexical_scope,
+                        false,
+                        shadowed,
+                        globals,
+                        map,
+                    );
+                    scan_stmts(&f.body, in_lexical_scope, false, shadowed, globals, map);
+                    scan_stmts(&f.orelse, in_lexical_scope, false, shadowed, globals, map);
+                }
+                Stmt::AsyncFor(f) => {
+                    scan_expr_for_mutations(
+                        &f.iter,
+                        in_lexical_scope,
+                        false,
+                        shadowed,
+                        globals,
+                        map,
+                    );
+                    handle_assign_target(
+                        f.target.as_ref(),
+                        None,
+                        in_lexical_scope,
+                        false,
+                        shadowed,
+                        globals,
+                        map,
+                    );
+                    scan_stmts(&f.body, in_lexical_scope, false, shadowed, globals, map);
+                    scan_stmts(&f.orelse, in_lexical_scope, false, shadowed, globals, map);
+                }
+                Stmt::While(w) => {
+                    scan_expr_for_mutations(
+                        &w.test,
+                        in_lexical_scope,
+                        false,
+                        shadowed,
+                        globals,
+                        map,
+                    );
+                    scan_stmts(&w.body, in_lexical_scope, false, shadowed, globals, map);
+                    scan_stmts(&w.orelse, in_lexical_scope, false, shadowed, globals, map);
+                }
+                Stmt::Import(imp) => {
+                    for alias in &imp.names {
+                        let local =
+                            alias
+                                .asname
+                                .as_ref()
+                                .map(|a| a.as_str())
+                                .unwrap_or_else(|| {
+                                    alias
+                                        .name
+                                        .as_str()
+                                        .split('.')
+                                        .next()
+                                        .unwrap_or(alias.name.as_str())
+                                });
+                        if (!in_lexical_scope || globals.contains(local))
+                            && !shadowed.contains(local)
+                        {
+                            map.remove(local);
+                        }
+                    }
+                }
+                Stmt::ImportFrom(imp) => {
+                    for alias in &imp.names {
+                        let local = alias
+                            .asname
+                            .as_ref()
+                            .map(|a| a.as_str())
+                            .unwrap_or_else(|| alias.name.as_str());
+                        if (!in_lexical_scope || globals.contains(local))
+                            && !shadowed.contains(local)
+                        {
+                            map.remove(local);
+                        }
+                    }
+                }
+                Stmt::Assert(a) => {
+                    scan_expr_for_mutations(
+                        &a.test,
+                        in_lexical_scope,
+                        false,
+                        shadowed,
+                        globals,
+                        map,
+                    );
+                    if let Some(msg) = a.msg.as_deref() {
+                        scan_expr_for_mutations(
+                            msg,
+                            in_lexical_scope,
+                            false,
+                            shadowed,
+                            globals,
+                            map,
+                        );
+                    }
+                }
+                Stmt::Raise(r) => {
+                    if let Some(exc) = r.exc.as_deref() {
+                        scan_expr_for_mutations(
+                            exc,
+                            in_lexical_scope,
+                            false,
+                            shadowed,
+                            globals,
+                            map,
+                        );
+                    }
+                    if let Some(cause) = r.cause.as_deref() {
+                        scan_expr_for_mutations(
+                            cause,
+                            in_lexical_scope,
+                            false,
+                            shadowed,
+                            globals,
+                            map,
+                        );
+                    }
+                }
+                Stmt::FunctionDef(f) => {
+                    for dec in &f.decorator_list {
+                        scan_expr_for_mutations(
+                            dec,
+                            in_lexical_scope,
+                            false,
+                            shadowed,
+                            globals,
+                            map,
+                        );
+                    }
+                    let mut child_globals = HashSet::new();
+                    collect_global_names(&f.body, &mut child_globals);
+                    let mut child_shadowed = shadowed.clone();
+                    for a in f
+                        .args
+                        .posonlyargs
+                        .iter()
+                        .chain(f.args.args.iter())
+                        .chain(f.args.kwonlyargs.iter())
+                    {
+                        if let Some(def) = a.default.as_deref() {
+                            scan_expr_for_mutations(
+                                def,
+                                in_lexical_scope,
+                                false,
+                                shadowed,
+                                globals,
+                                map,
+                            );
+                        }
+                        child_shadowed.insert(a.def.arg.to_string());
+                    }
+                    if let Some(va) = &f.args.vararg {
+                        child_shadowed.insert(va.arg.to_string());
+                    }
+                    if let Some(ka) = &f.args.kwarg {
+                        child_shadowed.insert(ka.arg.to_string());
+                    }
+                    for g in &child_globals {
+                        child_shadowed.remove(g);
+                    }
+                    scan_stmts(&f.body, true, false, &child_shadowed, &child_globals, map);
+                }
+                Stmt::AsyncFunctionDef(f) => {
+                    for dec in &f.decorator_list {
+                        scan_expr_for_mutations(
+                            dec,
+                            in_lexical_scope,
+                            false,
+                            shadowed,
+                            globals,
+                            map,
+                        );
+                    }
+                    let mut child_globals = HashSet::new();
+                    collect_global_names(&f.body, &mut child_globals);
+                    let mut child_shadowed = shadowed.clone();
+                    for a in f
+                        .args
+                        .posonlyargs
+                        .iter()
+                        .chain(f.args.args.iter())
+                        .chain(f.args.kwonlyargs.iter())
+                    {
+                        if let Some(def) = a.default.as_deref() {
+                            scan_expr_for_mutations(
+                                def,
+                                in_lexical_scope,
+                                false,
+                                shadowed,
+                                globals,
+                                map,
+                            );
+                        }
+                        child_shadowed.insert(a.def.arg.to_string());
+                    }
+                    if let Some(va) = &f.args.vararg {
+                        child_shadowed.insert(va.arg.to_string());
+                    }
+                    if let Some(ka) = &f.args.kwarg {
+                        child_shadowed.insert(ka.arg.to_string());
+                    }
+                    for g in &child_globals {
+                        child_shadowed.remove(g);
+                    }
+                    scan_stmts(&f.body, true, false, &child_shadowed, &child_globals, map);
+                }
+                Stmt::ClassDef(cls) => {
+                    for dec in &cls.decorator_list {
+                        scan_expr_for_mutations(
+                            dec,
+                            in_lexical_scope,
+                            false,
+                            shadowed,
+                            globals,
+                            map,
+                        );
+                    }
+                    for base in &cls.bases {
+                        scan_expr_for_mutations(
+                            base,
+                            in_lexical_scope,
+                            false,
+                            shadowed,
+                            globals,
+                            map,
+                        );
+                    }
+                    for kw in &cls.keywords {
+                        scan_expr_for_mutations(
+                            &kw.value,
+                            in_lexical_scope,
+                            false,
+                            shadowed,
+                            globals,
+                            map,
+                        );
+                    }
+                    let mut child_globals = HashSet::new();
+                    collect_global_names(&cls.body, &mut child_globals);
+                    scan_stmts(&cls.body, true, false, shadowed, &child_globals, map);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let empty = HashSet::new();
+    scan_stmts(stmts, false, true, &empty, &empty, const_map_keys);
 }
 
 fn extract_py_literal_strings(

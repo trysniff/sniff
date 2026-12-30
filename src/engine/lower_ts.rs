@@ -525,15 +525,25 @@ fn lower_decl(
                         }
                     }
                     Expression::ObjectExpression(obj) => {
-                        let keys: Vec<String> = obj
-                            .properties
-                            .iter()
-                            .filter_map(|p| match p {
-                                ObjectPropertyKind::ObjectProperty(op) => prop_key_name(&op.key),
-                                _ => None,
-                            })
-                            .collect();
-                        if !keys.is_empty() {
+                        let mut keys = Vec::new();
+                        let mut closed = true;
+                        for p in &obj.properties {
+                            match p {
+                                ObjectPropertyKind::ObjectProperty(op) if !op.computed => {
+                                    if let Some(k) = prop_key_name(&op.key) {
+                                        keys.push(k);
+                                    } else {
+                                        closed = false;
+                                        break;
+                                    }
+                                }
+                                _ => {
+                                    closed = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if closed && !keys.is_empty() {
                             const_map_keys.insert(name, keys);
                         }
                     }
