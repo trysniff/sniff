@@ -1392,6 +1392,11 @@ pub fn run_doctor(
     let ctx = index_repository(&repo_root, &config.ignore, &HashSet::new())
         .map_err(std::io::Error::other)?;
     let oracle_res = OracleConfig::resolve(&repo_root, skip_dotenv);
+    if let Err(ref err) = oracle_res
+        && !err.starts_with("missing API key:")
+    {
+        return Err(err.clone().into());
+    }
 
     if format == ReportFormat::Json {
         let oracle_json = match oracle_res {

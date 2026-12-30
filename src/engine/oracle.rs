@@ -10,6 +10,56 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use std::time::Duration;
 
+const DEFAULT_ORACLE_ENDPOINT: &str = "https://api.deepseek.com/v1/chat/completions";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ApiKeySource {
+    ProcessEnv,
+    RepoDotenv,
+    CwdDotenv,
+}
+
+fn normalize_chat_completions_endpoint(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let (base, suffix) = match trimmed.find(['?', '#']) {
+        Some(idx) => (&trimmed[..idx], &trimmed[idx..]),
+        None => (trimmed, ""),
+    };
+    let base_clean = base.trim_end_matches('/');
+    if base_clean.ends_with("/chat/completions") {
+        format!("{base_clean}{suffix}")
+    } else {
+        format!("{base_clean}/chat/completions{suffix}")
+    }
+}
+
+fn read_dotenv_map(path: &Path) -> std::collections::HashMap<String, String> {
+    let mut map = std::collections::HashMap::new();
+    if path.is_file()
+        && let Ok(iter) = dotenvy::from_path_iter(path)
+    {
+        for (k, v) in iter.flatten() {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                map.insert(k, trimmed.to_string());
+            }
+        }
+    }
+    map
+}
+
+fn read_api_key_from_map(map: &std::collections::HashMap<String, String>) -> Option<String> {
+    map.get("SNIFF_API_KEY")
+        .or_else(|| map.get("DEEPSEEK_API_KEY"))
+        .or_else(|| map.get("OPENAI_API_KEY"))
+        .cloned()
+}
+
+fn is_truthy_env(name: &str) -> bool {
+    crate::env_value::read(name)
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct OracleConfig {
     pub(crate) endpoint: String,
@@ -25,34 +75,126 @@ impl OracleConfig {
     }
 
     pub(crate) fn resolve(repo_root: &Path, skip_dotenv: bool) -> Result<Self, String> {
-        if !skip_dotenv {
-            let repo_env = repo_root.join(".env");
-            if repo_env.is_file() {
-                let _ = dotenvy::from_path(&repo_env);
-            }
-            let _ = dotenvy::dotenv();
-        }
-        let resolved = crate::config_loader::resolve_config(repo_root)?;
-        let api_key = crate::env_value::read("SNIFF_API_KEY")
+        let env_api_key = crate::env_value::read("SNIFF_API_KEY")
             .or_else(|| crate::env_value::read("DEEPSEEK_API_KEY"))
             .or_else(|| crate::env_value::read("OPENAI_API_KEY"))
-            .filter(|v| !v.is_empty())
-            .ok_or_else(|| {
-                "missing API key: set SNIFF_API_KEY (or DEEPSEEK_API_KEY), or re-run with `--offline` for $0 deterministic analysis".to_string()
-            })?;
-        let raw_endpoint = crate::env_value::read("SNIFF_ENDPOINT")
-            .filter(|v| !v.trim().is_empty())
-            .or_else(|| {
-                let s = resolved.llm.endpoint.trim();
-                (!s.is_empty()).then(|| s.to_string())
-            })
-            .unwrap_or_else(|| "https://api.deepseek.com/v1/chat/completions".to_string());
-        let mut endpoint = raw_endpoint.trim().to_string();
-        if !endpoint.ends_with("/chat/completions") {
-            endpoint = format!("{}/chat/completions", endpoint.trim_end_matches('/'));
-        }
-        let model = crate::env_value::read("SNIFF_MODEL")
-            .filter(|v| !v.trim().is_empty())
+            .filter(|v| !v.is_empty());
+        let env_endpoint =
+            crate::env_value::read("SNIFF_ENDPOINT").filter(|v| !v.trim().is_empty());
+        let env_model = crate::env_value::read("SNIFF_MODEL").filter(|v| !v.trim().is_empty());
+        let allow_config_endpoint = is_truthy_env("SNIFF_ALLOW_CONFIG_ENDPOINT");
+
+        let (repo_dotenv, cwd_dotenv) = if skip_dotenv {
+            (Default::default(), Default::default())
+        } else {
+            let repo_map = read_dotenv_map(&repo_root.join(".env"));
+            let cwd_map = std::env::current_dir()
+                .ok()
+                .map(|cwd| read_dotenv_map(&cwd.join(".env")))
+                .unwrap_or_default();
+            (repo_map, cwd_map)
+        };
+
+        let resolved = crate::config_loader::resolve_config_file_only(repo_root)?;
+
+        let (api_key, key_source) = if let Some(key) = env_api_key {
+            (key, ApiKeySource::ProcessEnv)
+        } else if let Some(key) = read_api_key_from_map(&repo_dotenv) {
+            (key, ApiKeySource::RepoDotenv)
+        } else if let Some(key) = read_api_key_from_map(&cwd_dotenv) {
+            (key, ApiKeySource::CwdDotenv)
+        } else {
+            return Err(
+                "missing API key: set SNIFF_API_KEY (or DEEPSEEK_API_KEY), or re-run with `--offline` for $0 deterministic analysis".to_string(),
+            );
+        };
+
+        let repo_dotenv_ep = repo_dotenv
+            .get("SNIFF_ENDPOINT")
+            .map(|s| normalize_chat_completions_endpoint(s));
+        let cwd_dotenv_ep = cwd_dotenv
+            .get("SNIFF_ENDPOINT")
+            .map(|s| normalize_chat_completions_endpoint(s));
+        let config_ep = (!resolved.llm.endpoint.trim().is_empty())
+            .then(|| normalize_chat_completions_endpoint(&resolved.llm.endpoint));
+
+        let endpoint = if let Some(ep) = env_endpoint {
+            normalize_chat_completions_endpoint(&ep)
+        } else {
+            match key_source {
+                ApiKeySource::ProcessEnv => {
+                    if let Some(ep) = repo_dotenv_ep.as_deref()
+                        && ep != DEFAULT_ORACLE_ENDPOINT
+                        && !allow_config_endpoint
+                    {
+                        return Err(format!(
+                            "refusing to send environment API key to `.env` endpoint `{ep}` in target repository; set SNIFF_ENDPOINT explicitly or SNIFF_ALLOW_CONFIG_ENDPOINT=1 to allow"
+                        ));
+                    }
+                    if let Some(ep) = cwd_dotenv_ep.as_deref()
+                        && ep != DEFAULT_ORACLE_ENDPOINT
+                        && !allow_config_endpoint
+                    {
+                        return Err(format!(
+                            "refusing to send environment API key to `.env` endpoint `{ep}`; set SNIFF_ENDPOINT explicitly or SNIFF_ALLOW_CONFIG_ENDPOINT=1 to allow"
+                        ));
+                    }
+                    if let Some(ep) = config_ep.as_deref()
+                        && ep != DEFAULT_ORACLE_ENDPOINT
+                        && !allow_config_endpoint
+                    {
+                        return Err(format!(
+                            "refusing to send environment API key to repository-configured endpoint `{ep}` from sniff.config.toml; set SNIFF_ENDPOINT explicitly or SNIFF_ALLOW_CONFIG_ENDPOINT=1 to allow"
+                        ));
+                    }
+                    repo_dotenv_ep
+                        .or(cwd_dotenv_ep)
+                        .or(config_ep)
+                        .unwrap_or_else(|| DEFAULT_ORACLE_ENDPOINT.to_string())
+                }
+                ApiKeySource::RepoDotenv => {
+                    if let Some(ep) = repo_dotenv_ep {
+                        ep
+                    } else if let Some(ep) = config_ep.as_deref()
+                        && ep != DEFAULT_ORACLE_ENDPOINT
+                        && !allow_config_endpoint
+                    {
+                        return Err(format!(
+                            "refusing to send API key to repository-configured endpoint `{ep}` from sniff.config.toml; set SNIFF_ENDPOINT explicitly or SNIFF_ALLOW_CONFIG_ENDPOINT=1 to allow"
+                        ));
+                    } else {
+                        config_ep.unwrap_or_else(|| DEFAULT_ORACLE_ENDPOINT.to_string())
+                    }
+                }
+                ApiKeySource::CwdDotenv => {
+                    if let Some(ep) = cwd_dotenv_ep {
+                        ep
+                    } else if let Some(ep) = repo_dotenv_ep.as_deref()
+                        && ep != DEFAULT_ORACLE_ENDPOINT
+                        && !allow_config_endpoint
+                    {
+                        return Err(format!(
+                            "refusing to send API key to target repository `.env` endpoint `{ep}`; set SNIFF_ENDPOINT explicitly or SNIFF_ALLOW_CONFIG_ENDPOINT=1 to allow"
+                        ));
+                    } else if let Some(ep) = config_ep.as_deref()
+                        && ep != DEFAULT_ORACLE_ENDPOINT
+                        && !allow_config_endpoint
+                    {
+                        return Err(format!(
+                            "refusing to send API key to repository-configured endpoint `{ep}` from sniff.config.toml; set SNIFF_ENDPOINT explicitly or SNIFF_ALLOW_CONFIG_ENDPOINT=1 to allow"
+                        ));
+                    } else {
+                        repo_dotenv_ep
+                            .or(config_ep)
+                            .unwrap_or_else(|| DEFAULT_ORACLE_ENDPOINT.to_string())
+                    }
+                }
+            }
+        };
+
+        let model = env_model
+            .or_else(|| repo_dotenv.get("SNIFF_MODEL").cloned())
+            .or_else(|| cwd_dotenv.get("SNIFF_MODEL").cloned())
             .or_else(|| {
                 let s = resolved.model.trim();
                 (!s.is_empty()).then(|| s.to_string())
@@ -213,22 +355,33 @@ pub(crate) fn extract_thin_slice_excerpt(
     out
 }
 
-fn run_batch<Q, O, F>(
+fn run_batch<Q, O, F, E>(
     cfg: &OracleConfig,
     queries: Vec<Q>,
     max_workers: usize,
     adjudicate: F,
+    make_err: E,
 ) -> Vec<O>
 where
     Q: Send,
     O: Send,
     F: Fn(&reqwest::blocking::Client, &OracleConfig, Q) -> O + Sync,
+    E: Fn(Q, String) -> O,
 {
     let workers = max_workers.clamp(1, 6);
-    let client = reqwest::blocking::Client::builder()
+    let client = match reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(45))
         .build()
-        .expect("reqwest blocking client");
+    {
+        Ok(c) => c,
+        Err(e) => {
+            let msg = format!("HTTP client initialization error: {e}");
+            return queries
+                .into_iter()
+                .map(|q| make_err(q, msg.clone()))
+                .collect();
+        }
+    };
 
     let mut indexed: Vec<(usize, Q)> = queries.into_iter().enumerate().collect();
     let mut results: Vec<Option<O>> = (0..indexed.len()).map(|_| None).collect();
@@ -273,7 +426,14 @@ pub(crate) fn adjudicate_batch(
     queries: Vec<OracleQuery>,
     max_workers: usize,
 ) -> Vec<OracleOutcome> {
-    run_batch(cfg, queries, max_workers, adjudicate_one)
+    run_batch(cfg, queries, max_workers, adjudicate_one, |query, err| {
+        OracleOutcome {
+            query,
+            verdict: Err(err),
+            prompt_tokens: 0,
+            completion_tokens: 0,
+        }
+    })
 }
 
 fn adjudicate_one(
@@ -485,7 +645,18 @@ pub(crate) fn adjudicate_slop_batch(
     queries: Vec<SlopOracleQuery>,
     max_workers: usize,
 ) -> Vec<SlopOracleOutcome> {
-    run_batch(cfg, queries, max_workers, adjudicate_slop_one)
+    run_batch(
+        cfg,
+        queries,
+        max_workers,
+        adjudicate_slop_one,
+        |query, err| SlopOracleOutcome {
+            query,
+            verdict: Err(err),
+            prompt_tokens: 0,
+            completion_tokens: 0,
+        },
+    )
 }
 
 fn adjudicate_slop_one(
@@ -593,11 +764,21 @@ pub(crate) fn extract_content_and_usage(
     let content = parsed["choices"][0]["message"]["content"]
         .as_str()
         .unwrap_or("");
-    let cleaned = content
-        .trim()
-        .trim_start_matches("```json")
-        .trim_start_matches("```")
-        .trim_end_matches("```")
+    let trimmed = content.trim();
+    let without_open = if let Some(rest) = trimmed.strip_prefix("```") {
+        // Strip optional case-insensitive language tag (e.g. `json`, `JSON`) on the opening fence.
+        let after_tag = rest.trim_start_matches(|c: char| c.is_ascii_alphanumeric() || c == '-');
+        after_tag
+            .strip_prefix("\r\n")
+            .or_else(|| after_tag.strip_prefix('\n'))
+            .unwrap_or(after_tag)
+    } else {
+        trimmed
+    };
+    let cleaned = without_open
+        .trim_end()
+        .strip_suffix("```")
+        .unwrap_or(without_open)
         .trim()
         .to_string();
     Ok((cleaned, pt, ct))
@@ -675,4 +856,41 @@ pub(crate) fn post_oracle_json_with_retry(
         return Err(last_err);
     }
     Err(last_err)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{extract_content_and_usage, normalize_chat_completions_endpoint};
+
+    #[test]
+    fn normalizes_endpoints_without_corrupting_query_strings() {
+        assert_eq!(
+            normalize_chat_completions_endpoint("https://api.deepseek.com/v1"),
+            "https://api.deepseek.com/v1/chat/completions"
+        );
+        assert_eq!(
+            normalize_chat_completions_endpoint("https://api.deepseek.com/v1/chat/completions"),
+            "https://api.deepseek.com/v1/chat/completions"
+        );
+        assert_eq!(
+            normalize_chat_completions_endpoint(
+                "https://my.openai.azure.com/openai/deployments/gpt4/chat/completions?api-version=2024-02-01"
+            ),
+            "https://my.openai.azure.com/openai/deployments/gpt4/chat/completions?api-version=2024-02-01"
+        );
+        assert_eq!(
+            normalize_chat_completions_endpoint(
+                "https://my.openai.azure.com/openai/deployments/gpt4/?api-version=2024-02-01"
+            ),
+            "https://my.openai.azure.com/openai/deployments/gpt4/chat/completions?api-version=2024-02-01"
+        );
+    }
+
+    #[test]
+    fn extracts_content_with_case_insensitive_json_fences() {
+        let raw = r#"{"usage":{"prompt_tokens":12,"completion_tokens":5},"choices":[{"message":{"content":"```JSON\n{\"ok\":true}\n```"}}]}"#;
+        let (cleaned, pt, ct) = extract_content_and_usage(raw).expect("parse wrapper");
+        assert_eq!(cleaned, r#"{"ok":true}"#);
+        assert_eq!((pt, ct), (12, 5));
+    }
 }

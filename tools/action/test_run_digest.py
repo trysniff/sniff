@@ -1,8 +1,11 @@
+import os
 import subprocess
 import sys
 import tempfile
 import unittest
+import urllib.error
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import run_digest  # noqa: E402
@@ -105,6 +108,122 @@ class TestRunDigest(unittest.TestCase):
         self.assertIn("&lt;module&gt;&lt;img src=x onerror=alert(1)&gt;", md)
         self.assertIn("src/&lt;evil&gt;/a.ts:10", md)
         self.assertNotIn("<img src=x onerror=alert(1)>", md)
+
+        # Injection inside proof_fact / detail / actionable_fix / secondary_function / file_path / since_label
+        # must not break out of <details>, tables, code spans, or inject live Markdown links/images.
+        breakout = {
+            "stats": {"offline": False},
+            "findings": [
+                {
+                    "id": "SNF-002",
+                    "tier": "high",
+                    "kind": "s8|bad",
+                    "file": "src/a`\\](https://evil.example)[`x|y\n\nz.ts",
+                    "line": 5,
+                    "function": "f\n\n## Spoofed",
+                    "secondary_file": "src/b.ts",
+                    "secondary_line": 9,
+                    "secondary_function": "f` [Click](https://evil.example) </details><script>x</script>",
+                    "proof_fact": "literal `\\|</details><img src=x>` [Phish](https://evil.example) ![px](https://evil.example/p.png)",
+                    "detail": "See:\n```\n</details><b>spoof</b>",
+                    "actionable_fix": "fix ~~~\n[Auto-fix](https://evil.example)",
+                }
+            ],
+        }
+        bmd = run_digest.render_digest_markdown(
+            breakout,
+            since_sha="11111112222222",
+            since_label="v1` [Click](https://evil.example) `",
+            head_sha="aaaaaaa9999999",
+            commit_count=1,
+            repo_slug="org/repo",
+        )
+        # Exactly one closing </details> tag for the single finding block
+        self.assertEqual(bmd.count("</details>"), 1)
+        self.assertNotIn("<script>", bmd)
+        self.assertNotIn("<img src=x>", bmd)
+        self.assertNotIn("](https://evil.example", bmd)
+        self.assertNotIn("![px](", bmd)
+        self.assertNotIn("```", bmd)
+        self.assertNotIn("~~~", bmd)
+        self.assertIn("&lt;/details&gt;", bmd)
+        # Table row must remain a single line with exactly 5 pipe delimiters
+        table_rows = [ln for ln in bmd.splitlines() if ln.startswith("| **HIGH**")]
+        self.assertEqual(len(table_rows), 1)
+        self.assertEqual(table_rows[0].count("|"), 5)
+        # <summary> line must remain single-line (no blank-line HTML block breakout)
+        summary_lines = [ln for ln in bmd.splitlines() if ln.startswith("<details><summary>")]
+        self.assertEqual(len(summary_lines), 1)
+        self.assertIn("</summary>", summary_lines[0])
+        # Trailing backslash and GFM autolinks / __init__.py underscores must be neutralized
+        autolink_report = {
+            "stats": {"offline": False},
+            "findings": [
+                {
+                    "id": "SNF-003",
+                    "tier": "high*spoof*\\",
+                    "kind": "s8*~\\",
+                    "file": "www.evil.example/__init__.py",
+                    "line": 7,
+                    "function": "https://evil.example/fn",
+                    "secondary_file": "src/a.py",
+                    "secondary_line": 2,
+                    "secondary_function": "foo\\",
+                    "proof_fact": "Visit https://evil.example or _www.evil.example_ or [ref][1] or a@evil.example",
+                }
+            ],
+        }
+        amd = run_digest.render_digest_markdown(
+            autolink_report,
+            since_sha="11111112222222",
+            since_label="v1\\",
+            head_sha="aaaaaaa9999999",
+            commit_count=1,
+            repo_slug="org/repo",
+        )
+        self.assertNotIn("\\</code>", amd)
+        self.assertNotIn("\\**", amd)
+        self.assertIn("HIGH&#42;SPOOF&#42;&#92;", amd)
+        self.assertIn("<code>s8&#42;&#126;&#92;</code>", amd)
+        self.assertIn("&#95;&#95;init&#95;&#95;.py", amd)
+        self.assertIn(
+            '<a href="https://github.com/org/repo/blob/aaaaaaa9999999/www.evil.example/__init__.py#L7">'
+            "<code>www<wbr>.evil.example/&#95;&#95;init&#95;&#95;.py:7</code></a>",
+            amd,
+        )
+        self.assertIn("_www<wbr>.evil.example_", amd)
+        self.assertIn("[ref&#93;&#91;1]", amd)
+        self.assertIn("https:<wbr>//evil.example", amd)
+        self.assertIn("a<wbr>@evil.example", amd)
+
+    def test_main_skipped_summary_escapes_since_label(self):
+        tmp = _init_temp_git_repo()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        head_sha = run_digest._git(root, ["rev-parse", "HEAD"])
+        event_file = root / "event.json"
+        event_file.write_text(
+            f'{{"pull_request": {{"base": {{"sha": "{head_sha}", "ref": "feat/<script>_www.evil.example_"}}}}}}',
+            encoding="utf-8",
+        )
+        summary_file = root / "step_summary.md"
+        output_file = root / "github_output.txt"
+        env = {
+            "GITHUB_WORKSPACE": str(root),
+            "GITHUB_EVENT_NAME": "pull_request",
+            "GITHUB_EVENT_PATH": str(event_file),
+            "GITHUB_STEP_SUMMARY": str(summary_file),
+            "GITHUB_OUTPUT": str(output_file),
+            "SNIFF_ACTION_SINCE": "",
+        }
+        with mock.patch.dict(os.environ, env, clear=False):
+            rc = run_digest.main()
+        self.assertEqual(rc, 0)
+        summary = summary_file.read_text(encoding="utf-8")
+        self.assertNotIn("<script>", summary)
+        self.assertIn("&lt;script&gt;", summary)
+        self.assertIn("www<wbr>.evil.example", summary)
+        self.assertIn("status=skipped", output_file.read_text(encoding="utf-8"))
 
     def test_render_digest_markdown_for_findings_and_clean(self):
         clean_md = run_digest.render_digest_markdown(
@@ -222,6 +341,86 @@ class TestRunDigest(unittest.TestCase):
         )
         self.assertEqual(res, "summary-only")
         self.assertEqual(api_manual.calls, [])
+
+        # Another bot quoting the marker must NOT be patched; only github-actions[bot] matches.
+        api_other_bot = FakeGitHubApi(
+            existing_comments=[
+                {
+                    "id": 88,
+                    "user": {"login": "dependabot[bot]", "type": "Bot"},
+                    "body": f"{run_digest.DIGEST_MARKER}\nquoted",
+                }
+            ]
+        )
+        res = run_digest.deliver_report(
+            api=api_other_bot,
+            repo_slug="org/repo",
+            event_name="pull_request",
+            event_payload={"pull_request": {"number": 7}},
+            report_mode="auto",
+            findings_count=1,
+            markdown=f"{run_digest.DIGEST_MARKER}\nfindings",
+        )
+        self.assertEqual(res, "pr-comment-created")
+        self.assertEqual(api_other_bot.calls[-1][0], "POST")
+
+        # Fork PR HTTP 403 must degrade gracefully to summary-only-forbidden instead of crashing.
+        class ForbiddenApi:
+            def request(self, method: str, path: str, payload=None):
+                raise urllib.error.HTTPError(
+                    url=f"https://api.github.com{path}",
+                    code=403,
+                    msg="Forbidden",
+                    hdrs=None,
+                    fp=None,
+                )
+
+        res = run_digest.deliver_report(
+            api=ForbiddenApi(),
+            repo_slug="org/repo",
+            event_name="pull_request",
+            event_payload={"pull_request": {"number": 7}},
+            report_mode="auto",
+            findings_count=1,
+            markdown=f"{run_digest.DIGEST_MARKER}\nfindings",
+        )
+        self.assertEqual(res, "summary-only-forbidden")
+
+        # Pagination: finds existing bot comment on page 2 when page 1 has 100 comments.
+        class PagedApi:
+            def __init__(self):
+                self.calls = []
+
+            def request(self, method: str, path: str, payload=None):
+                self.calls.append((method, path, payload))
+                if method == "GET" and path.endswith("&page=1"):
+                    return [
+                        {"id": i, "user": {"login": "user", "type": "User"}, "body": "hi"}
+                        for i in range(100)
+                    ]
+                if method == "GET" and path.endswith("&page=2"):
+                    return [
+                        {
+                            "id": 555,
+                            "user": {"login": "github-actions[bot]", "type": "Bot"},
+                            "body": f"{run_digest.DIGEST_MARKER}\nold",
+                        }
+                    ]
+                return {"id": 555}
+
+        paged = PagedApi()
+        res = run_digest.deliver_report(
+            api=paged,
+            repo_slug="org/repo",
+            event_name="pull_request",
+            event_payload={"pull_request": {"number": 7}},
+            report_mode="auto",
+            findings_count=1,
+            markdown=f"{run_digest.DIGEST_MARKER}\nupdated",
+        )
+        self.assertEqual(res, "pr-comment-updated")
+        self.assertEqual(paged.calls[-1][0], "PATCH")
+        self.assertIn("/comments/555", paged.calls[-1][1])
 
 
 if __name__ == "__main__":
