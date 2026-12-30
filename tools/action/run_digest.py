@@ -15,6 +15,7 @@ import os
 import re
 import subprocess
 import sys
+import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -112,19 +113,66 @@ def count_commits_between(repo: Path, base_sha: str, head_sha: str) -> int:
         return 0
 
 
+def _single_line(text: str) -> str:
+    """Collapse newlines so untrusted text cannot start new Markdown or HTML blocks."""
+    return re.sub(r"[\r\n]+", " ", text).strip()
+
+
+def _break_gfm_autolinks(text: str) -> str:
+    """Split GFM extended autolink triggers with `<wbr>` so bare URLs/domains/emails stay inert."""
+    text = re.sub(r"://", ":<wbr>//", text)
+    text = re.sub(r"(?i)(?<![A-Za-z0-9])www\.", lambda m: f"{m.group(0)[:-1]}<wbr>.", text)
+    text = text.replace("@", "<wbr>@")
+    return text
+
+
+def _escape_prose(text: str) -> str:
+    """Neutralize HTML tags, fenced code blocks, Markdown links/images, and GFM autolinks."""
+    cleaned = _single_line(text)
+    cleaned = html.escape(cleaned, quote=False)
+    cleaned = cleaned.replace("```", "&#96;&#96;&#96;").replace("~~~", "&#126;&#126;&#126;")
+    cleaned = cleaned.replace("![", "&#33;&#91;").replace("](", "&#93;&#40;").replace("][", "&#93;&#91;")
+    return _break_gfm_autolinks(cleaned)
+
+
+def _html_code(text: str) -> str:
+    """Render untrusted inline code via HTML `<code>` with all Markdown/HTML/autolink triggers neutralized."""
+    escaped = html.escape(_single_line(text), quote=True)
+    for ch, entity in (
+        ("\\", "&#92;"),
+        ("|", "&#124;"),
+        ("`", "&#96;"),
+        ("[", "&#91;"),
+        ("]", "&#93;"),
+        ("*", "&#42;"),
+        ("_", "&#95;"),
+        ("~", "&#126;"),
+    ):
+        escaped = escaped.replace(ch, entity)
+    escaped = _break_gfm_autolinks(escaped)
+    return f"<code>{escaped}</code>"
+
+
 def _escape_cell(text: str, limit: int = 120) -> str:
-    cleaned = " ".join(text.split()).replace("|", "\\|")
+    cleaned = " ".join(text.split())
     if len(cleaned) > limit:
-        return cleaned[: limit - 1] + "…"
-    return cleaned
+        cleaned = cleaned[: limit - 1] + "…"
+    return _escape_prose(cleaned).replace("\\", "&#92;").replace("*", "&#42;").replace("|", "&#124;")
+
+
+DEFAULT_ORACLE_ENDPOINT = "https://api.deepseek.com/v1/chat/completions"
 
 
 def _file_link(repo_slug: str, head_sha: str, file_path: str, line: int) -> str:
-    label = f"`{file_path}:{line}`"
+    display = _html_code(f"{file_path}:{line}")
     if repo_slug and head_sha:
         quoted = urllib.parse.quote(file_path, safe="/")
-        return f"[{label}](https://github.com/{repo_slug}/blob/{head_sha}/{quoted}#L{line})"
-    return label
+        href = html.escape(
+            f"https://github.com/{repo_slug}/blob/{head_sha}/{quoted}#L{line}",
+            quote=True,
+        )
+        return f'<a href="{href}">{display}</a>'
+    return display
 
 
 def render_digest_markdown(
@@ -157,9 +205,10 @@ def render_digest_markdown(
         else f"Oracle-verified (`{stats.get('oracle_queries_sent', 0)}` queries, ~`${stats.get('estimated_cost_usd', 0.0):.4f}`)"
     )
 
+    safe_since_label = _html_code(since_label)
     lines = [
         DIGEST_MARKER,
-        f"## Sniff Digest — {len(findings)} new/grown finding(s) since `{since_label}`",
+        f"## Sniff Digest — {len(findings)} new/grown finding(s) since {safe_since_label}",
         "",
         (
             f"**Range:** `{short_since}..{short_head}` ({commit_count} commit(s)) · "
@@ -172,26 +221,26 @@ def render_digest_markdown(
     ]
 
     for f in findings:
-        tier = str(f.get("tier", "medium")).upper()
-        kind = f.get("kind", "")
+        tier = _escape_cell(str(f.get("tier", "medium")).upper(), 32)
+        kind = _html_code(str(f.get("kind", "")))
         loc = _file_link(repo_slug, head_sha, str(f.get("file", "")), int(f.get("line", 1)))
         summary = _escape_cell(str(f.get("proof_fact", "")), 130)
-        lines.append(f"| **{tier}** | `{kind}` | {loc} | {summary} |")
+        lines.append(f"| **{tier}** | {kind} | {loc} | {summary} |")
 
     lines.append("")
     for f in findings:
-        fid = html.escape(str(f.get("id", "SNF")), quote=True)
-        tier = html.escape(str(f.get("tier", "medium")).upper(), quote=True)
-        kind = html.escape(str(f.get("kind", "")), quote=True)
-        file_path = html.escape(str(f.get("file", "")), quote=True)
-        line = int(f.get("line", 1))
-        func = html.escape(str(f.get("function", "")), quote=True)
+        fid = html.escape(_single_line(str(f.get("id", "SNF"))), quote=True)
+        tier = html.escape(_single_line(str(f.get("tier", "medium")).upper()), quote=True)
+        kind_code = _html_code(str(f.get("kind", "")))
+        loc_code = _html_code(f"{f.get('file', '')}:{int(f.get('line', 1))}")
+        func_code = _html_code(str(f.get("function", "")))
+        proof_fact = _escape_prose(str(f.get("proof_fact", "")))
         lines.append(
-            f"<details><summary><strong>{fid} [{tier}]</strong> <code>{kind}</code> — "
-            f"<code>{file_path}:{line}</code> (<code>{func}</code>)</summary>"
+            f"<details><summary><strong>{fid} [{tier}]</strong> {kind_code} — "
+            f"{loc_code} ({func_code})</summary>"
         )
         lines.append("")
-        lines.append(f"- **Observation:** {f.get('proof_fact', '')}")
+        lines.append(f"- **Observation:** {proof_fact}")
         if f.get("secondary_file"):
             sec_link = _file_link(
                 repo_slug,
@@ -199,11 +248,12 @@ def render_digest_markdown(
                 str(f["secondary_file"]),
                 int(f.get("secondary_line") or 1),
             )
-            lines.append(f"- **Related / Canonical:** {sec_link} (`{f.get('secondary_function') or ''}`)")
+            sec_func = _html_code(str(f.get("secondary_function") or ""))
+            lines.append(f"- **Related / Canonical:** {sec_link} ({sec_func})")
         if f.get("detail"):
-            lines.append(f"- **Why it matters:** {f['detail']}")
+            lines.append(f"- **Why it matters:** {_escape_prose(str(f['detail']))}")
         if f.get("actionable_fix"):
-            lines.append(f"- **Suggested fix:** {f['actionable_fix']}")
+            lines.append(f"- **Suggested fix:** {_escape_prose(str(f['actionable_fix']))}")
         lines.append("")
         lines.append("</details>")
 
@@ -235,7 +285,26 @@ def _is_actions_bot_comment(comment: dict[str, Any]) -> bool:
     user = comment.get("user")
     if not isinstance(user, dict):
         return False
-    return user.get("login") == "github-actions[bot]" or user.get("type") == "Bot"
+    return user.get("login") == "github-actions[bot]"
+
+
+def _find_existing_bot_comment(
+    api: GitHubApiClient, repo_slug: str, pr_number: int, max_pages: int = 10
+) -> dict[str, Any] | None:
+    for page in range(1, max_pages + 1):
+        batch = (
+            api.request(
+                "GET",
+                f"/repos/{repo_slug}/issues/{pr_number}/comments?per_page=100&page={page}",
+            )
+            or []
+        )
+        existing = next((c for c in batch if _is_actions_bot_comment(c)), None)
+        if existing is not None:
+            return existing
+        if len(batch) < 100:
+            break
+    return None
 
 
 def deliver_report(
@@ -260,33 +329,41 @@ def deliver_report(
     if not pr_number:
         return "no-pr-number"
 
-    comments = api.request("GET", f"/repos/{repo_slug}/issues/{pr_number}/comments?per_page=100") or []
-    existing = next((c for c in comments if _is_actions_bot_comment(c)), None)
+    try:
+        existing = _find_existing_bot_comment(api, repo_slug, int(pr_number))
 
-    if findings_count == 0:
+        if findings_count == 0:
+            if existing is not None:
+                api.request(
+                    "PATCH",
+                    f"/repos/{repo_slug}/issues/comments/{existing['id']}",
+                    {"body": markdown},
+                )
+                return "pr-comment-resolved"
+            return "silent"
+
         if existing is not None:
             api.request(
                 "PATCH",
                 f"/repos/{repo_slug}/issues/comments/{existing['id']}",
                 {"body": markdown},
             )
-            return "pr-comment-resolved"
-        return "silent"
+            return "pr-comment-updated"
 
-    if existing is not None:
         api.request(
-            "PATCH",
-            f"/repos/{repo_slug}/issues/comments/{existing['id']}",
+            "POST",
+            f"/repos/{repo_slug}/issues/{pr_number}/comments",
             {"body": markdown},
         )
-        return "pr-comment-updated"
-
-    api.request(
-        "POST",
-        f"/repos/{repo_slug}/issues/{pr_number}/comments",
-        {"body": markdown},
-    )
-    return "pr-comment-created"
+        return "pr-comment-created"
+    except urllib.error.HTTPError as exc:
+        if exc.code in (401, 403):
+            print(
+                f"Sniff warning: unable to post PR comment (HTTP {exc.code}); report remains available in Job Summary.",
+                file=sys.stderr,
+            )
+            return "summary-only-forbidden"
+        raise
 
 
 def _write_output(key: str, value: str) -> None:
@@ -343,7 +420,10 @@ def main() -> int:
     if not since_sha or since_sha == head_sha:
         msg = f"Sniff sweep skipped: {since_label} (no baseline commit difference).\n"
         print(msg, file=sys.stderr)
-        _write_summary(f"### Sniff Digest — Skipped\n\n{msg}")
+        safe_label = _html_code(since_label)
+        _write_summary(
+            f"### Sniff Digest — Skipped\n\nSniff sweep skipped: {safe_label} (no baseline commit difference).\n"
+        )
         _write_output("findings_count", "0")
         _write_output("since_rev", since_sha or "")
         _write_output("report_path", "")
@@ -381,7 +461,19 @@ def main() -> int:
     elif budget_usd:
         cmd.extend(["--budget-usd", budget_usd])
 
-    proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    run_env = dict(os.environ)
+    if not use_offline and not run_env.get("SNIFF_ENDPOINT", "").strip():
+        # Pin explicit default endpoint so an untrusted PR's sniff.config.toml cannot redirect secrets.
+        run_env["SNIFF_ENDPOINT"] = DEFAULT_ORACLE_ENDPOINT
+
+    proc = subprocess.run(
+        cmd,
+        env=run_env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
     if proc.stderr:
         print(proc.stderr, file=sys.stderr)
     if proc.returncode not in (0, 1) or not report_path.is_file():
