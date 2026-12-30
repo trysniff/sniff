@@ -3089,6 +3089,30 @@ fn apply_cond_rec(
                         {
                             env.get_mut(seq.0).non_empty = true;
                         }
+                    } else if rhs.0 < env.len()
+                        && let RvsdgOp::Const(ConstVal::Int(k)) = &func.node(*lhs).op
+                    {
+                        // Yoda comparisons: `-1 != idx`, `0 != divisor`, `0 < len(xs)`, `1 <= len(xs)`.
+                        let flipped = match eff_op {
+                            BinOp::Lt => BinOp::Gt,
+                            BinOp::Le => BinOp::Ge,
+                            BinOp::Gt => BinOp::Lt,
+                            BinOp::Ge => BinOp::Le,
+                            other => other,
+                        };
+                        refine_int_cmp(env.get_mut(rhs.0), flipped, *k, unsat);
+                        if let RvsdgOp::Unary {
+                            op: UnOp::Len,
+                            arg: seq,
+                        } = &func.node(*rhs).op
+                            && seq.0 < env.len()
+                            && ((flipped == BinOp::Gt && *k >= 0)
+                                || (flipped == BinOp::Ge && *k >= 1)
+                                || (flipped == BinOp::Eq && *k >= 1)
+                                || (flipped == BinOp::Ne && *k == 0))
+                        {
+                            env.get_mut(seq.0).non_empty = true;
+                        }
                     } else if lhs.0 < env.len() && rhs.0 < env.len() {
                         // Relational interval transfer: e.g. `start > prefix.rfind("}")` where
                         // `rhs.lo == Some(-1)` proves `start >= 0`!
