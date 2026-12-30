@@ -1593,6 +1593,7 @@ pub(crate) fn detect_s6_dead_defensive_branches_cached(
         } else {
             "non-null check's else branch"
         };
+        let target_key = s6_target_identity(func, target);
         results.push(super::slop::StructuralSlopCandidate {
             kind: super::slop::SlopKind::DeadDefensiveBranch,
             primary_file: func.file_path.clone(),
@@ -1604,7 +1605,11 @@ pub(crate) fn detect_s6_dead_defensive_branches_cached(
             secondary_line: Some(cond_node.line),
             secondary_end_line: Some(last_dead),
             related_files: Vec::new(),
-            cluster_key: None,
+            cluster_key: Some(format!(
+                "s6:branch:{}::{}",
+                if is_null_op { "null" } else { "nonnull" },
+                target_key
+            )),
             proof_fact: format!(
                 "Redundant {check_desc} at line {} guards a dead fallback ({} lines, lines {first_dead}-{last_dead}): checked value is already {reason}",
                 cond_node.line,
@@ -1622,6 +1627,63 @@ pub(crate) fn detect_s6_dead_defensive_branches_cached(
         });
     }
     results
+}
+
+fn s6_target_identity(func: &RvsdgFunction, target: NodeId) -> String {
+    s6_target_identity_depth(func, target, 0)
+}
+
+fn s6_target_identity_depth(func: &RvsdgFunction, target: NodeId, depth: usize) -> String {
+    if depth >= 4 {
+        return "expr".to_string();
+    }
+    match &func.node(target).op {
+        RvsdgOp::Param { name, .. } => format!("param:{name}"),
+        RvsdgOp::Unknown(name) => format!("var:{name}"),
+        RvsdgOp::ObjGet { base, field, .. } => {
+            format!(
+                "field:{}.{field}",
+                s6_target_identity_depth(func, *base, depth + 1)
+            )
+        }
+        RvsdgOp::Call { callee, .. } => format!("call:{callee}"),
+        RvsdgOp::ObjPack { fields } => {
+            let mut keys: Vec<&str> = fields.iter().map(|(k, _)| k.as_str()).collect();
+            keys.sort_unstable();
+            format!("pack:{}", keys.join(","))
+        }
+        RvsdgOp::Const(c) => format!("const:{c:?}"),
+        RvsdgOp::Unary { op, arg } => format!(
+            "un:{op:?}({})",
+            s6_target_identity_depth(func, *arg, depth + 1)
+        ),
+        RvsdgOp::Binary { op, lhs, rhs } => format!(
+            "bin:{op:?}({},{})",
+            s6_target_identity_depth(func, *lhs, depth + 1),
+            s6_target_identity_depth(func, *rhs, depth + 1)
+        ),
+        RvsdgOp::IndexGet { base, index } => format!(
+            "idx:{}[{}]",
+            s6_target_identity_depth(func, *base, depth + 1),
+            s6_target_identity_depth(func, *index, depth + 1)
+        ),
+        RvsdgOp::Slice { base, .. } => {
+            format!("slice:{}", s6_target_identity_depth(func, *base, depth + 1))
+        }
+        RvsdgOp::Gamma {
+            then_val, else_val, ..
+        } => format!(
+            "gamma({}|{})",
+            s6_target_identity_depth(func, *then_val, depth + 1),
+            s6_target_identity_depth(func, *else_val, depth + 1)
+        ),
+        RvsdgOp::Theta { init_val, .. } => format!(
+            "theta({})",
+            s6_target_identity_depth(func, *init_val, depth + 1)
+        ),
+        RvsdgOp::Effect { kind, .. } => format!("eff:{kind:?}"),
+        RvsdgOp::EffectToken => "effect_token".to_string(),
+    }
 }
 
 fn collect_value_consumers(func: &RvsdgFunction) -> HashSet<NodeId> {

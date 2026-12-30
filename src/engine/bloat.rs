@@ -22,7 +22,11 @@ pub(crate) fn detect_procedural_bloat(
     let mut repo_defined: HashSet<String> = HashSet::new();
     for ir in cone.files.values() {
         for f in &ir.functions {
-            repo_defined.insert(f.name.clone());
+            // Only free/top-level functions populate `repo_defined` so method names like
+            // `Class.split`, `Router.get`, or `Vec2.push` never mask stdlib calls in B3.
+            if !f.qual_name.contains('.') {
+                repo_defined.insert(f.name.clone());
+            }
         }
     }
 
@@ -103,21 +107,15 @@ pub(crate) fn detect_b1_control_flag_spaghetti(
             }
             RvsdgOp::Unary {
                 op: UnOp::Not | UnOp::Truthy,
-                arg,
-            } => {
-                if !in_cleanup_handler {
-                    control_use_lines.entry(*arg).or_default().push(n.line);
-                }
+                ..
             }
-            RvsdgOp::Binary {
+            | RvsdgOp::Binary {
                 op: BinOp::And | BinOp::Or,
-                lhs,
-                rhs,
+                ..
             } => {
-                if !in_cleanup_handler {
-                    control_use_lines.entry(*lhs).or_default().push(n.line);
-                    control_use_lines.entry(*rhs).or_default().push(n.line);
-                }
+                // Boolean combinators do NOT themselves prove a control-only use; their own
+                // consumers determine whether they escape as data (`return a || b`) or feed a
+                // real `Gamma`/`Theta`/`path_conds` branch.
             }
             RvsdgOp::Unary { arg, .. } => {
                 non_control_escape.insert(*arg);
@@ -189,10 +187,53 @@ pub(crate) fn detect_b1_control_flag_spaghetti(
         }
     }
 
+    // Propagate `non_control_escape` backward through boolean combinators (`!`, `&&`, `||`,
+    // `Truthy`) and pure-bool `Gamma` nodes so `return flag_a || flag_b` marks both flags as
+    // escaping data instead of control-only spaghetti.
+    let mut escape_queue: VecDeque<NodeId> = non_control_escape.iter().copied().collect();
+    while let Some(eid) = escape_queue.pop_front() {
+        match &func.node(eid).op {
+            RvsdgOp::Unary {
+                op: UnOp::Not | UnOp::Truthy,
+                arg,
+            } => {
+                if non_control_escape.insert(*arg) {
+                    escape_queue.push_back(*arg);
+                }
+            }
+            RvsdgOp::Binary {
+                op: BinOp::And | BinOp::Or,
+                lhs,
+                rhs,
+            } => {
+                if non_control_escape.insert(*lhs) {
+                    escape_queue.push_back(*lhs);
+                }
+                if non_control_escape.insert(*rhs) {
+                    escape_queue.push_back(*rhs);
+                }
+            }
+            RvsdgOp::Gamma {
+                then_val, else_val, ..
+            } => {
+                if non_control_escape.insert(*then_val) {
+                    escape_queue.push_back(*then_val);
+                }
+                if non_control_escape.insert(*else_val) {
+                    escape_queue.push_back(*else_val);
+                }
+            }
+            _ => {}
+        }
+    }
+
     // Precompute 1-hop boolean wrapper map (`arg -> wrapping Not/Truthy/And/Or nodes`) in O(V)
-    // so flag-span checks stay strictly linear even on multi-thousand-node functions.
+    // excluding wrappers that escape as non-control data.
     let mut bool_wrappers: HashMap<NodeId, Vec<NodeId>> = HashMap::new();
     for other in &func.nodes {
+        if non_control_escape.contains(&other.id) {
+            continue;
+        }
         match &other.op {
             RvsdgOp::Unary {
                 op: UnOp::Not | UnOp::Truthy,
@@ -272,23 +313,27 @@ pub(crate) fn detect_b1_control_flag_spaghetti(
             continue;
         }
         let n = func.node(gid);
-        // Check that this flag controls a branch at least 3 lines after its definition
-        // (either directly or via `Unary(Not)` / `Binary(And|Or)`).
+        // Check that this flag controls a real branch at least 3 lines after its definition
+        // (either directly or transitively through non-escaping `Not`/`Truthy`/`And`/`Or` wrappers).
         let mut distant_use = 0usize;
-        if let Some(lines) = control_use_lines.get(&n.id) {
-            for &ul in lines {
-                if ul >= n.line + 3 {
-                    distant_use = distant_use.max(ul - n.line);
+        let mut visited_use = HashSet::<NodeId>::new();
+        let mut use_queue: VecDeque<(NodeId, usize)> = VecDeque::new();
+        visited_use.insert(n.id);
+        use_queue.push_back((n.id, 0));
+        while let Some((uid, depth)) = use_queue.pop_front() {
+            if let Some(lines) = control_use_lines.get(&uid) {
+                for &ul in lines {
+                    if ul >= n.line + 3 {
+                        distant_use = distant_use.max(ul - n.line);
+                    }
                 }
             }
-        }
-        if let Some(wrappers) = bool_wrappers.get(&n.id) {
-            for &wid in wrappers {
-                if let Some(lines) = control_use_lines.get(&wid) {
-                    for &ul in lines {
-                        if ul >= n.line + 3 {
-                            distant_use = distant_use.max(ul - n.line);
-                        }
+            if depth < 4
+                && let Some(wrappers) = bool_wrappers.get(&uid)
+            {
+                for &wid in wrappers {
+                    if visited_use.insert(wid) {
+                        use_queue.push_back((wid, depth + 1));
                     }
                 }
             }
@@ -608,9 +653,13 @@ pub(crate) fn detect_b3_wheel_reinvention(
                 kind: EffectKind::IoOrGlobal | EffectKind::ExternalCall(_),
                 ..
             } => return None,
-            RvsdgOp::Call { callee, .. } => {
+            RvsdgOp::Call {
+                callee, receiver, ..
+            } => {
                 op_count += 1;
-                if repo_defined.contains(callee) || !is_pure_stdlib_primitive(callee) {
+                if (receiver.is_none() && repo_defined.contains(callee))
+                    || !is_pure_stdlib_primitive(callee)
+                {
                     return None;
                 }
                 primitive_calls += 1;

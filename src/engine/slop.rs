@@ -59,6 +59,12 @@ impl StructuralSlopCandidate {
     /// newly introduced findings and grown clusters from pre-existing ones.
     pub(crate) fn canonical_delta_key(&self) -> String {
         if let Some(key) = &self.cluster_key {
+            if matches!(
+                self.kind,
+                SlopKind::ConstantPlumbedParam | SlopKind::DeadDefensiveBranch
+            ) {
+                return format!("{}::{}::{key}", self.primary_file, self.primary_function);
+            }
             return key.clone();
         }
         match self.kind {
@@ -608,7 +614,7 @@ fn detect_s2_constant_plumbed_params(
                     secondary_line: Some(sample_caller.line),
                     secondary_end_line: Some(sample_caller.line + 4),
                     related_files: Vec::new(),
-                    cluster_key: None,
+                    cluster_key: Some(format!("s2:param:{pname}")),
                     proof_fact: format!(
                         "Parameter `{pname}` of internal `{}` ({} call sites) has zero semantic path to any return, throw, or side effect",
                         func.qual_name,
@@ -680,7 +686,7 @@ fn detect_s2_constant_plumbed_params(
                         secondary_line: Some(sample_caller.line),
                         secondary_end_line: Some(sample_caller.line + 4),
                         related_files: Vec::new(),
-                        cluster_key: None,
+                        cluster_key: Some(format!("s2:param:{pname}")),
                         proof_fact: format!(
                             "Internal `{}` is called at {} site(s) across {} file(s), and parameter `{pname}` is {val_desc} at 100% of call sites{}",
                             func.qual_name,
@@ -920,6 +926,7 @@ pub(crate) fn detect_drifted_clone_guards(cone: &LocalConeIndex) -> Vec<DriftedC
 
     let mut checked_pairs = HashSet::<(usize, usize)>::new();
     let mut seen_target = HashSet::<(String, String, String)>::new();
+    let mut try_caller_cache = HashMap::<(String, String, usize), bool>::new();
     let mut out = Vec::new();
 
     for indices in buckets.values() {
@@ -956,8 +963,18 @@ pub(crate) fn detect_drifted_clone_guards(cone: &LocalConeIndex) -> Vec<DriftedC
                     continue;
                 }
 
-                if let Some(cand) = compare_twin_guards(cone, fa, fb, sim)
-                    .or_else(|| compare_twin_guards(cone, fb, fa, sim))
+                if let Some(cand) =
+                    compare_twin_guards(cone, fa, fb, sim, &seen_target, &mut try_caller_cache)
+                        .or_else(|| {
+                            compare_twin_guards(
+                                cone,
+                                fb,
+                                fa,
+                                sim,
+                                &seen_target,
+                                &mut try_caller_cache,
+                            )
+                        })
                     && seen_target.insert((
                         cand.unguarded_file.clone(),
                         cand.unguarded_function.clone(),
@@ -1308,6 +1325,8 @@ fn compare_twin_guards(
     guarded: &CloneFingerprint<'_>,
     unguarded: &CloneFingerprint<'_>,
     sim: f64,
+    seen_target: &HashSet<(String, String, String)>,
+    try_caller_cache: &mut HashMap<(String, String, usize), bool>,
 ) -> Option<DriftedCloneCandidate> {
     // 1. Asymmetric `try/catch` guard on a shared non-trivial callee
     let mut g_tried = BTreeSet::<&str>::new();
@@ -1344,35 +1363,53 @@ fn compare_twin_guards(
             }
         }
     }
-    let has_drifted_try = u_untried.keys().any(|&callee| {
-        g_tried.contains(callee) && !g_untried.contains(callee) && !u_tried.contains(callee)
-    });
-    if has_drifted_try && !all_in_repo_callers_wrap_in_try(cone, unguarded.file, unguarded.func) {
-        for (&callee, &sink_line) in &u_untried {
-            if g_tried.contains(callee) && !g_untried.contains(callee) && !u_tried.contains(callee)
+    let drifted_try_target: Option<(&str, usize)> =
+        u_untried.iter().find_map(|(&callee, &line)| {
+            if g_tried.contains(callee)
+                && !g_untried.contains(callee)
+                && !u_tried.contains(callee)
+                && !seen_target.contains(&(
+                    unguarded.file.to_string(),
+                    unguarded.func.qual_name.clone(),
+                    format!("drifted_try:{callee}"),
+                ))
             {
-                return Some(DriftedCloneCandidate {
-                    unguarded_file: unguarded.file.to_string(),
-                    unguarded_function: unguarded.func.qual_name.clone(),
-                    unguarded_start_line: unguarded.func.start_line,
-                    unguarded_end_line: unguarded.func.end_line,
-                    sink_line,
-                    guarded_file: guarded.file.to_string(),
-                    guarded_function: guarded.func.qual_name.clone(),
-                    guarded_start_line: guarded.func.start_line,
-                    guarded_end_line: guarded.func.end_line,
-                    boundary_symbol: format!("drifted_try:{callee}"),
-                    minimal_premise: format!(
-                        "Twin `{}` ({}:{}, {:.0}% RVSDG overlap) wraps `{callee}()` in `try/catch`, but `{}` calls `{callee}()` unguarded at line {sink_line}; is this missing error handling a drifted-clone bug?",
-                        guarded.func.qual_name,
-                        guarded.file,
-                        guarded.func.start_line,
-                        sim * 100.0,
-                        unguarded.func.qual_name,
-                    ),
-                    score: sim + 0.35,
-                });
+                Some((callee, line))
+            } else {
+                None
             }
+        });
+    if let Some((callee, sink_line)) = drifted_try_target {
+        let cache_key = (
+            unguarded.file.to_string(),
+            unguarded.func.qual_name.clone(),
+            unguarded.func.start_line,
+        );
+        let callers_wrap = *try_caller_cache.entry(cache_key).or_insert_with(|| {
+            all_in_repo_callers_wrap_in_try(cone, unguarded.file, unguarded.func)
+        });
+        if !callers_wrap {
+            return Some(DriftedCloneCandidate {
+                unguarded_file: unguarded.file.to_string(),
+                unguarded_function: unguarded.func.qual_name.clone(),
+                unguarded_start_line: unguarded.func.start_line,
+                unguarded_end_line: unguarded.func.end_line,
+                sink_line,
+                guarded_file: guarded.file.to_string(),
+                guarded_function: guarded.func.qual_name.clone(),
+                guarded_start_line: guarded.func.start_line,
+                guarded_end_line: guarded.func.end_line,
+                boundary_symbol: format!("drifted_try:{callee}"),
+                minimal_premise: format!(
+                    "Twin `{}` ({}:{}, {:.0}% RVSDG overlap) wraps `{callee}()` in `try/catch`, but `{}` calls `{callee}()` unguarded at line {sink_line}; is this missing error handling a drifted-clone bug?",
+                    guarded.func.qual_name,
+                    guarded.file,
+                    guarded.func.start_line,
+                    sim * 100.0,
+                    unguarded.func.qual_name,
+                ),
+                score: sim + 0.35,
+            });
         }
     }
 
@@ -1775,21 +1812,11 @@ pub(crate) fn detect_s4_dead_internal_helpers(
     cone: &LocalConeIndex,
     sources: &HashMap<String, String>,
 ) -> Vec<StructuralSlopCandidate> {
-    // 1. Build a fast whole-word identifier -> set of files index across all production sources.
-    let mut ident_files: HashMap<String, Vec<&str>> = HashMap::new();
-    for (file, src) in sources {
-        let mut seen_in_file = HashSet::<&str>::new();
-        for tok in extract_ident_tokens(src) {
-            if tok.len() >= 5 && seen_in_file.insert(tok) {
-                ident_files
-                    .entry(tok.to_string())
-                    .or_default()
-                    .push(file.as_str());
-            }
-        }
-    }
-
-    let mut preliminary = Vec::new();
+    // 1. Collect eligible internal top-level helper candidates FIRST (checking same-file references),
+    //    so the cross-file source scan only tracks candidate identifiers instead of allocating
+    //    every >=5-char token across the entire repository.
+    let mut local_survivors: Vec<(&str, &RvsdgFunction, usize)> = Vec::new();
+    let mut candidate_names: HashSet<&str> = HashSet::new();
     for (file, ir) in &cone.files {
         if is_test_source_path(&file.to_ascii_lowercase()) {
             continue;
@@ -1811,20 +1838,7 @@ pub(crate) fn detect_s4_dead_internal_helpers(
             {
                 continue;
             }
-            // Check if referenced in ANY other production file (including Rust raw idents like `r#move`).
             let is_rust_raw_ident = func.name.starts_with("r#");
-            if is_rust_raw_ident {
-                if sources.iter().any(|(other_f, other_src)| {
-                    other_f != file && contains_exact_ident_token(other_src, &func.name)
-                }) {
-                    continue;
-                }
-            } else if let Some(files_with_tok) = ident_files.get(func.name.as_str())
-                && files_with_tok.iter().any(|&f| f != file.as_str())
-            {
-                continue;
-            }
-            // Check if referenced ANYWHERE in the same file outside `[start_line..=end_line]`.
             let referenced_outside_body = lines.iter().enumerate().any(|(idx, line_txt)| {
                 let lno = idx + 1;
                 if lno >= func.start_line && lno <= func.end_line {
@@ -1839,8 +1853,47 @@ pub(crate) fn detect_s4_dead_internal_helpers(
             if referenced_outside_body {
                 continue;
             }
-            preliminary.push((file.as_str(), func, loc));
+            if !is_rust_raw_ident {
+                candidate_names.insert(func.name.as_str());
+            }
+            local_survivors.push((file.as_str(), func, loc));
         }
+    }
+
+    if local_survivors.is_empty() {
+        return Vec::new();
+    }
+
+    // 2. Build a targeted identifier -> set of files index ONLY for `candidate_names`.
+    let mut ident_files: HashMap<&str, Vec<&str>> = HashMap::with_capacity(candidate_names.len());
+    if !candidate_names.is_empty() {
+        for (file, src) in sources {
+            let mut seen_in_file = HashSet::<&str>::new();
+            for tok in extract_ident_tokens(src) {
+                if let Some(&key) = candidate_names.get(tok)
+                    && seen_in_file.insert(key)
+                {
+                    ident_files.entry(key).or_default().push(file.as_str());
+                }
+            }
+        }
+    }
+
+    let mut preliminary = Vec::new();
+    for (file, func, loc) in local_survivors {
+        let is_rust_raw_ident = func.name.starts_with("r#");
+        if is_rust_raw_ident {
+            if sources.iter().any(|(other_f, other_src)| {
+                other_f.as_str() != file && contains_exact_ident_token(other_src, &func.name)
+            }) {
+                continue;
+            }
+        } else if let Some(files_with_tok) = ident_files.get(func.name.as_str())
+            && files_with_tok.iter().any(|&f| f != file)
+        {
+            continue;
+        }
+        preliminary.push((file, func, loc));
     }
 
     if preliminary.is_empty() {
@@ -2291,14 +2344,15 @@ pub(crate) fn detect_s7_single_impl_abstractions(
             }
         } else if lower.ends_with(".rs") {
             let in_str = compute_multiline_string_mask(&lines, "rs");
+            let test_mod_line = find_rust_cfg_test_mod_line(&lines, &in_str);
             for (idx, line) in lines.iter().enumerate() {
+                if test_mod_line.is_some_and(|tml| idx >= tml) {
+                    break;
+                }
                 if in_str[idx] {
                     continue;
                 }
                 let t = line.trim();
-                if t.starts_with("#[cfg(test)]") {
-                    break;
-                }
                 // Only internal Rust traits (`trait Foo` or `pub(crate) trait Foo`); skip public `pub trait`.
                 let rest = if let Some(r) = t.strip_prefix("trait ") {
                     r
@@ -2691,6 +2745,27 @@ fn compute_multiline_string_mask(lines: &[&str], lang: &str) -> Vec<bool> {
                     } else if i + 1 < b.len() && b[i] == b'/' && b[i + 1] == b'*' {
                         in_block_comment = true;
                         i += 2;
+                    } else if b[i] == b'/' && can_start_js_regex_literal(b, i) {
+                        // Skip JS/TS regex literal `/.../` (including `[...]` char classes) so
+                        // backticks inside regexes like `/\`/` never start a template literal.
+                        i += 1;
+                        let mut in_char_class = false;
+                        while i < b.len() {
+                            if b[i] == b'\\' {
+                                i += 2;
+                            } else if b[i] == b'[' {
+                                in_char_class = true;
+                                i += 1;
+                            } else if b[i] == b']' && in_char_class {
+                                in_char_class = false;
+                                i += 1;
+                            } else if b[i] == b'/' && !in_char_class {
+                                i += 1;
+                                break;
+                            } else {
+                                i += 1;
+                            }
+                        }
                     } else if b[i] == b'`' {
                         in_template = true;
                         i += 1;
@@ -2717,6 +2792,110 @@ fn compute_multiline_string_mask(lines: &[&str], lang: &str) -> Vec<bool> {
     mask
 }
 
+fn can_start_js_regex_literal(line: &[u8], slash_idx: usize) -> bool {
+    let mut k = slash_idx;
+    while k > 0 && line[k - 1].is_ascii_whitespace() {
+        k -= 1;
+    }
+    if k == 0 {
+        return true;
+    }
+    let prev = line[k - 1];
+    if matches!(
+        prev,
+        b'=' | b'('
+            | b'['
+            | b','
+            | b':'
+            | b';'
+            | b'!'
+            | b'&'
+            | b'|'
+            | b'?'
+            | b'{'
+            | b'}'
+            | b'+'
+            | b'-'
+            | b'*'
+            | b'%'
+            | b'^'
+            | b'~'
+            | b'>'
+    ) {
+        return true;
+    }
+    if prev.is_ascii_alphabetic() || prev == b'_' {
+        let mut s = k;
+        while s > 0 && (line[s - 1].is_ascii_alphanumeric() || line[s - 1] == b'_') {
+            s -= 1;
+        }
+        return matches!(
+            &line[s..k],
+            b"return"
+                | b"case"
+                | b"throw"
+                | b"typeof"
+                | b"void"
+                | b"delete"
+                | b"in"
+                | b"of"
+                | b"instanceof"
+                | b"new"
+                | b"yield"
+                | b"await"
+                | b"else"
+                | b"do"
+        );
+    }
+    false
+}
+
+/// Find the line index of a Rust `#[cfg(test)] mod ...` block (ignoring `#[cfg(test)]` inside
+/// multiline strings/comments and non-module `#[cfg(test)] fn ...` helpers).
+fn find_rust_cfg_test_mod_line(lines: &[&str], in_str: &[bool]) -> Option<usize> {
+    for (idx, line) in lines.iter().enumerate() {
+        if in_str.get(idx).copied().unwrap_or(false) {
+            continue;
+        }
+        let t = line.trim();
+        if !t.starts_with("#[cfg(test)]") {
+            continue;
+        }
+        let rest_same_line = t.strip_prefix("#[cfg(test)]").unwrap_or("").trim();
+        let is_mod_decl = |s: &str| {
+            s.starts_with("mod ")
+                || s.starts_with("pub mod ")
+                || s.starts_with("pub(crate) mod ")
+                || s.starts_with("pub(super) mod ")
+        };
+        if is_mod_decl(rest_same_line) {
+            return Some(idx);
+        }
+        if !rest_same_line.is_empty() && !rest_same_line.starts_with("//") {
+            continue;
+        }
+        for (next_idx, next_line) in lines.iter().enumerate().skip(idx + 1).take(12) {
+            if in_str.get(next_idx).copied().unwrap_or(false) {
+                break;
+            }
+            let nt = next_line.trim();
+            if nt.is_empty()
+                || nt.starts_with("//")
+                || nt.starts_with("#[")
+                || nt.starts_with("/*")
+                || nt.starts_with('*')
+            {
+                continue;
+            }
+            if is_mod_decl(nt) {
+                return Some(idx);
+            }
+            break;
+        }
+    }
+    None
+}
+
 fn scan_brace_block_methods(lines: &[&str], start_idx: usize, lang: &str) -> (usize, usize) {
     let mut depth: i32 = 0;
     let mut opened = false;
@@ -2724,6 +2903,7 @@ fn scan_brace_block_methods(lines: &[&str], start_idx: usize, lang: &str) -> (us
     let mut end_idx = start_idx;
     for (idx, line) in lines.iter().enumerate().skip(start_idx).take(140) {
         let t = line.trim();
+        let depth_before = depth;
         for ch in t.chars() {
             if ch == '{' {
                 depth += 1;
@@ -2732,7 +2912,12 @@ fn scan_brace_block_methods(lines: &[&str], start_idx: usize, lang: &str) -> (us
                 depth -= 1;
             }
         }
-        if idx > start_idx && depth == 1 && !t.starts_with("//") && !t.starts_with('*') {
+        if idx > start_idx
+            && depth_before == 1
+            && !t.starts_with('}')
+            && !t.starts_with("//")
+            && !t.starts_with('*')
+        {
             if lang == "rs" {
                 if t.starts_with("fn ") || t.starts_with("async fn ") {
                     methods += 1;
@@ -2801,17 +2986,31 @@ fn collect_concrete_impls<'a>(
                     .split_once("class ")
                     .map(|(_, r)| extract_leading_ident(r))
                     .unwrap_or("class");
-                let after = t
-                    .split_once("implements ")
-                    .map(|(_, r)| r)
-                    .or_else(|| t.split_once("extends ").map(|(_, r)| r))
-                    .unwrap_or("");
-                let header = after.split('{').next().unwrap_or(after);
-                for tok in extract_ident_tokens(header) {
-                    if let Some(&key) = target_names.get(tok) {
-                        out.entry(key)
-                            .or_default()
-                            .push((file, cls_name.to_string(), idx + 1));
+                let after_class = t.split_once("class ").map(|(_, r)| r).unwrap_or("");
+                let header = after_class.split('{').next().unwrap_or(after_class);
+                // Extract BOTH `extends ...` and `implements ...` clauses when both appear
+                // (e.g. `class Foo extends BaseClass implements BarIface, BazIface {`).
+                let mut clauses: Vec<&str> = Vec::new();
+                if let Some((_, ext_rest)) = header.split_once("extends ") {
+                    let ext_part = ext_rest
+                        .split_once("implements ")
+                        .map(|(e, _)| e)
+                        .unwrap_or(ext_rest);
+                    clauses.push(ext_part);
+                }
+                if let Some((_, imp_rest)) = header.split_once("implements ") {
+                    clauses.push(imp_rest);
+                }
+                let mut matched_in_line = HashSet::<&str>::new();
+                for clause in clauses {
+                    for tok in extract_ident_tokens(clause) {
+                        if let Some(&key) = target_names.get(tok)
+                            && matched_in_line.insert(key)
+                        {
+                            out.entry(key)
+                                .or_default()
+                                .push((file, cls_name.to_string(), idx + 1));
+                        }
                     }
                 }
             }
@@ -4509,6 +4708,10 @@ pub(crate) fn detect_s9_scattered_helpers_with_sources(
         let src_a = extract_func_source_slice(sources, file_a, fn_a);
         let src_b = extract_func_source_slice(sources, file_b, fn_b);
 
+        let throw_diff = fn_a.throw_nodes.is_empty() != fn_b.throw_nodes.is_empty();
+        let async_diff = fn_a.is_async != fn_b.is_async;
+        let arity_diff = fn_a.params.len() != fn_b.params.len();
+
         let (sim, asym_markers): (f64, Vec<&'static str>) = match (&src_a, &src_b) {
             (Some(sa), Some(sb)) => {
                 if is_intentional_null_stub(fn_a, sa) || is_intentional_null_stub(fn_b, sb) {
@@ -4522,12 +4725,20 @@ pub(crate) fn detect_s9_scattered_helpers_with_sources(
                 let tok_a = extract_ident_token_set(sa);
                 let tok_b = extract_ident_token_set(sb);
                 let jac = token_set_jaccard(&tok_a, &tok_b);
-                if !(0.35..=0.94).contains(&jac) {
-                    continue;
-                }
                 let ma = extract_source_drift_markers(sa);
                 let mb = extract_source_drift_markers(sb);
                 let asym: Vec<&'static str> = ma.symmetric_difference(&mb).copied().collect();
+                // Allow single-line missing-guard drift (up to `jac <= 1.0`, since `norm_a == norm_b`
+                // already filtered identical copies) when concrete asymmetric drift markers / throw /
+                // arity differences are present.
+                let max_jac = if !asym.is_empty() || throw_diff || arity_diff {
+                    1.0
+                } else {
+                    0.94
+                };
+                if !(0.35..=max_jac).contains(&jac) {
+                    continue;
+                }
                 (jac, asym)
             }
             _ => {
@@ -4541,9 +4752,6 @@ pub(crate) fn detect_s9_scattered_helpers_with_sources(
             }
         };
 
-        let throw_diff = fn_a.throw_nodes.is_empty() != fn_b.throw_nodes.is_empty();
-        let async_diff = fn_a.is_async != fn_b.is_async;
-        let arity_diff = fn_a.params.len() != fn_b.params.len();
         let loc_diff = fn_a.loc().abs_diff(fn_b.loc());
         // Skip intentional sync vs async twins (e.g. Rust `fn move_file` vs `async fn move_file`)
         // when there are no asymmetric defensive guards or error-handling differences.
@@ -4608,7 +4816,9 @@ pub(crate) fn detect_s9_scattered_helpers_with_sources(
             secondary_line: Some(sec_fn.start_line),
             secondary_end_line: Some(sec_fn.end_line),
             related_files: files.iter().map(|f| (*f).to_string()).collect(),
-            cluster_key: Some(format!("s9:drift:{lf}:{norm}")),
+            // Share the `s9:helper:{lf}:{norm}` key with 3+-copy S9 so shrinking a 3-copy helper
+            // down to 2 copies does not falsely fire `[New since]` under `--since`.
+            cluster_key: Some(format!("s9:helper:{lf}:{norm}")),
             proof_fact: format!(
                 "Diverged {}-copy helper `{}` across {} files{cross_pkg} (behavioral drift: {}; {:.0}% overlap). Copy A: `{prim_file}:{}` ({}L) vs Copy B: `{sec_file}:{}` ({}L)",
                 entries.len(),
@@ -4725,8 +4935,9 @@ fn fnv1a_64(data: &[u8]) -> u64 {
 /// clone detectors `S3`/`S9`/`S10`). Deduplicates overlapping windows within `+-20` lines.
 fn s11_effective_source<'a>(rel: &str, src: &'a str) -> &'a str {
     if rel.ends_with(".rs") {
-        src.lines()
-            .position(|l| l.trim().starts_with("#[cfg(test)]"))
+        let lines: Vec<&str> = src.lines().collect();
+        let in_str = compute_multiline_string_mask(&lines, "rs");
+        find_rust_cfg_test_mod_line(&lines, &in_str)
             .and_then(|line_idx| {
                 if line_idx == 0 {
                     Some("")
@@ -4775,17 +4986,28 @@ pub(crate) fn detect_s11_repeated_inline_blocks(
     cone: &LocalConeIndex,
     sources: &HashMap<String, String>,
 ) -> Vec<StructuralSlopCandidate> {
+    detect_s11_repeated_inline_blocks_capped(cone, sources, Some(6))
+}
+
+pub(crate) fn detect_s11_repeated_inline_blocks_capped(
+    cone: &LocalConeIndex,
+    sources: &HashMap<String, String>,
+    max_results: Option<usize>,
+) -> Vec<StructuralSlopCandidate> {
     const WINDOW: usize = 7;
     const MIN_FILES: usize = 3;
-    const MAX_RESULTS: usize = 6;
 
-    // Compact indexing: store only `(file_idx, start_line, end_line)` during window hashing and
-    // slice raw snippets only for surviving clusters with >= MIN_FILES files (avoids >95% heap bloat).
+    // Compact indexing: store a zero-alloc `One(WindowHit)` for singleton windows (>95% of all
+    // windows) and only allocate a `Vec` when a second file hits the same `(pkg_id, hash)`.
     let mut pkg_list: Vec<String> = Vec::new();
     let mut pkg_ids: HashMap<String, usize> = HashMap::new();
     let mut file_list: Vec<&str> = Vec::new();
     type WindowHit = (usize, usize, usize);
-    let mut buckets: HashMap<(usize, u64), Vec<WindowHit>> = HashMap::new();
+    enum WindowHits {
+        One(WindowHit),
+        Many(Vec<WindowHit>),
+    }
+    let mut buckets: HashMap<(usize, u64), WindowHits> = HashMap::new();
 
     for rel in cone.files.keys() {
         if is_s11_excluded_path(rel) {
@@ -4827,9 +5049,24 @@ pub(crate) fn detect_s11_repeated_inline_blocks(
             let Some(h) = s11_window_hash_for_chunk(chunk, is_jsx_file) else {
                 continue;
             };
-            let entry = buckets.entry((pkg_id, h)).or_default();
-            if entry.last().is_none_or(|&(fidx, _, _)| fidx != file_idx) {
-                entry.push((file_idx, chunk[0].0, chunk[WINDOW - 1].0));
+            let hit = (file_idx, chunk[0].0, chunk[WINDOW - 1].0);
+            match buckets.entry((pkg_id, h)) {
+                std::collections::hash_map::Entry::Vacant(v) => {
+                    v.insert(WindowHits::One(hit));
+                }
+                std::collections::hash_map::Entry::Occupied(mut o) => match o.get_mut() {
+                    WindowHits::One(first) => {
+                        if first.0 != file_idx {
+                            let f = *first;
+                            *o.get_mut() = WindowHits::Many(vec![f, hit]);
+                        }
+                    }
+                    WindowHits::Many(vec) => {
+                        if vec.last().is_none_or(|&(fidx, _, _)| fidx != file_idx) {
+                            vec.push(hit);
+                        }
+                    }
+                },
             }
         }
     }
@@ -4844,7 +5081,10 @@ pub(crate) fn detect_s11_repeated_inline_blocks(
 
     // Collapse multiple windows that hit the exact same (pkg, file_set), keeping the richest snippet.
     let mut by_fileset: BTreeMap<(String, Vec<String>), InlineCluster> = BTreeMap::new();
-    for ((pkg_id, hash), hits) in buckets {
+    for ((pkg_id, hash), hits_entry) in buckets {
+        let WindowHits::Many(hits) = hits_entry else {
+            continue;
+        };
         if hits.len() < MIN_FILES {
             continue;
         }
@@ -4937,7 +5177,7 @@ pub(crate) fn detect_s11_repeated_inline_blocks(
             continue;
         }
         kept.push(cand);
-        if kept.len() >= MAX_RESULTS {
+        if max_results.is_some_and(|cap| kept.len() >= cap) {
             break;
         }
     }
