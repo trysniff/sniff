@@ -784,6 +784,151 @@ pub(crate) fn extract_content_and_usage(
     Ok((cleaned, pt, ct))
 }
 
+/// Parses 4 ASCII hex digits into a UTF-16 code unit.
+fn parse_hex4(slice: &[char]) -> Option<u16> {
+    if slice.len() != 4 {
+        return None;
+    }
+    let mut val = 0u16;
+    for &c in slice {
+        let digit = c.to_digit(16)? as u16;
+        val = (val << 4) | digit;
+    }
+    Some(val)
+}
+
+/// Repairs malformed backslash escapes (e.g. regex escapes like `\x00`, `\s`, `\d`, `\.`,
+/// non-hex `\u{...}`, lone UTF-16 surrogates like `/[\uD800-\uDFFF]/`, or Windows paths)
+/// and raw unescaped control characters inside JSON string literals while leaving valid
+/// RFC 8259 escapes (including valid UTF-16 surrogate pairs) and structure outside strings intact.
+fn repair_invalid_json_escapes(input: &str) -> String {
+    let chars: Vec<char> = input.chars().collect();
+    let mut out = String::with_capacity(input.len() + 16);
+    let mut in_string = false;
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        if !in_string {
+            if ch == '"' {
+                in_string = true;
+            }
+            out.push(ch);
+            i += 1;
+            continue;
+        }
+        match ch {
+            '"' => {
+                in_string = false;
+                out.push('"');
+                i += 1;
+            }
+            '\\' => {
+                if i + 1 >= chars.len() {
+                    out.push('\\');
+                    i += 1;
+                    continue;
+                }
+                let next = chars[i + 1];
+                match next {
+                    '"' | '\\' | '/' | 'b' | 'f' | 'n' | 'r' | 't' => {
+                        out.push('\\');
+                        out.push(next);
+                        i += 2;
+                    }
+                    'u' => {
+                        if let Some(code_unit) = chars.get(i + 2..i + 6).and_then(parse_hex4) {
+                            if (0xD800..=0xDBFF).contains(&code_unit) {
+                                // High surrogate: only valid in JSON/UTF-8 when immediately
+                                // followed by a low surrogate `\uDC00`..=`\uDFFF`.
+                                let has_low_pair = chars.get(i + 6) == Some(&'\\')
+                                    && chars.get(i + 7) == Some(&'u')
+                                    && chars
+                                        .get(i + 8..i + 12)
+                                        .and_then(parse_hex4)
+                                        .is_some_and(|low| (0xDC00..=0xDFFF).contains(&low));
+                                if has_low_pair {
+                                    for &c in &chars[i..i + 12] {
+                                        out.push(c);
+                                    }
+                                    i += 12;
+                                } else {
+                                    out.push_str("\\\\u");
+                                    i += 2;
+                                }
+                            } else if (0xDC00..=0xDFFF).contains(&code_unit) {
+                                // Lone low surrogate: escape the backslash so JSON decodes `\uXXXX`.
+                                out.push_str("\\\\u");
+                                i += 2;
+                            } else {
+                                for &c in &chars[i..i + 6] {
+                                    out.push(c);
+                                }
+                                i += 6;
+                            }
+                        } else {
+                            out.push_str("\\\\u");
+                            i += 2;
+                        }
+                    }
+                    _ => {
+                        // Emit an escaped backslash and advance by 1 so the next iteration still
+                        // escapes `next` if it is a raw control character (`\n`, `\r`, `\t`, `\0`).
+                        out.push_str("\\\\");
+                        i += 1;
+                    }
+                }
+            }
+            '\n' => {
+                out.push_str("\\n");
+                i += 1;
+            }
+            '\r' => {
+                out.push_str("\\r");
+                i += 1;
+            }
+            '\t' => {
+                out.push_str("\\t");
+                i += 1;
+            }
+            '\x08' => {
+                out.push_str("\\b");
+                i += 1;
+            }
+            '\x0c' => {
+                out.push_str("\\f");
+                i += 1;
+            }
+            c if (c as u32) < 0x20 => {
+                out.push_str(&format!("\\u{:04x}", c as u32));
+                i += 1;
+            }
+            _ => {
+                out.push(ch);
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+/// Parses an LLM JSON payload, falling back to [`repair_invalid_json_escapes`] if strict
+/// deserialization fails (for instance when a model quotes a regex literal like `/[\x00-\x1f]/`
+/// with single backslashes inside a JSON string).
+pub(crate) fn parse_oracle_json<T: serde::de::DeserializeOwned>(
+    cleaned: &str,
+) -> Result<T, serde_json::Error> {
+    match serde_json::from_str::<T>(cleaned) {
+        Ok(v) => Ok(v),
+        Err(orig_err) => {
+            let repaired = repair_invalid_json_escapes(cleaned);
+            if repaired == cleaned {
+                return Err(orig_err);
+            }
+            serde_json::from_str::<T>(&repaired).map_err(|_| orig_err)
+        }
+    }
+}
+
 fn request_oracle_json<T: serde::de::DeserializeOwned>(
     client: &reqwest::blocking::Client,
     cfg: &OracleConfig,
@@ -801,7 +946,7 @@ fn request_oracle_json<T: serde::de::DeserializeOwned>(
         Ok(v) => v,
         Err(e) => return (Err(e), 0, 0),
     };
-    let verdict = serde_json::from_str::<T>(&cleaned)
+    let verdict = parse_oracle_json::<T>(&cleaned)
         .map_err(|e| format!("{parse_err_label}: {e} | raw={cleaned}"));
     (verdict, prompt_tokens, completion_tokens)
 }
@@ -860,7 +1005,10 @@ pub(crate) fn post_oracle_json_with_retry(
 
 #[cfg(test)]
 mod tests {
-    use super::{extract_content_and_usage, normalize_chat_completions_endpoint};
+    use super::{
+        SlopOracleVerdict, extract_content_and_usage, normalize_chat_completions_endpoint,
+        parse_oracle_json, repair_invalid_json_escapes,
+    };
 
     #[test]
     fn normalizes_endpoints_without_corrupting_query_strings() {
@@ -892,5 +1040,62 @@ mod tests {
         let (cleaned, pt, ct) = extract_content_and_usage(raw).expect("parse wrapper");
         assert_eq!(cleaned, r#"{"ok":true}"#);
         assert_eq!((pt, ct), (12, 5));
+    }
+
+    #[test]
+    fn parses_oracle_json_with_unescaped_regex_and_control_escapes() {
+        // Exact failure shape observed when an LLM quotes regex literals like `/[\x00-\x1f\\x7f]/`.
+        let raw = r#"{"fact_verified": true, "is_slop": true, "confidence": "medium", "actionable_fix": "Export CONTROL_CHARS = /[\\x00-\\x1f\\x7f]/g", "reason": "The literal `/[\x00-\x1f\\x7f]/` matches C0 + DEL and `\s+` spaces, plus `\u{1f600}` and C:\users\dev\\"}"#;
+        let verdict: SlopOracleVerdict =
+            parse_oracle_json(raw).expect("repair and parse SlopOracleVerdict");
+        assert!(verdict.fact_verified);
+        assert!(verdict.is_slop);
+        assert_eq!(verdict.confidence, "medium");
+        assert!(verdict.reason.contains(r"/[\x00-\x1f\x7f]/"));
+        assert!(verdict.reason.contains(r"`\s+`"));
+        assert!(verdict.reason.contains(r"`\u{1f600}`"));
+        assert!(verdict.reason.contains(r"C:\users\dev\"));
+
+        // Valid JSON escapes (including `\u0041`, `\\"` closing quote, and `\n`) are preserved.
+        let valid = "{\"fact_verified\":true,\"is_slop\":false,\"confidence\":\"high\",\"actionable_fix\":\"line1\\nline2 \\u0041 \\\\\",\"reason\":\"ok\"}";
+        assert_eq!(repair_invalid_json_escapes(valid), valid);
+        let parsed_valid: SlopOracleVerdict = parse_oracle_json(valid).expect("valid JSON");
+        assert_eq!(parsed_valid.actionable_fix, "line1\nline2 A \\");
+
+        // Raw literal newline inside a JSON string is also repaired cleanly.
+        let raw_nl = "{\n  \"fact_verified\": true,\n  \"is_slop\": false,\n  \"confidence\": \"high\",\n  \"actionable_fix\": \"keep\nseparate\",\n  \"reason\": \"ok\"\n}";
+        let parsed_nl: SlopOracleVerdict = parse_oracle_json(raw_nl).expect("repair raw newline");
+        assert_eq!(parsed_nl.actionable_fix, "keep\nseparate");
+
+        // Backslash immediately followed by raw control chars (`\n`, `\r`, `\t`, `\0`) is repaired.
+        let bs_ctrl = "{\"fact_verified\":true,\"is_slop\":true,\"confidence\":\"high\",\"actionable_fix\":\"a\\\nb\\\tc\\\rd\\\0e\",\"reason\":\"ok\"}";
+        let parsed_bs_ctrl: SlopOracleVerdict =
+            parse_oracle_json(bs_ctrl).expect("repair backslash before raw control chars");
+        assert_eq!(parsed_bs_ctrl.actionable_fix, "a\\\nb\\\tc\\\rd\\\0e");
+
+        // Lone UTF-16 surrogates (e.g. JS regex `/[\uD800-\uDFFF]/`, `\uD800\u0041`, `\uDC00`)
+        // are repaired, while valid UTF-16 surrogate pairs (`\uD83D\uDE00` -> `😀`) are preserved.
+        let lone_surr = r#"{"fact_verified":true,"is_slop":true,"confidence":"high","actionable_fix":"Share regex","reason":"Regex `/[\uD800-\uDFFF]/` and \uD800\u0041 and \uDC00 plus \uD83D\uDE00 and \uD800\uD83D\uDE00"}"#;
+        let parsed_surr: SlopOracleVerdict =
+            parse_oracle_json(lone_surr).expect("repair lone surrogates while keeping valid pairs");
+        assert!(parsed_surr.reason.contains(r"/[\uD800-\uDFFF]/"));
+        assert!(parsed_surr.reason.contains(r"\uD800A"));
+        assert!(parsed_surr.reason.contains(r"\uDC00"));
+        assert!(parsed_surr.reason.contains("😀"));
+        assert!(parsed_surr.reason.contains(r"\uD800😀"));
+
+        // Triple backslash + invalid escape, non-ASCII UTF-8 after `\`, and dangling trailing `\`.
+        let triple_and_utf8 = r#"{"fact_verified":true,"is_slop":false,"confidence":"high","actionable_fix":"\\\x00","reason":"\é"}"#;
+        let parsed_tu: SlopOracleVerdict =
+            parse_oracle_json(triple_and_utf8).expect("repair triple backslash and non-ASCII");
+        assert_eq!(parsed_tu.actionable_fix, r"\\x00");
+        assert_eq!(parsed_tu.reason, r"\é");
+
+        let dangling = "{\"fact_verified\":true,\"is_slop\":false,\"confidence\":\"high\",\"actionable_fix\":\"x\\";
+        assert!(parse_oracle_json::<SlopOracleVerdict>(dangling).is_err());
+
+        // Structurally broken JSON still returns an error.
+        let broken = r#"{"fact_verified": true, "is_slop": "#;
+        assert!(parse_oracle_json::<SlopOracleVerdict>(broken).is_err());
     }
 }
