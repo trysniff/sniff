@@ -8580,3 +8580,123 @@ def read_r3():
         "conditional import rebinding, assert walrus, and lambda default walrus must invalidate const_map_keys: {r3_res:?}"
     );
 }
+
+#[test]
+fn test_yoda_int_comparisons_and_linear_slop_scans() {
+    // 1. Yoda integer comparisons (`-1 != idx`, `0 <= idx2`, `0 != divisor`, `0 < len(xs)`,
+    // `1 <= len(ys)`, and negated `if 0 >= len(zs): return`) must explicitly prove each sink UNSAT.
+    let py_yoda = r#"
+def safe_yoda(s, divisor, xs, ys, zs):
+    idx = s.find(":")
+    if -1 != idx:
+        head = s[:idx]
+    else:
+        head = s
+    idx2 = s.find("/")
+    if 0 <= idx2:
+        head2 = s[:idx2]
+    else:
+        head2 = s
+    if 0 != divisor:
+        ratio = 100 / divisor
+    else:
+        ratio = 0
+    if 0 < len(xs):
+        first_x = xs[0]
+    else:
+        first_x = None
+    if 1 <= len(ys):
+        first_y = ys[0]
+    else:
+        first_y = None
+    if 0 >= len(zs):
+        return None
+    first_z = zs[0]
+    return head, head2, ratio, first_x, first_y, first_z
+"#;
+    let y_ir = lower_source_file("src/yoda.py", py_yoda).unwrap();
+    let y_fn = y_ir
+        .functions
+        .iter()
+        .find(|f| f.name == "safe_yoda")
+        .unwrap();
+    let y_res = resolve_function_assumptions(y_fn, &y_ir, None);
+    assert!(
+        !y_res
+            .iter()
+            .any(|r| matches!(r.verdict, ResolutionVerdict::ProvenViolated { .. })),
+        "Yoda guards must not emit SAT violations: {y_res:?}"
+    );
+    let unsat_preds: Vec<&str> = y_res
+        .iter()
+        .filter(|r| matches!(r.verdict, ResolutionVerdict::ProvenImpossible))
+        .map(|r| r.predicate.as_str())
+        .collect();
+    for expected in [
+        "idx >= 0 before slice",
+        "idx2 >= 0 before slice",
+        "divisor != 0",
+        "len(xs) > 0",
+        "len(ys) > 0",
+        "len(zs) > 0",
+    ] {
+        assert!(
+            unsat_preds.contains(&expected),
+            "Yoda guard must explicitly prove `{expected}` UNSAT; got: {unsat_preds:?}"
+        );
+    }
+
+    // Negative control: unguarded `s.find(":")` slice still triggers SAT violation.
+    let py_unguarded = r#"
+def bad_slice(s):
+    idx = s.find(":")
+    return s[:idx]
+"#;
+    let bad_ir = lower_source_file("src/bad_yoda.py", py_unguarded).unwrap();
+    let bad_fn = bad_ir
+        .functions
+        .iter()
+        .find(|f| f.name == "bad_slice")
+        .unwrap();
+    let bad_res = resolve_function_assumptions(bad_fn, &bad_ir, None);
+    assert!(
+        bad_res
+            .iter()
+            .any(|r| matches!(r.verdict, ResolutionVerdict::ProvenViolated { .. })),
+        "unguarded find/slice must still emit SAT violation: {bad_res:?}"
+    );
+
+    // 2. S2 `SyntacticCallIndex` suppresses `all_const` when an unlowered callback passes a
+    // different value (same behavior as per-candidate full-repo scan, in a single pass).
+    let ts_cb = r#"
+function helper(flag: boolean) {
+    return flag ? 1 : 0;
+}
+export function run() {
+    helper(false);
+    helper(false);
+    helper(false);
+    setTimeout(() => { helper(true); }, 10);
+}
+"#;
+    let (cb_cone, cb_srcs) = build_v06_test_cone(&[("src/cb.ts", ts_cb)]);
+    let s2_hits = super::slop::analyze_cross_file_slop_with_sources(&cb_cone, Some(&cb_srcs));
+    assert!(
+        !s2_hits
+            .iter()
+            .any(|h| h.kind == super::slop::SlopKind::ConstantPlumbedParam
+                && h.primary_function == "helper"),
+        "SyntacticCallIndex must detect callback call `helper(true)` and suppress S2: {s2_hits:?}"
+    );
+    // Negative control: without the callback call, S2 still fires on the constant-plumbed flag.
+    let ts_const_only = ts_cb.replace("setTimeout(() => { helper(true); }, 10);", "");
+    let (co_cone, co_srcs) = build_v06_test_cone(&[("src/cb.ts", &ts_const_only)]);
+    let s2_const_hits = super::slop::analyze_cross_file_slop_with_sources(&co_cone, Some(&co_srcs));
+    assert!(
+        s2_const_hits
+            .iter()
+            .any(|h| h.kind == super::slop::SlopKind::ConstantPlumbedParam
+                && h.primary_function == "helper"),
+        "constant-plumbed flag with 3 identical calls must still trigger S2: {s2_const_hits:?}"
+    );
+}

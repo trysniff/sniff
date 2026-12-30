@@ -497,6 +497,7 @@ fn detect_s2_constant_plumbed_params(
     referenced_as_value: &HashSet<&str>,
 ) -> Vec<StructuralSlopCandidate> {
     let mut results = Vec::new();
+    let mut syntactic_call_index: Option<SyntacticCallIndex<'_>> = None;
 
     for (&name, defs) in funcs_by_name {
         if defs.len() != 1 || referenced_as_value.contains(name) {
@@ -633,11 +634,13 @@ fn detect_s2_constant_plumbed_params(
                     // were lowered into `calls_by_callee` (e.g. calls inside block-body arrow
                     // callbacks like `setTimeout(() => { this.foo(true); })`), do not claim every
                     // caller passes the same constant.
-                    if let Some(srcs) = sources
-                        && count_syntactic_call_sites(srcs, file, func.start_line, name)
-                            > all_callers.len()
-                    {
-                        continue;
+                    if let Some(srcs) = sources {
+                        let idx = syntactic_call_index
+                            .get_or_insert_with(|| SyntacticCallIndex::build(srcs));
+                        if idx.count_excluding_def(file, func.start_line, name) > all_callers.len()
+                        {
+                            continue;
+                        }
                     }
                     // Extra high-signal filter: parameter actually controls a branch (`Gamma`) or
                     // is a bool/null/str option plumbed across >= 3 sites!
@@ -1373,42 +1376,58 @@ fn compare_twin_guards(
         }
     }
 
-    // 2. Asymmetric null/result check on a shared non-trivial callee
-    let node_is_null_checked = |func: &RvsdgFunction, cid: super::NodeId| -> bool {
-        func.nodes.iter().any(|other| match &other.op {
-            RvsdgOp::Unary {
-                op:
-                    super::UnOp::IsNull
-                    | super::UnOp::IsNotNull
-                    | super::UnOp::Not
-                    | super::UnOp::Truthy,
-                arg,
-            } => *arg == cid,
-            RvsdgOp::Gamma { cond, .. } => *cond == cid,
-            RvsdgOp::Binary {
-                op: super::BinOp::And | super::BinOp::Or,
-                lhs,
-                rhs,
-            } => *lhs == cid || *rhs == cid,
-            _ => false,
-        })
+    // 2. Asymmetric null/result check on a shared non-trivial callee (precomputed in O(V + S))
+    let collect_null_checked = |func: &RvsdgFunction| -> HashSet<super::NodeId> {
+        let mut checked = HashSet::new();
+        for other in &func.nodes {
+            match &other.op {
+                RvsdgOp::Unary {
+                    op:
+                        super::UnOp::IsNull
+                        | super::UnOp::IsNotNull
+                        | super::UnOp::Not
+                        | super::UnOp::Truthy,
+                    arg,
+                } => {
+                    checked.insert(*arg);
+                }
+                RvsdgOp::Gamma { cond, .. } => {
+                    checked.insert(*cond);
+                }
+                RvsdgOp::Binary {
+                    op: super::BinOp::And | super::BinOp::Or,
+                    lhs,
+                    rhs,
+                } => {
+                    checked.insert(*lhs);
+                    checked.insert(*rhs);
+                }
+                _ => {}
+            }
+        }
+        checked
     };
-    let find_unguarded_deref_line = |func: &RvsdgFunction, cid: super::NodeId| -> Option<usize> {
-        func.safety_checks
-            .iter()
-            .find(|sc| {
-                sc.sink == super::SinkKind::DerefNonNull
-                    && sc.target == cid
-                    && !sc.path_conds.iter().any(|pc| {
-                        matches!(
-                            &func.node(pc.cond).op,
-                            RvsdgOp::Unary { arg, .. } if *arg == cid
-                        ) || pc.cond == cid
-                    })
-            })
-            .map(|sc| sc.line)
+    let collect_unguarded_derefs = |func: &RvsdgFunction| -> HashMap<super::NodeId, usize> {
+        let mut out = HashMap::new();
+        for sc in &func.safety_checks {
+            if sc.sink != super::SinkKind::DerefNonNull || out.contains_key(&sc.target) {
+                continue;
+            }
+            let guarded_by_cond = sc.path_conds.iter().any(|pc| {
+                matches!(
+                    &func.node(pc.cond).op,
+                    RvsdgOp::Unary { arg, .. } if *arg == sc.target
+                ) || pc.cond == sc.target
+            });
+            if !guarded_by_cond {
+                out.insert(sc.target, sc.line);
+            }
+        }
+        out
     };
 
+    let g_null_checked = collect_null_checked(guarded.func);
+    let g_unguarded_derefs = collect_unguarded_derefs(guarded.func);
     let mut g_checked = BTreeSet::<&str>::new();
     let mut g_unguarded = BTreeSet::<&str>::new();
     for n in &guarded.func.nodes {
@@ -1416,19 +1435,21 @@ fn compare_twin_guards(
             && callee.len() >= 4
             && !is_trivial_shared_callee(callee)
         {
-            if node_is_null_checked(guarded.func, n.id) {
+            if g_null_checked.contains(&n.id) {
                 g_checked.insert(callee.as_str());
-            } else if find_unguarded_deref_line(guarded.func, n.id).is_some() {
+            } else if g_unguarded_derefs.contains_key(&n.id) {
                 g_unguarded.insert(callee.as_str());
             }
         }
     }
+    let u_null_checked = collect_null_checked(unguarded.func);
+    let u_unguarded_derefs = collect_unguarded_derefs(unguarded.func);
     let mut u_checked = BTreeSet::<&str>::new();
     for n in &unguarded.func.nodes {
         if let RvsdgOp::Call { callee, .. } = &n.op
             && callee.len() >= 4
             && !is_trivial_shared_callee(callee)
-            && node_is_null_checked(unguarded.func, n.id)
+            && u_null_checked.contains(&n.id)
         {
             u_checked.insert(callee.as_str());
         }
@@ -1444,7 +1465,7 @@ fn compare_twin_guards(
                 &unguarded.func.qual_name,
                 callee,
             )
-            && let Some(sink_line) = find_unguarded_deref_line(unguarded.func, n.id)
+            && let Some(&sink_line) = u_unguarded_derefs.get(&n.id)
         {
             return Some(DriftedCloneCandidate {
                 unguarded_file: unguarded.file.to_string(),
@@ -2870,61 +2891,91 @@ pub(crate) fn contains_exact_ident_token(text: &str, token: &str) -> bool {
     false
 }
 
-/// Count syntactic call sites `<name>(` across all indexed sources (excluding comments and
-/// the function's own signature line) to ensure `S2` never proves `all_const` when a call site
-/// lives inside an unlowered callback body (e.g. `setTimeout(() => { this.foo(true); })`).
-fn count_syntactic_call_sites(
-    sources: &HashMap<String, String>,
-    def_file: &str,
-    def_start_line: usize,
-    name: &str,
-) -> usize {
-    if name.is_empty() {
-        return 0;
-    }
-    let mut total = 0usize;
-    let nlen = name.len();
-    for (file, src) in sources {
-        if !src.contains(name) {
-            continue;
-        }
-        for (idx, raw_line) in src.lines().enumerate() {
-            let lno = idx + 1;
-            if file == def_file && lno == def_start_line {
-                continue;
-            }
-            let trimmed = raw_line.trim_start();
-            if trimmed.starts_with("//") || trimmed.starts_with('#') || trimmed.starts_with('*') {
-                continue;
-            }
-            // Strip trailing line comments outside quotes (cheap conservative pass).
-            let line = raw_line.split("//").next().unwrap_or(raw_line);
-            if !line.contains(name) {
-                continue;
-            }
-            let bytes = line.as_bytes();
-            let mut offset = 0usize;
-            while let Some(pos) = line[offset..].find(name) {
-                let start = offset + pos;
-                let end = start + nlen;
-                let left_ok = start == 0 || !is_ident_byte(bytes[start - 1]);
-                let right_ok = end == bytes.len() || !is_ident_byte(bytes[end]);
-                if left_ok && right_ok {
-                    // Check next non-whitespace byte is '(' (call expression) and skip definitions.
-                    let rest = line[end..].trim_start();
-                    let before = line[..start].trim_end();
-                    let is_def_kw = before.ends_with("function")
-                        || before.ends_with("def")
-                        || before.ends_with("fn");
-                    if rest.starts_with('(') && !is_def_kw {
-                        total += 1;
-                    }
+/// Single-pass index of syntactic `<name>(` call sites across all indexed sources (excluding
+/// comments and definition lines), so `S2` avoids rescanning the full repo per candidate while
+/// still catching calls inside unlowered callback bodies (e.g. `setTimeout(() => { this.foo(true); })`).
+struct SyntacticCallIndex<'a> {
+    total_by_name: HashMap<&'a str, usize>,
+    by_loc: HashMap<(&'a str, &'a str, usize), usize>,
+}
+
+impl<'a> SyntacticCallIndex<'a> {
+    fn build(sources: &'a HashMap<String, String>) -> Self {
+        let mut total_by_name: HashMap<&'a str, usize> = HashMap::new();
+        let mut by_loc: HashMap<(&'a str, &'a str, usize), usize> = HashMap::new();
+        for (file, src) in sources {
+            let file_str = file.as_str();
+            for (idx, raw_line) in src.lines().enumerate() {
+                let lno = idx + 1;
+                let trimmed = raw_line.trim_start();
+                if trimmed.starts_with("//") || trimmed.starts_with('#') || trimmed.starts_with('*')
+                {
+                    continue;
                 }
-                offset = start + line[start..].chars().next().map_or(1, char::len_utf8);
+                let line = raw_line.split("//").next().unwrap_or(raw_line);
+                if !line.contains('(') {
+                    continue;
+                }
+                let bytes = line.as_bytes();
+                let mut i = 0usize;
+                while i < bytes.len() {
+                    if !is_ident_byte(bytes[i]) {
+                        i += 1;
+                        continue;
+                    }
+                    let start = i;
+                    while i < bytes.len() && is_ident_byte(bytes[i]) {
+                        i += 1;
+                    }
+                    let end = i;
+                    if bytes[start].is_ascii_digit() {
+                        continue;
+                    }
+                    let rest = line[end..].trim_start();
+                    if !rest.starts_with('(') {
+                        continue;
+                    }
+                    // Include Rust `r#` raw-identifier prefix when immediately preceding the token.
+                    let tok_start = if start >= 2
+                        && &bytes[start - 2..start] == b"r#"
+                        && (start == 2 || !is_ident_byte(bytes[start - 3]))
+                    {
+                        start - 2
+                    } else {
+                        start
+                    };
+                    let before = line[..tok_start].trim_end();
+                    let is_def_kw = before
+                        .split_whitespace()
+                        .last()
+                        .is_some_and(|w| matches!(w, "function" | "def" | "fn"));
+                    if is_def_kw {
+                        continue;
+                    }
+                    let ident = &line[tok_start..end];
+                    *total_by_name.entry(ident).or_insert(0) += 1;
+                    *by_loc.entry((ident, file_str, lno)).or_insert(0) += 1;
+                }
             }
         }
+        Self {
+            total_by_name,
+            by_loc,
+        }
     }
-    total
+
+    fn count_excluding_def(&self, def_file: &str, def_start_line: usize, name: &str) -> usize {
+        if name.is_empty() {
+            return 0;
+        }
+        let total = self.total_by_name.get(name).copied().unwrap_or(0);
+        let on_def_line = self
+            .by_loc
+            .get(&(name, def_file, def_start_line))
+            .copied()
+            .unwrap_or(0);
+        total.saturating_sub(on_def_line)
+    }
 }
 
 fn truncate_utf8_prefix(s: &str, max_bytes: usize) -> &str {
@@ -3059,11 +3110,6 @@ fn find_idents_in_non_indexed_files(
         };
         let rel = rel_os.to_string_lossy().replace('\\', "/");
         if indexed_sources.contains_key(&rel) {
-            continue;
-        }
-        if let Ok(meta) = entry.metadata()
-            && meta.len() > 512_000
-        {
             continue;
         }
         let Ok(src) = std::fs::read_to_string(p) else {
@@ -4241,12 +4287,15 @@ pub(crate) fn detect_s9_scattered_helpers_with_sources(
 
     let mut results = Vec::new();
     let mut emitted_keys: HashSet<(&'static str, String)> = HashSet::new();
+    const MAX_S9_CLUSTER_BUCKET: usize = 80;
     for ((lf, norm), by_file) in groups {
         if by_file.len() < 3 {
             continue;
         }
+        // Deterministically cap oversized same-name helper buckets so pairwise BFS stays O(1).
         let entries: Vec<(&str, &RvsdgFunction, BTreeMap<String, usize>)> = by_file
             .into_iter()
+            .take(MAX_S9_CLUSTER_BUCKET)
             .map(|(f, func)| (f, func, build_short_helper_bag(func)))
             .collect();
 

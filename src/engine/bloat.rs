@@ -510,7 +510,7 @@ pub(crate) fn detect_b2_mixed_concerns(
         }
     }
 
-    // Group into connected components and keep substantial ones (>= 8 nodes AND >= 8 distinct lines).
+    // Group into connected components and keep substantial ones (>= 7 nodes AND >= 7 distinct lines).
     let mut comp_nodes: HashMap<usize, HashSet<NodeId>> = HashMap::new();
     let mut comp_lines: HashMap<usize, BTreeSet<usize>> = HashMap::new();
     let mut comp_callees: HashMap<usize, BTreeSet<String>> = HashMap::new();

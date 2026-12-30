@@ -264,8 +264,9 @@ impl EGraph {
         if let Some(cb) = self.classes.remove(&rb.0)
             && let Some(ca) = self.classes.get_mut(&ra.0)
         {
+            let mut seen: HashSet<ENode> = ca.nodes.iter().cloned().collect();
             for n in cb.nodes {
-                if !ca.nodes.contains(&n) {
+                if seen.insert(n.clone()) {
                     ca.nodes.push(n);
                 }
             }
@@ -305,10 +306,11 @@ impl EGraph {
                     .get(&k)
                     .map(|c| c.nodes.clone())
                     .unwrap_or_default();
-                let mut deduped = Vec::new();
+                let mut seen = HashSet::with_capacity(nodes.len());
+                let mut deduped = Vec::with_capacity(nodes.len());
                 for n in nodes {
                     let cn = n.canonicalize(self);
-                    if !deduped.contains(&cn) {
+                    if seen.insert(cn.clone()) {
                         deduped.push(cn);
                     }
                 }
