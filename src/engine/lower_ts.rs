@@ -560,39 +560,64 @@ fn lower_decl(
             if exported {
                 exports.push(cls_name.clone());
             }
+            let class_fn_start = functions.len();
+            let mut prop_mutated_fields: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
             for el in &cls.body.body {
-                if let ClassElement::MethodDefinition(m) = el
-                    && let Some(body) = &m.value.body
-                    && let Some(mname) = prop_key_name(&m.key)
-                {
-                    let is_pub = exported
-                        && !matches!(
-                            m.accessibility,
-                            Some(oxc_ast::ast::TSAccessibility::Private)
-                        )
-                        && !mname.starts_with('_');
-                    lower_ts_function(
-                        file_path,
-                        language,
-                        starts,
-                        module_consts,
-                        Some(&cls_name),
-                        &mname,
-                        &m.value.params,
-                        body,
-                        false,
-                        m.span,
-                        is_pub,
-                        m.value.r#async,
-                        functions,
-                    );
-                    if mname == "constructor"
-                        && let Some(last) = functions.last()
-                        && !last.guaranteed_nonnull_fields.is_empty()
-                    {
-                        class_nonnull_fields
-                            .insert(cls_name.clone(), last.guaranteed_nonnull_fields.clone());
+                match el {
+                    ClassElement::MethodDefinition(m) => {
+                        if let Some(body) = &m.value.body
+                            && let Some(mname) = prop_key_name(&m.key)
+                        {
+                            let is_pub = exported
+                                && !matches!(
+                                    m.accessibility,
+                                    Some(oxc_ast::ast::TSAccessibility::Private)
+                                )
+                                && !mname.starts_with('_');
+                            lower_ts_function(
+                                file_path,
+                                language,
+                                starts,
+                                module_consts,
+                                Some(&cls_name),
+                                &mname,
+                                &m.value.params,
+                                body,
+                                false,
+                                m.span,
+                                is_pub,
+                                m.value.r#async,
+                                functions,
+                            );
+                            if mname == "constructor"
+                                && let Some(last) = functions.last()
+                                && !last.guaranteed_nonnull_fields.is_empty()
+                            {
+                                class_nonnull_fields.insert(
+                                    cls_name.clone(),
+                                    last.guaranteed_nonnull_fields.clone(),
+                                );
+                            }
+                        }
                     }
+                    ClassElement::PropertyDefinition(prop) => {
+                        if let Some(val) = &prop.value {
+                            collect_ts_this_assigned_fields_in_expr(val, &mut prop_mutated_fields);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(fields) = class_nonnull_fields.get_mut(&cls_name) {
+                let nulled: std::collections::HashSet<&str> = functions[class_fn_start..]
+                    .iter()
+                    .flat_map(|f| f.nulled_self_fields.iter().map(String::as_str))
+                    .chain(prop_mutated_fields.iter().map(String::as_str))
+                    .collect();
+                fields.retain(|f| !nulled.contains(f.as_str()));
+                if fields.is_empty() {
+                    class_nonnull_fields.remove(&cls_name);
                 }
             }
         }
@@ -970,6 +995,15 @@ impl TsLowerCtx<'_> {
                 let eff_in = self.effect;
                 let before_env = env.clone();
                 let saved_pcs = self.path_conds.len();
+                let loop_cond = self.func.push_node(
+                    RvsdgOp::Unknown("loop_iter".into()),
+                    line,
+                    &self.path_conds,
+                );
+                self.path_conds.push(PathCond {
+                    cond: loop_cond,
+                    negated: false,
+                });
                 let item = self.func.push_node(
                     RvsdgOp::Unknown("loop_item".into()),
                     line,
@@ -998,6 +1032,15 @@ impl TsLowerCtx<'_> {
                 let eff_in = self.effect;
                 let before_env = env.clone();
                 let saved_pcs = self.path_conds.len();
+                let loop_cond = self.func.push_node(
+                    RvsdgOp::Unknown("loop_iter".into()),
+                    line,
+                    &self.path_conds,
+                );
+                self.path_conds.push(PathCond {
+                    cond: loop_cond,
+                    negated: false,
+                });
                 let item = self.func.push_node(
                     RvsdgOp::Unknown("loop_key".into()),
                     line,
@@ -1557,6 +1600,19 @@ impl TsLowerCtx<'_> {
                 }
             }
             Expression::UnaryExpression(u) => {
+                if u.operator == UnaryOperator::Delete
+                    && let Expression::StaticMemberExpression(sm) =
+                        u.argument.without_parenthesized()
+                    && matches!(sm.object, Expression::ThisExpression(_))
+                {
+                    let fname = sm.property.name.to_string();
+                    if self.is_ctor {
+                        self.func.guaranteed_nonnull_fields.retain(|f| f != &fname);
+                    }
+                    if !self.func.nulled_self_fields.contains(&fname) {
+                        self.func.nulled_self_fields.push(fname);
+                    }
+                }
                 let arg = self.lower_expr(&u.argument, env);
                 let op = match u.operator {
                     UnaryOperator::LogicalNot => UnOp::Not,
@@ -1709,6 +1765,13 @@ impl TsLowerCtx<'_> {
                                 line,
                                 &self.path_conds,
                             )
+                        } else if op == oxc_syntax::operator::AssignmentOperator::LogicalAnd {
+                            // `this.x &&= "ok"` leaves `this.x` undefined/null if it was falsy.
+                            self.func.push_node(
+                                RvsdgOp::Unknown("logical_and_assign".into()),
+                                line,
+                                &self.path_conds,
+                            )
                         } else {
                             rhs_raw
                         }
@@ -1849,8 +1912,18 @@ impl TsLowerCtx<'_> {
             Expression::TSSatisfiesExpression(a) => self.lower_expr(&a.expression, env),
             Expression::ArrowFunctionExpression(arrow) => {
                 // Synchronous callbacks (e.g. `nodeLess.render(..., (err, out) => { result = out })`)
-                // can assign outer `let` bindings.
+                // can assign outer `let` bindings or mutate `this.<field>` (e.g. `this.token = null`).
                 self.widen_closure_mutations(&arrow.body.statements, line, env);
+                let mut mutated_this = std::collections::HashSet::new();
+                collect_ts_this_assigned_fields_in_stmts(&arrow.body.statements, &mut mutated_this);
+                for fname in mutated_this {
+                    if self.is_ctor {
+                        self.func.guaranteed_nonnull_fields.retain(|f| f != &fname);
+                    }
+                    if !self.func.nulled_self_fields.contains(&fname) {
+                        self.func.nulled_self_fields.push(fname);
+                    }
+                }
                 let mut local = env.clone();
                 // Deferred arrow callbacks may execute after outer uninitialized `let` bindings
                 // are assigned (e.g. `let bootstrap; const cb = () => bootstrap.cfg; bootstrap = init();`).
@@ -1887,6 +1960,16 @@ impl TsLowerCtx<'_> {
             Expression::FunctionExpression(fn_expr) => {
                 if let Some(body) = &fn_expr.body {
                     self.widen_closure_mutations(&body.statements, line, env);
+                    let mut mutated_this = std::collections::HashSet::new();
+                    collect_ts_this_assigned_fields_in_stmts(&body.statements, &mut mutated_this);
+                    for fname in mutated_this {
+                        if self.is_ctor {
+                            self.func.guaranteed_nonnull_fields.retain(|f| f != &fname);
+                        }
+                        if !self.func.nulled_self_fields.contains(&fname) {
+                            self.func.nulled_self_fields.push(fname);
+                        }
+                    }
                 }
                 let mut fields = Vec::new();
                 for (k, &v) in env.iter() {
@@ -1975,14 +2058,22 @@ impl TsLowerCtx<'_> {
                 env.insert(id.name.to_string(), rhs);
             }
             AssignmentTarget::StaticMemberExpression(sm) => {
-                if self.is_ctor
-                    && matches!(sm.object, Expression::ThisExpression(_))
-                    && self.path_conds.is_empty()
-                    && !matches!(self.func.node(rhs).op, RvsdgOp::Const(ConstVal::Null))
-                {
+                if matches!(sm.object, Expression::ThisExpression(_)) {
                     let fname = sm.property.name.to_string();
-                    if !self.func.guaranteed_nonnull_fields.contains(&fname) {
-                        self.func.guaranteed_nonnull_fields.push(fname);
+                    if self.func.is_provably_nonnull_node(rhs, 0) {
+                        if self.is_ctor
+                            && self.path_conds.is_empty()
+                            && !self.func.guaranteed_nonnull_fields.contains(&fname)
+                        {
+                            self.func.guaranteed_nonnull_fields.push(fname);
+                        }
+                    } else {
+                        if self.is_ctor {
+                            self.func.guaranteed_nonnull_fields.retain(|f| f != &fname);
+                        }
+                        if !self.func.nulled_self_fields.contains(&fname) {
+                            self.func.nulled_self_fields.push(fname);
+                        }
                     }
                 }
                 let obj = self.lower_expr(&sm.object, env);
@@ -2592,27 +2683,27 @@ impl TsLowerCtx<'_> {
         let mut surviving: Vec<(HashMap<String, NodeId>, NodeId)> = Vec::new();
         let mut fallthrough_env: Option<HashMap<String, NodeId>> = None;
 
-        for (idx, case) in sw.cases.iter().enumerate() {
+        for case in &sw.cases {
             let cline = self.line_of(case.span);
-            let rhs_node = if let Some(test) = &case.test {
-                self.lower_expr(test, env)
+            let guard = if let Some(test) = &case.test {
+                let rhs_node = self.lower_expr(test, env);
+                self.func.push_node(
+                    RvsdgOp::Binary {
+                        op: BinOp::Eq,
+                        lhs: disc,
+                        rhs: rhs_node,
+                    },
+                    cline,
+                    &self.path_conds,
+                )
             } else {
                 has_default = true;
                 self.func.push_node(
-                    RvsdgOp::Const(ConstVal::Int(idx as i64)),
+                    RvsdgOp::Unknown("switch_default".into()),
                     cline,
                     &self.path_conds,
                 )
             };
-            let guard = self.func.push_node(
-                RvsdgOp::Binary {
-                    op: BinOp::Eq,
-                    lhs: disc,
-                    rhs: rhs_node,
-                },
-                cline,
-                &self.path_conds,
-            );
             self.path_conds.push(PathCond {
                 cond: guard,
                 negated: false,
@@ -2912,4 +3003,47 @@ fn is_pure_ts_builtin(name: &str) -> bool {
             | "floor"
             | "ceil"
     )
+}
+
+struct ThisFieldMutFinder<'a> {
+    out: &'a mut std::collections::HashSet<String>,
+}
+
+impl<'a> Visit<'a> for ThisFieldMutFinder<'_> {
+    fn visit_assignment_target(&mut self, target: &AssignmentTarget<'a>) {
+        if let AssignmentTarget::StaticMemberExpression(sm) = target
+            && matches!(sm.object, Expression::ThisExpression(_))
+        {
+            self.out.insert(sm.property.name.to_string());
+        }
+        walk::walk_assignment_target(self, target);
+    }
+
+    fn visit_unary_expression(&mut self, expr: &oxc_ast::ast::UnaryExpression<'a>) {
+        if expr.operator == UnaryOperator::Delete
+            && let Expression::StaticMemberExpression(sm) = expr.argument.without_parenthesized()
+            && matches!(sm.object, Expression::ThisExpression(_))
+        {
+            self.out.insert(sm.property.name.to_string());
+        }
+        walk::walk_unary_expression(self, expr);
+    }
+}
+
+fn collect_ts_this_assigned_fields_in_stmts(
+    stmts: &[Statement<'_>],
+    out: &mut std::collections::HashSet<String>,
+) {
+    let mut finder = ThisFieldMutFinder { out };
+    for s in stmts {
+        finder.visit_statement(s);
+    }
+}
+
+fn collect_ts_this_assigned_fields_in_expr(
+    expr: &Expression<'_>,
+    out: &mut std::collections::HashSet<String>,
+) {
+    let mut finder = ThisFieldMutFinder { out };
+    finder.visit_expression(expr);
 }
