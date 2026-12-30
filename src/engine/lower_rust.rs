@@ -827,20 +827,76 @@ impl RustLowerCtx<'_> {
                     let mut arm_env = orig_env.clone();
                     let arm_line = arm.span().start().line;
                     self.bind_pat(&arm.pat, disc, arm_line, &mut arm_env);
-                    let idx_c = self.func.push_node(
-                        RvsdgOp::Const(ConstVal::Int(i as i64)),
-                        arm_line,
-                        &self.path_conds,
-                    );
-                    let cond = self.func.push_node(
-                        RvsdgOp::Binary {
-                            op: BinOp::Eq,
-                            lhs: disc,
-                            rhs: idx_c,
+                    let cond = match &arm.pat {
+                        syn::Pat::Lit(pl) => match &pl.lit {
+                            syn::Lit::Int(li) => {
+                                if let Ok(n) = li.base10_parse::<i64>() {
+                                    let nc = self.func.push_node(
+                                        RvsdgOp::Const(ConstVal::Int(n)),
+                                        arm_line,
+                                        &self.path_conds,
+                                    );
+                                    self.func.push_node(
+                                        RvsdgOp::Binary {
+                                            op: BinOp::Eq,
+                                            lhs: disc,
+                                            rhs: nc,
+                                        },
+                                        arm_line,
+                                        &self.path_conds,
+                                    )
+                                } else {
+                                    self.func.push_node(
+                                        RvsdgOp::Unknown(format!("match_arm_{i}")),
+                                        arm_line,
+                                        &self.path_conds,
+                                    )
+                                }
+                            }
+                            syn::Lit::Bool(lb) => {
+                                let bc = self.func.push_node(
+                                    RvsdgOp::Const(ConstVal::Bool(lb.value)),
+                                    arm_line,
+                                    &self.path_conds,
+                                );
+                                self.func.push_node(
+                                    RvsdgOp::Binary {
+                                        op: BinOp::Eq,
+                                        lhs: disc,
+                                        rhs: bc,
+                                    },
+                                    arm_line,
+                                    &self.path_conds,
+                                )
+                            }
+                            syn::Lit::Str(ls) => {
+                                let sc = self.func.push_node(
+                                    RvsdgOp::Const(ConstVal::Str(ls.value())),
+                                    arm_line,
+                                    &self.path_conds,
+                                );
+                                self.func.push_node(
+                                    RvsdgOp::Binary {
+                                        op: BinOp::Eq,
+                                        lhs: disc,
+                                        rhs: sc,
+                                    },
+                                    arm_line,
+                                    &self.path_conds,
+                                )
+                            }
+                            _ => self.func.push_node(
+                                RvsdgOp::Unknown(format!("match_arm_{i}")),
+                                arm_line,
+                                &self.path_conds,
+                            ),
                         },
-                        arm_line,
-                        &self.path_conds,
-                    );
+                        _ => self.func.push_node(
+                            RvsdgOp::Unknown(format!("match_arm_{i}")),
+                            arm_line,
+                            &self.path_conds,
+                        ),
+                    };
                     self.path_conds.push(PathCond {
                         cond,
                         negated: false,

@@ -9099,3 +9099,447 @@ def free_caller(x):
         "free call `compute(x)` must NOT inline `OtherClass.compute`: {cert_mismatch:?}"
     );
 }
+
+#[test]
+fn aar_and_lowerer_soundness_regressions() {
+    use super::aar::{ResolutionVerdict, resolve_function_assumptions};
+
+    // 1. Arithmetic & bitwise domain: `5 - 5`, `a - b`, `a * b`, `~(-1)` must NOT default to
+    //    `Bool(true)` (`[1, 1]`, `nonzero: true`).
+    let py_arith = r#"
+def sub_zero():
+    d = 5 - 5
+    return 10 / d
+
+def sub_unknown(a, b):
+    d = a - b
+    return 10 / d
+
+def bitnot_neg1():
+    d = ~(-1)
+    return 10 / d
+"#;
+    let arith_ir = lower_source_file("src/arith.py", py_arith).unwrap();
+    let sub_zero = arith_ir
+        .functions
+        .iter()
+        .find(|f| f.name == "sub_zero")
+        .unwrap();
+    let sub_zero_res = resolve_function_assumptions(sub_zero, &arith_ir, None);
+    assert!(
+        sub_zero_res
+            .iter()
+            .any(|r| matches!(r.verdict, ResolutionVerdict::ProvenViolated { .. })),
+        "`5 - 5` division must produce ProvenViolated (not UNSAT Bool(true)): {sub_zero_res:?}"
+    );
+    let sub_unk = arith_ir
+        .functions
+        .iter()
+        .find(|f| f.name == "sub_unknown")
+        .unwrap();
+    let sub_unk_res = resolve_function_assumptions(sub_unk, &arith_ir, None);
+    assert!(
+        !sub_unk_res
+            .iter()
+            .any(|r| matches!(r.verdict, ResolutionVerdict::ProvenImpossible)),
+        "`a - b` division must NOT be falsely proven UNSAT: {sub_unk_res:?}"
+    );
+    let bitnot_fn = arith_ir
+        .functions
+        .iter()
+        .find(|f| f.name == "bitnot_neg1")
+        .unwrap();
+    let bitnot_res = resolve_function_assumptions(bitnot_fn, &arith_ir, None);
+    assert!(
+        bitnot_res
+            .iter()
+            .any(|r| matches!(r.verdict, ResolutionVerdict::ProvenViolated { .. })),
+        "`~(-1)` equals 0 and division must produce ProvenViolated: {bitnot_res:?}"
+    );
+
+    // 2. `UnprovenNonNull` vs `MustBeNonNull`: `if x is None: return x.name` on an unannotated
+    //    param must NOT be pruned as UNSAT, while bare `return x.name` stays quiet (no FP).
+    let py_null_branch = r#"
+def deref_in_none_branch(x):
+    if x is None:
+        return x.name
+    return "ok"
+
+def bare_unannotated_param(x):
+    return x.name
+"#;
+    let nb_ir = lower_source_file("src/nb.py", py_null_branch).unwrap();
+    let bad_nb = nb_ir
+        .functions
+        .iter()
+        .find(|f| f.name == "deref_in_none_branch")
+        .unwrap();
+    let bad_nb_res = resolve_function_assumptions(bad_nb, &nb_ir, None);
+    assert!(
+        bad_nb_res
+            .iter()
+            .any(|r| matches!(r.verdict, ResolutionVerdict::ProvenViolated { .. })),
+        "`if x is None: return x.name` on unannotated param must be ProvenViolated: {bad_nb_res:?}"
+    );
+    let ok_nb = nb_ir
+        .functions
+        .iter()
+        .find(|f| f.name == "bare_unannotated_param")
+        .unwrap();
+    let ok_nb_res = resolve_function_assumptions(ok_nb, &nb_ir, None);
+    assert!(
+        ok_nb_res
+            .iter()
+            .all(|r| matches!(r.verdict, ResolutionVerdict::ProvenImpossible)),
+        "bare unannotated param deref must remain quiet (UnprovenNonNull): {ok_nb_res:?}"
+    );
+
+    // 3. Match / switch lowering must NOT fabricate `subject == arm_index` (which falsely proved
+    //    `idx == 1` (`>= 0`) or `x == 1` (`!= 0`) in wildcard / `default:` arms at index 1).
+    let ts_switch = r#"
+export function sliceSwitch(s: string): string {
+    const idx = s.indexOf(":");
+    switch (idx) {
+        case 0:
+            return "";
+        default:
+            return s.slice(0, idx);
+    }
+}
+"#;
+    let sw_ir = lower_source_file("src/sw.ts", ts_switch).unwrap();
+    let sw_res = resolve_function_assumptions(&sw_ir.functions[0], &sw_ir, None);
+    assert!(
+        sw_res
+            .iter()
+            .any(|r| matches!(r.verdict, ResolutionVerdict::ProvenViolated { .. })),
+        "TS switch `default:` at index 1 must NOT fabricate `idx == 1` and hide -1 slice violation: {sw_res:?}"
+    );
+
+    let py_match = r#"
+def slice_match(s: str) -> str:
+    idx = s.find(":")
+    match idx:
+        case 0:
+            return ""
+        case _:
+            return s[:idx]
+"#;
+    let pym_ir = lower_source_file("src/pym.py", py_match).unwrap();
+    let pym_res = resolve_function_assumptions(&pym_ir.functions[0], &pym_ir, None);
+    assert!(
+        pym_res
+            .iter()
+            .any(|r| matches!(r.verdict, ResolutionVerdict::ProvenViolated { .. })),
+        "Python `case _:` at index 1 must NOT fabricate `idx == 1` and hide -1 slice violation: {pym_res:?}"
+    );
+
+    let rs_match = r#"
+pub fn unwrap_match() -> i64 {
+    let opt: Option<i64> = None;
+    match opt {
+        Some(v) => v,
+        None => opt.unwrap(),
+    }
+}
+"#;
+    let rsm_ir = lower_source_file("src/rsm.rs", rs_match).unwrap();
+    assert!(
+        !rsm_ir.functions[0].safety_checks.is_empty(),
+        "Rust match unwrap must emit a DerefNonNull safety check"
+    );
+    let rsm_res = resolve_function_assumptions(&rsm_ir.functions[0], &rsm_ir, None);
+    assert!(
+        rsm_res
+            .iter()
+            .any(|r| matches!(r.verdict, ResolutionVerdict::ProvenViolated { .. })),
+        "Rust `None => opt.unwrap()` arm at index 1 must NOT fabricate `opt == 1` and mark unwrap UNSAT: {rsm_res:?}"
+    );
+
+    // 4. Python loop 0-iteration pre-loop `None` / `-1` preservation: `before_env` must be
+    //    snapshotted BEFORE `widen_py_loop_assigned_consts` so the 0-iteration `Gamma` branch
+    //    preserves `Const(Null)` / `Const(Int(-1))` instead of `Unknown("loop_var:...")`.
+    let py_loop_null = r#"
+def zero_iter_bug(items):
+    found = None
+    for item in items:
+        found = item
+    return found.name
+
+def zero_iter_guarded(items):
+    found = None
+    for item in items:
+        found = item
+    if found is not None:
+        return found.name
+    return ""
+
+def while_zero_iter(cond):
+    idx = -1
+    while cond:
+        idx = 2
+    return idx
+"#;
+    let ln_ir = lower_source_file("src/loop_null.py", py_loop_null).unwrap();
+    let ln_bug = ln_ir
+        .functions
+        .iter()
+        .find(|f| f.name == "zero_iter_bug")
+        .unwrap();
+    assert!(
+        ln_bug.nodes.iter().any(|n| {
+            ln_bug.loop_exit_gammas.contains(&n.id)
+                && matches!(
+                    &n.op,
+                    super::RvsdgOp::Gamma { else_val, .. }
+                        if matches!(ln_bug.node(*else_val).op, super::RvsdgOp::Const(super::ConstVal::Null))
+                )
+        }),
+        "for-loop exit Gamma must preserve pre-loop `Const(Null)` on 0-iteration branch"
+    );
+    let ln_bug_res = resolve_function_assumptions(ln_bug, &ln_ir, None);
+    assert!(
+        !ln_bug_res
+            .iter()
+            .any(|r| matches!(r.verdict, ResolutionVerdict::ProvenImpossible)),
+        "0-iteration pre-loop `found = None` must NOT be falsely proven UNSAT after loop: {ln_bug_res:?}"
+    );
+    let ln_ok = ln_ir
+        .functions
+        .iter()
+        .find(|f| f.name == "zero_iter_guarded")
+        .unwrap();
+    let ln_ok_res = resolve_function_assumptions(ln_ok, &ln_ir, None);
+    assert!(
+        ln_ok_res
+            .iter()
+            .any(|r| matches!(r.verdict, ResolutionVerdict::ProvenImpossible)),
+        "guarded post-loop `if found is not None:` must remain ProvenImpossible: {ln_ok_res:?}"
+    );
+    let wh_fn = ln_ir
+        .functions
+        .iter()
+        .find(|f| f.name == "while_zero_iter")
+        .unwrap();
+    assert!(
+        wh_fn.nodes.iter().any(|n| {
+            wh_fn.loop_exit_gammas.contains(&n.id)
+                && matches!(
+                    &n.op,
+                    super::RvsdgOp::Gamma { else_val, .. }
+                        if matches!(wh_fn.node(*else_val).op, super::RvsdgOp::Const(super::ConstVal::Int(-1)))
+                )
+        }),
+        "while-loop exit Gamma must preserve pre-loop `Const(Int(-1))` on 0-iteration branch"
+    );
+
+    // 5. Scoped `class_nonnull_fields`: ClassA's constructor `self.alias = "ok"` must NOT
+    //    suppress `d.get("alias").strip()` (`safe_default: true`), must NOT leak into ClassB,
+    //    and must be invalidated if another method sets `self.alias = None`.
+    let py_ctor = r#"
+class ClassA:
+    def __init__(self):
+        self.alias = "ok"
+
+class ClassReset:
+    def __init__(self):
+        self.token = "ok"
+    def close(self):
+        self.token = None
+
+def read_dict(d):
+    val = d.get("alias")
+    return val.strip()
+"#;
+    let ctor_ir = lower_source_file("src/ctor.py", py_ctor).unwrap();
+    assert!(
+        ctor_ir
+            .class_nonnull_fields
+            .get("ClassA")
+            .is_some_and(|fs| fs.iter().any(|f| f == "alias")),
+        "ClassA.alias should be recorded as non-null"
+    );
+    assert!(
+        !ctor_ir
+            .class_nonnull_fields
+            .get("ClassReset")
+            .is_some_and(|fs| fs.iter().any(|f| f == "token")),
+        "ClassReset.token nulled in `close()` must NOT remain in class_nonnull_fields"
+    );
+    let read_dict = ctor_ir
+        .functions
+        .iter()
+        .find(|f| f.name == "read_dict")
+        .unwrap();
+    let rd_res = resolve_function_assumptions(read_dict, &ctor_ir, None);
+    assert!(
+        rd_res.iter().any(|r| {
+            r.predicate.starts_with("val ")
+                && matches!(r.verdict, ResolutionVerdict::AbductivelyOpen { .. })
+        }),
+        "ClassA.alias must NOT suppress `d.get('alias').strip()` (`safe_default: true`): {rd_res:?}"
+    );
+
+    // 6. Soundness regressions:
+    //    (a) `i64::MAX + 1 - i64::MAX` must NOT saturate to 0 and emit a false div-by-zero SAT;
+    //        `(1 << 62) * 4` must NOT saturate to i64::MAX (`nonzero: true`).
+    //    (b) `ctor_guaranteed` must NEVER override explicit `MustBeNull` inside `if v is None:`.
+    //    (c) Constructor RHS allowlist rejects calls (`os.getenv`), `?? null`, and TS arrow-method
+    //        property initializers (`close = () => { this.token = null; }`).
+    let py_overflow = r#"
+def big_sub():
+    a = 9223372036854775807
+    b = a + 1
+    d = b - a
+    return 10 / d
+
+def big_mul():
+    a = 4611686018427387904
+    d = a * 4
+    return 10 / d
+
+class EnvConfig:
+    def __init__(self, key):
+        self.val = getenv(key)
+        self.fixed = "ok"
+    def bad_read(self):
+        v = self.val
+        if v is None:
+            return v.strip()
+        return v
+    def bad_fixed(self):
+        f = self.fixed
+        if f is None:
+            return f.strip()
+        return f
+"#;
+    let ov_ir = lower_source_file("src/ov.py", py_overflow).unwrap();
+    let big_sub = ov_ir
+        .functions
+        .iter()
+        .find(|f| f.name == "big_sub")
+        .unwrap();
+    let big_sub_res = resolve_function_assumptions(big_sub, &ov_ir, None);
+    assert!(
+        !big_sub_res
+            .iter()
+            .any(|r| matches!(r.verdict, ResolutionVerdict::ProvenViolated { .. })),
+        "`i64::MAX + 1 - i64::MAX` must NOT saturate to 0 and fire ProvenViolated: {big_sub_res:?}"
+    );
+    let big_mul = ov_ir
+        .functions
+        .iter()
+        .find(|f| f.name == "big_mul")
+        .unwrap();
+    let big_mul_res = resolve_function_assumptions(big_mul, &ov_ir, None);
+    assert!(
+        !big_mul_res
+            .iter()
+            .any(|r| matches!(r.verdict, ResolutionVerdict::ProvenImpossible)),
+        "`(1 << 62) * 4` overflows i64 and must NOT saturate to nonzero UNSAT: {big_mul_res:?}"
+    );
+    assert!(
+        !ov_ir
+            .class_nonnull_fields
+            .get("EnvConfig")
+            .is_some_and(|fs| fs.iter().any(|f| f == "val")),
+        "unmodeled call `getenv(key)` must NOT be recorded in class_nonnull_fields"
+    );
+    assert!(
+        ov_ir
+            .class_nonnull_fields
+            .get("EnvConfig")
+            .is_some_and(|fs| fs.iter().any(|f| f == "fixed")),
+        "EnvConfig.fixed must be recorded in class_nonnull_fields so bad_fixed proves ctor_guaranteed cannot override MustBeNull"
+    );
+    let bad_read = ov_ir
+        .functions
+        .iter()
+        .find(|f| f.qual_name == "EnvConfig.bad_read")
+        .unwrap();
+    let bad_read_res = resolve_function_assumptions(bad_read, &ov_ir, None);
+    assert!(
+        bad_read_res
+            .iter()
+            .any(|r| matches!(r.verdict, ResolutionVerdict::ProvenViolated { .. })),
+        "`if v is None: return v.strip()` must produce ProvenViolated: {bad_read_res:?}"
+    );
+    let bad_fixed = ov_ir
+        .functions
+        .iter()
+        .find(|f| f.qual_name == "EnvConfig.bad_fixed")
+        .unwrap();
+    let bad_fixed_res = resolve_function_assumptions(bad_fixed, &ov_ir, None);
+    assert!(
+        bad_fixed_res
+            .iter()
+            .any(|r| matches!(r.verdict, ResolutionVerdict::ProvenViolated { .. })),
+        "ctor_guaranteed must NEVER override explicit MustBeNull inside `if f is None:`: {bad_fixed_res:?}"
+    );
+
+    let ts_arrow_reset = r#"
+export class TokenHolder {
+    token: string | null;
+    val: string | null;
+    a: string | null;
+    b: string | null;
+    c: string | null;
+    d: string | null;
+    e: string | null;
+    loopField: string | null;
+    constructor(m: Map<string, string>, xs: string[]) {
+        this.token = "ok";
+        this.a = "ok";
+        this.b = "ok";
+        this.c = "ok";
+        this.d = "ok";
+        this.e &&= "ok";
+        this.val = m.get("k") ?? null;
+        for (const x of xs) {
+            this.loopField = "ok";
+        }
+    }
+    close = () => {
+        do {
+            this.token = null;
+        } while (false);
+    };
+    castClose = (() => {
+        this.a = null;
+    }) as () => void;
+    asyncClose = async () => {
+        await Promise.resolve(() => {
+            this.b = null;
+        });
+    };
+    delClose = () => {
+        delete this.c;
+    };
+    register(onExit: (cb: () => void) => void) {
+        onExit(() => {
+            this.d = null;
+        });
+    }
+}
+"#;
+    let ts_ar_ir = lower_source_file("src/holder.ts", ts_arrow_reset).unwrap();
+    assert!(
+        !ts_ar_ir.class_nonnull_fields.contains_key("TokenHolder"),
+        "all nullable/mutated/deleted/loop/&&= TS class fields must be excluded from class_nonnull_fields: {:?}",
+        ts_ar_ir.class_nonnull_fields
+    );
+
+    let py_del = r#"
+class DelHolder:
+    def __init__(self):
+        self.conn = "ok"
+    def drop(self):
+        del self.conn
+"#;
+    let py_del_ir = lower_source_file("src/del_holder.py", py_del).unwrap();
+    assert!(
+        !py_del_ir.class_nonnull_fields.contains_key("DelHolder"),
+        "`del self.conn` must exclude `conn` from class_nonnull_fields: {:?}",
+        py_del_ir.class_nonnull_fields
+    );
+}

@@ -155,6 +155,7 @@ pub(crate) fn lower_python_file(file_path: &str, source: &str) -> Option<FileIr>
                 }
                 let class_literal_attrs =
                     collect_py_class_literal_attrs(&cls.body, &literal_aliases);
+                let class_fn_start = functions.len();
                 for item in &cls.body {
                     match item {
                         Stmt::FunctionDef(f) => {
@@ -209,6 +210,16 @@ pub(crate) fn lower_python_file(file_path: &str, source: &str) -> Option<FileIr>
                             );
                         }
                         _ => {}
+                    }
+                }
+                if let Some(fields) = class_nonnull_fields.get_mut(&cls_name) {
+                    let nulled: HashSet<&str> = functions[class_fn_start..]
+                        .iter()
+                        .flat_map(|f| f.nulled_self_fields.iter().map(String::as_str))
+                        .collect();
+                    fields.retain(|f| !nulled.contains(f.as_str()));
+                    if fields.is_empty() {
+                        class_nonnull_fields.remove(&cls_name);
                     }
                 }
             }
@@ -1870,8 +1881,10 @@ impl PyLowerCtx<'_> {
                 );
                 let eff_in = self.effect;
                 self.widen_py_mutated_empty_collections(&w.body, line, "loop_mutated", env);
-                self.widen_py_loop_assigned_consts(&w.body, line, env);
+                // Snapshot pre-loop env BEFORE widening loop-assigned constants so 0-iteration
+                // pre-loop `None` / `-1` / `0` values survive the post-loop `Gamma` merge.
                 let before_env = env.clone();
+                self.widen_py_loop_assigned_consts(&w.body, line, env);
                 let saved_pcs = self.path_conds.len();
                 self.path_conds.push(PathCond {
                     cond,
@@ -1948,20 +1961,125 @@ impl PyLowerCtx<'_> {
                     if is_wildcard {
                         has_exhaustive_wildcard = true;
                     }
-                    let idx_c = self.func.push_node(
-                        RvsdgOp::Const(ConstVal::Int(i as i64)),
-                        line,
-                        &self.path_conds,
-                    );
-                    let arm_cond = self.func.push_node(
-                        RvsdgOp::Binary {
-                            op: BinOp::Eq,
-                            lhs: subj,
-                            rhs: idx_c,
+                    let arm_cond = match &case.pattern {
+                        rustpython_ast::Pattern::MatchSingleton(ms) => match &ms.value {
+                            Constant::None => self.func.push_node(
+                                RvsdgOp::Unary {
+                                    op: UnOp::IsNull,
+                                    arg: subj,
+                                },
+                                line,
+                                &self.path_conds,
+                            ),
+                            Constant::Bool(b) => {
+                                let bc = self.func.push_node(
+                                    RvsdgOp::Const(ConstVal::Bool(*b)),
+                                    line,
+                                    &self.path_conds,
+                                );
+                                self.func.push_node(
+                                    RvsdgOp::Binary {
+                                        op: BinOp::Eq,
+                                        lhs: subj,
+                                        rhs: bc,
+                                    },
+                                    line,
+                                    &self.path_conds,
+                                )
+                            }
+                            _ => self.func.push_node(
+                                RvsdgOp::Unknown(format!("match_arm_{i}")),
+                                line,
+                                &self.path_conds,
+                            ),
                         },
-                        line,
-                        &self.path_conds,
-                    );
+                        rustpython_ast::Pattern::MatchValue(mv) => {
+                            if let Expr::Constant(ec) = mv.value.as_ref() {
+                                match &ec.value {
+                                    Constant::Int(iv) => {
+                                        if let Ok(n) = i64::try_from(iv) {
+                                            let nc = self.func.push_node(
+                                                RvsdgOp::Const(ConstVal::Int(n)),
+                                                line,
+                                                &self.path_conds,
+                                            );
+                                            self.func.push_node(
+                                                RvsdgOp::Binary {
+                                                    op: BinOp::Eq,
+                                                    lhs: subj,
+                                                    rhs: nc,
+                                                },
+                                                line,
+                                                &self.path_conds,
+                                            )
+                                        } else {
+                                            self.func.push_node(
+                                                RvsdgOp::Unknown(format!("match_arm_{i}")),
+                                                line,
+                                                &self.path_conds,
+                                            )
+                                        }
+                                    }
+                                    Constant::Str(s) => {
+                                        let sc = self.func.push_node(
+                                            RvsdgOp::Const(ConstVal::Str(s.clone())),
+                                            line,
+                                            &self.path_conds,
+                                        );
+                                        self.func.push_node(
+                                            RvsdgOp::Binary {
+                                                op: BinOp::Eq,
+                                                lhs: subj,
+                                                rhs: sc,
+                                            },
+                                            line,
+                                            &self.path_conds,
+                                        )
+                                    }
+                                    Constant::Bool(b) => {
+                                        let bc = self.func.push_node(
+                                            RvsdgOp::Const(ConstVal::Bool(*b)),
+                                            line,
+                                            &self.path_conds,
+                                        );
+                                        self.func.push_node(
+                                            RvsdgOp::Binary {
+                                                op: BinOp::Eq,
+                                                lhs: subj,
+                                                rhs: bc,
+                                            },
+                                            line,
+                                            &self.path_conds,
+                                        )
+                                    }
+                                    Constant::None => self.func.push_node(
+                                        RvsdgOp::Unary {
+                                            op: UnOp::IsNull,
+                                            arg: subj,
+                                        },
+                                        line,
+                                        &self.path_conds,
+                                    ),
+                                    _ => self.func.push_node(
+                                        RvsdgOp::Unknown(format!("match_arm_{i}")),
+                                        line,
+                                        &self.path_conds,
+                                    ),
+                                }
+                            } else {
+                                self.func.push_node(
+                                    RvsdgOp::Unknown(format!("match_arm_{i}")),
+                                    line,
+                                    &self.path_conds,
+                                )
+                            }
+                        }
+                        _ => self.func.push_node(
+                            RvsdgOp::Unknown(format!("match_arm_{i}")),
+                            line,
+                            &self.path_conds,
+                        ),
+                    };
                     self.path_conds.push(PathCond {
                         cond: arm_cond,
                         negated: false,
@@ -2247,6 +2365,19 @@ impl PyLowerCtx<'_> {
             }
             Stmt::Delete(d) => {
                 let line = self.line_of(d.range);
+                for t in &d.targets {
+                    if let Expr::Attribute(attr) = t
+                        && matches!(attr.value.as_ref(), Expr::Name(n) if n.id.as_str() == "self")
+                    {
+                        let fname = attr.attr.to_string();
+                        if self.is_init {
+                            self.func.guaranteed_nonnull_fields.retain(|f| f != &fname);
+                        }
+                        if !self.func.nulled_self_fields.contains(&fname) {
+                            self.func.nulled_self_fields.push(fname);
+                        }
+                    }
+                }
                 let args: Vec<NodeId> = d.targets.iter().map(|t| self.lower_expr(t, env)).collect();
                 self.effect = self.func.push_node(
                     RvsdgOp::Effect {
@@ -2345,14 +2476,22 @@ impl PyLowerCtx<'_> {
                 }
             }
             Expr::Attribute(attr) => {
-                if self.is_init
-                    && matches!(attr.value.as_ref(), Expr::Name(n) if n.id.as_str() == "self")
-                    && self.path_conds.is_empty()
-                    && !matches!(self.func.node(val).op, RvsdgOp::Const(ConstVal::Null))
-                {
+                if matches!(attr.value.as_ref(), Expr::Name(n) if n.id.as_str() == "self") {
                     let fname = attr.attr.to_string();
-                    if !self.func.guaranteed_nonnull_fields.contains(&fname) {
-                        self.func.guaranteed_nonnull_fields.push(fname);
+                    if self.func.is_provably_nonnull_node(val, 0) {
+                        if self.is_init
+                            && self.path_conds.is_empty()
+                            && !self.func.guaranteed_nonnull_fields.contains(&fname)
+                        {
+                            self.func.guaranteed_nonnull_fields.push(fname);
+                        }
+                    } else {
+                        if self.is_init {
+                            self.func.guaranteed_nonnull_fields.retain(|f| f != &fname);
+                        }
+                        if !self.func.nulled_self_fields.contains(&fname) {
+                            self.func.nulled_self_fields.push(fname);
+                        }
                     }
                 }
                 let base = self.lower_expr(&attr.value, env);
@@ -2408,6 +2547,7 @@ impl PyLowerCtx<'_> {
                 let arg = self.lower_expr(&u.operand, env);
                 let op = match u.op {
                     UnaryOp::Not => UnOp::Not,
+                    UnaryOp::Invert => UnOp::BitNot,
                     UnaryOp::USub => {
                         if let RvsdgOp::Const(ConstVal::Int(n)) = self.func.node(arg).op {
                             return self.func.push_node(
@@ -3075,8 +3215,10 @@ impl PyLowerCtx<'_> {
         let iter_node = self.lower_expr(iter, env);
         let eff_in = self.effect;
         self.widen_py_mutated_empty_collections(body, line, "loop_mutated", env);
-        self.widen_py_loop_assigned_consts(body, line, env);
+        // Snapshot pre-loop env BEFORE widening loop-assigned constants so 0-iteration
+        // pre-loop `None` / `-1` / `0` values survive the post-loop `Gamma` merge.
         let before_env = env.clone();
+        self.widen_py_loop_assigned_consts(body, line, env);
         let saved_pcs = self.path_conds.len();
         let item =
             self.func

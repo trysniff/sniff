@@ -16,8 +16,21 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 #[allow(clippy::enum_variant_names)]
 pub(crate) enum NullState {
     MustBeNull,
+    /// Positively proven non-null (non-null constant, freshly allocated `ObjPack`, arithmetic/bool
+    /// result, or explicitly narrowed by a dominating non-null guard). Only `MustBeNonNull` may
+    /// refute `if x is None:` as `UNSAT`.
     MustBeNonNull,
+    /// Optimistically assumed non-null (unannotated parameters, unknown vars, unmodeled calls,
+    /// non-safe field reads). Suppresses speculative null-deref findings on unannotated code,
+    /// but NEVER marks `if x is None:` branches `UNSAT`.
+    UnprovenNonNull,
     MayBeNull,
+}
+
+impl NullState {
+    fn is_nonnull_optimistic(self) -> bool {
+        matches!(self, Self::MustBeNonNull | Self::UnprovenNonNull)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -175,6 +188,10 @@ impl ValueFact {
         let nullability = match (self.nullability, other.nullability) {
             (NullState::MustBeNull, NullState::MustBeNull) => NullState::MustBeNull,
             (NullState::MustBeNonNull, NullState::MustBeNonNull) => NullState::MustBeNonNull,
+            (
+                NullState::MustBeNonNull | NullState::UnprovenNonNull,
+                NullState::MustBeNonNull | NullState::UnprovenNonNull,
+            ) => NullState::UnprovenNonNull,
             _ => NullState::MayBeNull,
         };
         let str_tags = match (&self.str_tags, &other.str_tags) {
@@ -253,7 +270,6 @@ pub(crate) struct ResolvedAssumption {
 /// Repo-wide precomputed AAR lookup tables built ONCE per scan (`O(N)` instead of `O(N^2)`).
 pub(crate) struct RepoAarCache {
     unique_free_outcomes: HashMap<String, Vec<OutcomeFact>>,
-    known_nonnull_fields: BTreeSet<String>,
 }
 
 impl RepoAarCache {
@@ -275,15 +291,8 @@ impl RepoAarCache {
                 unique_free_outcomes.insert(name.to_string(), (*outcomes).clone());
             }
         }
-        let mut known_nonnull_fields = BTreeSet::new();
-        for ir in cone.files.values() {
-            for fields in ir.class_nonnull_fields.values() {
-                known_nonnull_fields.extend(fields.iter().cloned());
-            }
-        }
         Self {
             unique_free_outcomes,
-            known_nonnull_fields,
         }
     }
 
@@ -330,46 +339,22 @@ pub(crate) fn resolve_function_assumptions(
     cone: Option<&LocalConeIndex>,
 ) -> Vec<ResolvedAssumption> {
     let callee_outcomes = build_scoped_callee_outcomes(file_ir, cone);
-    let mut known_nonnull_fields: BTreeSet<String> = file_ir
-        .class_nonnull_fields
-        .values()
-        .flatten()
-        .cloned()
-        .collect();
-    if let Some(c) = cone {
-        for ir in c.files.values() {
-            for fields in ir.class_nonnull_fields.values() {
-                known_nonnull_fields.extend(fields.iter().cloned());
-            }
-        }
-    }
-    resolve_function_assumptions_with_context(
-        func,
-        file_ir,
-        &callee_outcomes,
-        &known_nonnull_fields,
-    )
+    resolve_function_assumptions_with_context(func, file_ir, &callee_outcomes)
 }
 
 pub(crate) fn resolve_function_assumptions_cached(
     func: &RvsdgFunction,
     file_ir: &FileIr,
     callee_outcomes: &HashMap<String, Vec<OutcomeFact>>,
-    cache: &RepoAarCache,
+    _cache: &RepoAarCache,
 ) -> Vec<ResolvedAssumption> {
-    resolve_function_assumptions_with_context(
-        func,
-        file_ir,
-        callee_outcomes,
-        &cache.known_nonnull_fields,
-    )
+    resolve_function_assumptions_with_context(func, file_ir, callee_outcomes)
 }
 
 fn resolve_function_assumptions_with_context(
     func: &RvsdgFunction,
     file_ir: &FileIr,
     callee_outcomes: &HashMap<String, Vec<OutcomeFact>>,
-    known_nonnull_fields: &BTreeSet<String>,
 ) -> Vec<ResolvedAssumption> {
     let mut results = Vec::new();
     let search_by_recv = build_search_calls_by_recv(func);
@@ -508,12 +493,24 @@ fn resolve_function_assumptions_with_context(
                 }
             }
             SinkKind::DerefNonNull => {
-                // Check if target is a field guaranteed non-null by a constructor (`ModelField.alias`).
+                // Only apply constructor non-null guarantees to direct `self.field` / `this.field`
+                // reads (never `safe_default: true` like `dict.get` / `?.`, and strictly scoped
+                // to the enclosing class's own constructor invariants).
+                let owner_nonnull_fields =
+                    owner_class.and_then(|cls| file_ir.class_nonnull_fields.get(cls));
                 let ctor_guaranteed = match &func.node(check.target).op {
-                    RvsdgOp::ObjGet { field, .. } => known_nonnull_fields.contains(field),
+                    RvsdgOp::ObjGet {
+                        base,
+                        field,
+                        safe_default: false,
+                    } if is_self_or_this_op(&func.node(*base).op) => {
+                        owner_nonnull_fields.is_some_and(|fs| fs.iter().any(|f| f == field))
+                    }
                     _ => false,
                 };
-                if fact.nullability == NullState::MustBeNonNull || ctor_guaranteed {
+                if fact.nullability.is_nonnull_optimistic()
+                    || (ctor_guaranteed && fact.nullability != NullState::MustBeNull)
+                {
                     results.push(ResolvedAssumption {
                         file_path: func.file_path.clone(),
                         function: func.qual_name.clone(),
@@ -2486,9 +2483,9 @@ fn compute_base_facts(
                 if *type_nullable || matches!(default_val, Some(ConstVal::Null)) {
                     f.nullability = NullState::MayBeNull;
                 } else {
-                    // Non-nullable unannotated params default to non-null unless explicitly nullable
-                    // or proven null from callers (prevents speculative null-deref FPs!).
-                    f.nullability = NullState::MustBeNonNull;
+                    // Non-nullable unannotated params default to `UnprovenNonNull` (suppresses
+                    // speculative null-deref FPs, while NEVER refuting `if param is None:` as UNSAT).
+                    f.nullability = NullState::UnprovenNonNull;
                 }
                 if let Some(ConstVal::Str(s)) = default_val {
                     let mut tags = BTreeSet::new();
@@ -2500,7 +2497,7 @@ fn compute_base_facts(
             RvsdgOp::Const(c) => ValueFact::from_const(c),
             RvsdgOp::Unknown(name) => {
                 let mut f = ValueFact::unknown(Some(name.clone()), true);
-                f.nullability = NullState::MustBeNonNull;
+                f.nullability = NullState::UnprovenNonNull;
                 if name.starts_with("nonneg_") {
                     f.interval = IntInterval {
                         lo: Some(0),
@@ -2528,8 +2525,8 @@ fn compute_base_facts(
                 UnOp::Neg => {
                     let a = &facts[arg.0];
                     let interval = IntInterval {
-                        lo: a.interval.hi.map(i64::saturating_neg),
-                        hi: a.interval.lo.map(i64::saturating_neg),
+                        lo: a.interval.hi.and_then(i64::checked_neg),
+                        hi: a.interval.lo.and_then(i64::checked_neg),
                     };
                     ValueFact {
                         nullability: NullState::MustBeNonNull,
@@ -2544,9 +2541,40 @@ fn compute_base_facts(
                         concrete_witness_origin: a.concrete_witness_origin.clone(),
                     }
                 }
-                UnOp::Not | UnOp::IsNull | UnOp::IsNotNull | UnOp::Truthy | UnOp::BitNot => {
-                    ValueFact::from_const(&ConstVal::Bool(true))
+                UnOp::BitNot => {
+                    let a = &facts[arg.0];
+                    let interval = match (a.interval.lo, a.interval.hi) {
+                        (Some(lo), Some(hi)) if lo == hi => IntInterval::exact(!lo),
+                        _ => IntInterval::top(),
+                    };
+                    ValueFact {
+                        nullability: NullState::MustBeNonNull,
+                        interval,
+                        nonzero: !interval.contains(0),
+                        non_empty: true,
+                        is_empty_collection: false,
+                        str_tags: None,
+                        proven_in_maps: BTreeSet::new(),
+                        from_unmodeled_boundary: a.from_unmodeled_boundary,
+                        boundary_origin: a.boundary_origin.clone(),
+                        concrete_witness_origin: None,
+                    }
                 }
+                UnOp::Not | UnOp::IsNull | UnOp::IsNotNull | UnOp::Truthy => ValueFact {
+                    nullability: NullState::MustBeNonNull,
+                    interval: IntInterval {
+                        lo: Some(0),
+                        hi: Some(1),
+                    },
+                    nonzero: false,
+                    non_empty: true,
+                    is_empty_collection: false,
+                    str_tags: None,
+                    proven_in_maps: BTreeSet::new(),
+                    from_unmodeled_boundary: false,
+                    boundary_origin: None,
+                    concrete_witness_origin: None,
+                },
             },
             RvsdgOp::Binary { op, lhs, rhs } => {
                 let l = &facts[lhs.0];
@@ -2556,25 +2584,121 @@ fn compute_base_facts(
                         let mut joined = l.join(r);
                         if r.nullability == NullState::MustBeNonNull {
                             joined.nullability = NullState::MustBeNonNull;
+                        } else if r.nullability == NullState::UnprovenNonNull
+                            && joined.nullability == NullState::MayBeNull
+                        {
+                            joined.nullability = NullState::UnprovenNonNull;
                         }
                         joined
                     }
-                    BinOp::Add => ValueFact {
-                        nullability: NullState::MustBeNonNull,
-                        interval: IntInterval {
+                    BinOp::And => {
+                        let mut joined = l.join(r);
+                        if l.nullability == NullState::MustBeNull {
+                            joined.nullability = NullState::MustBeNull;
+                        }
+                        joined
+                    }
+                    BinOp::Add => {
+                        let interval = IntInterval {
                             lo: l
                                 .interval
                                 .lo
                                 .zip(r.interval.lo)
-                                .map(|(a, b)| a.saturating_add(b)),
+                                .and_then(|(a, b)| a.checked_add(b)),
                             hi: l
                                 .interval
                                 .hi
                                 .zip(r.interval.hi)
-                                .map(|(a, b)| a.saturating_add(b)),
-                        },
+                                .and_then(|(a, b)| a.checked_add(b)),
+                        };
+                        ValueFact {
+                            nullability: NullState::MustBeNonNull,
+                            interval,
+                            nonzero: !interval.contains(0),
+                            non_empty: l.non_empty || r.non_empty,
+                            is_empty_collection: false,
+                            str_tags: None,
+                            proven_in_maps: BTreeSet::new(),
+                            from_unmodeled_boundary: l.from_unmodeled_boundary
+                                || r.from_unmodeled_boundary,
+                            boundary_origin: l
+                                .boundary_origin
+                                .clone()
+                                .or_else(|| r.boundary_origin.clone()),
+                            concrete_witness_origin: None,
+                        }
+                    }
+                    BinOp::Sub => {
+                        let interval = IntInterval {
+                            lo: l
+                                .interval
+                                .lo
+                                .zip(r.interval.hi)
+                                .and_then(|(a, b)| a.checked_sub(b)),
+                            hi: l
+                                .interval
+                                .hi
+                                .zip(r.interval.lo)
+                                .and_then(|(a, b)| a.checked_sub(b)),
+                        };
+                        ValueFact {
+                            nullability: NullState::MustBeNonNull,
+                            interval,
+                            nonzero: !interval.contains(0),
+                            non_empty: true,
+                            is_empty_collection: false,
+                            str_tags: None,
+                            proven_in_maps: BTreeSet::new(),
+                            from_unmodeled_boundary: l.from_unmodeled_boundary
+                                || r.from_unmodeled_boundary,
+                            boundary_origin: l
+                                .boundary_origin
+                                .clone()
+                                .or_else(|| r.boundary_origin.clone()),
+                            concrete_witness_origin: None,
+                        }
+                    }
+                    BinOp::Mul => {
+                        let interval =
+                            match (l.interval.lo, l.interval.hi, r.interval.lo, r.interval.hi) {
+                                (Some(ll), Some(lh), Some(rl), Some(rh)) => {
+                                    match (
+                                        ll.checked_mul(rl),
+                                        ll.checked_mul(rh),
+                                        lh.checked_mul(rl),
+                                        lh.checked_mul(rh),
+                                    ) {
+                                        (Some(p1), Some(p2), Some(p3), Some(p4)) => IntInterval {
+                                            lo: Some(p1.min(p2).min(p3).min(p4)),
+                                            hi: Some(p1.max(p2).max(p3).max(p4)),
+                                        },
+                                        _ => IntInterval::top(),
+                                    }
+                                }
+                                _ => IntInterval::top(),
+                            };
+                        ValueFact {
+                            nullability: NullState::MustBeNonNull,
+                            interval,
+                            nonzero: !interval.contains(0),
+                            non_empty: false,
+                            is_empty_collection: false,
+                            str_tags: None,
+                            proven_in_maps: BTreeSet::new(),
+                            from_unmodeled_boundary: l.from_unmodeled_boundary
+                                || r.from_unmodeled_boundary,
+                            boundary_origin: l
+                                .boundary_origin
+                                .clone()
+                                .or_else(|| r.boundary_origin.clone()),
+                            concrete_witness_origin: None,
+                        }
+                    }
+                    BinOp::Div | BinOp::Mod => ValueFact {
+                        nullability: NullState::MustBeNonNull,
+                        interval: IntInterval::top(),
                         nonzero: false,
-                        non_empty: l.non_empty || r.non_empty,
+                        non_empty: true,
                         is_empty_collection: false,
                         str_tags: None,
                         proven_in_maps: BTreeSet::new(),
@@ -2586,7 +2710,28 @@ fn compute_base_facts(
                             .or_else(|| r.boundary_origin.clone()),
                         concrete_witness_origin: None,
                     },
-                    _ => ValueFact::from_const(&ConstVal::Bool(true)),
+                    BinOp::Eq
+                    | BinOp::Ne
+                    | BinOp::Lt
+                    | BinOp::Le
+                    | BinOp::Gt
+                    | BinOp::Ge
+                    | BinOp::In
+                    | BinOp::NotIn => ValueFact {
+                        nullability: NullState::MustBeNonNull,
+                        interval: IntInterval {
+                            lo: Some(0),
+                            hi: Some(1),
+                        },
+                        nonzero: false,
+                        non_empty: true,
+                        is_empty_collection: false,
+                        str_tags: None,
+                        proven_in_maps: BTreeSet::new(),
+                        from_unmodeled_boundary: false,
+                        boundary_origin: None,
+                        concrete_witness_origin: None,
+                    },
                 }
             }
             RvsdgOp::ObjPack { fields } => ValueFact {
@@ -2610,13 +2755,13 @@ fn compute_base_facts(
                 f.nullability = if *safe_default {
                     NullState::MayBeNull
                 } else {
-                    NullState::MustBeNonNull
+                    NullState::UnprovenNonNull
                 };
                 f
             }
             RvsdgOp::IndexGet { .. } | RvsdgOp::Slice { .. } => {
                 let mut f = ValueFact::unknown(None, true);
-                f.nullability = NullState::MustBeNonNull;
+                f.nullability = NullState::UnprovenNonNull;
                 f
             }
             RvsdgOp::Call {
@@ -2695,7 +2840,7 @@ fn compute_base_facts(
                             "callee `{callee}()` has a reachable `return None/null` path"
                         ));
                     } else {
-                        f.nullability = NullState::MustBeNonNull;
+                        f.nullability = NullState::UnprovenNonNull;
                     }
                     if can_neg1 {
                         // Do not clear `from_unmodeled_boundary` when `can_null` is also true —
@@ -2714,13 +2859,13 @@ fn compute_base_facts(
                     f
                 } else {
                     let mut f = ValueFact::unknown(Some(format!("{callee}()")), true);
-                    f.nullability = NullState::MustBeNonNull;
+                    f.nullability = NullState::UnprovenNonNull;
                     f
                 }
             }
             RvsdgOp::Effect { .. } => {
                 let mut f = ValueFact::unknown(None, true);
-                f.nullability = NullState::MustBeNonNull;
+                f.nullability = NullState::UnprovenNonNull;
                 f
             }
             RvsdgOp::Theta {
@@ -2738,7 +2883,7 @@ fn compute_base_facts(
                     joined
                 } else {
                     let mut f = ValueFact::unknown(None, true);
-                    f.nullability = NullState::MustBeNonNull;
+                    f.nullability = NullState::UnprovenNonNull;
                     f
                 }
             }
