@@ -11603,3 +11603,847 @@ export function reconnect() {
         "TS `try {{ client = connectNewClient(); }} catch ... return client.send(...)` must NOT emit false SAT: {ts_to_res:?}"
     );
 }
+
+#[test]
+fn slop_and_bloat_precision_regressions() {
+    use super::bloat::{
+        detect_b1_control_flag_spaghetti, detect_b2_mixed_concerns, detect_b3_wheel_reinvention,
+    };
+    use super::slop::{
+        SlopKind, analyze_cross_file_slop_with_sources, compute_multiline_string_mask,
+        detect_s4_dead_internal_helpers, detect_s7_single_impl_abstractions,
+        detect_s9_scattered_helpers_with_sources, extract_source_drift_markers,
+        normalize_logic_for_drift_eq,
+    };
+    use std::collections::{BTreeMap, HashMap, HashSet};
+    use std::path::PathBuf;
+
+    let empty_cone = || LocalConeIndex {
+        repo_root: PathBuf::from("."),
+        files: BTreeMap::new(),
+        summaries: HashMap::new(),
+        call_edges: Vec::new(),
+        files_indexed: 0,
+        elapsed_ms: 0,
+    };
+
+    // 1. TS spread `fn(...args)` and Python `*args` unpacking must suppress S2 constant-param FPs
+    //    EVEN when the parameter has a default value (`strict = true` / `strict=True`).
+    //    First verify the positive control (without spread/`*args`) DOES fire S2!
+    let ts_spread_helper = r#"
+/**
+ * Multi-line JSDoc above function to also verify `strip_comments_for_body_hash`
+ * preserves line numbers for S2's `SyntacticCallIndex`.
+ */
+function formatMessage(prefix: string, body: string, strict: boolean = true) {
+    if (strict) {
+        return `[STRICT] ${prefix}: ${body}`;
+    }
+    return `${prefix}: ${body}`;
+}
+"#;
+    let ts_no_spread_callers = r#"
+export function c1() { return formatMessage("a", "x", true); }
+export function c2() { return formatMessage("b", "y", true); }
+export function c3() { return formatMessage("c", "z", true); }
+export function c4() { return formatMessage("d", "w"); }
+"#;
+    let ts_with_spread_callers = r#"
+export function c1() { return formatMessage("a", "x", true); }
+export function c2() { return formatMessage("b", "y", true); }
+export function c3() { return formatMessage("c", "z", true); }
+export function c4(args: [string, string, boolean]) { return formatMessage(...args); }
+"#;
+    let mut cone_ts_pos = empty_cone();
+    let mut src_ts_pos = HashMap::new();
+    for (p, s) in [
+        ("src/helper.ts", ts_spread_helper),
+        ("src/callers.ts", ts_no_spread_callers),
+    ] {
+        cone_ts_pos
+            .files
+            .insert(p.to_string(), lower_source_file(p, s).unwrap());
+        src_ts_pos.insert(p.to_string(), s.to_string());
+    }
+    let s2_ts_pos = analyze_cross_file_slop_with_sources(&cone_ts_pos, Some(&src_ts_pos));
+    assert!(
+        s2_ts_pos
+            .iter()
+            .any(|c| c.kind == SlopKind::ConstantPlumbedParam
+                && c.primary_function == "formatMessage"),
+        "Positive control: TS `formatMessage` without spread must trigger S2 (including after JSDoc): {s2_ts_pos:?}"
+    );
+
+    let mut cone_ts_spread = empty_cone();
+    let mut src_ts_spread = HashMap::new();
+    for (p, s) in [
+        ("src/helper.ts", ts_spread_helper),
+        ("src/callers.ts", ts_with_spread_callers),
+    ] {
+        cone_ts_spread
+            .files
+            .insert(p.to_string(), lower_source_file(p, s).unwrap());
+        src_ts_spread.insert(p.to_string(), s.to_string());
+    }
+    let s2_ts_spread = analyze_cross_file_slop_with_sources(&cone_ts_spread, Some(&src_ts_spread));
+    assert!(
+        !s2_ts_spread
+            .iter()
+            .any(|c| c.kind == SlopKind::ConstantPlumbedParam
+                && c.primary_function == "formatMessage"),
+        "TS spread call `formatMessage(...args)` must suppress S2 constant-param even with default `strict = true`: {s2_ts_spread:?}"
+    );
+
+    let py_star_helper = r#"
+def _render_note(prefix, body, strict=True):
+    if strict:
+        return f"[STRICT] {prefix}: {body}"
+    return f"{prefix}: {body}"
+"#;
+    let py_no_star_callers = r#"
+def c1(): return _render_note("a", "x", True)
+def c2(): return _render_note("b", "y", True)
+def c3(): return _render_note("c", "z", True)
+def c4(): return _render_note("d", "w")
+"#;
+    let py_with_star_callers = r#"
+def c1(): return _render_note("a", "x", True)
+def c2(): return _render_note("b", "y", True)
+def c3(): return _render_note("c", "z", True)
+def c4(args): return _render_note(*args)
+"#;
+    let mut cone_py_pos = empty_cone();
+    let mut src_py_pos = HashMap::new();
+    for (p, s) in [
+        ("pkg/helper.py", py_star_helper),
+        ("pkg/callers.py", py_no_star_callers),
+    ] {
+        cone_py_pos
+            .files
+            .insert(p.to_string(), lower_source_file(p, s).unwrap());
+        src_py_pos.insert(p.to_string(), s.to_string());
+    }
+    let s2_py_pos = analyze_cross_file_slop_with_sources(&cone_py_pos, Some(&src_py_pos));
+    assert!(
+        s2_py_pos
+            .iter()
+            .any(|c| c.kind == SlopKind::ConstantPlumbedParam
+                && c.primary_function == "_render_note"),
+        "Positive control: Python `_render_note` without `*args` must trigger S2: {s2_py_pos:?}"
+    );
+
+    let mut cone_py_star = empty_cone();
+    let mut src_py_star = HashMap::new();
+    for (p, s) in [
+        ("pkg/helper.py", py_star_helper),
+        ("pkg/callers.py", py_with_star_callers),
+    ] {
+        cone_py_star
+            .files
+            .insert(p.to_string(), lower_source_file(p, s).unwrap());
+        src_py_star.insert(p.to_string(), s.to_string());
+    }
+    let s2_py_star = analyze_cross_file_slop_with_sources(&cone_py_star, Some(&src_py_star));
+    assert!(
+        !s2_py_star
+            .iter()
+            .any(|c| c.kind == SlopKind::ConstantPlumbedParam
+                && c.primary_function == "_render_note"),
+        "Python `*args` call must suppress S2 constant-param even with default `strict=True`: {s2_py_star:?}"
+    );
+
+    // 2. Polyglot same-name functions in TS + Python must NOT collide in S1 or S2.
+    let poly_files = vec![
+        (
+            "web/util.ts",
+            r#"
+function _dispatch_task(a: string, b: string, mode: boolean) {
+    if (mode) return a + ":" + b;
+    return a + "/" + b;
+}
+export function w1() { return _dispatch_task("x", "1", true); }
+export function w2() { return _dispatch_task("y", "2", true); }
+export function w3() { return _dispatch_task("z", "3", true); }
+export function w4() { return _dispatch_task("q", "4", false); }
+"#,
+        ),
+        (
+            "py/util.py",
+            r#"
+def _dispatch_task(a, b, mode):
+    if mode:
+        return a + ":" + b
+    return a + "/" + b
+
+def p1(): return _dispatch_task("x", "1", True)
+def p2(): return _dispatch_task("y", "2", True)
+def p3(): return _dispatch_task("z", "3", True)
+def p4(): return _dispatch_task("w", "4", True)
+"#,
+        ),
+    ];
+    let mut cone_poly = empty_cone();
+    let mut src_poly = HashMap::new();
+    for (p, s) in &poly_files {
+        cone_poly
+            .files
+            .insert((*p).to_string(), lower_source_file(p, s).unwrap());
+        src_poly.insert((*p).to_string(), (*s).to_string());
+    }
+    let s2_poly = analyze_cross_file_slop_with_sources(&cone_poly, Some(&src_poly));
+    assert!(
+        s2_poly
+            .iter()
+            .any(|c| c.kind == SlopKind::ConstantPlumbedParam
+                && c.primary_file == "py/util.py"
+                && c.primary_function == "_dispatch_task"),
+        "Python `_dispatch_task` should still be analyzed independently of TS `_dispatch_task`: {s2_poly:?}"
+    );
+    assert!(
+        !s2_poly
+            .iter()
+            .any(|c| c.kind == SlopKind::ConstantPlumbedParam
+                && c.primary_file == "web/util.ts"
+                && c.primary_function == "_dispatch_task"),
+        "TS `_dispatch_task` (with mixed true/false callers) must not be flagged: {s2_poly:?}"
+    );
+
+    // 3. Python keyword-only parameters after `*args` must never read positional `arg_consts[pos_idx]`.
+    //    `u1` omits `verbose` (uses default `False`) while passing positional `True` at index 2;
+    //    `u2..u4` pass `verbose=True`. Reading positional index 2 would falsely see all-`True`.
+    let py_kwonly_files = vec![(
+        "pkg/kw.py",
+        r#"
+def _send_event(kind, *items, verbose=False):
+    if verbose:
+        return (kind, items, "v")
+    return (kind, items, "q")
+
+def u1(): return _send_event("a", True, True)
+def u2(): return _send_event("b", 1, verbose=True)
+def u3(): return _send_event("c", 2, verbose=True)
+def u4(): return _send_event("d", 3, verbose=True)
+"#,
+    )];
+    let mut cone_kw = empty_cone();
+    let mut src_kw = HashMap::new();
+    for (p, s) in &py_kwonly_files {
+        cone_kw
+            .files
+            .insert((*p).to_string(), lower_source_file(p, s).unwrap());
+        src_kw.insert((*p).to_string(), (*s).to_string());
+    }
+    let s2_kw = analyze_cross_file_slop_with_sources(&cone_kw, Some(&src_kw));
+    assert!(
+        !s2_kw
+            .iter()
+            .any(|c| c.kind == SlopKind::ConstantPlumbedParam && c.proof_fact.contains("`verbose`")),
+        "Python kw-only param `verbose` must not read positional args after `*items`: {s2_kw:?}"
+    );
+
+    // 4. S1 must independently reject `IndexGet`/`Slice` (with zero constant args) AND preset
+    //    wrappers injecting constant call args/kwargs.
+    let s1_preset_files = vec![(
+        "pkg/presets.py",
+        r#"
+def _query_table(conn, rec_id, tenant, table):
+    return conn.execute(table, tenant, rec_id)
+
+def _query_three(first, fallback, extra):
+    return (first, fallback, extra)
+
+def _get_user_record(conn, rec_id, tenant):
+    return _query_table(conn, rec_id, tenant, "users")
+
+def _get_first_item(items, fallback, extra):
+    return _query_three(items[0], fallback, extra)
+
+def caller(conn, rec_id, tenant, items):
+    a = _get_user_record(conn, rec_id, tenant)
+    b = _get_first_item(items, rec_id, tenant)
+    return (a, b)
+"#,
+    )];
+    let mut cone_s1 = empty_cone();
+    let mut src_s1 = HashMap::new();
+    for (p, s) in &s1_preset_files {
+        cone_s1
+            .files
+            .insert((*p).to_string(), lower_source_file(p, s).unwrap());
+        src_s1.insert((*p).to_string(), (*s).to_string());
+    }
+    let s1_findings = analyze_cross_file_slop_with_sources(&cone_s1, Some(&src_s1));
+    assert!(
+        !s1_findings
+            .iter()
+            .any(|c| c.kind == SlopKind::PassThroughWrapper
+                && (c.primary_function == "_get_user_record"
+                    || c.primary_function == "_get_first_item")),
+        "S1 must not flag constant-preset or IndexGet wrappers: {s1_findings:?}"
+    );
+
+    // 5. S7: Python Protocol skipped, TS multi-line `implements` + structural object mock recognized,
+    //    single-line `class C implements I { cache = {}; }` NOT double-counted, `abstract class` and
+    //    ordinary function signatures (`fn(store: I, opts = {})`) NOT false-counted,
+    //    Rust `impl<T: MyTrait> Other for S` & `impl<F: Fn() -> MyTrait> Other for S` NOT miscounting,
+    //    `unsafe impl` & `&mut` recognized, and commented-out `implements` ignored.
+    let s7_files = vec![
+        (
+            "py/proto.py",
+            r#"
+from typing import Protocol
+
+class InternalProto(Protocol):
+    def read(self, key: str) -> str: ...
+    def write(self, key: str, val: str) -> None: ...
+
+class ConcreteProto:
+    def read(self, key: str) -> str:
+        return key
+    def write(self, key: str, val: str) -> None:
+        pass
+"#,
+        ),
+        (
+            "ts/service.ts",
+            r#"
+interface InternalStore {
+    get(id: string): string;
+    put(id: string, v: string): void;
+}
+class SqlStore
+    extends BaseStore
+    implements InternalStore {
+    get(id: string) { return id; }
+    put(id: string, v: string) {}
+}
+const mockStore: InternalStore = {
+    get(id: string) { return id; },
+    put(id: string, v: string) {},
+};
+
+/**
+ * Multi-line comment before SingleLineOnlyIface.
+ */
+interface CommentedOnlyIface {
+    alpha(): void;
+    beta(): void;
+}
+abstract class BaseAbstractOnly implements CommentedOnlyIface { abstract alpha(): void; beta() {} }
+class RealOnlyImpl implements CommentedOnlyIface { cache = {}; alpha() {} beta() {} }
+function useOnly(x: CommentedOnlyIface, opts = {}) { return x as unknown; }
+// class FakeCommentedImpl implements CommentedOnlyIface {}
+"#,
+        ),
+        (
+            "rs/traits.rs",
+            r#"
+trait InternalCodec {
+    fn encode(&self) -> Vec<u8>;
+    fn decode(&self, b: &[u8]) -> usize;
+}
+trait WrapperTrait {
+    fn wrap(&self) -> usize;
+}
+struct RealCodec;
+unsafe impl InternalCodec for &mut RealCodec {
+    fn encode(&self) -> Vec<u8> { Vec::new() }
+    fn decode(&self, b: &[u8]) -> usize { b.len() }
+}
+impl<T: InternalCodec> WrapperTrait for T {
+    fn wrap(&self) -> usize { 1 }
+}
+impl<F: Fn() -> InternalCodec> WrapperTrait for F {
+    fn wrap(&self) -> usize { 2 }
+}
+"#,
+        ),
+    ];
+    let mut cone_s7 = empty_cone();
+    let mut src_s7 = HashMap::new();
+    for (p, s) in &s7_files {
+        cone_s7
+            .files
+            .insert((*p).to_string(), lower_source_file(p, s).unwrap());
+        src_s7.insert((*p).to_string(), (*s).to_string());
+    }
+    let s7_hits = detect_s7_single_impl_abstractions(&cone_s7, &src_s7);
+    assert!(
+        !s7_hits
+            .iter()
+            .any(|c| c.primary_function == "InternalProto"),
+        "Python typing.Protocol must be skipped by S7: {s7_hits:?}"
+    );
+    assert!(
+        !s7_hits
+            .iter()
+            .any(|c| c.primary_function == "InternalStore"),
+        "TS multi-line implements + structural object-literal mock must suppress S7: {s7_hits:?}"
+    );
+    assert!(
+        s7_hits
+            .iter()
+            .any(|c| c.primary_function == "CommentedOnlyIface"),
+        "Commented-out TS implements must NOT count as a second impl: {s7_hits:?}"
+    );
+    assert!(
+        s7_hits
+            .iter()
+            .any(|c| c.primary_function == "InternalCodec"),
+        "Rust `unsafe impl InternalCodec for &mut RealCodec` (1 impl) must NOT double-count `impl<T: InternalCodec> WrapperTrait for T`: {s7_hits:?}"
+    );
+
+    // 6. Multiline string mask: JS template `${...}` nested backtick inside string literal,
+    //    and Rust `'"'` char literal must not invert mask state.
+    let ts_mask_lines = [
+        "const s = `a ${x.replace(\"`\", \"\")}",
+        "still inside template",
+        "`;",
+        "const after = 1;",
+    ];
+    let ts_mask = compute_multiline_string_mask(&ts_mask_lines, "ts");
+    assert_eq!(ts_mask, vec![false, true, true, false]);
+
+    let rs_mask_lines = [
+        "let quote = '\"';",
+        "let normal = 1;",
+        "let multi = \"line1",
+        "line2\";",
+        "let done = 2;",
+    ];
+    let rs_mask = compute_multiline_string_mask(&rs_mask_lines, "rs");
+    assert_eq!(rs_mask, vec![false, false, false, true, false]);
+
+    // 7. Drift normalization & markers must preserve Python `//`, pointer deref `*count`,
+    //    starred unpack `*head`, `"src/*"`, and ignore commented-out markers.
+    assert_ne!(
+        normalize_logic_for_drift_eq("py", "def f(a):\n    return a // 2\n"),
+        normalize_logic_for_drift_eq("py", "def f(a):\n    return a // 4\n"),
+        "Python floor division `//` must not be stripped as a C++ comment"
+    );
+    assert_ne!(
+        normalize_logic_for_drift_eq("rs", "fn f(c: &mut i32) { *c += 1; }"),
+        normalize_logic_for_drift_eq("rs", "fn f(c: &mut i32) { *c += 2; }"),
+        "Rust `*c` deref must not be stripped as a block comment continuation"
+    );
+    assert_ne!(
+        normalize_logic_for_drift_eq("py", "def f(xs):\n    *head, tail = xs\n    return tail\n"),
+        normalize_logic_for_drift_eq("py", "def f(xs):\n    *init, tail = xs\n    return tail\n"),
+        "Python starred unpacking `*head` must not be stripped as a block comment"
+    );
+    assert_ne!(
+        normalize_logic_for_drift_eq("ts", "function f() { return \"src/*\"; }"),
+        normalize_logic_for_drift_eq("ts", "function f() { return \"lib/*\"; }"),
+        "String literal containing `/*` must not be stripped as a comment"
+    );
+    let markers_commented = extract_source_drift_markers(
+        "ts",
+        "function f(x: any) {\n  // try { validate(x); } catch (e) { throw e; }\n  return x;\n}",
+    );
+    assert!(
+        markers_commented.is_empty(),
+        "commented-out try/catch/throw must not emit drift markers: {markers_commented:?}"
+    );
+
+    // 8. S9 & S9-Drift must suppress sibling API version dirs (v1/ vs v2/) and sync/async mirrors.
+    let s9_suppress_files = vec![
+        (
+            "api/v1/auth.ts",
+            r#"
+export function verifySession(tok: string, strict: boolean) {
+    if (!tok) return null;
+    const parts = tok.split(".");
+    if (parts.length !== 3) return null;
+    return parts[0];
+}
+"#,
+        ),
+        (
+            "api/v2/auth.ts",
+            r#"
+export function verifySession(tok: string, strict: boolean) {
+    if (!tok) throw new Error("missing");
+    const parts = tok.split(".");
+    if (parts.length !== 3) throw new Error("bad");
+    return parts[0];
+}
+"#,
+        ),
+        (
+            "pkg/sync/client.py",
+            r#"
+def fetch_item(url, timeout):
+    if not url:
+        return None
+    resp = send_req(url, timeout)
+    return resp.json()
+"#,
+        ),
+        (
+            "pkg/async/client.py",
+            r#"
+async def fetch_item(url, timeout):
+    if not url:
+        raise ValueError("empty url")
+    resp = await send_req(url, timeout)
+    return resp.json()
+"#,
+        ),
+    ];
+    let mut cone_s9 = empty_cone();
+    let mut src_s9 = HashMap::new();
+    for (p, s) in &s9_suppress_files {
+        cone_s9
+            .files
+            .insert((*p).to_string(), lower_source_file(p, s).unwrap());
+        src_s9.insert((*p).to_string(), (*s).to_string());
+    }
+    let s9_hits = detect_s9_scattered_helpers_with_sources(&cone_s9, Some(&src_s9));
+    assert!(
+        !s9_hits
+            .iter()
+            .any(|c| c.primary_function == "verifySession" || c.primary_function == "fetch_item"),
+        "S9-Drift must suppress sibling API version dirs (v1/v2) and sync/async mirrors: {s9_hits:?}"
+    );
+
+    // 9. S4 must detect Rust `r#move` referenced in a real on-disk NON-INDEXED test file
+    //    (not present in `sources`, exercising `find_idents_in_non_indexed_files`).
+    let tmp_s4 = tempfile::TempDir::with_prefix("sniff-s4-raw-ident-").unwrap();
+    let s4_prod_src = r#"
+fn r#move(a: i32, b: i32) -> i32 {
+    let x = a + 1;
+    let y = b + 2;
+    let z = x * y;
+    let w = z - a;
+    let u = w + b;
+    let v = u * 2;
+    v + 1
+}
+"#;
+    std::fs::create_dir_all(tmp_s4.path().join("src")).unwrap();
+    std::fs::create_dir_all(tmp_s4.path().join("tests")).unwrap();
+    std::fs::write(tmp_s4.path().join("src").join("ops.rs"), s4_prod_src).unwrap();
+    std::fs::write(
+        tmp_s4.path().join("tests").join("ops_test.rs"),
+        "#[test]\nfn test_move() { assert!(r#move(1, 2) > 0); }\n",
+    )
+    .unwrap();
+    let mut cone_s4 = empty_cone();
+    cone_s4.repo_root = tmp_s4.path().to_path_buf();
+    cone_s4.files.insert(
+        "src/ops.rs".to_string(),
+        lower_source_file("src/ops.rs", s4_prod_src).unwrap(),
+    );
+    let mut src_s4 = HashMap::new();
+    src_s4.insert("src/ops.rs".to_string(), s4_prod_src.to_string());
+    let s4_hits = detect_s4_dead_internal_helpers(&cone_s4, &src_s4);
+    assert!(
+        !s4_hits
+            .iter()
+            .any(|c| c.primary_function == "move" || c.primary_function == "r#move"),
+        "Rust `r#move` called from non-indexed on-disk test file must not be flagged by S4: {s4_hits:?}"
+    );
+
+    // 10. B3 must detect a pure Rust compute helper using standard Rust primitives (Vec::new, Some, format!).
+    let rs_b3_src = r#"
+pub fn hand_rolled_escape_csv(input: &str) -> String {
+    let mut out = Vec::new();
+    let mut idx: usize = 0;
+    let bytes = input.as_bytes();
+    while idx < bytes.len() {
+        let ch = bytes[idx];
+        let piece = if ch == b'"' {
+            Some(format!("\"\""))
+        } else if ch == b',' {
+            Some(format!(","))
+        } else if ch == b'\n' {
+            Some(format!("\\n"))
+        } else if ch == b'\r' {
+            Some(format!("\\r"))
+        } else if ch == b'\t' {
+            Some(format!("\\t"))
+        } else {
+            Some(format!("{}", ch as char))
+        };
+        if let Some(s) = piece {
+            let trimmed = s.as_str();
+            if !trimmed.is_empty() {
+                out.push(trimmed.to_owned());
+            }
+        }
+        idx += 1;
+        if idx > 10000 {
+            let extra = format!("trunc");
+            out.push(extra);
+            break;
+        }
+    }
+    let joined = out.join("");
+    let header = format!("\"{}\"", joined);
+    if header.len() > 2 {
+        header
+    } else {
+        String::new()
+    }
+}
+"#;
+    let rs_b3_ir = lower_source_file("src/csv.rs", rs_b3_src).unwrap();
+    let b3_hit = detect_b3_wheel_reinvention("src/csv.rs", &rs_b3_ir.functions[0], &HashSet::new());
+    assert!(
+        b3_hit.is_some(),
+        "B3 must detect pure Rust compute loops using Vec::new/Some/format!/as_str"
+    );
+
+    // 11. B1 must recognize `flag === true` / `flag == False` boolean comparisons as control-only
+    //     (not data escapes) and handle >4 reassignments.
+    let ts_b1_src = r#"
+export function processSteps(items: any[], mode: number) {
+    let flagA = false;
+    let flagB = false;
+    let flagC = false;
+    if (mode > 1) { flagA = true; }
+    if (mode > 2) { flagA = false; }
+    if (mode > 3) { flagA = true; }
+    if (mode > 4) { flagA = false; }
+    if (mode > 5) { flagA = true; }
+    if (mode > 6) { flagA = false; }
+    if (items.length > 0) { flagB = true; }
+    if (items.length > 2) { flagC = true; }
+    let total = 0;
+    total += 1;
+    total += 2;
+    total += 3;
+    total += 4;
+    total += 5;
+    if (flagA === true) {
+        total += 10;
+    }
+    if (flagB === true) {
+        total += 20;
+    }
+    if (flagC !== false) {
+        total += 30;
+    }
+    return total;
+}
+"#;
+    let ts_b1_ir = lower_source_file("src/steps.ts", ts_b1_src).unwrap();
+    let b1_hit = detect_b1_control_flag_spaghetti("src/steps.ts", &ts_b1_ir.functions[0]);
+    assert!(
+        b1_hit.is_some(),
+        "B1 must treat `flag === true` / `flag !== false` and >4 reassignments as control-flag spaghetti"
+    );
+
+    // 11b. B1 must NOT false-positive on sequential search loops where loop-exit Gammas are
+    //      stamped at the loop/if header while the flag is assigned near the bottom of the loop.
+    let py_search_loops = r#"
+def find_three_items(a_items, b_items, c_items):
+    found_a = False
+    for x in a_items:
+        if x > 0:
+            y = x + 1
+            z = y * 2
+            w = z - 3
+            found_a = True
+            break
+    if found_a:
+        res_a = 1
+    else:
+        res_a = 0
+    found_b = False
+    for x in b_items:
+        if x > 0:
+            y = x + 1
+            z = y * 2
+            w = z - 3
+            found_b = True
+            break
+    if found_b:
+        res_b = 1
+    else:
+        res_b = 0
+    found_c = False
+    for x in c_items:
+        if x > 0:
+            y = x + 1
+            z = y * 2
+            w = z - 3
+            found_c = True
+            break
+    if found_c:
+        res_c = 1
+    else:
+        res_c = 0
+    return res_a + res_b + res_c
+"#;
+    let py_sl_ir = lower_source_file("src/search.py", py_search_loops).unwrap();
+    assert!(
+        detect_b1_control_flag_spaghetti("src/search.py", &py_sl_ir.functions[0]).is_none(),
+        "B1 must not false-positive on sequential search loops where `if found:` immediately follows the loop"
+    );
+
+    // 12. B2 non-vacuous tests (each negative control paired with a matching positive control):
+    //     (a) camelCase TS orchestrator (`setupMiddleware`) exempted vs identical body named `handleEverything` firing B2
+    //     (b) cohesive TS & Rust `&mut self` methods mutating `this.state`/`self.state` across 3 substantial phases fused
+    //     (c) OOP god-method reading 3 DIFFERENT `this.*` fields (`mailer`/`auditLog`/`billing`) + an unrelated `this.lastRun = 1`
+    //         mutation at the top MUST STILL fire B2 (no false over-fusing!)
+    let b2_three_phase_body = format!(
+        "{}\n{}\n{}",
+        (0..25)
+            .map(|i| format!("  const p{i} = a + {i};"))
+            .chain(std::iter::once(
+                "  const sumA = p0 + p1 + p2 + p3 + p4 + p5 + p6 + p7;\n  app.registerAlpha(sumA);"
+                    .to_string()
+            ))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        (0..25)
+            .map(|i| format!("  const q{i} = b + {i};"))
+            .chain(std::iter::once(
+                "  const sumB = q0 + q1 + q2 + q3 + q4 + q5 + q6 + q7;\n  app.registerBeta(sumB);"
+                    .to_string()
+            ))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        (0..25)
+            .map(|i| format!("  const r{i} = c + {i};"))
+            .chain(std::iter::once(
+                "  const sumC = r0 + r1 + r2 + r3 + r4 + r5 + r6 + r7;\n  app.registerGamma(sumC);"
+                    .to_string()
+            ))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    );
+    let ts_b2_orch = format!(
+        "export function handleEverything(app: any, a: number, b: number, c: number) {{\n{b2_three_phase_body}\n}}\nexport function setupMiddleware(app: any, a: number, b: number, c: number) {{\n{b2_three_phase_body}\n}}"
+    );
+    let ts_b2_orch_ir = lower_source_file("src/server.ts", &ts_b2_orch).unwrap();
+    let handle_everything = ts_b2_orch_ir
+        .functions
+        .iter()
+        .find(|f| f.name == "handleEverything")
+        .unwrap();
+    let setup_mw = ts_b2_orch_ir
+        .functions
+        .iter()
+        .find(|f| f.name == "setupMiddleware")
+        .unwrap();
+    assert!(
+        detect_b2_mixed_concerns("src/server.ts", handle_everything).is_some(),
+        "B2 positive control: identical 3-phase body under non-exempt name `handleEverything` must fire B2"
+    );
+    assert!(
+        detect_b2_mixed_concerns("src/server.ts", setup_mw).is_none(),
+        "B2 must exempt camelCase TS orchestrator `setupMiddleware`"
+    );
+
+    let ts_b2_this = format!(
+        "export class Pipeline {{\n  state = 0;\n  lastRun = 0;\n  mailer: any;\n  auditLog: any;\n  billing: any;\n  runStages(a: number, b: number, c: number) {{\n{}\n{}\n{}\n  }}\n  disjointGodMethod(a: number, b: number, c: number) {{\n    this.lastRun = 1;\n{}\n{}\n{}\n  }}\n}}",
+        (0..25)
+            .map(|i| format!("    const x{i} = a + {i};"))
+            .chain(std::iter::once(
+                "    const sumA = x0 + x1 + x2 + x3 + x4 + x5 + x6 + x7;\n    this.state = sumA;\n    this.sendEmail(sumA);"
+                    .to_string()
+            ))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        (0..25)
+            .map(|i| format!("    const y{i} = b + {i};"))
+            .chain(std::iter::once(
+                "    const sumB = y0 + y1 + y2 + y3 + y4 + y5 + y6 + y7;\n    this.state = sumB;\n    this.writeAuditLog(sumB);"
+                    .to_string()
+            ))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        (0..25)
+            .map(|i| format!("    const z{i} = c + {i};"))
+            .chain(std::iter::once(
+                "    const sumC = z0 + z1 + z2 + z3 + z4 + z5 + z6 + z7;\n    this.state = sumC;\n    this.syncBilling(sumC);"
+                    .to_string()
+            ))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        (0..25)
+            .map(|i| format!("    const p{i} = a + {i};"))
+            .chain(std::iter::once(
+                "    const sumA = p0 + p1 + p2 + p3 + p4 + p5 + p6 + p7;\n    this.mailer.sendEmail(sumA);"
+                    .to_string()
+            ))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        (0..25)
+            .map(|i| format!("    const q{i} = b + {i};"))
+            .chain(std::iter::once(
+                "    const sumB = q0 + q1 + q2 + q3 + q4 + q5 + q6 + q7;\n    this.auditLog.writeAuditLog(sumB);"
+                    .to_string()
+            ))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        (0..25)
+            .map(|i| format!("    const r{i} = c + {i};"))
+            .chain(std::iter::once(
+                "    const sumC = r0 + r1 + r2 + r3 + r4 + r5 + r6 + r7;\n    this.billing.syncBilling(sumC);"
+                    .to_string()
+            ))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    );
+    let ts_b2_this_ir = lower_source_file("src/pipeline_cls.ts", &ts_b2_this).unwrap();
+    let run_stages = ts_b2_this_ir
+        .functions
+        .iter()
+        .find(|f| f.name == "runStages")
+        .unwrap();
+    let disjoint_god = ts_b2_this_ir
+        .functions
+        .iter()
+        .find(|f| f.name == "disjointGodMethod")
+        .unwrap();
+    assert!(
+        detect_b2_mixed_concerns("src/pipeline_cls.ts", run_stages).is_none(),
+        "B2 must fuse cohesive method phases mutating `this.state` (even write-only across sinks)"
+    );
+    assert!(
+        detect_b2_mixed_concerns("src/pipeline_cls.ts", disjoint_god).is_some(),
+        "B2 positive control: OOP god-method reading 3 different `this.*` fields + unrelated `this.lastRun = 1` must STILL fire B2"
+    );
+
+    // Rust `&mut self` B2 test: `self.state += sum` lowers `args[0]` as `ObjGet(self, "state")`.
+    let rs_b2_self = format!(
+        "struct Pipe {{ state: i32 }}\nimpl Pipe {{\n  fn run_stages(&mut self, a: i32, b: i32, c: i32) {{\n{}\n{}\n{}\n  }}\n}}",
+        (0..25)
+            .map(|i| format!("    let x{i} = a + {i};"))
+            .chain(std::iter::once(
+                "    let sum_a = x0 + x1 + x2 + x3 + x4 + x5 + x6 + x7;\n    self.state += sum_a;\n    emit_alpha(sum_a);"
+                    .to_string()
+            ))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        (0..25)
+            .map(|i| format!("    let y{i} = b + {i};"))
+            .chain(std::iter::once(
+                "    let sum_b = y0 + y1 + y2 + y3 + y4 + y5 + y6 + y7;\n    self.state += sum_b;\n    emit_beta(sum_b);"
+                    .to_string()
+            ))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        (0..25)
+            .map(|i| format!("    let z{i} = c + {i};"))
+            .chain(std::iter::once(
+                "    let sum_c = z0 + z1 + z2 + z3 + z4 + z5 + z6 + z7;\n    self.state += sum_c;\n    emit_gamma(sum_c);"
+                    .to_string()
+            ))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    );
+    let rs_b2_ir = lower_source_file("src/pipe.rs", &rs_b2_self).unwrap();
+    let rs_run_stages = rs_b2_ir
+        .functions
+        .iter()
+        .find(|f| f.name == "run_stages")
+        .unwrap();
+    assert!(
+        detect_b2_mixed_concerns("src/pipe.rs", rs_run_stages).is_none(),
+        "B2 must fuse Rust `&mut self` method phases mutating `self.state`"
+    );
+}

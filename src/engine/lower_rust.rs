@@ -322,6 +322,7 @@ fn lower_rust_fn(
                 type_nullable,
                 type_can_be_null: type_nullable,
                 type_can_be_undefined: false,
+                is_kwonly: false,
             },
             start_line,
             &[],
@@ -1219,6 +1220,7 @@ impl RustLowerCtx<'_> {
                 self.break_targets.truncate(bt_len);
                 self.path_conds.truncate(saved_pcs);
                 let eff_out = self.effect;
+                let exit_line = fl.body.brace_token.span.close().end().line.max(line);
                 super::merge_loop_exit_env(
                     self.func,
                     &self.path_conds,
@@ -1227,7 +1229,7 @@ impl RustLowerCtx<'_> {
                     iter_n,
                     eff_in,
                     eff_out,
-                    line,
+                    exit_line,
                 );
                 for (k, v) in body_env {
                     if before_env.contains_key(&k) {
@@ -1284,6 +1286,7 @@ impl RustLowerCtx<'_> {
                 self.break_targets.truncate(bt_len);
                 self.path_conds.truncate(saved_pcs);
                 let eff_out = self.effect;
+                let exit_line = wl.body.brace_token.span.close().end().line.max(line);
                 super::merge_loop_exit_env(
                     self.func,
                     &self.path_conds,
@@ -1292,7 +1295,7 @@ impl RustLowerCtx<'_> {
                     cond,
                     eff_in,
                     eff_out,
-                    line,
+                    exit_line,
                 );
                 for (k, v) in body_env {
                     if before_env.contains_key(&k) {
@@ -1341,6 +1344,7 @@ impl RustLowerCtx<'_> {
                 self.break_targets.truncate(bt_len);
                 self.path_conds.truncate(saved_pcs);
                 let eff_out = self.effect;
+                let exit_line = lp.body.brace_token.span.close().end().line.max(line);
                 super::merge_loop_exit_env(
                     self.func,
                     &self.path_conds,
@@ -1349,7 +1353,7 @@ impl RustLowerCtx<'_> {
                     cond,
                     eff_in,
                     eff_out,
-                    line,
+                    exit_line,
                 );
                 for (k, v) in body_env {
                     if before_env.contains_key(&k) {

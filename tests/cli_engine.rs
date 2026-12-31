@@ -1067,7 +1067,7 @@ export function readJsonBody(req: any, maxBytes: number) {
     init_git(tmp.path());
 
     // Cold run with `--semantic` expects 5 oracle calls:
-    // (1) distill batch, (2) card match, (3) Gate 1 verify, (4) Gate 2 veto (allow), (5) Gate 3 drift audit.
+    // (1) distill batch, (2) card match, (3) Gate 1 verify, (4) Gate 2 drift audit, (5) Gate 3 veto (allow).
     let distill_resp = r#"{"cards":[{"id":0,"job":"read HTTP request body stream and parse JSON","category":"url_http","reusable_job":true},{"id":1,"job":"read HTTP request body stream and parse JSON with size limit","category":"url_http","reusable_job":true}]}"#.to_string();
     let match_resp =
         r#"{"pairs":[{"id_a":0,"id_b":1,"shared_job":"read and parse JSON HTTP request body"}]}"#
@@ -1100,8 +1100,8 @@ export function readJsonBody(req: any, maxBytes: number) {
         distill_resp,
         match_resp.clone(),
         verify_resp.clone(),
-        veto_allow_resp.clone(),
         drift_ok_resp.clone(),
+        veto_allow_resp.clone(),
     ]);
     let cold = run_sniff(
         tmp.path(),
@@ -1152,12 +1152,12 @@ export function readJsonBody(req: any, maxBytes: number) {
         cache_dir.display()
     );
 
-    // Warm run skips distillation (only 4 calls: card match + Gate 1 + Gate 2 + Gate 3)!
+    // Warm run skips distillation (only 4 calls: card match + Gate 1 + Gate 2 drift audit + Gate 3 veto)!
     let (warm_url, warm_hits) = spawn_mock_oracle(vec![
         match_resp.clone(),
         verify_resp.clone(),
+        drift_ok_resp.clone(),
         veto_allow_resp.clone(),
-        drift_ok_resp,
     ]);
     let warm = run_sniff(
         tmp.path(),
@@ -1183,13 +1183,14 @@ export function readJsonBody(req: any, maxBytes: number) {
         "warm run must reuse cached Job Cards and skip distillation"
     );
 
-    // Gate 2 veto (`keep_separate: true`) must drop the candidate immediately without calling Gate 3 (3 warm calls).
+    // Final veto (`keep_separate: true`) runs AFTER drift audit and drops the candidate (4 warm calls).
     let veto_block_resp =
         r#"{"keep_separate":true,"veto_reason":"Distinct protocol adapters with separate wire contracts."}"#
             .to_string();
     let (veto_url, veto_hits) = spawn_mock_oracle(vec![
         match_resp.clone(),
         verify_resp.clone(),
+        drift_ok_resp,
         veto_block_resp,
     ]);
     let veto_run = run_sniff(
@@ -1212,17 +1213,17 @@ export function readJsonBody(req: any, maxBytes: number) {
     assert_eq!(veto_run.status.code(), Some(0));
     assert_eq!(
         veto_hits.load(Ordering::SeqCst),
-        3,
-        "Gate 2 veto must short-circuit before Gate 3"
+        4,
+        "Veto must drop candidate after drift audit"
     );
 
-    // Gate 3 drift rejection (`drift_verified: false`) must clear hallucinated drift and downgrade tier to medium.
+    // Drift rejection (`drift_verified: false`) runs BEFORE veto, clearing hallucinated drift and downgrading tier to medium.
     let drift_false_resp = r#"{"drift_verified":false,"grounded_drift":""}"#.to_string();
     let (drift_url, drift_hits) = spawn_mock_oracle(vec![
         match_resp,
         verify_resp,
-        veto_allow_resp,
         drift_false_resp,
+        veto_allow_resp,
     ]);
     let drift_run = run_sniff(
         tmp.path(),
@@ -1251,12 +1252,12 @@ export function readJsonBody(req: any, maxBytes: number) {
         "ungrounded drift must be stripped from proof_fact: {df:?}"
     );
 
-    // Gate 3 invalid JSON error must record error + clear unverified drift (never keep unverified drift!).
+    // Drift Auditor invalid JSON error must record error + clear unverified drift BEFORE veto (never keep unverified drift!).
     let (g3_err_url, g3_err_hits) = spawn_mock_oracle(vec![
         r#"{"pairs":[{"id_a":0,"id_b":1,"shared_job":"read and parse JSON HTTP request body"}]}"#.to_string(),
         r#"{"same_job":true,"confidence":"high","severity":"critical_drift","edge_case_drift":"unverified drift","actionable_fix":"merge","reason":"same job"}"#.to_string(),
-        r#"{"keep_separate":false,"veto_reason":"ok"}"#.to_string(),
         "not valid json".to_string(),
+        r#"{"keep_separate":false,"veto_reason":"ok"}"#.to_string(),
     ]);
     let g3_err = run_sniff(
         tmp.path(),
@@ -1292,8 +1293,8 @@ export function readJsonBody(req: any, maxBytes: number) {
     let (cap_url, cap_hits) = spawn_mock_oracle(vec![
         r#"{"pairs":[{"id_a":0,"id_b":1,"shared_job":"read and parse JSON HTTP request body"}]}"#.to_string(),
         r#"{"same_job":true,"confidence":"high","severity":"critical_drift","edge_case_drift":"drift","actionable_fix":"merge","reason":"same job"}"#.to_string(),
-        r#"{"keep_separate":false,"veto_reason":"ok"}"#.to_string(),
         r#"{"drift_verified":true,"grounded_drift":"drift"}"#.to_string(),
+        r#"{"keep_separate":false,"veto_reason":"ok"}"#.to_string(),
     ]);
     let cap_run = run_sniff(
         tmp.path(),
