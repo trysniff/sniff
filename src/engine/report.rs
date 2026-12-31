@@ -208,18 +208,22 @@ pub fn render_terminal(report: &ScanReport, max_items: usize) -> String {
     let mut out = String::new();
     let shown = display_list.len().min(max_items);
     for f in display_list.iter().take(shown) {
+        let safe_kind = strip_terminal_controls(&f.kind);
+        let safe_file = strip_terminal_controls(&f.file);
+        let safe_fn = strip_terminal_controls(&f.function);
         let loc = match (&f.secondary_file, f.secondary_line) {
             (Some(sf), Some(sl)) => {
-                format!("{}:{} ({}) <-> {}:{}", f.file, f.line, f.function, sf, sl)
+                let safe_sf = strip_terminal_controls(sf);
+                format!("{safe_file}:{} ({safe_fn}) <-> {safe_sf}:{sl}", f.line)
             }
-            _ => format!("{}:{} ({})", f.file, f.line, f.function),
+            _ => format!("{safe_file}:{} ({safe_fn})", f.line),
         };
         let badge = if f.verification == VerificationMode::OfflineCandidate {
             "UNVERIFIED"
         } else {
             f.tier.label()
         };
-        let _ = writeln!(out, "[{badge}] {}  {}", f.kind, loc);
+        let _ = writeln!(out, "[{badge}] {safe_kind}  {loc}");
         let fact = sanitize_single_line(&f.proof_fact);
         if !fact.is_empty() {
             let _ = writeln!(out, "  {fact}");
@@ -266,9 +270,9 @@ pub fn render_markdown(report: &ScanReport) -> String {
 
     let _ = writeln!(out, "# Sniff Report");
     let _ = writeln!(out);
-    let _ = writeln!(out, "- **Target:** `{}`", report.target);
+    let _ = writeln!(out, "- **Target:** {}", md_inline_code(&report.target));
     if let Some(scope) = &report.scope {
-        let _ = writeln!(out, "- **Scope:** {scope}");
+        let _ = writeln!(out, "- **Scope:** {}", sanitize_md_prose(scope));
     }
     let _ = writeln!(
         out,
@@ -339,16 +343,20 @@ pub fn render_markdown(report: &ScanReport) -> String {
     let _ = writeln!(out, "|---|---|---|---|---|---|");
     for f in &report.findings {
         let loc = match (&f.secondary_file, f.secondary_line) {
-            (Some(sf), Some(sl)) => format!("`{}:{}` <-> `{}:{}`", f.file, f.line, sf, sl),
-            _ => format!("`{}:{}`", f.file, f.line),
+            (Some(sf), Some(sl)) => format!(
+                "{} <-> {}",
+                md_table_code(&format!("{}:{}", f.file, f.line)),
+                md_table_code(&format!("{sf}:{sl}"))
+            ),
+            _ => md_table_code(&format!("{}:{}", f.file, f.line)),
         };
         let summary = sanitize_table_cell(&f.proof_fact, 140);
         let _ = writeln!(
             out,
-            "| **{}** | {} | `{}` | {} | {} | {} |",
+            "| **{}** | {} | {} | {} | {} | {} |",
             f.tier.label(),
             f.category.label(),
-            f.kind,
+            md_table_code(&f.kind),
             loc,
             f.verification.label(),
             summary
@@ -390,31 +398,47 @@ pub fn render_markdown(report: &ScanReport) -> String {
 fn write_finding_detail(out: &mut String, f: &Finding) {
     let _ = writeln!(
         out,
-        "### [{}] `{}` — `{}:{}` (`{}`)",
+        "### [{}] {} — {} ({})",
         f.tier.label(),
-        f.kind,
-        f.file,
-        f.line,
-        f.function
+        md_inline_code(&f.kind),
+        md_inline_code(&format!("{}:{}", f.file, f.line)),
+        md_inline_code(&f.function)
     );
     let _ = writeln!(out);
     if let (Some(sf), Some(sl)) = (&f.secondary_file, f.secondary_line) {
         let sfn = f.secondary_function.as_deref().unwrap_or("");
         if sfn.is_empty() {
-            let _ = writeln!(out, "- **Related location:** `{sf}:{sl}`");
+            let _ = writeln!(
+                out,
+                "- **Related location:** {}",
+                md_inline_code(&format!("{sf}:{sl}"))
+            );
         } else {
-            let _ = writeln!(out, "- **Related location:** `{sf}:{sl}` (`{sfn}`)");
+            let _ = writeln!(
+                out,
+                "- **Related location:** {} ({})",
+                md_inline_code(&format!("{sf}:{sl}")),
+                md_inline_code(sfn)
+            );
         }
     }
     let _ = writeln!(
         out,
-        "- **Verification:** {} (confidence: `{}`)",
+        "- **Verification:** {} (confidence: {})",
         f.verification.label(),
-        f.confidence
+        md_inline_code(&f.confidence)
     );
-    let _ = writeln!(out, "- **Proof fact:** {}", f.proof_fact);
+    let _ = writeln!(
+        out,
+        "- **Proof fact:** {}",
+        sanitize_md_prose(&f.proof_fact)
+    );
     if !f.detail.trim().is_empty() {
-        let _ = writeln!(out, "- **Analysis:** {}", f.detail.trim());
+        let _ = writeln!(
+            out,
+            "- **Analysis:** {}",
+            sanitize_md_prose(f.detail.trim())
+        );
     }
     if !f.actionable_fix.trim().is_empty() {
         let label = if f.category == FindingCategory::Contract {
@@ -422,13 +446,119 @@ fn write_finding_detail(out: &mut String, f: &Finding) {
         } else {
             "Actionable Fix"
         };
-        let _ = writeln!(out, "- **{label}:** {}", f.actionable_fix.trim());
+        let _ = writeln!(
+            out,
+            "- **{label}:** {}",
+            sanitize_md_prose(f.actionable_fix.trim())
+        );
     }
     let _ = writeln!(out);
 }
 
+/// Strip ANSI CSI/OSC escape sequences, C0/C1 control characters, and Unicode bidi overrides
+/// so untrusted code or LLM text cannot spoof terminal output.
+pub(crate) fn strip_terminal_controls(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0usize;
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch == '\x1b' {
+            i += 1;
+            if i < chars.len() && chars[i] == '[' {
+                // CSI sequence: ESC [ ... final byte 0x40..=0x7E
+                i += 1;
+                while i < chars.len() && !('\x40'..='\x7e').contains(&chars[i]) {
+                    i += 1;
+                }
+                if i < chars.len() {
+                    i += 1;
+                }
+            } else if i < chars.len() && chars[i] == ']' {
+                // OSC sequence: ESC ] ... BEL or ST (ESC \)
+                i += 1;
+                while i < chars.len() {
+                    if chars[i] == '\x07' {
+                        i += 1;
+                        break;
+                    }
+                    if chars[i] == '\x1b' && i + 1 < chars.len() && chars[i + 1] == '\\' {
+                        i += 2;
+                        break;
+                    }
+                    i += 1;
+                }
+            } else if i < chars.len() {
+                i += 1;
+            }
+            continue;
+        }
+        let is_bidi = matches!(
+            ch,
+            '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+        );
+        if is_bidi {
+            i += 1;
+            continue;
+        }
+        if ch == '\n' || ch == '\r' || ch == '\t' {
+            out.push(' ');
+            i += 1;
+            continue;
+        }
+        if ch.is_control() {
+            i += 1;
+            continue;
+        }
+        out.push(ch);
+        i += 1;
+    }
+    out
+}
+
+fn md_inline_code(text: &str) -> String {
+    md_inline_code_inner(text, false)
+}
+
+fn md_table_code(text: &str) -> String {
+    md_inline_code_inner(text, true)
+}
+
+fn md_inline_code_inner(text: &str, escape_pipe: bool) -> String {
+    let mut clean = strip_terminal_controls(text);
+    if escape_pipe {
+        clean = clean.replace('|', "\\|");
+    }
+    let mut max_run = 0usize;
+    let mut cur = 0usize;
+    for ch in clean.chars() {
+        if ch == '`' {
+            cur += 1;
+            max_run = max_run.max(cur);
+        } else {
+            cur = 0;
+        }
+    }
+    let fence = "`".repeat(max_run + 1);
+    if clean.starts_with('`')
+        || clean.ends_with('`')
+        || clean.starts_with(' ')
+        || clean.ends_with(' ')
+    {
+        format!("{fence} {clean} {fence}")
+    } else {
+        format!("{fence}{clean}{fence}")
+    }
+}
+
+fn sanitize_md_prose(text: &str) -> String {
+    strip_terminal_controls(text)
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
 fn sanitize_table_cell(text: &str, max_chars: usize) -> String {
-    let cleaned = text.replace('|', "\\|").replace(['\n', '\r'], " ");
+    let cleaned = sanitize_md_prose(text).replace('|', "\\|");
     let trimmed = cleaned.trim();
     if trimmed.chars().count() <= max_chars {
         trimmed.to_string()
@@ -440,7 +570,8 @@ fn sanitize_table_cell(text: &str, max_chars: usize) -> String {
 
 fn sanitize_single_line(text: &str) -> String {
     const MAX_CHARS: usize = 220;
-    let collapsed: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let stripped = strip_terminal_controls(text);
+    let collapsed: String = stripped.split_whitespace().collect::<Vec<_>>().join(" ");
     if collapsed.chars().count() <= MAX_CHARS {
         collapsed
     } else {

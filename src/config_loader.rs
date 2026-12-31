@@ -3,7 +3,33 @@ use crate::env_value;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-fn find_config_path(cwd: &Path) -> Option<PathBuf> {
+fn is_confined_to_root(path: &Path, boundary_root: &Path) -> Result<bool, String> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(_) => return Ok(false),
+    };
+    let canonical_root = fs::canonicalize(boundary_root)
+        .map_err(|err| format!("failed to resolve root {}: {err}", boundary_root.display()))?;
+    let canonical_path = match fs::canonicalize(path) {
+        Ok(p) => p,
+        Err(_) if meta.file_type().is_symlink() => {
+            return Err(format!(
+                "refusing to read dangling symlink config `{}`",
+                path.display()
+            ));
+        }
+        Err(_) => return Ok(false),
+    };
+    if !canonical_path.starts_with(&canonical_root) {
+        return Err(format!(
+            "refusing to read config `{}`: symlink target escapes repository root",
+            path.display()
+        ));
+    }
+    Ok(canonical_path.is_file())
+}
+
+fn find_config_path(cwd: &Path) -> Result<Option<PathBuf>, String> {
     // Determine whether `cwd` sits inside a git repository so upward traversal
     // never escapes past the repo root to `$HOME` or `/`.
     let mut probe = cwd.to_path_buf();
@@ -22,28 +48,39 @@ fn find_config_path(cwd: &Path) -> Option<PathBuf> {
         let mut current_dir = cwd.to_path_buf();
         loop {
             let potential = current_dir.join("sniff.config.toml");
-            if potential.is_file() {
-                return Some(potential);
+            if is_confined_to_root(&potential, &root)? {
+                return Ok(Some(potential));
             }
             if current_dir == root || !current_dir.pop() {
                 break;
             }
         }
-        None
+        Ok(None)
     } else {
         let potential = cwd.join("sniff.config.toml");
-        potential.is_file().then_some(potential)
+        if is_confined_to_root(&potential, cwd)? {
+            Ok(Some(potential))
+        } else {
+            Ok(None)
+        }
     }
 }
 
 pub fn resolve_config_file_only(cwd: &Path) -> Result<ResolvedConfig, String> {
     let mut config = ResolvedConfig::default();
 
-    if let Some(config_path) = find_config_path(cwd) {
+    if let Some(config_path) = find_config_path(cwd)? {
         let content = fs::read_to_string(&config_path)
             .map_err(|err| format!("failed to read config {}: {}", config_path.display(), err))?;
-        config = toml::from_str::<ResolvedConfig>(&content)
-            .map_err(|err| format!("failed to parse config {}: {}", config_path.display(), err))?;
+        // Report only the parser message (not raw file snippets) so malformed or redirected
+        // files never echo file contents into CLI or CI error logs.
+        config = toml::from_str::<ResolvedConfig>(&content).map_err(|err| {
+            format!(
+                "failed to parse config {}: {}",
+                config_path.display(),
+                err.message()
+            )
+        })?;
     }
 
     Ok(config)
@@ -114,7 +151,7 @@ mod tests {
         fs::create_dir_all(nested_repo.join(".git")).unwrap();
         fs::create_dir_all(&nested_sub).unwrap();
         assert_eq!(
-            find_config_path(&nested_sub),
+            find_config_path(&nested_sub).unwrap(),
             None,
             "config discovery must stop at .git and not inherit parent sniff.config.toml"
         );
@@ -123,7 +160,7 @@ mod tests {
         let non_git_sub = root.join("plain-sub");
         fs::create_dir_all(&non_git_sub).unwrap();
         assert_eq!(
-            find_config_path(&non_git_sub),
+            find_config_path(&non_git_sub).unwrap(),
             None,
             "non-git subdir must not walk up to parent sniff.config.toml"
         );

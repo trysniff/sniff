@@ -53,6 +53,39 @@ fn init_git(root: &Path) {
     ]);
 }
 
+fn drain_http_request(stream: &mut std::net::TcpStream) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let mut data = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 4096];
+    let mut expected_total: Option<usize> = None;
+    while let Ok(n) = stream.read(&mut chunk) {
+        if n == 0 {
+            break;
+        }
+        data.extend_from_slice(&chunk[..n]);
+        if expected_total.is_none()
+            && let Some(hdr_end) = data.windows(4).position(|w| w == b"\r\n\r\n")
+        {
+            let hdr_str = String::from_utf8_lossy(&data[..hdr_end]);
+            let content_len = hdr_str
+                .lines()
+                .find_map(|line| {
+                    let (k, v) = line.split_once(':')?;
+                    k.eq_ignore_ascii_case("content-length")
+                        .then(|| v.trim().parse::<usize>().ok())
+                        .flatten()
+                })
+                .unwrap_or(0);
+            expected_total = Some(hdr_end + 4 + content_len);
+        }
+        if let Some(total) = expected_total
+            && data.len() >= total
+        {
+            break;
+        }
+    }
+}
+
 fn spawn_mock_oracle(responses: Vec<String>) -> (String, Arc<AtomicUsize>) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock oracle");
     let addr = listener.local_addr().expect("mock addr");
@@ -65,9 +98,7 @@ fn spawn_mock_oracle(responses: Vec<String>) -> (String, Arc<AtomicUsize>) {
                 return;
             };
             hits_ref.fetch_add(1, Ordering::SeqCst);
-            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-            let mut buf = [0u8; 8192];
-            let _ = stream.read(&mut buf);
+            drain_http_request(&mut stream);
 
             let body = serde_json::json!({
                 "choices": [{
@@ -371,7 +402,8 @@ export function unguardedParser(raw: string, fallback: string) {
     assert_eq!(missing_key.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&missing_key.stderr).contains("--offline"));
 
-    // 2. --budget-usd 0 pauses before sending any oracle HTTP request
+    // 2. --budget-usd 0 pauses before sending any oracle HTTP request and exits 2 (incomplete,
+    //    never failing open as exit 0 "Clean").
     let (unused_url, unused_hits) = spawn_mock_oracle(vec![]);
     let zero_budget = run_sniff(
         tmp.path(),
@@ -389,7 +421,7 @@ export function unguardedParser(raw: string, fallback: string) {
             ("SNIFF_MODEL", "mock-model"),
         ],
     );
-    assert_eq!(zero_budget.status.code(), Some(0));
+    assert_eq!(zero_budget.status.code(), Some(2));
     assert_eq!(unused_hits.load(Ordering::SeqCst), 0);
     let zb_json: serde_json::Value = serde_json::from_slice(&zero_budget.stdout).unwrap();
     assert_eq!(zb_json["stats"]["budget_paused"], true);
@@ -1739,9 +1771,10 @@ fn all_oracle_errors_exit_two_instead_of_reporting_clean() {
             err_body
         );
         if let Ok((mut stream, _)) = listener.accept() {
-            let mut buf = [0u8; 4096];
-            let _ = stream.read(&mut buf);
+            drain_http_request(&mut stream);
             let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+            let _ = stream.shutdown(Shutdown::Both);
         }
     });
 
