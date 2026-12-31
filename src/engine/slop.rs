@@ -503,6 +503,7 @@ fn detect_s2_constant_plumbed_params(
     referenced_as_value: &HashSet<&str>,
 ) -> Vec<StructuralSlopCandidate> {
     let mut results = Vec::new();
+    let mut const_candidates: Vec<S2ConstCheck<'_>> = Vec::new();
     let mut syntactic_call_index: Option<SyntacticCallIndex<'_>> = None;
 
     for (&name, defs) in funcs_by_name {
@@ -675,44 +676,2947 @@ fn detect_s2_constant_plumbed_params(
                     let distinct_files: BTreeSet<&str> =
                         callers.iter().map(|c| c.caller_file).collect();
                     let sample_caller = &callers[0];
-                    results.push(StructuralSlopCandidate {
-                        kind: SlopKind::ConstantPlumbedParam,
-                        primary_file: file.to_string(),
-                        primary_function: func.qual_name.clone(),
-                        primary_line: func.start_line,
-                        primary_end_line: func.end_line,
-                        secondary_file: Some(sample_caller.caller_file.to_string()),
-                        secondary_function: Some(sample_caller.caller_qual.to_string()),
-                        secondary_line: Some(sample_caller.line),
-                        secondary_end_line: Some(sample_caller.line + 4),
-                        related_files: Vec::new(),
-                        cluster_key: Some(format!("s2:param:{pname}")),
-                        proof_fact: format!(
-                            "Internal `{}` is called at {} site(s) across {} file(s), and parameter `{pname}` is {val_desc} at 100% of call sites{}",
-                            func.qual_name,
-                            callers.len(),
-                            distinct_files.len(),
-                            if controls_branch {
-                                " (controls conditional branch -> dead branch plumbing)"
-                            } else {
-                                ""
-                            }
-                        ),
-                        binary_question: format!(
-                            "Internal function `{}` ({file}:{}) is called {} times in the repo and parameter `{pname}` is {val_desc} at every call site. Is `{pname}` kept for an external/test hook or is it dead/half-migrated flag plumbing?",
-                            func.qual_name,
-                            func.start_line,
-                            callers.len()
-                        ),
-                        score: 0.78
-                            + if controls_branch { 0.12 } else { 0.0 }
-                            + (callers.len() as f64 * 0.01).min(0.08),
+                    const_candidates.push(S2ConstCheck {
+                        func_name: name,
+                        lang_family: lang_family(&func.language),
+                        pname: pname.clone(),
+                        pos_idx,
+                        has_self,
+                        is_nested_or_method,
+                        has_default: *has_default,
+                        default_val: default_val.clone(),
+                        expected_val: first.clone(),
+                        candidate: StructuralSlopCandidate {
+                            kind: SlopKind::ConstantPlumbedParam,
+                            primary_file: file.to_string(),
+                            primary_function: func.qual_name.clone(),
+                            primary_line: func.start_line,
+                            primary_end_line: func.end_line,
+                            secondary_file: Some(sample_caller.caller_file.to_string()),
+                            secondary_function: Some(sample_caller.caller_qual.to_string()),
+                            secondary_line: Some(sample_caller.line),
+                            secondary_end_line: Some(sample_caller.line + 4),
+                            related_files: Vec::new(),
+                            cluster_key: Some(format!("s2:param:{pname}")),
+                            proof_fact: format!(
+                                "Internal `{}` is called at {} site(s) across {} file(s), and parameter `{pname}` is {val_desc} at 100% of call sites{}",
+                                func.qual_name,
+                                callers.len(),
+                                distinct_files.len(),
+                                if controls_branch {
+                                    " (controls conditional branch -> dead branch plumbing)"
+                                } else {
+                                    ""
+                                }
+                            ),
+                            binary_question: format!(
+                                "Internal function `{}` ({file}:{}) is called {} times in the repo and parameter `{pname}` is {val_desc} at every call site. Is `{pname}` kept for an external/test hook or is it dead/half-migrated flag plumbing?",
+                                func.qual_name,
+                                func.start_line,
+                                callers.len()
+                            ),
+                            score: 0.78
+                                + if controls_branch { 0.12 } else { 0.0 }
+                                + (callers.len() as f64 * 0.01).min(0.08),
+                        },
                     });
                 }
             }
         }
     }
+
+    if !const_candidates.is_empty() {
+        let refuted = if let Some(srcs) = sources {
+            s2_const_candidates_refuted_by_non_indexed_files(
+                &cone.repo_root,
+                srcs,
+                &const_candidates,
+            )
+        } else {
+            HashSet::new()
+        };
+        for (idx, item) in const_candidates.into_iter().enumerate() {
+            if !refuted.contains(&idx) {
+                results.push(item.candidate);
+            }
+        }
+    }
+
     results
+}
+
+struct S2ConstCheck<'a> {
+    func_name: &'a str,
+    lang_family: &'static str,
+    pname: String,
+    pos_idx: usize,
+    has_self: bool,
+    is_nested_or_method: bool,
+    has_default: bool,
+    default_val: Option<ConstVal>,
+    expected_val: ConstVal,
+    candidate: StructuralSlopCandidate,
+}
+
+fn s2_call_refutes_check(
+    check: &S2ConstCheck<'_>,
+    has_receiver: bool,
+    has_spread_or_star: bool,
+    arg_consts: &[Option<ConstVal>],
+    kwarg_consts: &HashMap<String, Option<ConstVal>>,
+) -> bool {
+    if (check.has_self || check.is_nested_or_method) && !has_receiver {
+        return false;
+    }
+    if has_spread_or_star {
+        return true;
+    }
+    if let Some(kw_val) = kwarg_consts.get(&check.pname) {
+        return kw_val.as_ref() != Some(&check.expected_val);
+    }
+    if let Some(pos_val) = arg_consts.get(check.pos_idx) {
+        return pos_val.as_ref() != Some(&check.expected_val);
+    }
+    if check.has_default {
+        let def = check.default_val.as_ref().unwrap_or(&ConstVal::Null);
+        return def != &check.expected_val;
+    }
+    true
+}
+
+fn s2_ext_lang_family(ext: &str) -> Option<&'static str> {
+    match ext.to_ascii_lowercase().as_str() {
+        "py" | "pyi" => Some("py"),
+        "ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs" => Some("js"),
+        "rs" => Some("rs"),
+        _ => None,
+    }
+}
+
+fn s2_is_immutable_scalar(cv: &ConstVal) -> bool {
+    matches!(
+        cv,
+        ConstVal::Null | ConstVal::Bool(_) | ConstVal::Int(_) | ConstVal::Str(_)
+    )
+}
+
+fn s2_lookup_scope<'a>(
+    scopes: &'a [HashMap<String, Option<ConstVal>>],
+    name: &str,
+) -> Option<&'a Option<ConstVal>> {
+    for scope in scopes.iter().rev() {
+        if let Some(v) = scope.get(name) {
+            return Some(v);
+        }
+    }
+    None
+}
+
+struct S2NonIndexedCall<'a> {
+    lang_family: &'a str,
+    callee: &'a str,
+    has_receiver: bool,
+    has_spread_or_star: bool,
+    arg_consts: &'a [Option<ConstVal>],
+    kwarg_consts: &'a HashMap<String, Option<ConstVal>>,
+}
+
+fn s2_refute_matching_call(
+    checks: &[S2ConstCheck<'_>],
+    by_name: &HashMap<&str, Vec<usize>>,
+    refuted: &mut HashSet<usize>,
+    call: &S2NonIndexedCall<'_>,
+) {
+    if let Some(idxs) = by_name.get(call.callee) {
+        for &ci in idxs {
+            if !refuted.contains(&ci)
+                && checks[ci].lang_family == call.lang_family
+                && s2_call_refutes_check(
+                    &checks[ci],
+                    call.has_receiver,
+                    call.has_spread_or_star,
+                    call.arg_consts,
+                    call.kwarg_consts,
+                )
+            {
+                refuted.insert(ci);
+            }
+        }
+    }
+}
+
+fn s2_refute_value_ref(
+    checks: &[S2ConstCheck<'_>],
+    by_name: &HashMap<&str, Vec<usize>>,
+    refuted: &mut HashSet<usize>,
+    lang_family: &str,
+    name: &str,
+    has_receiver: bool,
+) {
+    if let Some(idxs) = by_name.get(name) {
+        for &ci in idxs {
+            if !refuted.contains(&ci)
+                && checks[ci].lang_family == lang_family
+                && (has_receiver || (!checks[ci].has_self && !checks[ci].is_nested_or_method))
+            {
+                refuted.insert(ci);
+            }
+        }
+    }
+}
+
+// ---------- Python AST non-indexed caller inspector ----------
+
+fn py_collect_target_names(target: &rustpython_ast::Expr, out: &mut Vec<String>) {
+    use rustpython_ast::Expr;
+    match target {
+        Expr::Name(n) => out.push(n.id.to_string()),
+        Expr::Tuple(t) => {
+            for e in &t.elts {
+                py_collect_target_names(e, out);
+            }
+        }
+        Expr::List(l) => {
+            for e in &l.elts {
+                py_collect_target_names(e, out);
+            }
+        }
+        Expr::Starred(s) => py_collect_target_names(&s.value, out),
+        _ => {}
+    }
+}
+
+fn py_collect_pattern_names(pat: &rustpython_ast::Pattern, out: &mut HashSet<String>) {
+    use rustpython_ast::Pattern;
+    match pat {
+        Pattern::MatchAs(m) => {
+            if let Some(n) = &m.name {
+                out.insert(n.to_string());
+            }
+            if let Some(p) = &m.pattern {
+                py_collect_pattern_names(p, out);
+            }
+        }
+        Pattern::MatchStar(m) => {
+            if let Some(n) = &m.name {
+                out.insert(n.to_string());
+            }
+        }
+        Pattern::MatchMapping(m) => {
+            if let Some(r) = &m.rest {
+                out.insert(r.to_string());
+            }
+            for p in &m.patterns {
+                py_collect_pattern_names(p, out);
+            }
+        }
+        Pattern::MatchSequence(m) => {
+            for p in &m.patterns {
+                py_collect_pattern_names(p, out);
+            }
+        }
+        Pattern::MatchClass(m) => {
+            for p in &m.patterns {
+                py_collect_pattern_names(p, out);
+            }
+            for p in &m.kwd_patterns {
+                py_collect_pattern_names(p, out);
+            }
+        }
+        Pattern::MatchOr(m) => {
+            for p in &m.patterns {
+                py_collect_pattern_names(p, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn py_collect_named_exprs_in_expr(expr: &rustpython_ast::Expr, out: &mut HashSet<String>) {
+    use rustpython_ast::Expr;
+    match expr {
+        Expr::NamedExpr(ne) => {
+            if let Expr::Name(n) = ne.target.as_ref() {
+                out.insert(n.id.to_string());
+            }
+            py_collect_named_exprs_in_expr(&ne.value, out);
+        }
+        Expr::BoolOp(b) => b
+            .values
+            .iter()
+            .for_each(|e| py_collect_named_exprs_in_expr(e, out)),
+        Expr::BinOp(b) => {
+            py_collect_named_exprs_in_expr(&b.left, out);
+            py_collect_named_exprs_in_expr(&b.right, out);
+        }
+        Expr::UnaryOp(u) => py_collect_named_exprs_in_expr(&u.operand, out),
+        Expr::IfExp(i) => {
+            py_collect_named_exprs_in_expr(&i.test, out);
+            py_collect_named_exprs_in_expr(&i.body, out);
+            py_collect_named_exprs_in_expr(&i.orelse, out);
+        }
+        Expr::Call(c) => {
+            py_collect_named_exprs_in_expr(&c.func, out);
+            c.args
+                .iter()
+                .for_each(|e| py_collect_named_exprs_in_expr(e, out));
+            c.keywords
+                .iter()
+                .for_each(|k| py_collect_named_exprs_in_expr(&k.value, out));
+        }
+        Expr::Compare(c) => {
+            py_collect_named_exprs_in_expr(&c.left, out);
+            c.comparators
+                .iter()
+                .for_each(|e| py_collect_named_exprs_in_expr(e, out));
+        }
+        Expr::List(l) => l
+            .elts
+            .iter()
+            .for_each(|e| py_collect_named_exprs_in_expr(e, out)),
+        Expr::Tuple(t) => t
+            .elts
+            .iter()
+            .for_each(|e| py_collect_named_exprs_in_expr(e, out)),
+        Expr::Set(s) => s
+            .elts
+            .iter()
+            .for_each(|e| py_collect_named_exprs_in_expr(e, out)),
+        Expr::Dict(d) => {
+            for k in d.keys.iter().flatten() {
+                py_collect_named_exprs_in_expr(k, out);
+            }
+            d.values
+                .iter()
+                .for_each(|e| py_collect_named_exprs_in_expr(e, out));
+        }
+        Expr::Attribute(a) => py_collect_named_exprs_in_expr(&a.value, out),
+        Expr::Subscript(s) => {
+            py_collect_named_exprs_in_expr(&s.value, out);
+            py_collect_named_exprs_in_expr(&s.slice, out);
+        }
+        Expr::Await(a) => py_collect_named_exprs_in_expr(&a.value, out),
+        Expr::Starred(s) => py_collect_named_exprs_in_expr(&s.value, out),
+        Expr::JoinedStr(j) => j
+            .values
+            .iter()
+            .for_each(|e| py_collect_named_exprs_in_expr(e, out)),
+        Expr::FormattedValue(f) => {
+            py_collect_named_exprs_in_expr(&f.value, out);
+            if let Some(spec) = &f.format_spec {
+                py_collect_named_exprs_in_expr(spec, out);
+            }
+        }
+        Expr::ListComp(c) => {
+            for g in &c.generators {
+                py_collect_named_exprs_in_expr(&g.iter, out);
+                for cond in &g.ifs {
+                    py_collect_named_exprs_in_expr(cond, out);
+                }
+            }
+            py_collect_named_exprs_in_expr(&c.elt, out);
+        }
+        Expr::SetComp(c) => {
+            for g in &c.generators {
+                py_collect_named_exprs_in_expr(&g.iter, out);
+                for cond in &g.ifs {
+                    py_collect_named_exprs_in_expr(cond, out);
+                }
+            }
+            py_collect_named_exprs_in_expr(&c.elt, out);
+        }
+        Expr::GeneratorExp(c) => {
+            for g in &c.generators {
+                py_collect_named_exprs_in_expr(&g.iter, out);
+                for cond in &g.ifs {
+                    py_collect_named_exprs_in_expr(cond, out);
+                }
+            }
+            py_collect_named_exprs_in_expr(&c.elt, out);
+        }
+        Expr::DictComp(c) => {
+            for g in &c.generators {
+                py_collect_named_exprs_in_expr(&g.iter, out);
+                for cond in &g.ifs {
+                    py_collect_named_exprs_in_expr(cond, out);
+                }
+            }
+            py_collect_named_exprs_in_expr(&c.key, out);
+            py_collect_named_exprs_in_expr(&c.value, out);
+        }
+        Expr::Yield(y) => {
+            if let Some(v) = &y.value {
+                py_collect_named_exprs_in_expr(v, out);
+            }
+        }
+        Expr::YieldFrom(y) => py_collect_named_exprs_in_expr(&y.value, out),
+        Expr::Slice(s) => {
+            if let Some(l) = &s.lower {
+                py_collect_named_exprs_in_expr(l, out);
+            }
+            if let Some(u) = &s.upper {
+                py_collect_named_exprs_in_expr(u, out);
+            }
+            if let Some(st) = &s.step {
+                py_collect_named_exprs_in_expr(st, out);
+            }
+        }
+        Expr::Lambda(lam) => {
+            // Lambda defaults evaluate in the enclosing scope; body is its own scope.
+            for a in lam
+                .args
+                .posonlyargs
+                .iter()
+                .chain(lam.args.args.iter())
+                .chain(lam.args.kwonlyargs.iter())
+            {
+                if let Some(def) = &a.default {
+                    py_collect_named_exprs_in_expr(def, out);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn py_collect_nested_globals_and_nonlocals(
+    stmts: &[rustpython_ast::Stmt],
+    globals: &mut HashSet<String>,
+    nonlocals: &mut HashSet<String>,
+) {
+    use rustpython_ast::Stmt;
+    for s in stmts {
+        match s {
+            Stmt::Global(g) => {
+                for n in &g.names {
+                    globals.insert(n.to_string());
+                }
+            }
+            Stmt::Nonlocal(nl) => {
+                for n in &nl.names {
+                    nonlocals.insert(n.to_string());
+                }
+            }
+            Stmt::FunctionDef(f) => {
+                py_collect_nested_globals_and_nonlocals(&f.body, globals, nonlocals)
+            }
+            Stmt::AsyncFunctionDef(f) => {
+                py_collect_nested_globals_and_nonlocals(&f.body, globals, nonlocals)
+            }
+            Stmt::ClassDef(c) => {
+                py_collect_nested_globals_and_nonlocals(&c.body, globals, nonlocals)
+            }
+            Stmt::If(i) => {
+                py_collect_nested_globals_and_nonlocals(&i.body, globals, nonlocals);
+                py_collect_nested_globals_and_nonlocals(&i.orelse, globals, nonlocals);
+            }
+            Stmt::For(f) => {
+                py_collect_nested_globals_and_nonlocals(&f.body, globals, nonlocals);
+                py_collect_nested_globals_and_nonlocals(&f.orelse, globals, nonlocals);
+            }
+            Stmt::AsyncFor(f) => {
+                py_collect_nested_globals_and_nonlocals(&f.body, globals, nonlocals);
+                py_collect_nested_globals_and_nonlocals(&f.orelse, globals, nonlocals);
+            }
+            Stmt::While(w) => {
+                py_collect_nested_globals_and_nonlocals(&w.body, globals, nonlocals);
+                py_collect_nested_globals_and_nonlocals(&w.orelse, globals, nonlocals);
+            }
+            Stmt::With(w) => py_collect_nested_globals_and_nonlocals(&w.body, globals, nonlocals),
+            Stmt::AsyncWith(w) => {
+                py_collect_nested_globals_and_nonlocals(&w.body, globals, nonlocals)
+            }
+            Stmt::Try(t) => {
+                py_collect_nested_globals_and_nonlocals(&t.body, globals, nonlocals);
+                for h in &t.handlers {
+                    let rustpython_ast::ExceptHandler::ExceptHandler(eh) = h;
+                    py_collect_nested_globals_and_nonlocals(&eh.body, globals, nonlocals);
+                }
+                py_collect_nested_globals_and_nonlocals(&t.orelse, globals, nonlocals);
+                py_collect_nested_globals_and_nonlocals(&t.finalbody, globals, nonlocals);
+            }
+            Stmt::TryStar(t) => {
+                py_collect_nested_globals_and_nonlocals(&t.body, globals, nonlocals);
+                for h in &t.handlers {
+                    let rustpython_ast::ExceptHandler::ExceptHandler(eh) = h;
+                    py_collect_nested_globals_and_nonlocals(&eh.body, globals, nonlocals);
+                }
+                py_collect_nested_globals_and_nonlocals(&t.orelse, globals, nonlocals);
+                py_collect_nested_globals_and_nonlocals(&t.finalbody, globals, nonlocals);
+            }
+            Stmt::Match(m) => {
+                for c in &m.cases {
+                    py_collect_nested_globals_and_nonlocals(&c.body, globals, nonlocals);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn py_collect_scope_writes(
+    stmts: &[rustpython_ast::Stmt],
+    counts: &mut HashMap<String, usize>,
+    unsafe_names: &mut HashSet<String>,
+    in_branch: bool,
+) {
+    use rustpython_ast::{Expr, Stmt};
+    for s in stmts {
+        match s {
+            Stmt::Assign(a) => {
+                py_collect_named_exprs_in_expr(&a.value, unsafe_names);
+                let mut names = Vec::new();
+                for t in &a.targets {
+                    py_collect_named_exprs_in_expr(t, unsafe_names);
+                    py_collect_target_names(t, &mut names);
+                }
+                let is_simple_single =
+                    !in_branch && a.targets.len() == 1 && matches!(&a.targets[0], Expr::Name(_));
+                for n in names {
+                    *counts.entry(n.clone()).or_insert(0) += 1;
+                    if !is_simple_single {
+                        unsafe_names.insert(n);
+                    }
+                }
+            }
+            Stmt::AnnAssign(a) => {
+                py_collect_named_exprs_in_expr(&a.annotation, unsafe_names);
+                py_collect_named_exprs_in_expr(&a.target, unsafe_names);
+                if let Some(v) = &a.value {
+                    py_collect_named_exprs_in_expr(v, unsafe_names);
+                }
+                let mut names = Vec::new();
+                py_collect_target_names(&a.target, &mut names);
+                let is_simple_single =
+                    !in_branch && a.value.is_some() && matches!(a.target.as_ref(), Expr::Name(_));
+                for n in names {
+                    *counts.entry(n.clone()).or_insert(0) += 1;
+                    if !is_simple_single {
+                        unsafe_names.insert(n);
+                    }
+                }
+            }
+            Stmt::AugAssign(a) => {
+                py_collect_named_exprs_in_expr(&a.target, unsafe_names);
+                py_collect_named_exprs_in_expr(&a.value, unsafe_names);
+                let mut names = Vec::new();
+                py_collect_target_names(&a.target, &mut names);
+                for n in names {
+                    unsafe_names.insert(n);
+                }
+            }
+            Stmt::Delete(d) => {
+                let mut names = Vec::new();
+                for t in &d.targets {
+                    py_collect_named_exprs_in_expr(t, unsafe_names);
+                    py_collect_target_names(t, &mut names);
+                }
+                for n in names {
+                    unsafe_names.insert(n);
+                }
+            }
+            Stmt::Global(g) => {
+                for n in &g.names {
+                    unsafe_names.insert(n.to_string());
+                }
+            }
+            Stmt::Nonlocal(nl) => {
+                for n in &nl.names {
+                    unsafe_names.insert(n.to_string());
+                }
+            }
+            Stmt::Import(imp) => {
+                for alias in &imp.names {
+                    let local = alias
+                        .asname
+                        .as_ref()
+                        .map(|a| a.to_string())
+                        .unwrap_or_else(|| {
+                            alias
+                                .name
+                                .split('.')
+                                .next()
+                                .unwrap_or(alias.name.as_str())
+                                .to_string()
+                        });
+                    unsafe_names.insert(local);
+                }
+            }
+            Stmt::ImportFrom(imp) => {
+                for alias in &imp.names {
+                    let local = alias
+                        .asname
+                        .as_ref()
+                        .map(|a| a.to_string())
+                        .unwrap_or_else(|| alias.name.to_string());
+                    unsafe_names.insert(local);
+                }
+            }
+            Stmt::FunctionDef(f) => {
+                for d in &f.decorator_list {
+                    py_collect_named_exprs_in_expr(d, unsafe_names);
+                }
+                for a in f
+                    .args
+                    .posonlyargs
+                    .iter()
+                    .chain(f.args.args.iter())
+                    .chain(f.args.kwonlyargs.iter())
+                {
+                    if let Some(def) = &a.default {
+                        py_collect_named_exprs_in_expr(def, unsafe_names);
+                    }
+                    if let Some(ann) = &a.def.annotation {
+                        py_collect_named_exprs_in_expr(ann, unsafe_names);
+                    }
+                }
+                if let Some(ret) = &f.returns {
+                    py_collect_named_exprs_in_expr(ret, unsafe_names);
+                }
+                unsafe_names.insert(f.name.to_string());
+                let mut nested_globals = HashSet::new();
+                py_collect_nested_globals_and_nonlocals(&f.body, &mut nested_globals, unsafe_names);
+            }
+            Stmt::AsyncFunctionDef(f) => {
+                for d in &f.decorator_list {
+                    py_collect_named_exprs_in_expr(d, unsafe_names);
+                }
+                for a in f
+                    .args
+                    .posonlyargs
+                    .iter()
+                    .chain(f.args.args.iter())
+                    .chain(f.args.kwonlyargs.iter())
+                {
+                    if let Some(def) = &a.default {
+                        py_collect_named_exprs_in_expr(def, unsafe_names);
+                    }
+                    if let Some(ann) = &a.def.annotation {
+                        py_collect_named_exprs_in_expr(ann, unsafe_names);
+                    }
+                }
+                if let Some(ret) = &f.returns {
+                    py_collect_named_exprs_in_expr(ret, unsafe_names);
+                }
+                unsafe_names.insert(f.name.to_string());
+                let mut nested_globals = HashSet::new();
+                py_collect_nested_globals_and_nonlocals(&f.body, &mut nested_globals, unsafe_names);
+            }
+            Stmt::ClassDef(c) => {
+                for d in &c.decorator_list {
+                    py_collect_named_exprs_in_expr(d, unsafe_names);
+                }
+                for b in &c.bases {
+                    py_collect_named_exprs_in_expr(b, unsafe_names);
+                }
+                for kw in &c.keywords {
+                    py_collect_named_exprs_in_expr(&kw.value, unsafe_names);
+                }
+                unsafe_names.insert(c.name.to_string());
+                let mut nested_globals = HashSet::new();
+                py_collect_nested_globals_and_nonlocals(&c.body, &mut nested_globals, unsafe_names);
+            }
+            Stmt::If(i) => {
+                py_collect_named_exprs_in_expr(&i.test, unsafe_names);
+                py_collect_scope_writes(&i.body, counts, unsafe_names, true);
+                py_collect_scope_writes(&i.orelse, counts, unsafe_names, true);
+            }
+            Stmt::For(f) => {
+                py_collect_named_exprs_in_expr(&f.iter, unsafe_names);
+                let mut names = Vec::new();
+                py_collect_target_names(&f.target, &mut names);
+                for n in names {
+                    unsafe_names.insert(n);
+                }
+                py_collect_scope_writes(&f.body, counts, unsafe_names, true);
+                py_collect_scope_writes(&f.orelse, counts, unsafe_names, true);
+            }
+            Stmt::AsyncFor(f) => {
+                py_collect_named_exprs_in_expr(&f.iter, unsafe_names);
+                let mut names = Vec::new();
+                py_collect_target_names(&f.target, &mut names);
+                for n in names {
+                    unsafe_names.insert(n);
+                }
+                py_collect_scope_writes(&f.body, counts, unsafe_names, true);
+                py_collect_scope_writes(&f.orelse, counts, unsafe_names, true);
+            }
+            Stmt::While(w) => {
+                py_collect_named_exprs_in_expr(&w.test, unsafe_names);
+                py_collect_scope_writes(&w.body, counts, unsafe_names, true);
+                py_collect_scope_writes(&w.orelse, counts, unsafe_names, true);
+            }
+            Stmt::With(w) => {
+                for item in &w.items {
+                    py_collect_named_exprs_in_expr(&item.context_expr, unsafe_names);
+                    if let Some(opt) = &item.optional_vars {
+                        let mut names = Vec::new();
+                        py_collect_target_names(opt, &mut names);
+                        for n in names {
+                            unsafe_names.insert(n);
+                        }
+                    }
+                }
+                py_collect_scope_writes(&w.body, counts, unsafe_names, true);
+            }
+            Stmt::AsyncWith(w) => {
+                for item in &w.items {
+                    py_collect_named_exprs_in_expr(&item.context_expr, unsafe_names);
+                    if let Some(opt) = &item.optional_vars {
+                        let mut names = Vec::new();
+                        py_collect_target_names(opt, &mut names);
+                        for n in names {
+                            unsafe_names.insert(n);
+                        }
+                    }
+                }
+                py_collect_scope_writes(&w.body, counts, unsafe_names, true);
+            }
+            Stmt::Try(t) => {
+                py_collect_scope_writes(&t.body, counts, unsafe_names, true);
+                for h in &t.handlers {
+                    let rustpython_ast::ExceptHandler::ExceptHandler(eh) = h;
+                    if let Some(ty) = &eh.type_ {
+                        py_collect_named_exprs_in_expr(ty, unsafe_names);
+                    }
+                    if let Some(n) = &eh.name {
+                        unsafe_names.insert(n.to_string());
+                    }
+                    py_collect_scope_writes(&eh.body, counts, unsafe_names, true);
+                }
+                py_collect_scope_writes(&t.orelse, counts, unsafe_names, true);
+                py_collect_scope_writes(&t.finalbody, counts, unsafe_names, true);
+            }
+            Stmt::TryStar(t) => {
+                py_collect_scope_writes(&t.body, counts, unsafe_names, true);
+                for h in &t.handlers {
+                    let rustpython_ast::ExceptHandler::ExceptHandler(eh) = h;
+                    if let Some(ty) = &eh.type_ {
+                        py_collect_named_exprs_in_expr(ty, unsafe_names);
+                    }
+                    if let Some(n) = &eh.name {
+                        unsafe_names.insert(n.to_string());
+                    }
+                    py_collect_scope_writes(&eh.body, counts, unsafe_names, true);
+                }
+                py_collect_scope_writes(&t.orelse, counts, unsafe_names, true);
+                py_collect_scope_writes(&t.finalbody, counts, unsafe_names, true);
+            }
+            Stmt::Raise(r) => {
+                if let Some(e) = &r.exc {
+                    py_collect_named_exprs_in_expr(e, unsafe_names);
+                }
+                if let Some(c) = &r.cause {
+                    py_collect_named_exprs_in_expr(c, unsafe_names);
+                }
+            }
+            Stmt::Match(m) => {
+                py_collect_named_exprs_in_expr(&m.subject, unsafe_names);
+                for c in &m.cases {
+                    py_collect_pattern_names(&c.pattern, unsafe_names);
+                    if let Some(g) = &c.guard {
+                        py_collect_named_exprs_in_expr(g, unsafe_names);
+                    }
+                    py_collect_scope_writes(&c.body, counts, unsafe_names, true);
+                }
+            }
+            Stmt::Expr(e) => py_collect_named_exprs_in_expr(&e.value, unsafe_names),
+            Stmt::Return(r) => {
+                if let Some(v) = &r.value {
+                    py_collect_named_exprs_in_expr(v, unsafe_names);
+                }
+            }
+            Stmt::Assert(a) => {
+                py_collect_named_exprs_in_expr(&a.test, unsafe_names);
+                if let Some(m) = &a.msg {
+                    py_collect_named_exprs_in_expr(m, unsafe_names);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+struct PyScope {
+    vars: HashMap<String, Option<ConstVal>>,
+    is_class: bool,
+    opaque_star: bool,
+}
+
+fn s2_lookup_py_scope<'a>(scopes: &'a [PyScope], name: &str) -> Option<&'a Option<ConstVal>> {
+    let last_idx = scopes.len().checked_sub(1)?;
+    for (idx, scope) in scopes.iter().enumerate().rev() {
+        // Per Python LEGB, nested functions/lambdas/comprehensions skip enclosing class scopes,
+        // while statements directly inside the class body see class-body bindings.
+        if scope.is_class && idx != last_idx {
+            continue;
+        }
+        if let Some(v) = scope.vars.get(name) {
+            return Some(v);
+        }
+        if scope.opaque_star {
+            return Some(&None);
+        }
+    }
+    None
+}
+
+fn eval_py_s2_const(expr: &rustpython_ast::Expr, scopes: &[PyScope]) -> Option<ConstVal> {
+    use rustpython_ast::{Constant, Expr, UnaryOp};
+    match expr {
+        Expr::Constant(c) => match &c.value {
+            Constant::None => Some(ConstVal::Null),
+            Constant::Bool(b) => Some(ConstVal::Bool(*b)),
+            Constant::Int(bi) => bi.to_string().parse::<i64>().ok().map(ConstVal::Int),
+            Constant::Str(s) => Some(ConstVal::Str(s.clone())),
+            _ => None,
+        },
+        Expr::UnaryOp(u) => match u.op {
+            UnaryOp::USub => {
+                if let Expr::Constant(c) = u.operand.as_ref()
+                    && let Constant::Int(bi) = &c.value
+                {
+                    format!("-{bi}").parse::<i64>().ok().map(ConstVal::Int)
+                } else {
+                    None
+                }
+            }
+            UnaryOp::UAdd => {
+                if let Expr::Constant(c) = u.operand.as_ref()
+                    && let Constant::Int(bi) = &c.value
+                {
+                    bi.to_string().parse::<i64>().ok().map(ConstVal::Int)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        },
+        Expr::List(l) if l.elts.is_empty() => Some(ConstVal::EmptyList),
+        Expr::Tuple(t) if t.elts.is_empty() => Some(ConstVal::EmptyList),
+        Expr::Dict(d) if d.keys.is_empty() => Some(ConstVal::EmptyObj),
+        Expr::Name(n) => s2_lookup_py_scope(scopes, n.id.as_str()).and_then(|v| v.clone()),
+        _ => None,
+    }
+}
+
+struct PyS2CallInspector<'a> {
+    checks: &'a [S2ConstCheck<'a>],
+    by_name: &'a HashMap<&'a str, Vec<usize>>,
+    refuted: &'a mut HashSet<usize>,
+    scopes: Vec<PyScope>,
+    safe_single_assigns: Vec<HashSet<String>>,
+}
+
+impl PyS2CallInspector<'_> {
+    fn check_py_alias_value(&mut self, value: &rustpython_ast::Expr) {
+        use rustpython_ast::Expr;
+        match value {
+            Expr::Name(n) => s2_refute_value_ref(
+                self.checks,
+                self.by_name,
+                self.refuted,
+                "py",
+                n.id.as_str(),
+                false,
+            ),
+            Expr::Attribute(at) => s2_refute_value_ref(
+                self.checks,
+                self.by_name,
+                self.refuted,
+                "py",
+                at.attr.as_str(),
+                true,
+            ),
+            _ => {}
+        }
+    }
+
+    fn visit_block_stmts(&mut self, stmts: &[rustpython_ast::Stmt], is_scope_top: bool) {
+        use rustpython_ast::{Expr, Stmt};
+        for s in stmts {
+            match s {
+                Stmt::Assign(a) => {
+                    self.visit_expr(&a.value);
+                    self.check_py_alias_value(&a.value);
+                    for t in &a.targets {
+                        self.visit_expr(t);
+                    }
+                    if is_scope_top
+                        && a.targets.len() == 1
+                        && let Expr::Name(n) = &a.targets[0]
+                        && self
+                            .safe_single_assigns
+                            .last()
+                            .is_some_and(|set| set.contains(n.id.as_str()))
+                    {
+                        let cv =
+                            eval_py_s2_const(&a.value, &self.scopes).filter(s2_is_immutable_scalar);
+                        if let Some(top) = self.scopes.last_mut() {
+                            top.vars.insert(n.id.to_string(), cv);
+                        }
+                    }
+                }
+                Stmt::AnnAssign(a) => {
+                    if let Some(v) = &a.value {
+                        self.visit_expr(v);
+                        self.check_py_alias_value(v);
+                    }
+                    self.visit_expr(&a.target);
+                    if is_scope_top
+                        && let Some(v) = &a.value
+                        && let Expr::Name(n) = a.target.as_ref()
+                        && self
+                            .safe_single_assigns
+                            .last()
+                            .is_some_and(|set| set.contains(n.id.as_str()))
+                    {
+                        let cv = eval_py_s2_const(v, &self.scopes).filter(s2_is_immutable_scalar);
+                        if let Some(top) = self.scopes.last_mut() {
+                            top.vars.insert(n.id.to_string(), cv);
+                        }
+                    }
+                }
+                Stmt::FunctionDef(f) => {
+                    self.visit_py_func(&f.decorator_list, &f.args, &f.body);
+                }
+                Stmt::AsyncFunctionDef(f) => {
+                    self.visit_py_func(&f.decorator_list, &f.args, &f.body);
+                }
+                Stmt::ClassDef(c) => {
+                    for d in &c.decorator_list {
+                        self.visit_expr(d);
+                    }
+                    for b in &c.bases {
+                        self.visit_expr(b);
+                    }
+                    for kw in &c.keywords {
+                        self.visit_expr(&kw.value);
+                    }
+                    // Direct class-body statements and method decorators/defaults see class-body
+                    // bindings (shadowing outer constants), whereas nested `def` bodies skip class
+                    // scopes per Python LEGB.
+                    let mut counts = HashMap::new();
+                    let mut unsafe_names = HashSet::new();
+                    py_collect_scope_writes(&c.body, &mut counts, &mut unsafe_names, false);
+                    let mut cls_vars = HashMap::new();
+                    for n in counts.into_keys().chain(unsafe_names) {
+                        cls_vars.insert(n, None);
+                    }
+                    self.scopes.push(PyScope {
+                        vars: cls_vars,
+                        is_class: true,
+                        opaque_star: false,
+                    });
+                    self.visit_block_stmts(&c.body, false);
+                    self.scopes.pop();
+                }
+                Stmt::AugAssign(a) => {
+                    self.visit_expr(&a.target);
+                    self.visit_expr(&a.value);
+                }
+                Stmt::Return(r) => {
+                    if let Some(v) = &r.value {
+                        self.visit_expr(v);
+                    }
+                }
+                Stmt::Delete(d) => {
+                    for t in &d.targets {
+                        self.visit_expr(t);
+                    }
+                }
+                Stmt::For(f) => {
+                    self.visit_expr(&f.iter);
+                    self.visit_expr(&f.target);
+                    self.visit_block_stmts(&f.body, false);
+                    self.visit_block_stmts(&f.orelse, false);
+                }
+                Stmt::AsyncFor(f) => {
+                    self.visit_expr(&f.iter);
+                    self.visit_expr(&f.target);
+                    self.visit_block_stmts(&f.body, false);
+                    self.visit_block_stmts(&f.orelse, false);
+                }
+                Stmt::While(w) => {
+                    self.visit_expr(&w.test);
+                    self.visit_block_stmts(&w.body, false);
+                    self.visit_block_stmts(&w.orelse, false);
+                }
+                Stmt::If(i) => {
+                    self.visit_expr(&i.test);
+                    self.visit_block_stmts(&i.body, false);
+                    self.visit_block_stmts(&i.orelse, false);
+                }
+                Stmt::With(w) => {
+                    for item in &w.items {
+                        self.visit_expr(&item.context_expr);
+                        if let Some(v) = &item.optional_vars {
+                            self.visit_expr(v);
+                        }
+                    }
+                    self.visit_block_stmts(&w.body, false);
+                }
+                Stmt::AsyncWith(w) => {
+                    for item in &w.items {
+                        self.visit_expr(&item.context_expr);
+                        if let Some(v) = &item.optional_vars {
+                            self.visit_expr(v);
+                        }
+                    }
+                    self.visit_block_stmts(&w.body, false);
+                }
+                Stmt::Match(m) => {
+                    self.visit_expr(&m.subject);
+                    for case in &m.cases {
+                        if let Some(g) = &case.guard {
+                            self.visit_expr(g);
+                        }
+                        self.visit_block_stmts(&case.body, false);
+                    }
+                }
+                Stmt::Raise(r) => {
+                    if let Some(e) = &r.exc {
+                        self.visit_expr(e);
+                    }
+                    if let Some(c) = &r.cause {
+                        self.visit_expr(c);
+                    }
+                }
+                Stmt::Try(t) => {
+                    self.visit_block_stmts(&t.body, false);
+                    for h in &t.handlers {
+                        let rustpython_ast::ExceptHandler::ExceptHandler(eh) = h;
+                        if let Some(ty) = &eh.type_ {
+                            self.visit_expr(ty);
+                        }
+                        self.visit_block_stmts(&eh.body, false);
+                    }
+                    self.visit_block_stmts(&t.orelse, false);
+                    self.visit_block_stmts(&t.finalbody, false);
+                }
+                Stmt::TryStar(t) => {
+                    self.visit_block_stmts(&t.body, false);
+                    for h in &t.handlers {
+                        let rustpython_ast::ExceptHandler::ExceptHandler(eh) = h;
+                        if let Some(ty) = &eh.type_ {
+                            self.visit_expr(ty);
+                        }
+                        self.visit_block_stmts(&eh.body, false);
+                    }
+                    self.visit_block_stmts(&t.orelse, false);
+                    self.visit_block_stmts(&t.finalbody, false);
+                }
+                Stmt::Assert(a) => {
+                    self.visit_expr(&a.test);
+                    if let Some(m) = &a.msg {
+                        self.visit_expr(m);
+                    }
+                }
+                Stmt::Expr(e) => self.visit_expr(&e.value),
+                _ => {}
+            }
+        }
+    }
+
+    fn visit_py_func(
+        &mut self,
+        decorators: &[rustpython_ast::Expr],
+        args: &rustpython_ast::Arguments,
+        body: &[rustpython_ast::Stmt],
+    ) {
+        // Decorators and parameter defaults evaluate in the enclosing scope.
+        for d in decorators {
+            self.visit_expr(d);
+        }
+        for a in args
+            .posonlyargs
+            .iter()
+            .chain(args.args.iter())
+            .chain(args.kwonlyargs.iter())
+        {
+            if let Some(def) = &a.default {
+                self.visit_expr(def);
+            }
+        }
+
+        let mut scope: HashMap<String, Option<ConstVal>> = HashMap::new();
+        let mut param_names: HashSet<String> = HashSet::new();
+        for a in args
+            .posonlyargs
+            .iter()
+            .chain(args.args.iter())
+            .chain(args.kwonlyargs.iter())
+        {
+            param_names.insert(a.def.arg.to_string());
+            scope.insert(a.def.arg.to_string(), None);
+        }
+        if let Some(va) = &args.vararg {
+            param_names.insert(va.arg.to_string());
+            scope.insert(va.arg.to_string(), None);
+        }
+        if let Some(ka) = &args.kwarg {
+            param_names.insert(ka.arg.to_string());
+            scope.insert(ka.arg.to_string(), None);
+        }
+
+        let mut counts = HashMap::new();
+        let mut unsafe_names = HashSet::new();
+        py_collect_scope_writes(body, &mut counts, &mut unsafe_names, false);
+        let mut safe_set = HashSet::new();
+        for (n, cnt) in &counts {
+            scope.insert(n.clone(), None);
+            if *cnt == 1 && !unsafe_names.contains(n) && !param_names.contains(n) {
+                safe_set.insert(n.clone());
+            }
+        }
+        for n in &unsafe_names {
+            scope.insert(n.clone(), None);
+        }
+
+        self.scopes.push(PyScope {
+            vars: scope,
+            is_class: false,
+            opaque_star: false,
+        });
+        self.safe_single_assigns.push(safe_set);
+        self.visit_block_stmts(body, true);
+        self.safe_single_assigns.pop();
+        self.scopes.pop();
+    }
+
+    fn visit_py_comp(
+        &mut self,
+        generators: &[rustpython_ast::Comprehension],
+        body_exprs: &[&rustpython_ast::Expr],
+    ) {
+        let mut scope: HashMap<String, Option<ConstVal>> = HashMap::new();
+        for (gi, comp_gen) in generators.iter().enumerate() {
+            if gi == 0 {
+                // First comprehension iterable evaluates in the outer scope.
+                self.visit_expr(&comp_gen.iter);
+                self.scopes.push(PyScope {
+                    vars: std::mem::take(&mut scope),
+                    is_class: false,
+                    opaque_star: false,
+                });
+            } else {
+                self.visit_expr(&comp_gen.iter);
+            }
+            let mut names = Vec::new();
+            py_collect_target_names(&comp_gen.target, &mut names);
+            if let Some(top) = self.scopes.last_mut() {
+                for n in names {
+                    top.vars.insert(n, None);
+                }
+            }
+            for cond in &comp_gen.ifs {
+                self.visit_expr(cond);
+            }
+        }
+        if generators.is_empty() {
+            self.scopes.push(PyScope {
+                vars: scope,
+                is_class: false,
+                opaque_star: false,
+            });
+        }
+        for e in body_exprs {
+            self.visit_expr(e);
+        }
+        self.scopes.pop();
+    }
+
+    fn visit_expr(&mut self, expr: &rustpython_ast::Expr) {
+        use rustpython_ast::Expr;
+        match expr {
+            Expr::Call(call) => {
+                let (callee, has_receiver) = match call.func.as_ref() {
+                    Expr::Name(n) => (Some(n.id.as_str()), false),
+                    Expr::Attribute(a) => (Some(a.attr.as_str()), true),
+                    _ => (None, false),
+                };
+                if let Some(cname) = callee {
+                    let has_spread = call.args.iter().any(|a| matches!(a, Expr::Starred(_)))
+                        || call.keywords.iter().any(|k| k.arg.is_none());
+                    let mut arg_consts = Vec::with_capacity(call.args.len());
+                    for a in &call.args {
+                        if !matches!(a, Expr::Starred(_)) {
+                            arg_consts.push(eval_py_s2_const(a, &self.scopes));
+                        }
+                    }
+                    let mut kw_consts = HashMap::new();
+                    for kw in &call.keywords {
+                        if let Some(arg_name) = &kw.arg {
+                            kw_consts.insert(
+                                arg_name.to_string(),
+                                eval_py_s2_const(&kw.value, &self.scopes),
+                            );
+                        }
+                    }
+                    s2_refute_matching_call(
+                        self.checks,
+                        self.by_name,
+                        self.refuted,
+                        &S2NonIndexedCall {
+                            lang_family: "py",
+                            callee: cname,
+                            has_receiver,
+                            has_spread_or_star: has_spread,
+                            arg_consts: &arg_consts,
+                            kwarg_consts: &kw_consts,
+                        },
+                    );
+                }
+                // Check first-class function references passed as call arguments
+                // (e.g. `functools.partial(_helper, prefix="x")`).
+                for a in call
+                    .args
+                    .iter()
+                    .chain(call.keywords.iter().map(|k| &k.value))
+                {
+                    match a {
+                        Expr::Name(n) => s2_refute_value_ref(
+                            self.checks,
+                            self.by_name,
+                            self.refuted,
+                            "py",
+                            n.id.as_str(),
+                            false,
+                        ),
+                        Expr::Attribute(at) => s2_refute_value_ref(
+                            self.checks,
+                            self.by_name,
+                            self.refuted,
+                            "py",
+                            at.attr.as_str(),
+                            true,
+                        ),
+                        _ => {}
+                    }
+                }
+                self.visit_expr(&call.func);
+                for a in &call.args {
+                    self.visit_expr(a);
+                }
+                for kw in &call.keywords {
+                    self.visit_expr(&kw.value);
+                }
+            }
+            Expr::BoolOp(b) => b.values.iter().for_each(|e| self.visit_expr(e)),
+            Expr::NamedExpr(n) => {
+                self.visit_expr(&n.value);
+                self.visit_expr(&n.target);
+            }
+            Expr::BinOp(b) => {
+                self.visit_expr(&b.left);
+                self.visit_expr(&b.right);
+            }
+            Expr::UnaryOp(u) => self.visit_expr(&u.operand),
+            Expr::Lambda(lam) => {
+                for a in lam
+                    .args
+                    .posonlyargs
+                    .iter()
+                    .chain(lam.args.args.iter())
+                    .chain(lam.args.kwonlyargs.iter())
+                {
+                    if let Some(def) = &a.default {
+                        self.visit_expr(def);
+                    }
+                }
+                let mut scope = HashMap::new();
+                for a in lam
+                    .args
+                    .posonlyargs
+                    .iter()
+                    .chain(lam.args.args.iter())
+                    .chain(lam.args.kwonlyargs.iter())
+                {
+                    scope.insert(a.def.arg.to_string(), None);
+                }
+                if let Some(va) = &lam.args.vararg {
+                    scope.insert(va.arg.to_string(), None);
+                }
+                if let Some(ka) = &lam.args.kwarg {
+                    scope.insert(ka.arg.to_string(), None);
+                }
+                // Walrus `:=` targets inside a lambda body bind in the lambda's scope.
+                let mut walrus_names = HashSet::new();
+                py_collect_named_exprs_in_expr(&lam.body, &mut walrus_names);
+                for n in walrus_names {
+                    scope.insert(n, None);
+                }
+                self.scopes.push(PyScope {
+                    vars: scope,
+                    is_class: false,
+                    opaque_star: false,
+                });
+                self.visit_expr(&lam.body);
+                self.scopes.pop();
+            }
+            Expr::IfExp(i) => {
+                self.visit_expr(&i.test);
+                self.visit_expr(&i.body);
+                self.visit_expr(&i.orelse);
+            }
+            Expr::Dict(d) => {
+                for k in d.keys.iter().flatten() {
+                    self.visit_expr(k);
+                }
+                for v in &d.values {
+                    self.visit_expr(v);
+                }
+            }
+            Expr::Set(s) => s.elts.iter().for_each(|e| self.visit_expr(e)),
+            Expr::ListComp(c) => self.visit_py_comp(&c.generators, &[&c.elt]),
+            Expr::SetComp(c) => self.visit_py_comp(&c.generators, &[&c.elt]),
+            Expr::DictComp(c) => self.visit_py_comp(&c.generators, &[&c.key, &c.value]),
+            Expr::GeneratorExp(c) => self.visit_py_comp(&c.generators, &[&c.elt]),
+            Expr::Await(a) => self.visit_expr(&a.value),
+            Expr::Yield(y) => {
+                if let Some(v) = &y.value {
+                    self.visit_expr(v);
+                }
+            }
+            Expr::YieldFrom(y) => self.visit_expr(&y.value),
+            Expr::Compare(c) => {
+                self.visit_expr(&c.left);
+                c.comparators.iter().for_each(|e| self.visit_expr(e));
+            }
+            Expr::FormattedValue(f) => {
+                self.visit_expr(&f.value);
+                if let Some(spec) = &f.format_spec {
+                    self.visit_expr(spec);
+                }
+            }
+            Expr::JoinedStr(j) => j.values.iter().for_each(|e| self.visit_expr(e)),
+            Expr::Attribute(a) => self.visit_expr(&a.value),
+            Expr::Subscript(s) => {
+                self.visit_expr(&s.value);
+                self.visit_expr(&s.slice);
+            }
+            Expr::Starred(s) => self.visit_expr(&s.value),
+            Expr::List(l) => l.elts.iter().for_each(|e| self.visit_expr(e)),
+            Expr::Tuple(t) => t.elts.iter().for_each(|e| self.visit_expr(e)),
+            Expr::Slice(s) => {
+                if let Some(l) = &s.lower {
+                    self.visit_expr(l);
+                }
+                if let Some(u) = &s.upper {
+                    self.visit_expr(u);
+                }
+                if let Some(st) = &s.step {
+                    self.visit_expr(st);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn inspect_py_non_indexed_calls(
+    rel: &str,
+    src: &str,
+    checks: &[S2ConstCheck<'_>],
+    by_name: &HashMap<&str, Vec<usize>>,
+    refuted: &mut HashSet<usize>,
+) {
+    let Ok(rustpython_ast::Mod::Module(module)) =
+        rustpython_parser::parse(src, rustpython_parser::Mode::Module, rel)
+    else {
+        return;
+    };
+    let mut global_mutated = HashSet::new();
+    let mut dummy_nonlocals = HashSet::new();
+    py_collect_nested_globals_and_nonlocals(
+        &module.body,
+        &mut global_mutated,
+        &mut dummy_nonlocals,
+    );
+
+    let mut counts = HashMap::new();
+    let mut unsafe_names = HashSet::new();
+    py_collect_scope_writes(&module.body, &mut counts, &mut unsafe_names, false);
+    unsafe_names.extend(global_mutated);
+
+    let has_star_import = unsafe_names.contains("*");
+    let mut safe_set = HashSet::new();
+    let mut mod_scope: HashMap<String, Option<ConstVal>> = HashMap::new();
+    for (n, cnt) in &counts {
+        mod_scope.insert(n.clone(), None);
+        if !has_star_import && *cnt == 1 && !unsafe_names.contains(n) {
+            safe_set.insert(n.clone());
+        }
+    }
+    for n in &unsafe_names {
+        mod_scope.insert(n.clone(), None);
+    }
+
+    // Pre-populate single-assigned module-level immutable scalar constants so functions defined
+    // earlier in the file can still resolve module constants defined later.
+    let mut mod_frame = PyScope {
+        vars: mod_scope,
+        is_class: false,
+        opaque_star: has_star_import,
+    };
+    for s in &module.body {
+        match s {
+            rustpython_ast::Stmt::Assign(a)
+                if a.targets.len() == 1
+                    && matches!(&a.targets[0], rustpython_ast::Expr::Name(_)) =>
+            {
+                if let rustpython_ast::Expr::Name(n) = &a.targets[0]
+                    && safe_set.contains(n.id.as_str())
+                {
+                    let cv = eval_py_s2_const(&a.value, std::slice::from_ref(&mod_frame))
+                        .filter(s2_is_immutable_scalar);
+                    mod_frame.vars.insert(n.id.to_string(), cv);
+                }
+            }
+            rustpython_ast::Stmt::AnnAssign(a)
+                if a.value.is_some()
+                    && matches!(a.target.as_ref(), rustpython_ast::Expr::Name(_)) =>
+            {
+                if let (rustpython_ast::Expr::Name(n), Some(v)) = (a.target.as_ref(), &a.value)
+                    && safe_set.contains(n.id.as_str())
+                {
+                    let cv = eval_py_s2_const(v, std::slice::from_ref(&mod_frame))
+                        .filter(s2_is_immutable_scalar);
+                    mod_frame.vars.insert(n.id.to_string(), cv);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut inspector = PyS2CallInspector {
+        checks,
+        by_name,
+        refuted,
+        scopes: vec![mod_frame],
+        safe_single_assigns: vec![safe_set],
+    };
+    inspector.visit_block_stmts(&module.body, true);
+}
+
+// ---------- JS/TS/JSX/TSX AST non-indexed caller inspector ----------
+
+fn unwrap_ts_s2_expr<'a>(
+    mut expr: &'a oxc_ast::ast::Expression<'a>,
+) -> &'a oxc_ast::ast::Expression<'a> {
+    use oxc_ast::ast::Expression;
+    loop {
+        match expr {
+            Expression::ParenthesizedExpression(p) => expr = &p.expression,
+            Expression::TSAsExpression(t) => expr = &t.expression,
+            Expression::TSSatisfiesExpression(t) => expr = &t.expression,
+            Expression::TSNonNullExpression(t) => expr = &t.expression,
+            Expression::TSTypeAssertion(t) => expr = &t.expression,
+            _ => return expr,
+        }
+    }
+}
+
+fn ts_extract_callee<'a>(expr: &'a oxc_ast::ast::Expression<'a>) -> (Option<&'a str>, bool) {
+    use oxc_ast::ast::{ChainElement, Expression};
+    match unwrap_ts_s2_expr(expr) {
+        Expression::Identifier(id) => (Some(id.name.as_str()), false),
+        Expression::StaticMemberExpression(m) => (Some(m.property.name.as_str()), true),
+        Expression::PrivateFieldExpression(p) => (Some(p.field.name.as_str()), true),
+        Expression::ComputedMemberExpression(c) => {
+            if let Expression::StringLiteral(s) = unwrap_ts_s2_expr(&c.expression) {
+                (Some(s.value.as_str()), true)
+            } else {
+                (None, true)
+            }
+        }
+        Expression::ChainExpression(ch) => match &ch.expression {
+            ChainElement::StaticMemberExpression(m) => (Some(m.property.name.as_str()), true),
+            ChainElement::PrivateFieldExpression(p) => (Some(p.field.name.as_str()), true),
+            ChainElement::ComputedMemberExpression(c) => {
+                if let Expression::StringLiteral(s) = unwrap_ts_s2_expr(&c.expression) {
+                    (Some(s.value.as_str()), true)
+                } else {
+                    (None, true)
+                }
+            }
+            _ => (None, false),
+        },
+        Expression::SequenceExpression(seq) => seq
+            .expressions
+            .last()
+            .map(|last| ts_extract_callee(last))
+            .unwrap_or((None, false)),
+        _ => (None, false),
+    }
+}
+
+fn ts_bind_pattern_unknown(
+    pat: &oxc_ast::ast::BindingPattern<'_>,
+    scope: &mut HashMap<String, Option<ConstVal>>,
+) {
+    use oxc_ast::ast::BindingPatternKind;
+    match &pat.kind {
+        BindingPatternKind::BindingIdentifier(id) => {
+            scope.insert(id.name.to_string(), None);
+        }
+        BindingPatternKind::ObjectPattern(obj) => {
+            for prop in &obj.properties {
+                ts_bind_pattern_unknown(&prop.value, scope);
+            }
+            if let Some(rest) = &obj.rest {
+                ts_bind_pattern_unknown(&rest.argument, scope);
+            }
+        }
+        BindingPatternKind::ArrayPattern(arr) => {
+            for el in arr.elements.iter().flatten() {
+                ts_bind_pattern_unknown(el, scope);
+            }
+            if let Some(rest) = &arr.rest {
+                ts_bind_pattern_unknown(&rest.argument, scope);
+            }
+        }
+        BindingPatternKind::AssignmentPattern(ap) => {
+            ts_bind_pattern_unknown(&ap.left, scope);
+        }
+    }
+}
+
+fn ts_bind_params_unknown(
+    params: &oxc_ast::ast::FormalParameters<'_>,
+    scope: &mut HashMap<String, Option<ConstVal>>,
+) {
+    for p in &params.items {
+        ts_bind_pattern_unknown(&p.pattern, scope);
+    }
+    if let Some(rest) = &params.rest {
+        ts_bind_pattern_unknown(&rest.argument, scope);
+    }
+}
+
+fn ts_prebind_lexical_decls_in_stmts(
+    stmts: &[oxc_ast::ast::Statement<'_>],
+    scope: &mut HashMap<String, Option<ConstVal>>,
+) {
+    use oxc_ast::ast::{
+        Declaration, ExportDefaultDeclarationKind, ImportDeclarationSpecifier, Statement,
+        TSModuleDeclarationName,
+    };
+    let bind_decl =
+        |decl: &Declaration<'_>, scope: &mut HashMap<String, Option<ConstVal>>| match decl {
+            Declaration::VariableDeclaration(vd) => {
+                for d in &vd.declarations {
+                    ts_bind_pattern_unknown(&d.id, scope);
+                }
+            }
+            Declaration::FunctionDeclaration(f) => {
+                if let Some(id) = &f.id {
+                    scope.insert(id.name.to_string(), None);
+                }
+            }
+            Declaration::ClassDeclaration(c) => {
+                if let Some(id) = &c.id {
+                    scope.insert(id.name.to_string(), None);
+                }
+            }
+            Declaration::TSEnumDeclaration(e) => {
+                scope.insert(e.id.name.to_string(), None);
+            }
+            Declaration::TSModuleDeclaration(m) => {
+                if let TSModuleDeclarationName::Identifier(id) = &m.id {
+                    scope.insert(id.name.to_string(), None);
+                }
+            }
+            _ => {}
+        };
+    for s in stmts {
+        match s {
+            Statement::VariableDeclaration(vd) => {
+                for d in &vd.declarations {
+                    ts_bind_pattern_unknown(&d.id, scope);
+                }
+            }
+            Statement::FunctionDeclaration(f) => {
+                if let Some(id) = &f.id {
+                    scope.insert(id.name.to_string(), None);
+                }
+            }
+            Statement::ClassDeclaration(c) => {
+                if let Some(id) = &c.id {
+                    scope.insert(id.name.to_string(), None);
+                }
+            }
+            Statement::TSEnumDeclaration(e) => {
+                scope.insert(e.id.name.to_string(), None);
+            }
+            Statement::TSModuleDeclaration(m) => {
+                if let TSModuleDeclarationName::Identifier(id) = &m.id {
+                    scope.insert(id.name.to_string(), None);
+                }
+            }
+            Statement::ImportDeclaration(imp) => {
+                if let Some(specs) = &imp.specifiers {
+                    for sp in specs {
+                        match sp {
+                            ImportDeclarationSpecifier::ImportSpecifier(s) => {
+                                scope.insert(s.local.name.to_string(), None);
+                            }
+                            ImportDeclarationSpecifier::ImportDefaultSpecifier(s) => {
+                                scope.insert(s.local.name.to_string(), None);
+                            }
+                            ImportDeclarationSpecifier::ImportNamespaceSpecifier(s) => {
+                                scope.insert(s.local.name.to_string(), None);
+                            }
+                        }
+                    }
+                }
+            }
+            Statement::ExportNamedDeclaration(exp) => {
+                if let Some(decl) = &exp.declaration {
+                    bind_decl(decl, scope);
+                }
+            }
+            Statement::ExportDefaultDeclaration(exp) => match &exp.declaration {
+                ExportDefaultDeclarationKind::FunctionDeclaration(f) => {
+                    if let Some(id) = &f.id {
+                        scope.insert(id.name.to_string(), None);
+                    }
+                }
+                ExportDefaultDeclarationKind::ClassDeclaration(c) => {
+                    if let Some(id) = &c.id {
+                        scope.insert(id.name.to_string(), None);
+                    }
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+}
+
+fn ts_collect_hoisted_vars_in_stmts(
+    stmts: &[oxc_ast::ast::Statement<'_>],
+    scope: &mut HashMap<String, Option<ConstVal>>,
+) {
+    use oxc_ast::ast::{
+        Declaration, ExportDefaultDeclarationKind, Statement, VariableDeclarationKind,
+    };
+    for s in stmts {
+        match s {
+            Statement::VariableDeclaration(vd) if vd.kind == VariableDeclarationKind::Var => {
+                for d in &vd.declarations {
+                    ts_bind_pattern_unknown(&d.id, scope);
+                }
+            }
+            Statement::FunctionDeclaration(f) => {
+                if let Some(id) = &f.id {
+                    scope.insert(id.name.to_string(), None);
+                }
+            }
+            Statement::ExportNamedDeclaration(exp) => match &exp.declaration {
+                Some(Declaration::VariableDeclaration(vd))
+                    if vd.kind == VariableDeclarationKind::Var =>
+                {
+                    for d in &vd.declarations {
+                        ts_bind_pattern_unknown(&d.id, scope);
+                    }
+                }
+                Some(Declaration::FunctionDeclaration(f)) => {
+                    if let Some(id) = &f.id {
+                        scope.insert(id.name.to_string(), None);
+                    }
+                }
+                _ => {}
+            },
+            Statement::ExportDefaultDeclaration(exp) => {
+                if let ExportDefaultDeclarationKind::FunctionDeclaration(f) = &exp.declaration
+                    && let Some(id) = &f.id
+                {
+                    scope.insert(id.name.to_string(), None);
+                }
+            }
+            Statement::BlockStatement(b) => ts_collect_hoisted_vars_in_stmts(&b.body, scope),
+            Statement::IfStatement(i) => {
+                ts_collect_hoisted_vars_in_stmts(std::slice::from_ref(&i.consequent), scope);
+                if let Some(alt) = &i.alternate {
+                    ts_collect_hoisted_vars_in_stmts(std::slice::from_ref(alt), scope);
+                }
+            }
+            Statement::ForStatement(f) => {
+                if let Some(oxc_ast::ast::ForStatementInit::VariableDeclaration(vd)) = &f.init
+                    && vd.kind == VariableDeclarationKind::Var
+                {
+                    for d in &vd.declarations {
+                        ts_bind_pattern_unknown(&d.id, scope);
+                    }
+                }
+                ts_collect_hoisted_vars_in_stmts(std::slice::from_ref(&f.body), scope);
+            }
+            Statement::ForInStatement(f) => {
+                if let oxc_ast::ast::ForStatementLeft::VariableDeclaration(vd) = &f.left
+                    && vd.kind == VariableDeclarationKind::Var
+                {
+                    for d in &vd.declarations {
+                        ts_bind_pattern_unknown(&d.id, scope);
+                    }
+                }
+                ts_collect_hoisted_vars_in_stmts(std::slice::from_ref(&f.body), scope);
+            }
+            Statement::ForOfStatement(f) => {
+                if let oxc_ast::ast::ForStatementLeft::VariableDeclaration(vd) = &f.left
+                    && vd.kind == VariableDeclarationKind::Var
+                {
+                    for d in &vd.declarations {
+                        ts_bind_pattern_unknown(&d.id, scope);
+                    }
+                }
+                ts_collect_hoisted_vars_in_stmts(std::slice::from_ref(&f.body), scope);
+            }
+            Statement::WhileStatement(w) => {
+                ts_collect_hoisted_vars_in_stmts(std::slice::from_ref(&w.body), scope)
+            }
+            Statement::DoWhileStatement(w) => {
+                ts_collect_hoisted_vars_in_stmts(std::slice::from_ref(&w.body), scope)
+            }
+            Statement::WithStatement(w) => {
+                ts_collect_hoisted_vars_in_stmts(std::slice::from_ref(&w.body), scope)
+            }
+            Statement::TryStatement(t) => {
+                ts_collect_hoisted_vars_in_stmts(&t.block.body, scope);
+                if let Some(h) = &t.handler {
+                    ts_collect_hoisted_vars_in_stmts(&h.body.body, scope);
+                }
+                if let Some(f) = &t.finalizer {
+                    ts_collect_hoisted_vars_in_stmts(&f.body, scope);
+                }
+            }
+            Statement::SwitchStatement(sw) => {
+                for c in &sw.cases {
+                    ts_collect_hoisted_vars_in_stmts(&c.consequent, scope);
+                }
+            }
+            Statement::LabeledStatement(l) => {
+                ts_collect_hoisted_vars_in_stmts(std::slice::from_ref(&l.body), scope)
+            }
+            _ => {}
+        }
+    }
+}
+
+fn eval_ts_s2_const(
+    expr: &oxc_ast::ast::Expression<'_>,
+    scopes: &[HashMap<String, Option<ConstVal>>],
+) -> Option<ConstVal> {
+    use oxc_ast::ast::Expression;
+    use oxc_syntax::operator::UnaryOperator;
+    let eval_num = |v: f64| -> Option<ConstVal> {
+        if v.is_finite()
+            && v.fract() == 0.0
+            && v >= i64::MIN as f64
+            && v < i64::MAX as f64
+            && ((v as i64) as f64) == v
+        {
+            Some(ConstVal::Int(v as i64))
+        } else {
+            None
+        }
+    };
+    match unwrap_ts_s2_expr(expr) {
+        Expression::NullLiteral(_) => Some(ConstVal::Null),
+        Expression::BooleanLiteral(b) => Some(ConstVal::Bool(b.value)),
+        Expression::NumericLiteral(n) => eval_num(n.value),
+        Expression::UnaryExpression(u) => match u.operator {
+            UnaryOperator::UnaryNegation => {
+                if let Expression::NumericLiteral(n) = unwrap_ts_s2_expr(&u.argument) {
+                    eval_num(-n.value)
+                } else {
+                    None
+                }
+            }
+            UnaryOperator::UnaryPlus => {
+                // Unary `+` performs ToNumber coercion (`+false === 0`, `+"42" === 42`),
+                // so only fold numeric literals without preserving non-numeric types.
+                if let Expression::NumericLiteral(n) = unwrap_ts_s2_expr(&u.argument) {
+                    eval_num(n.value)
+                } else {
+                    None
+                }
+            }
+            UnaryOperator::Void => Some(ConstVal::Null),
+            _ => None,
+        },
+        Expression::StringLiteral(s) => Some(ConstVal::Str(s.value.to_string())),
+        Expression::TemplateLiteral(t) if t.expressions.is_empty() && t.quasis.len() == 1 => t
+            .quasis[0]
+            .value
+            .cooked
+            .as_ref()
+            .map(|c| ConstVal::Str(c.to_string())),
+        Expression::ArrayExpression(a) if a.elements.is_empty() => Some(ConstVal::EmptyList),
+        Expression::ObjectExpression(o) if o.properties.is_empty() => Some(ConstVal::EmptyObj),
+        Expression::Identifier(id) => {
+            if let Some(slot) = s2_lookup_scope(scopes, id.name.as_str()) {
+                slot.clone()
+            } else if id.name.as_str() == "undefined" {
+                Some(ConstVal::Null)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+struct JsS2CallInspector<'a> {
+    checks: &'a [S2ConstCheck<'a>],
+    by_name: &'a HashMap<&'a str, Vec<usize>>,
+    refuted: &'a mut HashSet<usize>,
+    scopes: Vec<HashMap<String, Option<ConstVal>>>,
+    in_const_decl: bool,
+}
+
+impl JsS2CallInspector<'_> {
+    fn check_js_alias_value(&mut self, expr: &oxc_ast::ast::Expression<'_>) {
+        use oxc_ast::ast::Expression;
+        match unwrap_ts_s2_expr(expr) {
+            Expression::Identifier(id) => s2_refute_value_ref(
+                self.checks,
+                self.by_name,
+                self.refuted,
+                "js",
+                id.name.as_str(),
+                false,
+            ),
+            Expression::StaticMemberExpression(m) => s2_refute_value_ref(
+                self.checks,
+                self.by_name,
+                self.refuted,
+                "js",
+                m.property.name.as_str(),
+                true,
+            ),
+            _ => {}
+        }
+    }
+}
+
+impl<'ast> oxc_ast::Visit<'ast> for JsS2CallInspector<'_> {
+    fn visit_program(&mut self, it: &oxc_ast::ast::Program<'ast>) {
+        use oxc_ast::ast::{BindingPatternKind, Declaration, Statement, VariableDeclarationKind};
+        let mut mod_scope = HashMap::new();
+        ts_prebind_lexical_decls_in_stmts(&it.body, &mut mod_scope);
+        ts_collect_hoisted_vars_in_stmts(&it.body, &mut mod_scope);
+
+        // Pre-populate unambiguous top-level immutable scalar `const` bindings so functions
+        // declared earlier can resolve them without allowing non-const/duplicate shadowing.
+        let mut const_counts: HashMap<&str, usize> = HashMap::new();
+        let mut hoisted_or_other: HashMap<String, Option<ConstVal>> = HashMap::new();
+        ts_collect_hoisted_vars_in_stmts(&it.body, &mut hoisted_or_other);
+        for stmt in &it.body {
+            let decl_opt = match stmt {
+                Statement::ExportNamedDeclaration(exp) => exp.declaration.as_ref(),
+                other => other.as_declaration(),
+            };
+            if let Some(Declaration::VariableDeclaration(vd)) = decl_opt
+                && vd.kind == VariableDeclarationKind::Const
+            {
+                for d in &vd.declarations {
+                    if let BindingPatternKind::BindingIdentifier(id) = &d.id.kind {
+                        *const_counts.entry(id.name.as_str()).or_insert(0) += 1;
+                    }
+                }
+            }
+        }
+        for stmt in &it.body {
+            let decl_opt = match stmt {
+                Statement::ExportNamedDeclaration(exp) => exp.declaration.as_ref(),
+                other => other.as_declaration(),
+            };
+            if let Some(Declaration::VariableDeclaration(vd)) = decl_opt
+                && vd.kind == VariableDeclarationKind::Const
+            {
+                for d in &vd.declarations {
+                    if let BindingPatternKind::BindingIdentifier(id) = &d.id.kind
+                        && const_counts.get(id.name.as_str()) == Some(&1)
+                        && !hoisted_or_other.contains_key(id.name.as_str())
+                        && let Some(init) = &d.init
+                    {
+                        let cv = eval_ts_s2_const(init, std::slice::from_ref(&mod_scope))
+                            .filter(s2_is_immutable_scalar);
+                        mod_scope.insert(id.name.to_string(), cv);
+                    }
+                }
+            }
+        }
+        self.scopes.push(mod_scope);
+        oxc_ast::visit::walk::walk_program(self, it);
+        self.scopes.pop();
+    }
+
+    fn visit_block_statement(&mut self, it: &oxc_ast::ast::BlockStatement<'ast>) {
+        let mut scope = HashMap::new();
+        ts_prebind_lexical_decls_in_stmts(&it.body, &mut scope);
+        self.scopes.push(scope);
+        oxc_ast::visit::walk::walk_block_statement(self, it);
+        self.scopes.pop();
+    }
+
+    fn visit_function(
+        &mut self,
+        it: &oxc_ast::ast::Function<'ast>,
+        flags: Option<oxc_syntax::scope::ScopeFlags>,
+    ) {
+        let mut scope = HashMap::new();
+        if let Some(id) = &it.id {
+            scope.insert(id.name.to_string(), None);
+        }
+        ts_bind_params_unknown(&it.params, &mut scope);
+        if let Some(body) = &it.body {
+            ts_prebind_lexical_decls_in_stmts(&body.statements, &mut scope);
+            ts_collect_hoisted_vars_in_stmts(&body.statements, &mut scope);
+        }
+        self.scopes.push(scope);
+        oxc_ast::visit::walk::walk_function(self, it, flags);
+        self.scopes.pop();
+    }
+
+    fn visit_arrow_expression(&mut self, it: &oxc_ast::ast::ArrowFunctionExpression<'ast>) {
+        let mut scope = HashMap::new();
+        ts_bind_params_unknown(&it.params, &mut scope);
+        ts_prebind_lexical_decls_in_stmts(&it.body.statements, &mut scope);
+        ts_collect_hoisted_vars_in_stmts(&it.body.statements, &mut scope);
+        self.scopes.push(scope);
+        oxc_ast::visit::walk::walk_arrow_expression(self, it);
+        self.scopes.pop();
+    }
+
+    fn visit_class(&mut self, it: &oxc_ast::ast::Class<'ast>) {
+        let mut scope = HashMap::new();
+        if let Some(id) = &it.id {
+            scope.insert(id.name.to_string(), None);
+        }
+        self.scopes.push(scope);
+        oxc_ast::visit::walk::walk_class(self, it);
+        self.scopes.pop();
+    }
+
+    fn visit_static_block(&mut self, it: &oxc_ast::ast::StaticBlock<'ast>) {
+        let mut scope = HashMap::new();
+        ts_prebind_lexical_decls_in_stmts(&it.body, &mut scope);
+        ts_collect_hoisted_vars_in_stmts(&it.body, &mut scope);
+        self.scopes.push(scope);
+        oxc_ast::visit::walk::walk_static_block(self, it);
+        self.scopes.pop();
+    }
+
+    fn visit_ts_module_block(&mut self, it: &oxc_ast::ast::TSModuleBlock<'ast>) {
+        let mut scope = HashMap::new();
+        ts_prebind_lexical_decls_in_stmts(&it.body, &mut scope);
+        ts_collect_hoisted_vars_in_stmts(&it.body, &mut scope);
+        self.scopes.push(scope);
+        oxc_ast::visit::walk::walk_ts_module_block(self, it);
+        self.scopes.pop();
+    }
+
+    fn visit_for_statement(&mut self, it: &oxc_ast::ast::ForStatement<'ast>) {
+        let mut scope = HashMap::new();
+        if let Some(oxc_ast::ast::ForStatementInit::VariableDeclaration(vd)) = &it.init {
+            for d in &vd.declarations {
+                ts_bind_pattern_unknown(&d.id, &mut scope);
+            }
+        }
+        self.scopes.push(scope);
+        oxc_ast::visit::walk::walk_for_statement(self, it);
+        self.scopes.pop();
+    }
+
+    fn visit_for_in_statement(&mut self, it: &oxc_ast::ast::ForInStatement<'ast>) {
+        let mut scope = HashMap::new();
+        if let oxc_ast::ast::ForStatementLeft::VariableDeclaration(vd) = &it.left {
+            for d in &vd.declarations {
+                ts_bind_pattern_unknown(&d.id, &mut scope);
+            }
+        }
+        self.scopes.push(scope);
+        oxc_ast::visit::walk::walk_for_in_statement(self, it);
+        self.scopes.pop();
+    }
+
+    fn visit_for_of_statement(&mut self, it: &oxc_ast::ast::ForOfStatement<'ast>) {
+        let mut scope = HashMap::new();
+        if let oxc_ast::ast::ForStatementLeft::VariableDeclaration(vd) = &it.left {
+            for d in &vd.declarations {
+                ts_bind_pattern_unknown(&d.id, &mut scope);
+            }
+        }
+        self.scopes.push(scope);
+        oxc_ast::visit::walk::walk_for_of_statement(self, it);
+        self.scopes.pop();
+    }
+
+    fn visit_catch_clause(&mut self, it: &oxc_ast::ast::CatchClause<'ast>) {
+        let mut scope = HashMap::new();
+        if let Some(p) = &it.param {
+            ts_bind_pattern_unknown(&p.pattern, &mut scope);
+        }
+        self.scopes.push(scope);
+        oxc_ast::visit::walk::walk_catch_clause(self, it);
+        self.scopes.pop();
+    }
+
+    fn visit_switch_statement(&mut self, it: &oxc_ast::ast::SwitchStatement<'ast>) {
+        let mut scope = HashMap::new();
+        for c in &it.cases {
+            ts_prebind_lexical_decls_in_stmts(&c.consequent, &mut scope);
+        }
+        self.scopes.push(scope);
+        oxc_ast::visit::walk::walk_switch_statement(self, it);
+        self.scopes.pop();
+    }
+
+    fn visit_variable_declaration(&mut self, it: &oxc_ast::ast::VariableDeclaration<'ast>) {
+        let prev = self.in_const_decl;
+        self.in_const_decl = it.kind == oxc_ast::ast::VariableDeclarationKind::Const;
+        oxc_ast::visit::walk::walk_variable_declaration(self, it);
+        self.in_const_decl = prev;
+    }
+
+    fn visit_variable_declarator(&mut self, it: &oxc_ast::ast::VariableDeclarator<'ast>) {
+        use oxc_ast::ast::BindingPatternKind;
+        // Visit initializer BEFORE updating the LHS binding in scope.
+        if let Some(init) = &it.init {
+            self.visit_expression(init);
+            self.check_js_alias_value(init);
+        }
+        self.visit_binding_pattern(&it.id);
+        let const_val = if self.in_const_decl
+            && matches!(&it.id.kind, BindingPatternKind::BindingIdentifier(_))
+            && let Some(init) = &it.init
+        {
+            Some(eval_ts_s2_const(init, &self.scopes).filter(s2_is_immutable_scalar))
+        } else {
+            None
+        };
+        if let Some(top) = self.scopes.last_mut() {
+            if let (BindingPatternKind::BindingIdentifier(id), Some(cv)) = (&it.id.kind, const_val)
+            {
+                top.insert(id.name.to_string(), cv);
+            } else {
+                ts_bind_pattern_unknown(&it.id, top);
+            }
+        }
+    }
+
+    fn visit_assignment_expression(&mut self, it: &oxc_ast::ast::AssignmentExpression<'ast>) {
+        self.check_js_alias_value(&it.right);
+        oxc_ast::visit::walk::walk_assignment_expression(self, it);
+    }
+
+    fn visit_call_expression(&mut self, it: &oxc_ast::ast::CallExpression<'ast>) {
+        use oxc_ast::ast::{Argument, ChainElement, Expression};
+        let (callee, has_receiver) = ts_extract_callee(&it.callee);
+        if let Some(cname) = callee {
+            // Handle `helper.call(...)`, `helper?.call(...)`, `helper["apply"](...)`, etc.
+            if has_receiver && matches!(cname, "call" | "apply" | "bind") {
+                match unwrap_ts_s2_expr(&it.callee) {
+                    Expression::StaticMemberExpression(m) => self.check_js_alias_value(&m.object),
+                    Expression::ComputedMemberExpression(c) => self.check_js_alias_value(&c.object),
+                    Expression::ChainExpression(ch) => match &ch.expression {
+                        ChainElement::StaticMemberExpression(m) => {
+                            self.check_js_alias_value(&m.object)
+                        }
+                        ChainElement::ComputedMemberExpression(c) => {
+                            self.check_js_alias_value(&c.object)
+                        }
+                        _ => {}
+                    },
+                    _ => {}
+                }
+            }
+            let has_spread = it
+                .arguments
+                .iter()
+                .any(|a| matches!(a, Argument::SpreadElement(_)));
+            let mut arg_consts = Vec::with_capacity(it.arguments.len());
+            for a in &it.arguments {
+                if let Some(e) = a.as_expression() {
+                    arg_consts.push(eval_ts_s2_const(e, &self.scopes));
+                }
+            }
+            let empty_kw = HashMap::new();
+            s2_refute_matching_call(
+                self.checks,
+                self.by_name,
+                self.refuted,
+                &S2NonIndexedCall {
+                    lang_family: "js",
+                    callee: cname,
+                    has_receiver,
+                    has_spread_or_star: has_spread,
+                    arg_consts: &arg_consts,
+                    kwarg_consts: &empty_kw,
+                },
+            );
+        }
+        for a in &it.arguments {
+            if let Some(e) = a.as_expression() {
+                self.check_js_alias_value(e);
+            }
+        }
+        oxc_ast::visit::walk::walk_call_expression(self, it);
+    }
+}
+
+fn inspect_js_non_indexed_calls(
+    rel: &str,
+    src: &str,
+    checks: &[S2ConstCheck<'_>],
+    by_name: &HashMap<&str, Vec<usize>>,
+    refuted: &mut HashSet<usize>,
+) {
+    let mut source_type = oxc_span::SourceType::from_path(std::path::Path::new(rel))
+        .unwrap_or_else(|_| oxc_span::SourceType::default().with_typescript(true));
+    if !source_type.is_typescript() {
+        // Plain `.js`/`.mjs`/`.cjs` test files frequently contain JSX syntax.
+        source_type = source_type.with_jsx(true);
+    }
+    let allocator = oxc_allocator::Allocator::default();
+    let parsed = oxc_parser::Parser::new(&allocator, src, source_type).parse();
+    let mut inspector = JsS2CallInspector {
+        checks,
+        by_name,
+        refuted,
+        scopes: Vec::new(),
+        in_const_decl: false,
+    };
+    oxc_ast::Visit::visit_program(&mut inspector, &parsed.program);
+}
+
+// ---------- Rust AST (`syn` + macro `TokenStream`) non-indexed caller inspector ----------
+
+const MAX_RS_MACRO_SCAN_DEPTH: usize = 32;
+
+fn unwrap_rs_s2_expr(mut expr: &syn::Expr) -> &syn::Expr {
+    loop {
+        match expr {
+            syn::Expr::Paren(p) => expr = &p.expr,
+            syn::Expr::Group(g) => expr = &g.expr,
+            _ => return expr,
+        }
+    }
+}
+
+fn rs_bind_pat_unknown(pat: &syn::Pat, scope: &mut HashMap<String, Option<ConstVal>>) {
+    match pat {
+        syn::Pat::Ident(pi) => {
+            scope.insert(pi.ident.to_string(), None);
+            if let Some((_, sub)) = &pi.subpat {
+                rs_bind_pat_unknown(sub, scope);
+            }
+        }
+        syn::Pat::Type(pt) => rs_bind_pat_unknown(&pt.pat, scope),
+        syn::Pat::Reference(pr) => rs_bind_pat_unknown(&pr.pat, scope),
+        syn::Pat::Paren(pp) => rs_bind_pat_unknown(&pp.pat, scope),
+        syn::Pat::Tuple(pt) => pt.elems.iter().for_each(|p| rs_bind_pat_unknown(p, scope)),
+        syn::Pat::Slice(ps) => ps.elems.iter().for_each(|p| rs_bind_pat_unknown(p, scope)),
+        syn::Pat::TupleStruct(pt) => pt.elems.iter().for_each(|p| rs_bind_pat_unknown(p, scope)),
+        syn::Pat::Struct(ps) => ps
+            .fields
+            .iter()
+            .for_each(|f| rs_bind_pat_unknown(&f.pat, scope)),
+        syn::Pat::Or(po) => po.cases.iter().for_each(|p| rs_bind_pat_unknown(p, scope)),
+        _ => {}
+    }
+}
+
+#[derive(Default)]
+struct RsScope {
+    locals: HashMap<String, Option<ConstVal>>,
+    items: HashMap<String, Option<ConstVal>>,
+    opaque_glob: bool,
+}
+
+fn rs_bind_generics_unknown(
+    generics: &syn::Generics,
+    items: &mut HashMap<String, Option<ConstVal>>,
+) {
+    for param in &generics.params {
+        if let syn::GenericParam::Const(cp) = param {
+            items.insert(cp.ident.to_string(), None);
+        }
+    }
+}
+
+fn rs_collect_use_tree(tree: &syn::UseTree, scope: &mut RsScope, shadowed: &mut HashSet<String>) {
+    match tree {
+        syn::UseTree::Path(p) => rs_collect_use_tree(&p.tree, scope, shadowed),
+        syn::UseTree::Name(n) => {
+            let name = n.ident.to_string();
+            scope.items.insert(name.clone(), None);
+            shadowed.insert(name);
+        }
+        syn::UseTree::Rename(r) => {
+            let name = r.rename.to_string();
+            scope.items.insert(name.clone(), None);
+            shadowed.insert(name);
+        }
+        syn::UseTree::Glob(_) => {
+            scope.opaque_glob = true;
+        }
+        syn::UseTree::Group(g) => {
+            for item in &g.items {
+                rs_collect_use_tree(item, scope, shadowed);
+            }
+        }
+    }
+}
+
+fn rs_lookup_scope<'a>(
+    scopes: &'a [RsScope],
+    fn_barrier: usize,
+    name: &str,
+) -> Option<&'a Option<ConstVal>> {
+    for (idx, scope) in scopes.iter().enumerate().rev() {
+        if idx >= fn_barrier
+            && let Some(v) = scope.locals.get(name)
+        {
+            return Some(v);
+        }
+        if let Some(v) = scope.items.get(name) {
+            return Some(v);
+        }
+        if scope.opaque_glob {
+            return Some(&None);
+        }
+    }
+    None
+}
+
+fn eval_rs_s2_const(expr: &syn::Expr, scopes: &[RsScope], fn_barrier: usize) -> Option<ConstVal> {
+    match unwrap_rs_s2_expr(expr) {
+        syn::Expr::Lit(el) => match &el.lit {
+            syn::Lit::Bool(b) => Some(ConstVal::Bool(b.value)),
+            syn::Lit::Int(i) => i.base10_parse::<i64>().ok().map(ConstVal::Int),
+            syn::Lit::Str(s) => Some(ConstVal::Str(s.value())),
+            _ => None,
+        },
+        syn::Expr::Unary(u) => {
+            if matches!(u.op, syn::UnOp::Neg(_))
+                && let syn::Expr::Lit(el) = unwrap_rs_s2_expr(&u.expr)
+                && let syn::Lit::Int(i) = &el.lit
+            {
+                format!("-{}", i.base10_digits())
+                    .parse::<i64>()
+                    .ok()
+                    .map(ConstVal::Int)
+            } else {
+                None
+            }
+        }
+        syn::Expr::Path(ep) if ep.qself.is_none() => {
+            let id = ep.path.get_ident()?;
+            let name = id.to_string();
+            if let Some(slot) = rs_lookup_scope(scopes, fn_barrier, &name) {
+                slot.clone()
+            } else if name == "None" {
+                Some(ConstVal::Null)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn rs_refute_path_call(
+    checks: &[S2ConstCheck<'_>],
+    by_name: &HashMap<&str, Vec<usize>>,
+    refuted: &mut HashSet<usize>,
+    callee: &str,
+    is_path_qualified: bool,
+    arg_consts: &[Option<ConstVal>],
+) {
+    let empty_kw = HashMap::new();
+    let Some(idxs) = by_name.get(callee) else {
+        return;
+    };
+    for &ci in idxs {
+        if refuted.contains(&ci) || checks[ci].lang_family != "rs" {
+            continue;
+        }
+        let check = &checks[ci];
+        let hits = if check.has_self {
+            // UFCS method call `Type::method(&self_arg, ...)` shifts positional indices by 1.
+            is_path_qualified
+                && !arg_consts.is_empty()
+                && s2_call_refutes_check(check, true, false, &arg_consts[1..], &empty_kw)
+        } else {
+            // Associated functions (`Service::helper`) & inline-module functions (`sub::helper`)
+            // have `is_nested_or_method = true` and are invoked with path qualification `::`.
+            s2_call_refutes_check(check, is_path_qualified, false, arg_consts, &empty_kw)
+        };
+        if hits {
+            refuted.insert(ci);
+        }
+    }
+}
+
+struct RsS2CallInspector<'a> {
+    checks: &'a [S2ConstCheck<'a>],
+    by_name: &'a HashMap<&'a str, Vec<usize>>,
+    refuted: &'a mut HashSet<usize>,
+    scopes: Vec<RsScope>,
+    fn_barrier: usize,
+}
+
+impl RsS2CallInspector<'_> {
+    fn precollect_items(&mut self, items: &[syn::Item]) {
+        // First register shadowing items (`static`, `fn`, `use`, `const`) as `None` so
+        // cyclic or ambiguous declarations never fold to an outer scope's constant.
+        let mut const_counts: HashMap<String, usize> = HashMap::new();
+        let mut shadowed: HashSet<String> = HashSet::new();
+        let mut has_glob = false;
+        if let Some(top) = self.scopes.last_mut() {
+            for item in items {
+                match item {
+                    syn::Item::Static(st) => {
+                        let name = st.ident.to_string();
+                        top.items.insert(name.clone(), None);
+                        shadowed.insert(name);
+                    }
+                    syn::Item::Fn(f) => {
+                        let name = f.sig.ident.to_string();
+                        top.items.insert(name.clone(), None);
+                        shadowed.insert(name);
+                    }
+                    syn::Item::Use(u) => {
+                        rs_collect_use_tree(&u.tree, top, &mut shadowed);
+                    }
+                    syn::Item::Const(ic) => {
+                        let name = ic.ident.to_string();
+                        top.items.insert(name.clone(), None);
+                        *const_counts.entry(name).or_insert(0) += 1;
+                    }
+                    _ => {}
+                }
+            }
+            has_glob = top.opaque_glob;
+        }
+        if has_glob {
+            return;
+        }
+        // Rust `const` items cannot capture enclosing `let` locals, so evaluate with
+        // `fn_barrier = self.scopes.len()`.
+        let item_barrier = self.scopes.len();
+        for item in items {
+            if let syn::Item::Const(ic) = item {
+                let name = ic.ident.to_string();
+                if const_counts.get(&name) == Some(&1) && !shadowed.contains(&name) {
+                    let cv = eval_rs_s2_const(&ic.expr, &self.scopes, item_barrier)
+                        .filter(s2_is_immutable_scalar);
+                    if let Some(top) = self.scopes.last_mut() {
+                        top.items.insert(name, cv);
+                    }
+                }
+            }
+        }
+    }
+
+    fn visit_rs_cond_expr(&mut self, expr: &syn::Expr) {
+        use syn::visit::Visit;
+        match unwrap_rs_s2_expr(expr) {
+            syn::Expr::Binary(b) if matches!(b.op, syn::BinOp::And(_)) => {
+                self.visit_rs_cond_expr(&b.left);
+                self.visit_rs_cond_expr(&b.right);
+            }
+            syn::Expr::Let(el) => {
+                self.visit_expr(&el.expr);
+                if let Some(top) = self.scopes.last_mut() {
+                    rs_bind_pat_unknown(&el.pat, &mut top.locals);
+                }
+            }
+            other => self.visit_expr(other),
+        }
+    }
+
+    fn scan_macro_tokens(&mut self, stream: proc_macro2::TokenStream, depth: usize) {
+        use proc_macro2::{Delimiter, TokenTree};
+        if depth >= MAX_RS_MACRO_SCAN_DEPTH {
+            return;
+        }
+        let trees: Vec<TokenTree> = stream.into_iter().collect();
+        let mut i = 0usize;
+        while i < trees.len() {
+            match &trees[i] {
+                TokenTree::Ident(id) => {
+                    let name = id.to_string();
+                    // Skip `fn target(...)` declarations inside macro/fragment bodies.
+                    let is_fn_decl =
+                        i > 0 && matches!(&trees[i - 1], TokenTree::Ident(prev) if prev == "fn");
+                    if is_fn_decl {
+                        i += 1;
+                        continue;
+                    }
+                    let has_dot_receiver =
+                        i > 0 && matches!(&trees[i - 1], TokenTree::Punct(p) if p.as_char() == '.');
+                    let is_path_qualified = i >= 2
+                        && matches!(&trees[i - 1], TokenTree::Punct(p) if p.as_char() == ':')
+                        && matches!(&trees[i - 2], TokenTree::Punct(p) if p.as_char() == ':');
+                    let mut j = i + 1;
+                    // Optional Rust turbofish `::<...>` before `(`.
+                    if j + 2 < trees.len()
+                        && matches!(&trees[j], TokenTree::Punct(p) if p.as_char() == ':')
+                        && matches!(&trees[j + 1], TokenTree::Punct(p) if p.as_char() == ':')
+                        && matches!(&trees[j + 2], TokenTree::Punct(p) if p.as_char() == '<')
+                    {
+                        let mut ang = 0usize;
+                        let mut k = j + 2;
+                        while k < trees.len() {
+                            if let TokenTree::Punct(p) = &trees[k] {
+                                if p.as_char() == '<' {
+                                    ang += 1;
+                                } else if p.as_char() == '>' {
+                                    let is_arrow = k > j + 2
+                                        && matches!(&trees[k - 1], TokenTree::Punct(prev) if prev.as_char() == '-');
+                                    if !is_arrow {
+                                        ang = ang.saturating_sub(1);
+                                        if ang == 0 {
+                                            k += 1;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            k += 1;
+                        }
+                        if ang == 0 {
+                            j = k;
+                        }
+                    }
+                    if j < trees.len()
+                        && let TokenTree::Group(g) = &trees[j]
+                        && g.delimiter() == Delimiter::Parenthesis
+                    {
+                        if self.by_name.contains_key(name.as_str()) {
+                            // Parse the argument list as real Rust expressions so `<`, `<=`, `<<`,
+                            // and `HashMap::<A, B>::new()` never mis-split commas. Evaluate with
+                            // empty scopes `&[]` so unparsed macro bindings never fold to outer vars.
+                            if let Ok(exprs) = syn::parse::Parser::parse2(
+                                syn::punctuated::Punctuated::<syn::Expr, syn::Token![,]>::parse_terminated,
+                                g.stream(),
+                            ) {
+                                let arg_consts: Vec<Option<ConstVal>> = exprs
+                                    .iter()
+                                    .map(|e| eval_rs_s2_const(e, &[], 0))
+                                    .collect();
+                                if has_dot_receiver {
+                                    let empty_kw = HashMap::new();
+                                    s2_refute_matching_call(
+                                        self.checks,
+                                        self.by_name,
+                                        self.refuted,
+                                        &S2NonIndexedCall {
+                                            lang_family: "rs",
+                                            callee: &name,
+                                            has_receiver: true,
+                                            has_spread_or_star: false,
+                                            arg_consts: &arg_consts,
+                                            kwarg_consts: &empty_kw,
+                                        },
+                                    );
+                                } else {
+                                    rs_refute_path_call(
+                                        self.checks,
+                                        self.by_name,
+                                        self.refuted,
+                                        &name,
+                                        is_path_qualified,
+                                        &arg_consts,
+                                    );
+                                }
+                            } else {
+                                // Unparseable custom-DSL arg list: conservatively refute matching
+                                // candidates (respecting receiver/method scoping).
+                                let empty_kw = HashMap::new();
+                                s2_refute_matching_call(
+                                    self.checks,
+                                    self.by_name,
+                                    self.refuted,
+                                    &S2NonIndexedCall {
+                                        lang_family: "rs",
+                                        callee: &name,
+                                        has_receiver: has_dot_receiver || is_path_qualified,
+                                        has_spread_or_star: true,
+                                        arg_consts: &[],
+                                        kwarg_consts: &empty_kw,
+                                    },
+                                );
+                            }
+                        }
+                        self.scan_macro_tokens(g.stream(), depth + 1);
+                        i = j + 1;
+                        continue;
+                    }
+                }
+                TokenTree::Group(g) => {
+                    self.scan_macro_tokens(g.stream(), depth + 1);
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+    }
+}
+
+impl<'ast> syn::visit::Visit<'ast> for RsS2CallInspector<'_> {
+    fn visit_file(&mut self, node: &'ast syn::File) {
+        self.scopes.push(RsScope::default());
+        self.precollect_items(&node.items);
+        syn::visit::visit_file(self, node);
+        self.scopes.pop();
+    }
+
+    fn visit_item_mod(&mut self, node: &'ast syn::ItemMod) {
+        // Inline `mod sub { ... }` starts a fresh Rust namespace and does not inherit parent items.
+        let saved_scopes = std::mem::take(&mut self.scopes);
+        let saved_barrier = self.fn_barrier;
+        self.fn_barrier = 0;
+        self.scopes.push(RsScope::default());
+        if let Some((_, items)) = &node.content {
+            self.precollect_items(items);
+        }
+        syn::visit::visit_item_mod(self, node);
+        self.scopes = saved_scopes;
+        self.fn_barrier = saved_barrier;
+    }
+
+    fn visit_block(&mut self, node: &'ast syn::Block) {
+        self.scopes.push(RsScope::default());
+        let block_items: Vec<syn::Item> = node
+            .stmts
+            .iter()
+            .filter_map(|s| match s {
+                syn::Stmt::Item(item) => Some(item.clone()),
+                _ => None,
+            })
+            .collect();
+        if !block_items.is_empty() {
+            self.precollect_items(&block_items);
+        }
+        syn::visit::visit_block(self, node);
+        self.scopes.pop();
+    }
+
+    fn visit_item_const(&mut self, node: &'ast syn::ItemConst) {
+        let prev_barrier = self.fn_barrier;
+        self.fn_barrier = self.scopes.len();
+        syn::visit::visit_item_const(self, node);
+        self.fn_barrier = prev_barrier;
+    }
+
+    fn visit_item_static(&mut self, node: &'ast syn::ItemStatic) {
+        let prev_barrier = self.fn_barrier;
+        self.fn_barrier = self.scopes.len();
+        syn::visit::visit_item_static(self, node);
+        self.fn_barrier = prev_barrier;
+    }
+
+    fn visit_impl_item_const(&mut self, node: &'ast syn::ImplItemConst) {
+        let prev_barrier = self.fn_barrier;
+        self.fn_barrier = self.scopes.len();
+        syn::visit::visit_impl_item_const(self, node);
+        self.fn_barrier = prev_barrier;
+    }
+
+    fn visit_trait_item_const(&mut self, node: &'ast syn::TraitItemConst) {
+        let prev_barrier = self.fn_barrier;
+        self.fn_barrier = self.scopes.len();
+        syn::visit::visit_trait_item_const(self, node);
+        self.fn_barrier = prev_barrier;
+    }
+
+    fn visit_item_impl(&mut self, node: &'ast syn::ItemImpl) {
+        let mut scope = RsScope::default();
+        rs_bind_generics_unknown(&node.generics, &mut scope.items);
+        self.scopes.push(scope);
+        syn::visit::visit_item_impl(self, node);
+        self.scopes.pop();
+    }
+
+    fn visit_item_trait(&mut self, node: &'ast syn::ItemTrait) {
+        let mut scope = RsScope::default();
+        rs_bind_generics_unknown(&node.generics, &mut scope.items);
+        self.scopes.push(scope);
+        syn::visit::visit_item_trait(self, node);
+        self.scopes.pop();
+    }
+
+    fn visit_item_fn(&mut self, node: &'ast syn::ItemFn) {
+        // Rust `fn` items cannot capture enclosing `let` locals.
+        let prev_barrier = self.fn_barrier;
+        self.fn_barrier = self.scopes.len();
+        let mut scope = RsScope::default();
+        rs_bind_generics_unknown(&node.sig.generics, &mut scope.items);
+        for inp in &node.sig.inputs {
+            if let syn::FnArg::Typed(pt) = inp {
+                rs_bind_pat_unknown(&pt.pat, &mut scope.locals);
+            }
+        }
+        self.scopes.push(scope);
+        syn::visit::visit_item_fn(self, node);
+        self.scopes.pop();
+        self.fn_barrier = prev_barrier;
+    }
+
+    fn visit_impl_item_fn(&mut self, node: &'ast syn::ImplItemFn) {
+        let prev_barrier = self.fn_barrier;
+        self.fn_barrier = self.scopes.len();
+        let mut scope = RsScope::default();
+        rs_bind_generics_unknown(&node.sig.generics, &mut scope.items);
+        for inp in &node.sig.inputs {
+            if let syn::FnArg::Typed(pt) = inp {
+                rs_bind_pat_unknown(&pt.pat, &mut scope.locals);
+            }
+        }
+        self.scopes.push(scope);
+        syn::visit::visit_impl_item_fn(self, node);
+        self.scopes.pop();
+        self.fn_barrier = prev_barrier;
+    }
+
+    fn visit_trait_item_fn(&mut self, node: &'ast syn::TraitItemFn) {
+        let prev_barrier = self.fn_barrier;
+        self.fn_barrier = self.scopes.len();
+        let mut scope = RsScope::default();
+        rs_bind_generics_unknown(&node.sig.generics, &mut scope.items);
+        for inp in &node.sig.inputs {
+            if let syn::FnArg::Typed(pt) = inp {
+                rs_bind_pat_unknown(&pt.pat, &mut scope.locals);
+            }
+        }
+        self.scopes.push(scope);
+        syn::visit::visit_trait_item_fn(self, node);
+        self.scopes.pop();
+        self.fn_barrier = prev_barrier;
+    }
+
+    fn visit_expr_closure(&mut self, node: &'ast syn::ExprClosure) {
+        let mut scope = RsScope::default();
+        for p in &node.inputs {
+            rs_bind_pat_unknown(p, &mut scope.locals);
+        }
+        self.scopes.push(scope);
+        syn::visit::visit_expr_closure(self, node);
+        self.scopes.pop();
+    }
+
+    fn visit_arm(&mut self, node: &'ast syn::Arm) {
+        let mut scope = RsScope::default();
+        rs_bind_pat_unknown(&node.pat, &mut scope.locals);
+        self.scopes.push(scope);
+        syn::visit::visit_arm(self, node);
+        self.scopes.pop();
+    }
+
+    fn visit_expr_for_loop(&mut self, node: &'ast syn::ExprForLoop) {
+        self.visit_expr(&node.expr);
+        let mut scope = RsScope::default();
+        rs_bind_pat_unknown(&node.pat, &mut scope.locals);
+        self.scopes.push(scope);
+        self.visit_block(&node.body);
+        self.scopes.pop();
+    }
+
+    fn visit_expr_if(&mut self, node: &'ast syn::ExprIf) {
+        self.scopes.push(RsScope::default());
+        self.visit_rs_cond_expr(&node.cond);
+        self.visit_block(&node.then_branch);
+        self.scopes.pop();
+        if let Some((_, else_expr)) = &node.else_branch {
+            self.visit_expr(else_expr);
+        }
+    }
+
+    fn visit_expr_while(&mut self, node: &'ast syn::ExprWhile) {
+        self.scopes.push(RsScope::default());
+        self.visit_rs_cond_expr(&node.cond);
+        self.visit_block(&node.body);
+        self.scopes.pop();
+    }
+
+    fn visit_local(&mut self, node: &'ast syn::Local) {
+        if let Some(init) = &node.init {
+            self.visit_expr(&init.expr);
+            if let syn::Expr::Path(ep) = unwrap_rs_s2_expr(&init.expr)
+                && let Some(last) = ep.path.segments.last()
+            {
+                let name = last.ident.to_string();
+                s2_refute_value_ref(
+                    self.checks,
+                    self.by_name,
+                    self.refuted,
+                    "rs",
+                    &name,
+                    ep.qself.is_some() || ep.path.segments.len() > 1,
+                );
+            }
+            if let Some((_, div)) = &init.diverge {
+                self.visit_expr(div);
+            }
+        }
+        let inner_pat = match &node.pat {
+            syn::Pat::Type(pt) => pt.pat.as_ref(),
+            other => other,
+        };
+        let simple_immut = if let syn::Pat::Ident(pi) = inner_pat
+            && pi.mutability.is_none()
+            && pi.by_ref.is_none()
+            && pi.subpat.is_none()
+            && let Some(init) = &node.init
+            && init.diverge.is_none()
+        {
+            Some((
+                pi.ident.to_string(),
+                eval_rs_s2_const(&init.expr, &self.scopes, self.fn_barrier)
+                    .filter(s2_is_immutable_scalar),
+            ))
+        } else {
+            None
+        };
+        if let Some(top) = self.scopes.last_mut() {
+            if let Some((name, cv)) = simple_immut {
+                top.locals.insert(name, cv);
+            } else {
+                rs_bind_pat_unknown(&node.pat, &mut top.locals);
+            }
+        }
+    }
+
+    fn visit_expr_call(&mut self, node: &'ast syn::ExprCall) {
+        if let syn::Expr::Path(ep) = unwrap_rs_s2_expr(&node.func)
+            && let Some(last) = ep.path.segments.last()
+        {
+            let cname = last.ident.to_string();
+            let is_path_qualified = ep.qself.is_some() || ep.path.segments.len() > 1;
+            let arg_consts: Vec<Option<ConstVal>> = node
+                .args
+                .iter()
+                .map(|a| eval_rs_s2_const(a, &self.scopes, self.fn_barrier))
+                .collect();
+            rs_refute_path_call(
+                self.checks,
+                self.by_name,
+                self.refuted,
+                &cname,
+                is_path_qualified,
+                &arg_consts,
+            );
+        }
+        for a in &node.args {
+            if let syn::Expr::Path(ep) = unwrap_rs_s2_expr(a)
+                && let Some(last) = ep.path.segments.last()
+            {
+                let name = last.ident.to_string();
+                s2_refute_value_ref(
+                    self.checks,
+                    self.by_name,
+                    self.refuted,
+                    "rs",
+                    &name,
+                    ep.qself.is_some() || ep.path.segments.len() > 1,
+                );
+            }
+        }
+        syn::visit::visit_expr_call(self, node);
+    }
+
+    fn visit_expr_method_call(&mut self, node: &'ast syn::ExprMethodCall) {
+        let cname = node.method.to_string();
+        let arg_consts: Vec<Option<ConstVal>> = node
+            .args
+            .iter()
+            .map(|a| eval_rs_s2_const(a, &self.scopes, self.fn_barrier))
+            .collect();
+        let empty_kw = HashMap::new();
+        s2_refute_matching_call(
+            self.checks,
+            self.by_name,
+            self.refuted,
+            &S2NonIndexedCall {
+                lang_family: "rs",
+                callee: &cname,
+                has_receiver: true,
+                has_spread_or_star: false,
+                arg_consts: &arg_consts,
+                kwarg_consts: &empty_kw,
+            },
+        );
+        for a in &node.args {
+            if let syn::Expr::Path(ep) = unwrap_rs_s2_expr(a)
+                && let Some(last) = ep.path.segments.last()
+            {
+                let name = last.ident.to_string();
+                s2_refute_value_ref(
+                    self.checks,
+                    self.by_name,
+                    self.refuted,
+                    "rs",
+                    &name,
+                    ep.qself.is_some() || ep.path.segments.len() > 1,
+                );
+            }
+        }
+        syn::visit::visit_expr_method_call(self, node);
+    }
+
+    fn visit_macro(&mut self, node: &'ast syn::Macro) {
+        if let Ok(exprs) = syn::parse::Parser::parse2(
+            syn::punctuated::Punctuated::<syn::Expr, syn::Token![,]>::parse_terminated,
+            node.tokens.clone(),
+        ) {
+            for expr in &exprs {
+                self.visit_expr(expr);
+            }
+        } else if let Ok(stmts) =
+            syn::parse::Parser::parse2(syn::Block::parse_within, node.tokens.clone())
+        {
+            self.scopes.push(RsScope::default());
+            let block_items: Vec<syn::Item> = stmts
+                .iter()
+                .filter_map(|s| match s {
+                    syn::Stmt::Item(item) => Some(item.clone()),
+                    _ => None,
+                })
+                .collect();
+            if !block_items.is_empty() {
+                self.precollect_items(&block_items);
+            }
+            for stmt in &stmts {
+                self.visit_stmt(stmt);
+            }
+            self.scopes.pop();
+        } else {
+            self.scan_macro_tokens(node.tokens.clone(), 0);
+        }
+    }
+}
+
+fn inspect_rs_non_indexed_calls(
+    src: &str,
+    checks: &[S2ConstCheck<'_>],
+    by_name: &HashMap<&str, Vec<usize>>,
+    refuted: &mut HashSet<usize>,
+) {
+    let mut inspector = RsS2CallInspector {
+        checks,
+        by_name,
+        refuted,
+        scopes: Vec::new(),
+        fn_barrier: 0,
+    };
+    if let Ok(file) = syn::parse_file(src) {
+        syn::visit::Visit::visit_file(&mut inspector, &file);
+    } else if let Ok(ts) = syn::parse_str::<proc_macro2::TokenStream>(src) {
+        inspector.scan_macro_tokens(ts, 0);
+    }
+}
+
+/// Inspect non-indexed repository files (such as `tests/`) for calls to surviving `S2` constant-
+/// plumbed parameter candidates using language-accurate AST visitors (`rustpython-parser`,
+/// `oxc_parser`, `syn`). Refutes a candidate iff a non-indexed caller passes a different or
+/// non-constant value (or spread/star args) for that parameter, while preserving genuine dead
+/// parameter findings whose test callers also omit or pass the same constant.
+fn s2_const_candidates_refuted_by_non_indexed_files(
+    repo_root: &std::path::Path,
+    indexed_sources: &HashMap<String, String>,
+    checks: &[S2ConstCheck<'_>],
+) -> HashSet<usize> {
+    let mut refuted = HashSet::new();
+    if checks.is_empty() || !repo_root.is_dir() {
+        return refuted;
+    }
+
+    let mut by_name: HashMap<&str, Vec<usize>> = HashMap::new();
+    let mut has_raw_rust_ident = false;
+    for (idx, c) in checks.iter().enumerate() {
+        by_name.entry(c.func_name).or_default().push(idx);
+        if c.func_name.starts_with("r#") {
+            has_raw_rust_ident = true;
+        }
+    }
+
+    let walker = ignore::WalkBuilder::new(repo_root)
+        .hidden(true)
+        .git_ignore(true)
+        .filter_entry(|e| !is_skipped_aux_dir(e))
+        .build();
+
+    for entry in walker.flatten() {
+        if refuted.len() == checks.len() {
+            break;
+        }
+        if !entry.file_type().is_some_and(|ft| ft.is_file()) {
+            continue;
+        }
+        if entry.metadata().is_ok_and(|m| m.len() > 262_144) {
+            continue;
+        }
+        let p = entry.path();
+        let Some(ext) = p.extension().and_then(|e| e.to_str()) else {
+            continue;
+        };
+        let Some(file_lf) = s2_ext_lang_family(ext) else {
+            continue;
+        };
+        let Ok(rel_os) = p.strip_prefix(repo_root) else {
+            continue;
+        };
+        let rel = rel_os.to_string_lossy().replace('\\', "/");
+        if indexed_sources.contains_key(&rel) {
+            continue;
+        }
+        let Ok(src) = std::fs::read_to_string(p) else {
+            continue;
+        };
+
+        // Fast token pre-filter: only parse files mentioning an active candidate name.
+        let mut has_match = false;
+        for tok in extract_ident_tokens(&src) {
+            if let Some(idxs) = by_name.get(tok)
+                && idxs
+                    .iter()
+                    .any(|&ci| !refuted.contains(&ci) && checks[ci].lang_family == file_lf)
+            {
+                has_match = true;
+                break;
+            }
+        }
+        if !has_match && has_raw_rust_ident && file_lf == "rs" {
+            for (&fname, idxs) in &by_name {
+                if fname.starts_with("r#")
+                    && idxs
+                        .iter()
+                        .any(|&ci| !refuted.contains(&ci) && checks[ci].lang_family == "rs")
+                    && contains_exact_ident_token(&src, fname)
+                {
+                    has_match = true;
+                    break;
+                }
+            }
+        }
+        if !has_match {
+            continue;
+        }
+
+        match file_lf {
+            "py" => inspect_py_non_indexed_calls(&rel, &src, checks, &by_name, &mut refuted),
+            "js" => inspect_js_non_indexed_calls(&rel, &src, checks, &by_name, &mut refuted),
+            "rs" => inspect_rs_non_indexed_calls(&src, checks, &by_name, &mut refuted),
+            _ => {}
+        }
+    }
+
+    refuted
 }
 
 fn func_uses_ident_in_nested(
