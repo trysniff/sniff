@@ -9,6 +9,7 @@ description = "Whole-repo structural slop and drift analyzer for TypeScript/Java
 readme = "README.md"
 license = "Apache-2.0"
 repository = "https://github.com/trysniff/sniff"
+homepage = "https://github.com/trysniff/sniff"
 keywords = ["code-analysis", "ai", "slop", "developer-tools"]
 categories = ["command-line-utilities", "development-tools"]
 
@@ -55,3 +56,7 @@ toml = "0.8"
 
 [dev-dependencies]
 tempfile = "3"
+
+[profile.release]
+strip = "symbols"
+lto = "thin"

@@ -194,7 +194,7 @@ class TestRunDigest(unittest.TestCase):
         self.assertIn("_www<wbr>.evil.example_", amd)
         self.assertIn("[ref&#93;&#91;1]", amd)
         self.assertIn("https:<wbr>//evil.example", amd)
-        self.assertIn("a<wbr>@evil.example", amd)
+        self.assertIn("a@<wbr>evil.example", amd)
 
     def test_main_skipped_summary_escapes_since_label(self):
         tmp = _init_temp_git_repo()
@@ -485,8 +485,8 @@ class TestRunDigest(unittest.TestCase):
         )
         self.assertIn("https://ghes.example.com/org/repo/blob/ccccccc7777777/src/a.ts#L12", ghes_md)
         self.assertIn("`@trysniff/sniff`", ghes_md)
-        self.assertNotIn("`<wbr>@trysniff/sniff`", ghes_md)
-        self.assertIn("user<wbr>@evil.example", ghes_md)
+        self.assertNotIn("`@<wbr>trysniff/sniff`", ghes_md)
+        self.assertIn("user@<wbr>evil.example", ghes_md)
 
         # 4. PR comment truncation stays safely under 60,000 chars.
         big_findings = [
@@ -591,9 +591,11 @@ class TestRunDigest(unittest.TestCase):
 
         # 7. Backslash-escaped backticks (single and multi-backtick runs) cannot bypass GFM
         # autolink neutralization in either _escape_prose or _escape_cell.
-        escaped_bypass = run_digest._escape_prose(r"\`https://evil.example` and \`user@evil.example`")
+        escaped_bypass = run_digest._escape_prose(r"\`https://evil.example` and \`user@evil.example` and @octocat @org/team")
         self.assertIn("https:<wbr>//evil.example", escaped_bypass)
-        self.assertIn("user<wbr>@evil.example", escaped_bypass)
+        self.assertIn("user@<wbr>evil.example", escaped_bypass)
+        self.assertIn("@<wbr>octocat", escaped_bypass)
+        self.assertIn("@<wbr>org/team", escaped_bypass)
         escaped_multi = run_digest._escape_prose(r"\``foo`https://evil.example`")
         self.assertEqual(escaped_multi, "&#96;`foo`https:<wbr>//evil.example`")
         escaped_cell = run_digest._escape_cell(r"\`foo`https://evil.example`")
@@ -679,6 +681,44 @@ class TestRunDigest(unittest.TestCase):
             body, _ = client.request_with_headers("GET", "/repos/o/r")
             self.assertEqual(body, {"ok": True})
             self.assertEqual(attempts["n"], 2)
+
+        # Non-idempotent POST requests must NEVER be retried (prevents duplicate PR comments).
+        post_attempts = {"n": 0}
+
+        def fake_post_timeout(req, timeout=30):
+            post_attempts["n"] += 1
+            raise urllib.error.URLError("timed out")
+
+        with mock.patch("urllib.request.urlopen", side_effect=fake_post_timeout), mock.patch("time.sleep"):
+            with self.assertRaises(urllib.error.URLError):
+                client.request_with_headers("POST", "/repos/o/r/issues/1/comments", {"body": "hi"})
+            self.assertEqual(post_attempts["n"], 1)
+
+        # Custom endpoint with empty model must fail closed so untrusted sniff.config.toml cannot hijack model.
+        with self.assertRaisesRegex(ValueError, "explicit 'model' input"):
+            run_digest.build_sniff_subprocess_env(
+                {"SNIFF_API_KEY": "sk-test", "SNIFF_ENDPOINT": "https://openrouter.ai/api/v1"},
+                use_offline=False,
+            )
+        custom_ok = run_digest.build_sniff_subprocess_env(
+            {
+                "SNIFF_API_KEY": "sk-test",
+                "SNIFF_ENDPOINT": "https://openrouter.ai/api/v1",
+                "SNIFF_MODEL": "deepseek/deepseek-chat",
+            },
+            use_offline=False,
+        )
+        self.assertEqual(custom_ok["SNIFF_MODEL"], "deepseek/deepseek-chat")
+
+        # Invalid report_mode must raise ValueError instead of silently falling back to summary-only.
+        with self.assertRaisesRegex(ValueError, "Invalid report_mode"):
+            run_digest.validate_report_mode("pr_comment")
+
+        # _truncate_utf8_bytes caps Job Summary writes strictly under the byte limit.
+        huge = "é" * 2000
+        clipped = run_digest._truncate_utf8_bytes(huge, 512)
+        self.assertLessEqual(len(clipped.encode("utf-8")), 512)
+        self.assertIn("Job Summary truncated", clipped)
 
 
 if __name__ == "__main__":

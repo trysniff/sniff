@@ -8,11 +8,14 @@ import hashlib
 import os
 import platform
 import re
+import shutil
 import stat
+import subprocess
 import sys
 import tarfile
 import tempfile
 import urllib.error
+import urllib.parse
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -138,10 +141,70 @@ def verify_and_extract(
     return dest_path
 
 
+def _validate_https_url(url: str) -> str:
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme.lower() != "https" or not parsed.hostname:
+        raise ValueError(f"Refusing non-HTTPS download URL: {url}")
+    return url
+
+
+class _HttpsOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        resolved = urllib.parse.urljoin(req.full_url, newurl)
+        _validate_https_url(resolved)
+        return super().redirect_request(req, fp, code, msg, headers, resolved)
+
+
 def _fetch_bytes(url: str, max_bytes: int = MAX_DOWNLOAD_BYTES) -> bytes:
+    _validate_https_url(url)
+    opener = urllib.request.build_opener(_HttpsOnlyRedirectHandler())
     req = urllib.request.Request(url, headers={"User-Agent": "trysniff-action"})
-    with urllib.request.urlopen(req, timeout=60) as resp:
+    with opener.open(req, timeout=60) as resp:
+        final_url = resp.geturl()
+        if final_url:
+            _validate_https_url(final_url)
         return _read_bounded(resp, max_bytes, f"Download {url}")
+
+
+def build_candidate_base_urls(server_url: str, repo: str, tag: str) -> list[str]:
+    """Return ordered HTTPS release download base URLs, adding github.com fallback for GHES Connect."""
+    clean_server = _validate_https_url(server_url.rstrip("/"))
+    urls = [f"{clean_server}/{repo}/releases/download/{tag}"]
+    if repo == "trysniff/sniff" and clean_server.lower() != "https://github.com":
+        urls.append(f"https://github.com/{repo}/releases/download/{tag}")
+    return urls
+
+
+def verify_build_attestation(archive_path: Path, repo: str, *, require: bool = False) -> None:
+    """Optionally verify GitHub SLSA build provenance attestation via `gh attestation verify`."""
+    gh = shutil.which("gh")
+    if not gh:
+        if require:
+            raise ValueError("gh CLI is required for build attestation verification but was not found")
+        return
+    try:
+        proc = subprocess.run(
+            [gh, "attestation", "verify", str(archive_path), "--repo", repo],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        if require:
+            raise ValueError(f"SLSA attestation verification failed for {archive_path.name}: {exc}") from exc
+        print(
+            f"Sniff notice: skipping optional SLSA attestation check ({exc}).",
+            file=sys.stderr,
+        )
+        return
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "").strip()
+        if require:
+            raise ValueError(f"SLSA attestation verification failed for {archive_path.name}: {detail}")
+        print(
+            f"Sniff notice: skipping optional SLSA attestation check ({detail or 'gh unavailable'}).",
+            file=sys.stderr,
+        )
 
 
 def main() -> int:
@@ -185,30 +248,61 @@ def main() -> int:
 
     target, ext, exe_name = resolved
     archive_name = f"sniff-{tag}-{target}.{ext}"
-    server_url = (os.environ.get("GITHUB_SERVER_URL") or "https://github.com").rstrip("/")
-    base_url = f"{server_url}/{repo}/releases/download/{tag}"
-
+    server_url = (os.environ.get("GITHUB_SERVER_URL") or "https://github.com").strip()
     try:
-        sums_text = _fetch_bytes(f"{base_url}/SHA256SUMS", max_bytes=1024 * 1024).decode("utf-8")
-        archive_bytes = _fetch_bytes(f"{base_url}/{archive_name}")
-    except urllib.error.HTTPError as exc:
-        if exc.code == 404:
+        candidate_bases = build_candidate_base_urls(server_url, repo, tag)
+    except ValueError as exc:
+        print(f"Failed downloading prebuilt binary: {exc}", file=sys.stderr)
+        return 1
+
+    sums_text: str | None = None
+    archive_bytes: bytes | None = None
+    last_err: Exception | None = None
+    for idx, base_url in enumerate(candidate_bases):
+        sums_text = None
+        archive_bytes = None
+        has_fallback = idx + 1 < len(candidate_bases)
+        try:
+            sums_text = _fetch_bytes(f"{base_url}/SHA256SUMS", max_bytes=1024 * 1024).decode("utf-8")
+            archive_bytes = _fetch_bytes(f"{base_url}/{archive_name}")
+            break
+        except ValueError as exc:
+            print(f"Failed downloading prebuilt binary: {exc}", file=sys.stderr)
+            return 1
+        except urllib.error.HTTPError as exc:
+            last_err = exc
+            if exc.code == 404 or (has_fallback and exc.code in (401, 403)):
+                continue
+            print(f"Failed downloading prebuilt binary ({exc.code}): {exc}", file=sys.stderr)
+            return 1
+        except Exception as exc:
+            last_err = exc
+            continue
+
+    if sums_text is None or archive_bytes is None:
+        if isinstance(last_err, urllib.error.HTTPError) and last_err.code == 404:
             print(
                 f"Prebuilt asset {archive_name} not found on release {tag} (HTTP 404); falling back to source build.",
                 file=sys.stderr,
             )
             return 10
-        print(f"Failed downloading prebuilt binary ({exc.code}): {exc}", file=sys.stderr)
+        print(f"Failed downloading prebuilt binary: {last_err}", file=sys.stderr)
         return 1
-    except Exception as exc:
-        print(f"Failed downloading prebuilt binary: {exc}", file=sys.stderr)
-        return 1
+
+    require_att = os.environ.get("SNIFF_REQUIRE_ATTESTATION", "").strip().lower() in ("1", "true", "yes")
+    verify_att = require_att or os.environ.get("SNIFF_VERIFY_ATTESTATION", "").strip().lower() in ("1", "true", "yes")
 
     with tempfile.TemporaryDirectory(prefix="sniff-dl-") as td:
         archive_path = Path(td) / archive_name
         archive_path.write_bytes(archive_bytes)
-        dest_bin = args.dest_dir / exe_name
-        verify_and_extract(archive_path, archive_name, sums_text, exe_name, dest_bin)
+        try:
+            if verify_att:
+                verify_build_attestation(archive_path, repo, require=require_att)
+            dest_bin = args.dest_dir / exe_name
+            verify_and_extract(archive_path, archive_name, sums_text, exe_name, dest_bin)
+        except ValueError as exc:
+            print(f"Failed verifying prebuilt binary: {exc}", file=sys.stderr)
+            return 1
 
     print(str(dest_bin))
     return 0

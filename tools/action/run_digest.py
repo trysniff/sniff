@@ -129,10 +129,10 @@ def _single_line(text: str) -> str:
 
 
 def _break_gfm_autolinks(text: str) -> str:
-    """Split GFM extended autolink triggers with `<wbr>` so bare URLs/domains/emails stay inert."""
+    """Split GFM extended autolink and @mention triggers with `<wbr>` so bare URLs/domains/emails/pings stay inert."""
     text = re.sub(r"://", ":<wbr>//", text)
     text = re.sub(r"(?i)(?<![A-Za-z0-9])www\.", lambda m: f"{m.group(0)[:-1]}<wbr>.", text)
-    text = text.replace("@", "<wbr>@")
+    text = text.replace("@", "@<wbr>")
     return text
 
 
@@ -513,8 +513,10 @@ class GitHubApiClient:
         if not _is_same_origin(url, self.api_base):
             raise ValueError(f"Refusing to send GitHub token to cross-origin URL: {url}")
         data = json.dumps(payload).encode("utf-8") if payload is not None else None
+        # Only retry idempotent HTTP methods so a timed-out POST never creates duplicate PR comments.
+        attempts = 2 if method.upper() in ("GET", "HEAD", "PUT", "PATCH", "DELETE") else 1
         last_exc: Exception | None = None
-        for attempt in range(2):
+        for attempt in range(attempts):
             if attempt > 0:
                 time.sleep(1.0)
             req = urllib.request.Request(url, data=data, method=method)
@@ -530,12 +532,14 @@ class GitHubApiClient:
                     return (json.loads(raw) if raw else None), hdrs
             except urllib.error.HTTPError as exc:
                 last_exc = exc
-                if exc.code == 429 or exc.code >= 500:
+                if attempt + 1 < attempts and (exc.code == 429 or exc.code >= 500):
                     continue
                 raise
             except urllib.error.URLError as exc:
                 last_exc = exc
-                continue
+                if attempt + 1 < attempts:
+                    continue
+                raise
         assert last_exc is not None
         raise last_exc
 
@@ -617,6 +621,18 @@ def _find_existing_bot_comment(
     return None
 
 
+VALID_REPORT_MODES = frozenset({"auto", "pr-comment", "summary-only"})
+MAX_STEP_SUMMARY_BYTES = 1024 * 1024
+
+
+def validate_report_mode(report_mode: str) -> str:
+    mode = report_mode.strip().lower()
+    if mode not in VALID_REPORT_MODES:
+        allowed = ", ".join(sorted(VALID_REPORT_MODES))
+        raise ValueError(f"Invalid report_mode {report_mode!r}; expected one of: {allowed}")
+    return mode
+
+
 def deliver_report(
     *,
     api: Any,
@@ -628,7 +644,7 @@ def deliver_report(
     markdown: str,
 ) -> str:
     """Post or update a PR comment only when findings exist (silent when clean)."""
-    mode = report_mode.strip().lower()
+    mode = validate_report_mode(report_mode)
     if mode == "auto":
         mode = "pr-comment" if event_name in ("pull_request", "pull_request_target") else "summary-only"
 
@@ -685,11 +701,25 @@ def _write_output(key: str, value: str) -> None:
             fh.write(f"{key}={value}\n")
 
 
+def _truncate_utf8_bytes(text: str, max_bytes: int) -> str:
+    raw = text.encode("utf-8")
+    if len(raw) <= max_bytes:
+        return text
+    notice = "\n\n_(Job Summary truncated to fit GitHub's 1 MiB step summary limit.)_\n"
+    notice_bytes = notice.encode("utf-8")
+    if max_bytes <= len(notice_bytes):
+        return raw[:max_bytes].decode("utf-8", errors="ignore")
+    budget = max_bytes - len(notice_bytes)
+    clipped = raw[:budget].decode("utf-8", errors="ignore").rstrip()
+    return clipped + notice
+
+
 def _write_summary(markdown: str) -> None:
     sum_path = os.environ.get("GITHUB_STEP_SUMMARY")
     if sum_path:
+        payload = _truncate_utf8_bytes(markdown + "\n", MAX_STEP_SUMMARY_BYTES)
         with open(sum_path, "a", encoding="utf-8") as fh:
-            fh.write(markdown + "\n")
+            fh.write(payload)
 
 
 def build_sniff_subprocess_env(base_env: dict[str, str], *, use_offline: bool) -> dict[str, str]:
@@ -720,6 +750,11 @@ def build_sniff_subprocess_env(base_env: dict[str, str], *, use_offline: bool) -
             run_env["SNIFF_MODEL"] = DEFAULT_OPENAI_MODEL
         elif ep in (DEFAULT_ORACLE_ENDPOINT, "https://api.deepseek.com/v1"):
             run_env["SNIFF_MODEL"] = DEFAULT_ORACLE_MODEL
+        else:
+            raise ValueError(
+                "Custom 'endpoint' input requires an explicit 'model' input so an untrusted "
+                "repository's sniff.config.toml cannot select an arbitrary model."
+            )
     return run_env
 
 
@@ -740,7 +775,12 @@ def main() -> int:
     api_key = os.environ.get("SNIFF_API_KEY", "").strip()
     max_queries = os.environ.get("SNIFF_ACTION_MAX_QUERIES", "24").strip() or "24"
     budget_usd = os.environ.get("SNIFF_ACTION_BUDGET_USD", "0.10").strip()
-    report_mode = os.environ.get("SNIFF_ACTION_REPORT_MODE", "auto").strip() or "auto"
+    report_mode_raw = os.environ.get("SNIFF_ACTION_REPORT_MODE", "auto").strip() or "auto"
+    try:
+        report_mode = validate_report_mode(report_mode_raw)
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
     fail_on_findings = os.environ.get("SNIFF_ACTION_FAIL_ON_FINDINGS", "false").strip().lower() == "true"
     event_name = os.environ.get("GITHUB_EVENT_NAME", "")
     github_ref = os.environ.get("GITHUB_REF", "")
@@ -821,7 +861,11 @@ def main() -> int:
     elif budget_usd:
         cmd.extend(["--budget-usd", budget_usd])
 
-    run_env = build_sniff_subprocess_env(dict(os.environ), use_offline=use_offline)
+    try:
+        run_env = build_sniff_subprocess_env(dict(os.environ), use_offline=use_offline)
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
 
     proc = subprocess.run(
         cmd,
