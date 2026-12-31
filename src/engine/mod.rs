@@ -34,12 +34,19 @@ pub(crate) struct NodeId(pub(crate) usize);
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub(crate) enum ConstVal {
     Null,
+    Undefined,
     Bool(bool),
     Int(i64),
     Str(String),
     EmptyList,
     EmptyObj,
     Unknown,
+}
+
+impl ConstVal {
+    pub(crate) fn is_nullish(&self) -> bool {
+        matches!(self, Self::Null | Self::Undefined)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -49,6 +56,10 @@ pub(crate) enum UnOp {
     Len,
     IsNull,
     IsNotNull,
+    IsStrictNull,
+    IsNotStrictNull,
+    IsUndefined,
+    IsNotUndefined,
     Truthy,
     BitNot,
 }
@@ -60,6 +71,14 @@ pub(crate) enum BinOp {
     Mul,
     Div,
     Mod,
+    BitAnd,
+    BitOr,
+    BitXor,
+    Shl,
+    Shr,
+    UShr,
+    Pow,
+    Other,
     Eq,
     Ne,
     Lt,
@@ -117,6 +136,10 @@ pub(crate) enum RvsdgOp {
         has_default: bool,
         default_val: Option<ConstVal>,
         type_nullable: bool,
+        #[serde(default)]
+        type_can_be_null: bool,
+        #[serde(default)]
+        type_can_be_undefined: bool,
     },
     Const(ConstVal),
     Unknown(String),
@@ -201,6 +224,8 @@ pub(crate) struct RvsdgFunction {
     pub(crate) end_line: usize,
     pub(crate) is_exported: bool,
     pub(crate) is_async: bool,
+    #[serde(default)]
+    pub(crate) has_variadic_params: bool,
     pub(crate) params: Vec<NodeId>,
     pub(crate) entry_effect: NodeId,
     pub(crate) nodes: Vec<RvsdgNode>,
@@ -248,6 +273,7 @@ impl RvsdgFunction {
             end_line,
             is_exported,
             is_async: false,
+            has_variadic_params: false,
             params: Vec::new(),
             entry_effect,
             nodes: vec![entry_node],
@@ -293,7 +319,9 @@ impl RvsdgFunction {
             return false;
         }
         match &self.nodes[nid.0].op {
-            RvsdgOp::Const(c) => !matches!(c, ConstVal::Null | ConstVal::Unknown),
+            RvsdgOp::Const(c) => {
+                !matches!(c, ConstVal::Null | ConstVal::Undefined | ConstVal::Unknown)
+            }
             RvsdgOp::ObjPack { .. } | RvsdgOp::Unary { .. } => true,
             RvsdgOp::Binary {
                 op: BinOp::Or | BinOp::NullCoalesce,

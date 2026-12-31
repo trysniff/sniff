@@ -320,6 +320,8 @@ fn lower_rust_fn(
                 has_default: false,
                 default_val: None,
                 type_nullable,
+                type_can_be_null: type_nullable,
+                type_can_be_undefined: false,
             },
             start_line,
             &[],
@@ -332,6 +334,7 @@ fn lower_rust_fn(
         func: &mut func,
         effect: NodeId(0),
         path_conds: Vec::new(),
+        break_targets: Vec::new(),
     };
     let last_val = ctx.lower_block(block, &mut env);
     if let Some(v) = last_val {
@@ -359,18 +362,32 @@ fn pat_ident(pat: &Pat) -> Option<String> {
 }
 
 fn type_is_option(ty: &syn::Type) -> bool {
-    if let syn::Type::Path(tp) = ty
-        && let Some(seg) = tp.path.segments.last()
-    {
-        return seg.ident == "Option";
+    match ty {
+        syn::Type::Path(tp) => tp
+            .path
+            .segments
+            .last()
+            .is_some_and(|seg| seg.ident == "Option" || seg.ident == "Result"),
+        syn::Type::Reference(tr) => type_is_option(&tr.elem),
+        syn::Type::Paren(tp) => type_is_option(&tp.elem),
+        syn::Type::Group(tg) => type_is_option(&tg.elem),
+        _ => false,
     }
-    false
+}
+
+struct RustBreakTarget {
+    /// `None` for unlabeled loops; `Some(label_ident)` for labeled blocks/loops.
+    label: Option<String>,
+    /// True iff this frame is a labeled `Expr::Block` collecting `(env, effect, break_val)`.
+    collect: bool,
+    exits: Vec<(HashMap<String, NodeId>, NodeId, Option<NodeId>)>,
 }
 
 struct RustLowerCtx<'a> {
     func: &'a mut RvsdgFunction,
     effect: NodeId,
     path_conds: Vec<PathCond>,
+    break_targets: Vec<RustBreakTarget>,
 }
 
 impl RustLowerCtx<'_> {
@@ -575,6 +592,84 @@ impl RustLowerCtx<'_> {
                     .push_node(RvsdgOp::Unary { op, arg }, line, &self.path_conds)
             }
             Expr::Binary(b) => {
+                if matches!(b.op, SynBinOp::And(_) | SynBinOp::Or(_)) {
+                    let op = if matches!(b.op, SynBinOp::And(_)) {
+                        BinOp::And
+                    } else {
+                        BinOp::Or
+                    };
+                    let lhs = self.lower_expr(&b.left, env);
+                    let saved_eff = self.effect;
+                    let mut rhs_env = env.clone();
+                    self.path_conds.push(PathCond {
+                        cond: lhs,
+                        negated: op == BinOp::Or,
+                    });
+                    let rhs = self.lower_expr(&b.right, &mut rhs_env);
+                    let rhs_eff = self.effect;
+                    self.path_conds.pop();
+                    let rhs_keys: Vec<String> = rhs_env
+                        .keys()
+                        .cloned()
+                        .collect::<std::collections::BTreeSet<_>>()
+                        .into_iter()
+                        .collect();
+                    for k in rhs_keys {
+                        let rv = rhs_env[&k];
+                        if env.get(&k).copied() != Some(rv) {
+                            let orig = env.get(&k).copied().unwrap_or_else(|| {
+                                self.func.push_node(
+                                    RvsdgOp::Unknown(k.clone()),
+                                    line,
+                                    &self.path_conds,
+                                )
+                            });
+                            let (then_val, else_val, then_effect, else_effect) = if op == BinOp::And
+                            {
+                                (rv, orig, rhs_eff, saved_eff)
+                            } else {
+                                (orig, rv, saved_eff, rhs_eff)
+                            };
+                            let g = self.func.push_node(
+                                RvsdgOp::Gamma {
+                                    cond: lhs,
+                                    then_val,
+                                    else_val,
+                                    then_effect,
+                                    else_effect,
+                                },
+                                line,
+                                &self.path_conds,
+                            );
+                            env.insert(k, g);
+                        }
+                    }
+                    self.effect = if rhs_eff != saved_eff {
+                        let unit = self.func.push_node(
+                            RvsdgOp::Const(ConstVal::Null),
+                            line,
+                            &self.path_conds,
+                        );
+                        self.func.push_node(
+                            RvsdgOp::Gamma {
+                                cond: lhs,
+                                then_val: unit,
+                                else_val: unit,
+                                then_effect: if op == BinOp::And { rhs_eff } else { saved_eff },
+                                else_effect: if op == BinOp::And { saved_eff } else { rhs_eff },
+                            },
+                            line,
+                            &self.path_conds,
+                        )
+                    } else {
+                        saved_eff
+                    };
+                    return self.func.push_node(
+                        RvsdgOp::Binary { op, lhs, rhs },
+                        line,
+                        &self.path_conds,
+                    );
+                }
                 let lhs = self.lower_expr(&b.left, env);
                 let rhs = self.lower_expr(&b.right, env);
                 let is_assign_op = matches!(
@@ -596,6 +691,11 @@ impl RustLowerCtx<'_> {
                     SynBinOp::Mul(_) | SynBinOp::MulAssign(_) => BinOp::Mul,
                     SynBinOp::Div(_) | SynBinOp::DivAssign(_) => BinOp::Div,
                     SynBinOp::Rem(_) | SynBinOp::RemAssign(_) => BinOp::Mod,
+                    SynBinOp::BitAnd(_) | SynBinOp::BitAndAssign(_) => BinOp::BitAnd,
+                    SynBinOp::BitOr(_) | SynBinOp::BitOrAssign(_) => BinOp::BitOr,
+                    SynBinOp::BitXor(_) | SynBinOp::BitXorAssign(_) => BinOp::BitXor,
+                    SynBinOp::Shl(_) | SynBinOp::ShlAssign(_) => BinOp::Shl,
+                    SynBinOp::Shr(_) | SynBinOp::ShrAssign(_) => BinOp::Shr,
                     SynBinOp::Eq(_) => BinOp::Eq,
                     SynBinOp::Ne(_) => BinOp::Ne,
                     SynBinOp::Lt(_) => BinOp::Lt,
@@ -604,7 +704,7 @@ impl RustLowerCtx<'_> {
                     SynBinOp::Ge(_) => BinOp::Ge,
                     SynBinOp::And(_) => BinOp::And,
                     SynBinOp::Or(_) => BinOp::Or,
-                    _ => BinOp::Add,
+                    _ => BinOp::Other,
                 };
                 let res =
                     self.func
@@ -745,13 +845,17 @@ impl RustLowerCtx<'_> {
                 val
             }
             Expr::If(ei) => {
-                let cond = self.lower_expr(&ei.cond, env);
+                let (cond, let_scrutinee) = if let Expr::Let(el) = ei.cond.as_ref() {
+                    let (c, scrut) = self.lower_rust_let_cond(el, line, env);
+                    (c, Some((&el.pat, scrut)))
+                } else {
+                    (self.lower_expr(&ei.cond, env), None)
+                };
                 let saved_pcs = self.path_conds.len();
                 let saved_eff = self.effect;
                 let mut then_env = env.clone();
-                // Bind `if let Pat = expr { ... }` pattern variables into `then_env`!
-                if let Expr::Let(el) = ei.cond.as_ref() {
-                    self.bind_pat(&el.pat, cond, line, &mut then_env);
+                if let Some((pat, scrut)) = let_scrutinee {
+                    self.bind_pat(pat, scrut, line, &mut then_env);
                 }
                 self.path_conds.push(PathCond {
                     cond,
@@ -764,6 +868,8 @@ impl RustLowerCtx<'_> {
                             .push_node(RvsdgOp::Const(ConstVal::Null), line, &self.path_conds)
                     });
                 let te = self.effect;
+                let then_term = rust_block_terminates(&ei.then_branch);
+                let then_extra_pcs = self.path_conds[saved_pcs..].to_vec();
                 self.path_conds.truncate(saved_pcs);
 
                 let mut else_env = env.clone();
@@ -772,58 +878,87 @@ impl RustLowerCtx<'_> {
                     cond,
                     negated: true,
                 });
-                let ev = if let Some((_, alt)) = &ei.else_branch {
-                    self.lower_expr(alt, &mut else_env)
+                let (ev, else_term) = if let Some((_, alt)) = &ei.else_branch {
+                    (
+                        self.lower_expr(alt, &mut else_env),
+                        rust_expr_terminates(alt),
+                    )
                 } else {
-                    self.func
-                        .push_node(RvsdgOp::Const(ConstVal::Null), line, &self.path_conds)
+                    (
+                        self.func
+                            .push_node(RvsdgOp::Const(ConstVal::Null), line, &self.path_conds),
+                        false,
+                    )
                 };
                 let ee = self.effect;
+                let else_extra_pcs = self.path_conds[saved_pcs..].to_vec();
                 self.path_conds.truncate(saved_pcs);
 
-                let g = self.func.push_node(
-                    RvsdgOp::Gamma {
-                        cond,
-                        then_val: tv,
-                        else_val: ev,
-                        then_effect: te,
-                        else_effect: ee,
-                    },
-                    line,
-                    &self.path_conds,
-                );
-                // Merge outer variable reassignments across `if`/`else` arms so mutated bindings
-                // (e.g. `if cond { x = Some(v); }`) flow into subsequent statements/loop exits.
-                for (k, orig) in env.clone() {
-                    let t_val = then_env.get(&k).copied().unwrap_or(orig);
-                    let e_val = else_env.get(&k).copied().unwrap_or(orig);
-                    if t_val != e_val {
-                        let mg = self.func.push_node(
-                            RvsdgOp::Gamma {
-                                cond,
-                                then_val: t_val,
-                                else_val: e_val,
-                                then_effect: te,
-                                else_effect: ee,
-                            },
-                            line,
-                            &self.path_conds,
-                        );
-                        env.insert(k, mg);
-                    } else if t_val != orig {
-                        env.insert(k, t_val);
+                if then_term && !else_term {
+                    *env = else_env;
+                    self.effect = ee;
+                    self.path_conds.extend(else_extra_pcs);
+                    ev
+                } else if else_term && !then_term {
+                    *env = then_env;
+                    self.effect = te;
+                    self.path_conds.extend(then_extra_pcs);
+                    tv
+                } else {
+                    let g = self.func.push_node(
+                        RvsdgOp::Gamma {
+                            cond,
+                            then_val: tv,
+                            else_val: ev,
+                            then_effect: te,
+                            else_effect: ee,
+                        },
+                        line,
+                        &self.path_conds,
+                    );
+                    // Merge outer variable reassignments across `if`/`else` arms so mutated bindings
+                    // (e.g. `if cond { x = Some(v); }`) flow into subsequent statements/loop exits.
+                    let mut keys: Vec<String> = env.keys().cloned().collect();
+                    keys.sort();
+                    for k in keys {
+                        let orig = env[&k];
+                        let t_val = then_env.get(&k).copied().unwrap_or(orig);
+                        let e_val = else_env.get(&k).copied().unwrap_or(orig);
+                        if t_val != e_val {
+                            let mg = self.func.push_node(
+                                RvsdgOp::Gamma {
+                                    cond,
+                                    then_val: t_val,
+                                    else_val: e_val,
+                                    then_effect: te,
+                                    else_effect: ee,
+                                },
+                                line,
+                                &self.path_conds,
+                            );
+                            if then_extra_pcs.len() > 1 || else_extra_pcs.len() > 1 {
+                                self.func
+                                    .gamma_branch_pcs
+                                    .insert(mg, (then_extra_pcs.clone(), else_extra_pcs.clone()));
+                            }
+                            env.insert(k, mg);
+                        } else if t_val != orig {
+                            env.insert(k, t_val);
+                        }
                     }
+                    self.effect = g;
+                    g
                 }
-                self.effect = g;
-                g
             }
             Expr::Match(em) => {
                 let disc = self.lower_expr(&em.expr, env);
                 let saved_pcs = self.path_conds.len();
                 let orig_env = env.clone();
-                let mut merged_env = env.clone();
-                let mut acc = disc;
-                for (i, arm) in em.arms.iter().enumerate() {
+                let mut merged_env: Option<HashMap<String, NodeId>> = None;
+                let mut acc: Option<NodeId> = None;
+                let mut sorted_orig_keys: Vec<String> = orig_env.keys().cloned().collect();
+                sorted_orig_keys.sort();
+                for arm in &em.arms {
                     let mut arm_env = orig_env.clone();
                     let arm_line = arm.span().start().line;
                     self.bind_pat(&arm.pat, disc, arm_line, &mut arm_env);
@@ -846,8 +981,20 @@ impl RustLowerCtx<'_> {
                                         &self.path_conds,
                                     )
                                 } else {
+                                    let tag = self.func.push_node(
+                                        RvsdgOp::Unknown(format!(
+                                            "match_arm_{}",
+                                            self.func.nodes.len()
+                                        )),
+                                        arm_line,
+                                        &self.path_conds,
+                                    );
                                     self.func.push_node(
-                                        RvsdgOp::Unknown(format!("match_arm_{i}")),
+                                        RvsdgOp::Binary {
+                                            op: BinOp::Eq,
+                                            lhs: disc,
+                                            rhs: tag,
+                                        },
                                         arm_line,
                                         &self.path_conds,
                                     )
@@ -885,17 +1032,60 @@ impl RustLowerCtx<'_> {
                                     &self.path_conds,
                                 )
                             }
-                            _ => self.func.push_node(
-                                RvsdgOp::Unknown(format!("match_arm_{i}")),
-                                arm_line,
-                                &self.path_conds,
-                            ),
+                            _ => {
+                                let tag = self.func.push_node(
+                                    RvsdgOp::Unknown(format!(
+                                        "match_arm_{}",
+                                        self.func.nodes.len()
+                                    )),
+                                    arm_line,
+                                    &self.path_conds,
+                                );
+                                self.func.push_node(
+                                    RvsdgOp::Binary {
+                                        op: BinOp::Eq,
+                                        lhs: disc,
+                                        rhs: tag,
+                                    },
+                                    arm_line,
+                                    &self.path_conds,
+                                )
+                            }
                         },
-                        _ => self.func.push_node(
-                            RvsdgOp::Unknown(format!("match_arm_{i}")),
+                        pat if rust_pat_is_none_or_err(pat) => self.func.push_node(
+                            RvsdgOp::Unary {
+                                op: UnOp::IsNull,
+                                arg: disc,
+                            },
                             arm_line,
                             &self.path_conds,
                         ),
+                        pat if rust_pat_is_some_or_ok(pat) => self.func.push_node(
+                            RvsdgOp::Unary {
+                                op: UnOp::IsNotNull,
+                                arg: disc,
+                            },
+                            arm_line,
+                            &self.path_conds,
+                        ),
+                        _ => {
+                            // Always bind the scrutinee `disc` into non-literal pattern conditions
+                            // so enum/struct/or-pattern arms retain control dependence on `disc`.
+                            let tag = self.func.push_node(
+                                RvsdgOp::Unknown(format!("match_arm_{}", self.func.nodes.len())),
+                                arm_line,
+                                &self.path_conds,
+                            );
+                            self.func.push_node(
+                                RvsdgOp::Binary {
+                                    op: BinOp::Eq,
+                                    lhs: disc,
+                                    rhs: tag,
+                                },
+                                arm_line,
+                                &self.path_conds,
+                            )
+                        }
                     };
                     self.path_conds.push(PathCond {
                         cond,
@@ -909,54 +1099,124 @@ impl RustLowerCtx<'_> {
                         });
                     }
                     let av = self.lower_expr(&arm.body, &mut arm_env);
+                    let arm_terminates = rust_expr_terminates(&arm.body);
                     self.path_conds.truncate(saved_pcs);
-                    for (k, &prev) in orig_env.iter() {
-                        if let Some(&after) = arm_env.get(k)
-                            && after != prev
-                        {
-                            let cur = merged_env.get(k).copied().unwrap_or(prev);
-                            let mg = self.func.push_node(
+                    if !arm_terminates {
+                        // Always use a globally unique opaque merge predicate tied to `disc`
+                        // (uniform with TS/Python branch merges) so a later arm (`Some(v)`) can
+                        // never subsume and erase an earlier guarded or refutable arm (`Some(0)` /
+                        // `Some(_) if a`) under `resolve_fact_under_path`.
+                        let merge_cond = {
+                            let tag = self.func.push_node(
+                                RvsdgOp::Unknown(format!("match_merge_{}", self.func.nodes.len())),
+                                arm_line,
+                                &self.path_conds,
+                            );
+                            self.func.push_node(
+                                RvsdgOp::Binary {
+                                    op: BinOp::Other,
+                                    lhs: disc,
+                                    rhs: tag,
+                                },
+                                arm_line,
+                                &self.path_conds,
+                            )
+                        };
+                        match merged_env.as_mut() {
+                            None => {
+                                // First surviving arm seeds `merged_env` directly without blending
+                                // with `orig_env`, so terminating sibling arms don't leak stale values.
+                                let mut seeded = orig_env.clone();
+                                for k in &sorted_orig_keys {
+                                    if let Some(&after) = arm_env.get(k) {
+                                        seeded.insert(k.clone(), after);
+                                    }
+                                }
+                                merged_env = Some(seeded);
+                            }
+                            Some(m_env) => {
+                                for k in &sorted_orig_keys {
+                                    let prev = orig_env[k];
+                                    let after = arm_env.get(k).copied().unwrap_or(prev);
+                                    let cur = m_env.get(k).copied().unwrap_or(prev);
+                                    if after != cur {
+                                        let mg = self.func.push_node(
+                                            RvsdgOp::Gamma {
+                                                cond: merge_cond,
+                                                then_val: after,
+                                                else_val: cur,
+                                                then_effect: self.effect,
+                                                else_effect: self.effect,
+                                            },
+                                            arm_line,
+                                            &self.path_conds,
+                                        );
+                                        m_env.insert(k.clone(), mg);
+                                    }
+                                }
+                            }
+                        }
+                        acc = Some(match acc {
+                            Some(prev_acc) => self.func.push_node(
                                 RvsdgOp::Gamma {
-                                    cond,
-                                    then_val: after,
-                                    else_val: cur,
+                                    cond: merge_cond,
+                                    then_val: av,
+                                    else_val: prev_acc,
                                     then_effect: self.effect,
                                     else_effect: self.effect,
                                 },
                                 arm_line,
                                 &self.path_conds,
-                            );
-                            merged_env.insert(k.clone(), mg);
-                        }
+                            ),
+                            None => av,
+                        });
                     }
-                    acc = self.func.push_node(
-                        RvsdgOp::Gamma {
-                            cond,
-                            then_val: av,
-                            else_val: acc,
-                            then_effect: self.effect,
-                            else_effect: self.effect,
-                        },
-                        arm_line,
-                        &self.path_conds,
-                    );
                 }
-                *env = merged_env;
-                acc
+                if let Some(m_env) = merged_env {
+                    *env = m_env;
+                }
+                acc.unwrap_or_else(|| {
+                    self.func
+                        .push_node(RvsdgOp::Const(ConstVal::Null), line, &self.path_conds)
+                })
             }
             Expr::ForLoop(fl) => {
                 let iter_n = self.lower_expr(&fl.expr, env);
                 let eff_in = self.effect;
                 let before_env = env.clone();
-                let saved_pcs = self.path_conds.len();
                 let mut body_env = env.clone();
+                self.widen_rust_loop_assigned_consts(&fl.body, line, &mut body_env);
+                let saved_pcs = self.path_conds.len();
+                let loop_guard = self.func.push_node(
+                    RvsdgOp::Unknown("for_body".into()),
+                    line,
+                    &self.path_conds,
+                );
+                self.path_conds.push(PathCond {
+                    cond: loop_guard,
+                    negated: false,
+                });
                 let item = self.func.push_node(
                     RvsdgOp::Unknown("loop_item".into()),
                     line,
                     &self.path_conds,
                 );
                 self.bind_pat(&fl.pat, item, line, &mut body_env);
+                let bt_len = self.break_targets.len();
+                self.break_targets.push(RustBreakTarget {
+                    label: None,
+                    collect: false,
+                    exits: Vec::new(),
+                });
+                if let Some(lbl) = &fl.label {
+                    self.break_targets.push(RustBreakTarget {
+                        label: Some(lbl.name.ident.to_string()),
+                        collect: false,
+                        exits: Vec::new(),
+                    });
+                }
                 let _ = self.lower_block(&fl.body, &mut body_env);
+                self.break_targets.truncate(bt_len);
                 self.path_conds.truncate(saved_pcs);
                 let eff_out = self.effect;
                 super::merge_loop_exit_env(
@@ -989,19 +1249,39 @@ impl RustLowerCtx<'_> {
                 th
             }
             Expr::While(wl) => {
-                let cond = self.lower_expr(&wl.cond, env);
+                let (cond, let_scrutinee) = if let Expr::Let(el) = wl.cond.as_ref() {
+                    let (c, scrut) = self.lower_rust_let_cond(el, line, env);
+                    (c, Some((&el.pat, scrut)))
+                } else {
+                    (self.lower_expr(&wl.cond, env), None)
+                };
                 let eff_in = self.effect;
                 let before_env = env.clone();
-                let saved_pcs = self.path_conds.len();
                 let mut body_env = env.clone();
-                if let Expr::Let(el) = wl.cond.as_ref() {
-                    self.bind_pat(&el.pat, cond, line, &mut body_env);
+                self.widen_rust_loop_assigned_consts(&wl.body, line, &mut body_env);
+                let saved_pcs = self.path_conds.len();
+                if let Some((pat, scrut)) = let_scrutinee {
+                    self.bind_pat(pat, scrut, line, &mut body_env);
                 }
                 self.path_conds.push(PathCond {
                     cond,
                     negated: false,
                 });
+                let bt_len = self.break_targets.len();
+                self.break_targets.push(RustBreakTarget {
+                    label: None,
+                    collect: false,
+                    exits: Vec::new(),
+                });
+                if let Some(lbl) = &wl.label {
+                    self.break_targets.push(RustBreakTarget {
+                        label: Some(lbl.name.ident.to_string()),
+                        collect: false,
+                        exits: Vec::new(),
+                    });
+                }
                 let _ = self.lower_block(&wl.body, &mut body_env);
+                self.break_targets.truncate(bt_len);
                 self.path_conds.truncate(saved_pcs);
                 let eff_out = self.effect;
                 super::merge_loop_exit_env(
@@ -1041,9 +1321,24 @@ impl RustLowerCtx<'_> {
                     &self.path_conds,
                 );
                 let before_env = env.clone();
-                let saved_pcs = self.path_conds.len();
                 let mut body_env = env.clone();
+                self.widen_rust_loop_assigned_consts(&lp.body, line, &mut body_env);
+                let saved_pcs = self.path_conds.len();
+                let bt_len = self.break_targets.len();
+                self.break_targets.push(RustBreakTarget {
+                    label: None,
+                    collect: false,
+                    exits: Vec::new(),
+                });
+                if let Some(lbl) = &lp.label {
+                    self.break_targets.push(RustBreakTarget {
+                        label: Some(lbl.name.ident.to_string()),
+                        collect: false,
+                        exits: Vec::new(),
+                    });
+                }
                 let _ = self.lower_block(&lp.body, &mut body_env);
+                self.break_targets.truncate(bt_len);
                 self.path_conds.truncate(saved_pcs);
                 let eff_out = self.effect;
                 super::merge_loop_exit_env(
@@ -1076,18 +1371,133 @@ impl RustLowerCtx<'_> {
                 th
             }
             Expr::Block(eb) => {
-                let mut local = env.clone();
-                let res = self.lower_block(&eb.block, &mut local).unwrap_or_else(|| {
-                    self.func
-                        .push_node(RvsdgOp::Const(ConstVal::Null), line, &self.path_conds)
-                });
-                // Propagate reassignments to outer `let mut` bindings out of the block scope.
-                for (k, v) in local {
-                    if env.contains_key(&k) {
-                        env.insert(k, v);
+                if let Some(lbl) = &eb.label {
+                    let saved_pcs = self.path_conds.len();
+                    let mut local = env.clone();
+                    self.break_targets.push(RustBreakTarget {
+                        label: Some(lbl.name.ident.to_string()),
+                        collect: true,
+                        exits: Vec::new(),
+                    });
+                    let res = self.lower_block(&eb.block, &mut local);
+                    let post_eff = self.effect;
+                    let exits = self
+                        .break_targets
+                        .pop()
+                        .map(|f| f.exits)
+                        .unwrap_or_default();
+                    if !exits.is_empty() {
+                        // Truncate path conditions accumulated inside the labeled block so an early
+                        // `if opt.is_none() { break 'blk; }` does not leak `!opt.is_none()` past `'blk:`,
+                        // and merge only the actually captured break-site environments and values!
+                        self.path_conds.truncate(saved_pcs);
+                        let unit_null = self.func.push_node(
+                            RvsdgOp::Const(ConstVal::Null),
+                            line,
+                            &self.path_conds,
+                        );
+                        let mut branches: Vec<(HashMap<String, NodeId>, NodeId, NodeId)> = exits
+                            .into_iter()
+                            .map(|(benv, beff, bval)| (benv, beff, bval.unwrap_or(unit_null)))
+                            .collect();
+                        if !rust_block_terminates(&eb.block) {
+                            branches.push((local, post_eff, res.unwrap_or(unit_null)));
+                        }
+                        let mut outer_keys: Vec<String> = env.keys().cloned().collect();
+                        outer_keys.sort();
+                        let (first_env, first_eff, first_val) = &branches[0];
+                        let mut merged_env: HashMap<String, NodeId> = outer_keys
+                            .iter()
+                            .map(|k| (k.clone(), first_env.get(k).copied().unwrap_or(env[k])))
+                            .collect();
+                        let mut merged_val = *first_val;
+                        let mut merged_eff = *first_eff;
+                        for (benv, beff, bval) in branches.iter().skip(1) {
+                            // Allocate a globally unique predicate per merge step so `>= 3` exits
+                            // and nested labeled blocks never collide or erase middle branches.
+                            let brk_cond = self.func.push_node(
+                                RvsdgOp::Unknown(format!("label_break_{}", self.func.nodes.len())),
+                                line,
+                                &self.path_conds,
+                            );
+                            for k in &outer_keys {
+                                let cur = merged_env[k];
+                                let next = benv.get(k).copied().unwrap_or(env[k]);
+                                if next != cur {
+                                    let mg = self.func.push_node(
+                                        RvsdgOp::Gamma {
+                                            cond: brk_cond,
+                                            then_val: next,
+                                            else_val: cur,
+                                            then_effect: *beff,
+                                            else_effect: merged_eff,
+                                        },
+                                        line,
+                                        &self.path_conds,
+                                    );
+                                    merged_env.insert(k.clone(), mg);
+                                }
+                            }
+                            if *bval != merged_val {
+                                merged_val = self.func.push_node(
+                                    RvsdgOp::Gamma {
+                                        cond: brk_cond,
+                                        then_val: *bval,
+                                        else_val: merged_val,
+                                        then_effect: *beff,
+                                        else_effect: merged_eff,
+                                    },
+                                    line,
+                                    &self.path_conds,
+                                );
+                            }
+                            if *beff != merged_eff {
+                                merged_eff = self.func.push_node(
+                                    RvsdgOp::Gamma {
+                                        cond: brk_cond,
+                                        then_val: unit_null,
+                                        else_val: unit_null,
+                                        then_effect: *beff,
+                                        else_effect: merged_eff,
+                                    },
+                                    line,
+                                    &self.path_conds,
+                                );
+                            }
+                        }
+                        for (k, v) in merged_env {
+                            env.insert(k, v);
+                        }
+                        self.effect = merged_eff;
+                        merged_val
+                    } else {
+                        for (k, v) in local {
+                            if env.contains_key(&k) {
+                                env.insert(k, v);
+                            }
+                        }
+                        res.unwrap_or_else(|| {
+                            self.func.push_node(
+                                RvsdgOp::Const(ConstVal::Null),
+                                line,
+                                &self.path_conds,
+                            )
+                        })
                     }
+                } else {
+                    let mut local = env.clone();
+                    let res = self.lower_block(&eb.block, &mut local).unwrap_or_else(|| {
+                        self.func
+                            .push_node(RvsdgOp::Const(ConstVal::Null), line, &self.path_conds)
+                    });
+                    // Propagate reassignments to outer `let mut` bindings out of the block scope.
+                    for (k, v) in local {
+                        if env.contains_key(&k) {
+                            env.insert(k, v);
+                        }
+                    }
+                    res
                 }
-                res
             }
             Expr::Unsafe(eu) => {
                 let mut local = env.clone();
@@ -1151,12 +1561,24 @@ impl RustLowerCtx<'_> {
                 )
             }
             Expr::Break(eb) => {
-                if let Some(e) = eb.expr.as_deref() {
-                    self.lower_expr(e, env)
-                } else {
+                let bval = eb.expr.as_deref().map(|e| self.lower_expr(e, env));
+                let lbl = eb.label.as_ref().map(|l| l.ident.to_string());
+                if let Some(target) =
+                    self.break_targets
+                        .iter_mut()
+                        .rev()
+                        .find(|t| match lbl.as_deref() {
+                            Some(name) => t.label.as_deref() == Some(name),
+                            None => t.label.is_none(),
+                        })
+                    && target.collect
+                {
+                    target.exits.push((env.clone(), self.effect, bval));
+                }
+                bval.unwrap_or_else(|| {
                     self.func
                         .push_node(RvsdgOp::Const(ConstVal::Null), line, &self.path_conds)
-                }
+                })
             }
             Expr::Struct(es) => {
                 let mut fields: Vec<(String, NodeId)> = es
@@ -1217,7 +1639,7 @@ impl RustLowerCtx<'_> {
             Expr::Try(et) => self.lower_expr(&et.expr, env),
             Expr::Await(ea) => self.lower_expr(&ea.base, env),
             Expr::Cast(ec) => self.lower_expr(&ec.expr, env),
-            Expr::Let(el) => self.lower_expr(&el.expr, env),
+            Expr::Let(el) => self.lower_rust_let_cond(el, line, env).0,
             Expr::Closure(cl) => {
                 let mut local = env.clone();
                 for (i, inp) in cl.inputs.iter().enumerate() {
@@ -1228,7 +1650,18 @@ impl RustLowerCtx<'_> {
                     );
                     self.bind_pat(inp, n, line, &mut local);
                 }
-                self.lower_expr(&cl.body, &mut local)
+                let saved_eff = self.effect;
+                let saved_pcs = self.path_conds.clone();
+                let saved_returns = std::mem::take(&mut self.func.return_nodes);
+                let saved_throws = std::mem::take(&mut self.func.throw_nodes);
+                let saved_breaks = std::mem::take(&mut self.break_targets);
+                let body_val = self.lower_expr(&cl.body, &mut local);
+                self.break_targets = saved_breaks;
+                self.func.return_nodes = saved_returns;
+                self.func.throw_nodes = saved_throws;
+                self.path_conds = saved_pcs;
+                self.effect = saved_eff;
+                body_val
             }
             Expr::Macro(em) => {
                 let mname = em
@@ -1239,10 +1672,12 @@ impl RustLowerCtx<'_> {
                     .map(|s| s.ident.to_string())
                     .unwrap_or_else(|| "macro".to_string());
                 let tok_str = em.mac.tokens.to_string();
+                let mut sorted_keys: Vec<&String> = env.keys().collect();
+                sorted_keys.sort();
                 let mut args = Vec::new();
-                for (k, &v) in env.iter() {
+                for k in sorted_keys {
                     if tok_str.contains(k.as_str()) {
-                        args.push(v);
+                        args.push(env[k]);
                     }
                 }
                 let cid = self.func.push_node(
@@ -1263,6 +1698,401 @@ impl RustLowerCtx<'_> {
                 .func
                 .push_node(RvsdgOp::Unknown("rs_expr".into()), line, &self.path_conds),
         }
+    }
+
+    fn lower_rust_let_cond(
+        &mut self,
+        el: &syn::ExprLet,
+        line: usize,
+        env: &mut HashMap<String, NodeId>,
+    ) -> (NodeId, NodeId) {
+        let scrut = self.lower_expr(&el.expr, env);
+        let cond = if rust_pat_is_none_or_err(&el.pat) {
+            self.func.push_node(
+                RvsdgOp::Unary {
+                    op: UnOp::IsNull,
+                    arg: scrut,
+                },
+                line,
+                &self.path_conds,
+            )
+        } else if rust_pat_is_some_or_ok(&el.pat) {
+            self.func.push_node(
+                RvsdgOp::Unary {
+                    op: UnOp::IsNotNull,
+                    arg: scrut,
+                },
+                line,
+                &self.path_conds,
+            )
+        } else {
+            let tag = self.func.push_node(
+                RvsdgOp::Unknown(format!("let_pat_{}", self.func.nodes.len())),
+                line,
+                &self.path_conds,
+            );
+            self.func.push_node(
+                RvsdgOp::Binary {
+                    op: BinOp::Eq,
+                    lhs: scrut,
+                    rhs: tag,
+                },
+                line,
+                &self.path_conds,
+            )
+        };
+        (cond, scrut)
+    }
+
+    fn widen_rust_loop_assigned_consts(
+        &mut self,
+        block: &syn::Block,
+        line: usize,
+        env: &mut HashMap<String, NodeId>,
+    ) {
+        let mut assigned = std::collections::BTreeSet::new();
+        collect_rust_assigned_idents_in_block(block, &mut assigned, 0);
+        for name in assigned {
+            if let Some(&prev) = env.get(&name)
+                && matches!(self.func.node(prev).op, RvsdgOp::Const(_))
+            {
+                let widened = self.func.push_node(
+                    RvsdgOp::Unknown(format!("loop_var:{name}")),
+                    line,
+                    &self.path_conds,
+                );
+                env.insert(name, widened);
+            }
+        }
+    }
+}
+
+fn collect_rust_assigned_idents_in_block(
+    block: &syn::Block,
+    out: &mut std::collections::BTreeSet<String>,
+    depth: u8,
+) {
+    if depth > 16 {
+        return;
+    }
+    for stmt in &block.stmts {
+        match stmt {
+            Stmt::Expr(e, _) => collect_rust_assigned_idents_in_expr(e, out, depth + 1),
+            Stmt::Local(l) => {
+                if let Some(init) = &l.init {
+                    collect_rust_assigned_idents_in_expr(&init.expr, out, depth + 1);
+                    if let Some((_, div)) = &init.diverge {
+                        collect_rust_assigned_idents_in_expr(div, out, depth + 1);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_rust_assigned_idents_in_expr(
+    expr: &Expr,
+    out: &mut std::collections::BTreeSet<String>,
+    depth: u8,
+) {
+    if depth > 16 {
+        return;
+    }
+    match expr {
+        Expr::Assign(a) => {
+            if let Expr::Path(ep) = a.left.as_ref()
+                && let Some(id) = ep.path.get_ident()
+            {
+                out.insert(id.to_string());
+            }
+            collect_rust_assigned_idents_in_expr(&a.right, out, depth + 1);
+        }
+        Expr::Binary(b) => {
+            let is_assign = matches!(
+                b.op,
+                SynBinOp::AddAssign(_)
+                    | SynBinOp::SubAssign(_)
+                    | SynBinOp::MulAssign(_)
+                    | SynBinOp::DivAssign(_)
+                    | SynBinOp::RemAssign(_)
+                    | SynBinOp::BitXorAssign(_)
+                    | SynBinOp::BitAndAssign(_)
+                    | SynBinOp::BitOrAssign(_)
+                    | SynBinOp::ShlAssign(_)
+                    | SynBinOp::ShrAssign(_)
+            );
+            if is_assign
+                && let Expr::Path(ep) = b.left.as_ref()
+                && let Some(id) = ep.path.get_ident()
+            {
+                out.insert(id.to_string());
+            }
+            collect_rust_assigned_idents_in_expr(&b.left, out, depth + 1);
+            collect_rust_assigned_idents_in_expr(&b.right, out, depth + 1);
+        }
+        Expr::Reference(er) if er.mutability.is_some() => {
+            if let Some(name) = expr_ident(&er.expr) {
+                out.insert(name);
+            }
+        }
+        Expr::If(ei) => {
+            collect_rust_assigned_idents_in_expr(&ei.cond, out, depth + 1);
+            collect_rust_assigned_idents_in_block(&ei.then_branch, out, depth + 1);
+            if let Some((_, alt)) = &ei.else_branch {
+                collect_rust_assigned_idents_in_expr(alt, out, depth + 1);
+            }
+        }
+        Expr::Match(em) => {
+            collect_rust_assigned_idents_in_expr(&em.expr, out, depth + 1);
+            for arm in &em.arms {
+                collect_rust_assigned_idents_in_expr(&arm.body, out, depth + 1);
+            }
+        }
+        Expr::Block(eb) => collect_rust_assigned_idents_in_block(&eb.block, out, depth + 1),
+        Expr::ForLoop(fl) => collect_rust_assigned_idents_in_block(&fl.body, out, depth + 1),
+        Expr::While(wl) => collect_rust_assigned_idents_in_block(&wl.body, out, depth + 1),
+        Expr::Loop(lp) => collect_rust_assigned_idents_in_block(&lp.body, out, depth + 1),
+        Expr::Unsafe(eu) => collect_rust_assigned_idents_in_block(&eu.block, out, depth + 1),
+        Expr::Paren(ep) => collect_rust_assigned_idents_in_expr(&ep.expr, out, depth + 1),
+        Expr::Call(c) => {
+            for a in &c.args {
+                collect_rust_assigned_idents_in_expr(a, out, depth + 1);
+            }
+        }
+        Expr::MethodCall(mc) => {
+            collect_rust_assigned_idents_in_expr(&mc.receiver, out, depth + 1);
+            for a in &mc.args {
+                collect_rust_assigned_idents_in_expr(a, out, depth + 1);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn rust_pat_is_irrefutable(pat: &Pat) -> bool {
+    match pat {
+        Pat::Wild(_) | Pat::Rest(_) => true,
+        Pat::Ident(pi) => {
+            let name = pi.ident.to_string();
+            !name.starts_with(|c: char| c.is_ascii_uppercase())
+                && pi
+                    .subpat
+                    .as_ref()
+                    .is_none_or(|(_, sub)| rust_pat_is_irrefutable(sub))
+        }
+        Pat::Paren(pp) => rust_pat_is_irrefutable(&pp.pat),
+        Pat::Reference(pr) => rust_pat_is_irrefutable(&pr.pat),
+        Pat::Type(pt) => rust_pat_is_irrefutable(&pt.pat),
+        Pat::Tuple(pt) => pt.elems.iter().all(rust_pat_is_irrefutable),
+        _ => false,
+    }
+}
+
+fn rust_pat_is_none_or_err(pat: &Pat) -> bool {
+    match pat {
+        Pat::Ident(pi) => pi.ident == "None",
+        Pat::Path(pp) => pp.path.segments.last().is_some_and(|s| s.ident == "None"),
+        Pat::TupleStruct(pt) => {
+            pt.path.segments.last().is_some_and(|s| s.ident == "Err")
+                && pt.elems.iter().all(rust_pat_is_irrefutable)
+        }
+        Pat::Paren(pp) => rust_pat_is_none_or_err(&pp.pat),
+        Pat::Reference(pr) => rust_pat_is_none_or_err(&pr.pat),
+        _ => false,
+    }
+}
+
+fn rust_pat_is_some_or_ok(pat: &Pat) -> bool {
+    match pat {
+        Pat::TupleStruct(pt) => {
+            pt.path
+                .segments
+                .last()
+                .is_some_and(|s| s.ident == "Some" || s.ident == "Ok")
+                && pt.elems.iter().all(rust_pat_is_irrefutable)
+        }
+        Pat::Paren(pp) => rust_pat_is_some_or_ok(&pp.pat),
+        Pat::Reference(pr) => rust_pat_is_some_or_ok(&pr.pat),
+        _ => false,
+    }
+}
+
+fn rust_block_terminates(block: &syn::Block) -> bool {
+    rust_block_terminates_rec(block, 0, true)
+}
+
+fn rust_block_terminates_rec(block: &syn::Block, depth: u8, allow_break: bool) -> bool {
+    if depth > 16 {
+        return false;
+    }
+    block.stmts.iter().any(|s| match s {
+        Stmt::Expr(e, _) => rust_expr_terminates_rec(e, depth + 1, allow_break),
+        Stmt::Macro(m) => m.mac.path.segments.last().is_some_and(|seg| {
+            matches!(
+                seg.ident.to_string().as_str(),
+                "panic" | "unreachable" | "todo" | "unimplemented"
+            )
+        }),
+        _ => false,
+    })
+}
+
+fn rust_expr_terminates(expr: &Expr) -> bool {
+    rust_expr_terminates_rec(expr, 0, true)
+}
+
+fn rust_block_may_break_label(block: &syn::Block, label: &str, depth: u8) -> bool {
+    if depth > 24 {
+        return true;
+    }
+    block.stmts.iter().any(|s| match s {
+        Stmt::Expr(e, _) => rust_expr_may_break_label(e, label, depth + 1),
+        Stmt::Local(l) => l.init.as_ref().is_some_and(|init| {
+            rust_expr_may_break_label(&init.expr, label, depth + 1)
+                || init
+                    .diverge
+                    .as_ref()
+                    .is_some_and(|(_, d)| rust_expr_may_break_label(d, label, depth + 1))
+        }),
+        _ => false,
+    })
+}
+
+fn rust_expr_may_break_label(expr: &Expr, label: &str, depth: u8) -> bool {
+    if depth > 24 {
+        return true;
+    }
+    match expr {
+        Expr::Break(eb) => {
+            eb.label.as_ref().is_some_and(|l| l.ident == label)
+                || eb
+                    .expr
+                    .as_ref()
+                    .is_some_and(|e| rust_expr_may_break_label(e, label, depth + 1))
+        }
+        Expr::Return(er) => er
+            .expr
+            .as_ref()
+            .is_some_and(|e| rust_expr_may_break_label(e, label, depth + 1)),
+        Expr::Block(eb) => rust_block_may_break_label(&eb.block, label, depth + 1),
+        Expr::Unsafe(eu) => rust_block_may_break_label(&eu.block, label, depth + 1),
+        Expr::Paren(ep) => rust_expr_may_break_label(&ep.expr, label, depth + 1),
+        Expr::If(ei) => {
+            rust_expr_may_break_label(&ei.cond, label, depth + 1)
+                || rust_block_may_break_label(&ei.then_branch, label, depth + 1)
+                || ei
+                    .else_branch
+                    .as_ref()
+                    .is_some_and(|(_, alt)| rust_expr_may_break_label(alt, label, depth + 1))
+        }
+        Expr::Match(em) => {
+            rust_expr_may_break_label(&em.expr, label, depth + 1)
+                || em.arms.iter().any(|a| {
+                    a.guard
+                        .as_ref()
+                        .is_some_and(|(_, g)| rust_expr_may_break_label(g, label, depth + 1))
+                        || rust_expr_may_break_label(&a.body, label, depth + 1)
+                })
+        }
+        Expr::Loop(lp) => rust_block_may_break_label(&lp.body, label, depth + 1),
+        Expr::While(wl) => {
+            rust_expr_may_break_label(&wl.cond, label, depth + 1)
+                || rust_block_may_break_label(&wl.body, label, depth + 1)
+        }
+        Expr::ForLoop(fl) => {
+            rust_expr_may_break_label(&fl.expr, label, depth + 1)
+                || rust_block_may_break_label(&fl.body, label, depth + 1)
+        }
+        Expr::Binary(b) => {
+            rust_expr_may_break_label(&b.left, label, depth + 1)
+                || rust_expr_may_break_label(&b.right, label, depth + 1)
+        }
+        Expr::Unary(u) => rust_expr_may_break_label(&u.expr, label, depth + 1),
+        Expr::Assign(a) => {
+            rust_expr_may_break_label(&a.left, label, depth + 1)
+                || rust_expr_may_break_label(&a.right, label, depth + 1)
+        }
+        Expr::Call(c) => {
+            rust_expr_may_break_label(&c.func, label, depth + 1)
+                || c.args
+                    .iter()
+                    .any(|a| rust_expr_may_break_label(a, label, depth + 1))
+        }
+        Expr::MethodCall(mc) => {
+            rust_expr_may_break_label(&mc.receiver, label, depth + 1)
+                || mc
+                    .args
+                    .iter()
+                    .any(|a| rust_expr_may_break_label(a, label, depth + 1))
+        }
+        Expr::Let(el) => rust_expr_may_break_label(&el.expr, label, depth + 1),
+        Expr::Tuple(t) => t
+            .elems
+            .iter()
+            .any(|e| rust_expr_may_break_label(e, label, depth + 1)),
+        Expr::Array(a) => a
+            .elems
+            .iter()
+            .any(|e| rust_expr_may_break_label(e, label, depth + 1)),
+        Expr::Struct(s) => {
+            s.fields
+                .iter()
+                .any(|f| rust_expr_may_break_label(&f.expr, label, depth + 1))
+                || s.rest
+                    .as_ref()
+                    .is_some_and(|r| rust_expr_may_break_label(r, label, depth + 1))
+        }
+        Expr::Field(f) => rust_expr_may_break_label(&f.base, label, depth + 1),
+        Expr::Index(i) => {
+            rust_expr_may_break_label(&i.expr, label, depth + 1)
+                || rust_expr_may_break_label(&i.index, label, depth + 1)
+        }
+        Expr::Reference(r) => rust_expr_may_break_label(&r.expr, label, depth + 1),
+        Expr::Cast(c) => rust_expr_may_break_label(&c.expr, label, depth + 1),
+        Expr::Try(t) => rust_expr_may_break_label(&t.expr, label, depth + 1),
+        Expr::Await(a) => rust_expr_may_break_label(&a.base, label, depth + 1),
+        _ => false,
+    }
+}
+
+fn rust_expr_terminates_rec(expr: &Expr, depth: u8, allow_break: bool) -> bool {
+    if depth > 16 {
+        return false;
+    }
+    match expr {
+        Expr::Return(_) => true,
+        Expr::Break(_) | Expr::Continue(_) => allow_break,
+        // A labeled block `'blk: { if c { break 'blk; } return 0; }` can exit via `break 'blk;`
+        // and fall through past a later `return`, so it does not guarantee termination.
+        Expr::Block(eb) => {
+            if let Some(lbl) = &eb.label {
+                !rust_block_may_break_label(&eb.block, &lbl.name.ident.to_string(), 0)
+                    && rust_block_terminates_rec(&eb.block, depth + 1, false)
+            } else {
+                rust_block_terminates_rec(&eb.block, depth + 1, allow_break)
+            }
+        }
+        Expr::Unsafe(eu) => rust_block_terminates_rec(&eu.block, depth + 1, allow_break),
+        Expr::Paren(ep) => rust_expr_terminates_rec(&ep.expr, depth + 1, allow_break),
+        Expr::If(ei) => ei.else_branch.as_ref().is_some_and(|(_, alt)| {
+            rust_block_terminates_rec(&ei.then_branch, depth + 1, allow_break)
+                && rust_expr_terminates_rec(alt, depth + 1, allow_break)
+        }),
+        Expr::Match(em) => {
+            !em.arms.is_empty()
+                && em
+                    .arms
+                    .iter()
+                    .all(|a| rust_expr_terminates_rec(&a.body, depth + 1, allow_break))
+        }
+        Expr::Macro(em) => em.mac.path.segments.last().is_some_and(|seg| {
+            matches!(
+                seg.ident.to_string().as_str(),
+                "panic" | "unreachable" | "todo" | "unimplemented"
+            )
+        }),
+        _ => false,
     }
 }
 
