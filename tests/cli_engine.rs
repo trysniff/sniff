@@ -1833,3 +1833,483 @@ fn since_suppresses_preexisting_contracts_across_git_renames() {
     let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(json["findings"].as_array().unwrap().len(), 0);
 }
+
+#[test]
+fn s2_checks_non_indexed_test_callers_for_keyword_spread_and_callback_overrides() {
+    let tmp = TempDir::with_prefix("sniff-s2-test-callers-").unwrap();
+    let root = tmp.path();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::create_dir_all(root.join("tests")).unwrap();
+
+    // Python:
+    // 1. `_render_type_w_subtype(..., prefix=None)` -> overridden in `tests/` via kwarg -> SUPPRESS.
+    // 2. `_render_server_default(..., repr_=True)` -> called in `tests/` omitting `repr_` -> KEEP.
+    // 3. `_spread_helper(..., flag=False)` -> called in `tests/` via `*args` -> SUPPRESS.
+    // 4. `_py_opts_helper(..., opts={})` -> mutated dict `opts["k"] = 1` in test -> SUPPRESS.
+    // 5. `_py_walrus_helper(..., flag=False)` -> comprehension walrus `[flag := True ...]` -> SUPPRESS.
+    // 6. `_py_class_shadow(..., flag=False)` -> shadowed in class body `FLAG = True` -> SUPPRESS.
+    std::fs::write(
+        root.join("src/render.py"),
+        r#"
+def _render_type_w_subtype(type_, ctx, prefix=None):
+    if prefix:
+        return f"{prefix}{type_}:{ctx}"
+    return f"{type_}:{ctx}"
+
+def _render_server_default(default, ctx, repr_=True):
+    if isinstance(default, str) and repr_:
+        return f"{ctx}:{repr(default)}"
+    return f"{ctx}:{default}"
+
+def _spread_helper(a, b, flag=False):
+    if flag:
+        return a + b + 1
+    return a + b
+
+def _py_opts_helper(a, opts={}):
+    if opts:
+        return a + 10
+    return a
+
+def _py_walrus_helper(a, flag=False):
+    if flag:
+        return a + 20
+    return a
+
+def _py_class_shadow(a, flag=False):
+    if flag:
+        return a + 30
+    return a
+
+def _py_lambda_walrus(a, flag=False):
+    if flag:
+        return a + 40
+    return a
+
+def prod_callers(t, c):
+    x1 = _render_type_w_subtype(t, c)
+    x2 = _render_type_w_subtype(t, c)
+    x3 = _render_type_w_subtype(t, c)
+    y1 = _render_server_default("a", c)
+    y2 = _render_server_default("b", c)
+    y3 = _render_server_default("c", c)
+    z1 = _spread_helper(1, 2)
+    z2 = _spread_helper(3, 4)
+    z3 = _spread_helper(5, 6)
+    o1 = _py_opts_helper(1, {})
+    o2 = _py_opts_helper(2, {})
+    o3 = _py_opts_helper(3, {})
+    w1 = _py_walrus_helper(1, False)
+    w2 = _py_walrus_helper(2, False)
+    w3 = _py_walrus_helper(3, False)
+    c1 = _py_class_shadow(1, False)
+    c2 = _py_class_shadow(2, False)
+    c3 = _py_class_shadow(3, False)
+    l1 = _py_lambda_walrus(1, False)
+    l2 = _py_lambda_walrus(2, False)
+    l3 = _py_lambda_walrus(3, False)
+    return (x1, x2, x3, y1, y2, y3, z1, z2, z3, o1, o2, o3, w1, w2, w3, c1, c2, c3, l1, l2, l3)
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("tests/test_render.py"),
+        r#"
+from src import render
+
+FLAG = False
+
+def test_external_dialect():
+    # UTF-8 string escape inside test must not trip parser
+    label = "\é"
+    assert render._render_type_w_subtype("T", label, prefix="custom_dialect.")
+
+def test_default_omitted():
+    assert render._render_server_default("x", None)
+
+def test_spread():
+    args = (1, 2, True)
+    assert render._spread_helper(*args)
+
+def test_mutated_container_and_walrus():
+    opts = {}
+    opts["strict"] = True
+    render._py_opts_helper(1, opts)
+    flag = False
+    _ = [flag := True for _ in [1]]
+    render._py_walrus_helper(1, flag)
+
+class TestClassShadow:
+    FLAG = True
+    res = render._py_class_shadow(1, FLAG)
+
+def test_lambda_walrus():
+    fn = lambda: ((FLAG := True) and render._py_lambda_walrus(1, FLAG))
+    return fn()
+"#,
+    )
+    .unwrap();
+
+    // TypeScript / TSX / JS-with-JSX:
+    // 1. `parseFlag(x, strict = false)` -> overridden in `tests/` inside JS `it(() => { ... })` -> SUPPRESS.
+    // 2. `parseTemplateFlag(x, strict = false)` -> overridden inside nested JS template `${...}` -> SUPPRESS.
+    // 3. `parseIntMode(x, mode = 1)` -> called in `it()` with variable `_1` -> SUPPRESS.
+    // 4. `parseSameLineFp` -> unlowered callback + lowered call on same line -> SUPPRESS.
+    // 5. `parseSameLineVar` -> unlowered callback passes runtime var `g` + lowered call passes `false` on same line -> SUPPRESS.
+    // 6. `parseTernaryFlag` -> ternary `cond ? parseTernaryFlag(1, true) : { a: 1 }` -> SUPPRESS.
+    // 7. `parseGenericFlag` -> TS generic call `parseGenericFlag<(x: number) => void>(1, true)` -> SUPPRESS.
+    // 8. `parseJsxFlag` & `parseJsxSelfClose` -> TSX `<Card>{a} / {parseJsxFlag(1, true)}</Card>` & `<Comp x={1} />` -> SUPPRESS.
+    // 9. `parseCrlfFlag` -> call after CRLF line-continued string `"foo \\\r\nbar"` -> SUPPRESS.
+    // 10. `parseUnaryPlus` -> `+false` coerces to `0`, NOT `false` -> SUPPRESS.
+    // 11. `parseMutatedOpts` -> `const opts = {}; opts.strict = true; parseMutatedOpts(1, opts)` -> SUPPRESS.
+    // 12. `parseClosureShadow` -> nested `helper()` before inner `const FLAG = true` -> SUPPRESS.
+    // 13. `parseJsxInPlainJs` -> plain `.js` test file containing JSX -> SUPPRESS.
+    // 14. `parseDeadFlag` -> lowered local const `f = false` + unlowered `false` + multi-line chain + interface decl -> KEEP.
+    // 15. `parseSameLineKeep` -> `const f = false; run(() => { parseSameLineKeep(1, false); }, parseSameLineKeep(1, f));` -> KEEP.
+    // 16. `Service.deadMethod` -> unrelated free call `deadMethod(1, true)` in tests must NOT refute class method -> KEEP.
+    std::fs::write(
+        root.join("src/helper.ts"),
+        r#"
+function parseFlag(x: number, strict = false): number {
+    return strict ? x * 2 : x + 1;
+}
+function parseTemplateFlag(x: number, strict = false): number {
+    return strict ? x * 5 : x + 3;
+}
+function parseIntMode(x: number, mode = 1): number {
+    return mode === 1 ? x + 1 : x * mode;
+}
+function parseSameLineFp(x: number, strict = false): number {
+    return strict ? x * 7 : x + 4;
+}
+function parseSameLineVar(x: number, strict = false): number {
+    return strict ? x * 11 : x + 6;
+}
+function parseTernaryFlag(x: number, strict = false): number {
+    return strict ? x * 13 : x + 8;
+}
+function parseGenericFlag<T>(x: number, strict = false): number {
+    return strict ? x * 17 : x + 9;
+}
+function parseJsxFlag(x: number, strict = false): number {
+    return strict ? x * 19 : x + 10;
+}
+function parseJsxSelfClose(x: number, strict = false): number {
+    return strict ? x * 23 : x + 11;
+}
+function parseCrlfFlag(x: number, strict = false): number {
+    return strict ? x * 29 : x + 12;
+}
+function parseUnaryPlus(x: number, flag: unknown = false): number {
+    return flag ? x * 41 : x + 15;
+}
+function parseMutatedOpts(x: number, opts: Record<string, boolean> = {}): number {
+    return opts.strict ? x * 43 : x + 16;
+}
+function parseClosureShadow(x: number, flag = false): number {
+    return flag ? x * 47 : x + 17;
+}
+function parseJsxInPlainJs(x: number, flag = false): number {
+    return flag ? x * 53 : x + 18;
+}
+function parseForShadow(x: number, flag = false): number {
+    return flag ? x * 59 : x + 19;
+}
+function parseOptCallMethod(x: number, flag = false): number {
+    return flag ? x * 61 : x + 20;
+}
+function parseDeadFlag(x: number, dead = false): number {
+    return dead ? x * 3 : x + 2;
+}
+function parseSameLineKeep(x: number, dead = false): number {
+    return dead ? x * 31 : x + 13;
+}
+class Service {
+    deadMethod(x: number, dead = false): number {
+        return dead ? x * 37 : x + 14;
+    }
+}
+export function runAll(s: Service): number {
+    const a = parseFlag(1, false) + parseFlag(2, false) + parseFlag(3, false);
+    const t = parseTemplateFlag(1, false) + parseTemplateFlag(2, false) + parseTemplateFlag(3, false);
+    const m = parseIntMode(1, 1) + parseIntMode(2, 1) + parseIntMode(3, 1);
+    const sl1 = parseSameLineFp(1, false) + parseSameLineFp(2, false) + parseSameLineFp(3, false);
+    const sl2 = parseSameLineVar(1, false) + parseSameLineVar(2, false) + parseSameLineVar(3, false);
+    const ter = parseTernaryFlag(1, false) + parseTernaryFlag(2, false) + parseTernaryFlag(3, false);
+    const gen = parseGenericFlag<number>(1, false) + parseGenericFlag<number>(2, false) + parseGenericFlag<number>(3, false);
+    const j1 = parseJsxFlag(1, false) + parseJsxFlag(2, false) + parseJsxFlag(3, false);
+    const j2 = parseJsxSelfClose(1, false) + parseJsxSelfClose(2, false) + parseJsxSelfClose(3, false);
+    const cr = parseCrlfFlag(1, false) + parseCrlfFlag(2, false) + parseCrlfFlag(3, false);
+    const up = parseUnaryPlus(1, false) + parseUnaryPlus(2, false) + parseUnaryPlus(3, false);
+    const mo = parseMutatedOpts(1, {}) + parseMutatedOpts(2, {}) + parseMutatedOpts(3, {});
+    const cs = parseClosureShadow(1, false) + parseClosureShadow(2, false) + parseClosureShadow(3, false);
+    const pj = parseJsxInPlainJs(1, false) + parseJsxInPlainJs(2, false) + parseJsxInPlainJs(3, false);
+    const fs = parseForShadow(1, false) + parseForShadow(2, false) + parseForShadow(3, false);
+    const oc = parseOptCallMethod(1, false) + parseOptCallMethod(2, false) + parseOptCallMethod(3, false);
+    const b = parseDeadFlag(1, false) + parseDeadFlag(2, false) + parseDeadFlag(3, false);
+    const sk = parseSameLineKeep(1, false) + parseSameLineKeep(2, false) + parseSameLineKeep(3, false);
+    const dm = s.deadMethod(1, false) + s.deadMethod(2, false) + s.deadMethod(3, false);
+    return a + t + m + sl1 + sl2 + ter + gen + j1 + j2 + cr + up + mo + cs + pj + fs + oc + b + sk + dm;
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("tests/helper.test.tsx"),
+        "declare function it(name: string, fn: () => void): void;\r\n\
+declare function run(cb: () => void, v: number): number;\r\n\
+declare function expect(x: unknown): { toEqual(v: unknown): void };\r\n\
+const SHADOW_FLAG = false;\r\n\
+interface FakeService { parseDeadFlag(x: number, dead?: boolean): number; }\r\n\
+function loweredCaller(service: FakeService, g: boolean): number {\r\n\
+    const f = false;\r\n\
+    const a = service\r\n\
+        .parseDeadFlag(1, f);\r\n\
+    run(() => { parseSameLineFp(1, true); }, parseSameLineFp(1, false));\r\n\
+    run(() => { parseSameLineVar(1, g); }, parseSameLineVar(1, false));\r\n\
+    run(() => { parseSameLineKeep(1, false); }, parseSameLineKeep(1, f));\r\n\
+    function innerShadow() { parseClosureShadow(1, SHADOW_FLAG); }\r\n\
+    const SHADOW_FLAG = true;\r\n\
+    innerShadow();\r\n\
+    for (let cb = () => parseForShadow(1, SHADOW_FLAG), SHADOW_FLAG = true; false; ) { cb(); }\r\n\
+    parseOptCallMethod?.call(null, 1, true);\r\n\
+    return a;\r\n\
+}\r\n\
+it(\"overrides strict\", () => {\r\n\
+    const nested = `a ${String(`b`)} c`;\r\n\
+    parseFlag(1, true);\r\n\
+    const interpolated = `${parseTemplateFlag(1, true)} ${nested}`;\r\n\
+    const _1 = 99;\r\n\
+    parseIntMode(1, _1);\r\n\
+    const cond = true;\r\n\
+    const ter = cond ? parseTernaryFlag(1, true) : { a: 1 };\r\n\
+    parseGenericFlag<(x: number) => void>(1, true);\r\n\
+    const el = <Card>{nested} / {parseJsxFlag(1, true)}</Card>;\r\n\
+    expect(<Comp x={1} />).toEqual(parseJsxSelfClose(1, true));\r\n\
+    const crlf = \"foo \\\r\nbar\";\r\n\
+    parseCrlfFlag(1, true);\r\n\
+    parseUnaryPlus(1, +false);\r\n\
+    const opts: Record<string, boolean> = {};\r\n\
+    opts.strict = true;\r\n\
+    parseMutatedOpts(1, opts);\r\n\
+    // Free call `deadMethod` must NOT refute class method `Service.deadMethod`.\r\n\
+    deadMethod(1, true);\r\n\
+    void [interpolated, ter, el, crlf];\r\n\
+});\r\n\
+it(\"keeps dead false\", () => {\r\n\
+    parseDeadFlag(1, false);\r\n\
+});\r\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("tests/jsx_in_js.test.js"),
+        "export function renderPlainJs() { return <Wrap>{parseJsxInPlainJs(1, true)}</Wrap>; }\n",
+    )
+    .unwrap();
+
+    // Rust:
+    // 1. `rust_dead_flag(x, flag)` -> `*r` deref + `br#"..."#` raw byte string -> KEEP.
+    // 2. `rust_macro_override(x, flag)` -> overridden inside `assert_eq!(...)` macro -> SUPPRESS.
+    // 3. `rust_turbofish_override::<T>(x, flag)` -> overridden with `fn() -> i32` turbofish -> SUPPRESS.
+    // 4. `RustSvc.assoc_override(x, flag)` -> associated fn called via `RustSvc::assoc_override(1, true)` -> SUPPRESS.
+    // 5. `rust_mod_isolated(x, flag)` -> `mod inner` does NOT inherit outer `const FLAG = false` -> SUPPRESS.
+    // 6. `rust_iflet_chain(x, flag)` -> `if let Some(f) = opt && rust_iflet_chain(1, f) > 0` shadows outer `let f = false` -> SUPPRESS.
+    // 7. `rust_macro_generic_comma(a, b, flag)` -> custom macro with generic comma `HashMap::<i32, i32>::new()` -> SUPPRESS.
+    std::fs::write(
+        root.join("src/lib.rs"),
+        r#"
+struct RustSvc;
+impl RustSvc {
+    fn assoc_override(x: i32, flag: bool) -> i32 {
+        if flag { x * 7 } else { x + 4 }
+    }
+    fn qself_override(x: i32, flag: bool) -> i32 {
+        if flag { x * 19 } else { x + 8 }
+    }
+}
+fn rust_dead_flag(x: i32, flag: bool) -> i32 {
+    if flag { x * 2 } else { x + 1 }
+}
+fn rust_macro_override(x: i32, flag: bool) -> i32 {
+    if flag { x * 3 } else { x + 2 }
+}
+fn rust_turbofish_override<T>(x: i32, flag: bool) -> i32 {
+    let _ = std::marker::PhantomData::<T>;
+    if flag { x * 5 } else { x + 3 }
+}
+fn rust_mod_isolated(x: i32, flag: bool) -> i32 {
+    if flag { x * 11 } else { x + 5 }
+}
+fn rust_iflet_chain(x: i32, flag: bool) -> i32 {
+    if flag { x * 13 } else { x + 6 }
+}
+fn rust_macro_generic_comma(_m: i32, _b: bool, flag: bool) -> i32 {
+    if flag { 17 } else { 7 }
+}
+fn rust_macro_cmp_override(_cmp: bool, flag: bool, _c2: bool, _last: bool) -> i32 {
+    if flag { 23 } else { 9 }
+}
+fn rust_const_generic_override(x: i32, flag: bool) -> i32 {
+    if flag { x * 29 } else { x + 10 }
+}
+fn rust_inner_const_override(x: i32, flag: bool) -> i32 {
+    if flag { x * 31 } else { x + 11 }
+}
+pub fn call_rust() -> i32 {
+    rust_dead_flag(1, false)
+        + rust_dead_flag(2, false)
+        + rust_dead_flag(3, false)
+        + rust_macro_override(1, false)
+        + rust_macro_override(2, false)
+        + rust_macro_override(3, false)
+        + rust_turbofish_override::<i32>(1, false)
+        + rust_turbofish_override::<i32>(2, false)
+        + rust_turbofish_override::<i32>(3, false)
+        + RustSvc::assoc_override(1, false)
+        + RustSvc::assoc_override(2, false)
+        + RustSvc::assoc_override(3, false)
+        + RustSvc::qself_override(1, false)
+        + RustSvc::qself_override(2, false)
+        + RustSvc::qself_override(3, false)
+        + rust_mod_isolated(1, false)
+        + rust_mod_isolated(2, false)
+        + rust_mod_isolated(3, false)
+        + rust_iflet_chain(1, false)
+        + rust_iflet_chain(2, false)
+        + rust_iflet_chain(3, false)
+        + rust_macro_generic_comma(1, false, false)
+        + rust_macro_generic_comma(2, false, false)
+        + rust_macro_generic_comma(3, false, false)
+        + rust_macro_cmp_override(true, false, true, false)
+        + rust_macro_cmp_override(true, false, true, false)
+        + rust_macro_cmp_override(true, false, true, false)
+        + rust_const_generic_override(1, false)
+        + rust_const_generic_override(2, false)
+        + rust_const_generic_override(3, false)
+        + rust_inner_const_override(1, false)
+        + rust_inner_const_override(2, false)
+        + rust_inner_const_override(3, false)
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("tests/rust_test.rs"),
+        r##"
+const MOD_FLAG: bool = false;
+const OUTER_TRUE: bool = true;
+
+mod inner_tests {
+    use super::other_flag as MOD_FLAG;
+    fn test_mod_isolation() {
+        let _ = super::rust_mod_isolated(1, MOD_FLAG);
+    }
+}
+
+fn run_const_generic<const MOD_FLAG: bool>() {
+    let _ = rust_const_generic_override(1, MOD_FLAG);
+}
+
+fn test_rust_deref(r: &i32, opt: Option<bool>, a: i32, b: i32) -> i32 {
+    let _raw = br#"not a call "rust_dead_flag(1, true)""#;
+    assert_eq!(rust_macro_override(1, true), 3);
+    let _ = rust_turbofish_override::<fn() -> i32>(1, true);
+    let _ = RustSvc::assoc_override(1, true);
+    let _ = <RustSvc>::qself_override(1, true);
+    {
+        let OUTER_TRUE = false;
+        let _ = OUTER_TRUE;
+        const LOCAL: bool = OUTER_TRUE;
+        let _ = rust_inner_const_override(1, LOCAL);
+    }
+    let f = false;
+    if let Some(f) = opt && rust_iflet_chain(1, f) > 0 {
+        custom_dsl!(foo => rust_macro_generic_comma(HashMap::<i32, i32>::new(), false, true));
+        custom_dsl!(bar => rust_macro_cmp_override(a < b, true, a > b, false));
+    }
+    custom_dsl!(keep => rust_dead_flag(a < b, false));
+    rust_dead_flag(*r, f)
+}
+"##,
+    )
+    .unwrap();
+
+    let out = run_sniff(
+        root,
+        &[
+            "--skip-dotenv",
+            "--offline",
+            "--check",
+            "slop",
+            "--format",
+            "json",
+            ".",
+        ],
+        &[],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let s2_funcs: Vec<&str> = json["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| f["kind"] == "s2-constant-plumbed-param")
+        .filter_map(|f| f["function"].as_str())
+        .collect();
+    for suppressed in [
+        "_render_type_w_subtype",
+        "_spread_helper",
+        "_py_opts_helper",
+        "_py_walrus_helper",
+        "_py_class_shadow",
+        "_py_lambda_walrus",
+        "parseFlag",
+        "parseTemplateFlag",
+        "parseIntMode",
+        "parseSameLineFp",
+        "parseSameLineVar",
+        "parseTernaryFlag",
+        "parseGenericFlag",
+        "parseJsxFlag",
+        "parseJsxSelfClose",
+        "parseCrlfFlag",
+        "parseUnaryPlus",
+        "parseMutatedOpts",
+        "parseClosureShadow",
+        "parseJsxInPlainJs",
+        "parseForShadow",
+        "parseOptCallMethod",
+        "rust_macro_override",
+        "rust_turbofish_override",
+        "RustSvc.assoc_override",
+        "RustSvc.qself_override",
+        "rust_mod_isolated",
+        "rust_iflet_chain",
+        "rust_macro_generic_comma",
+        "rust_macro_cmp_override",
+        "rust_const_generic_override",
+        "rust_inner_const_override",
+    ] {
+        assert!(
+            !s2_funcs.contains(&suppressed),
+            "test caller override for `{suppressed}` must suppress S2: {s2_funcs:?}"
+        );
+    }
+    for kept in [
+        "_render_server_default",
+        "parseDeadFlag",
+        "parseSameLineKeep",
+        "Service.deadMethod",
+        "rust_dead_flag",
+    ] {
+        assert!(
+            s2_funcs.contains(&kept),
+            "genuine S2 finding `{kept}` must be preserved: {s2_funcs:?}"
+        );
+    }
+}
