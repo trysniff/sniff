@@ -329,6 +329,24 @@ class BundleTests(unittest.TestCase):
 
                 bounded_zip_read(zf, "manifest.json", 4)
 
+    def test_sbom_normalizes_cargo_slash_licenses_and_crates_io_download_url(self):
+        from sbom import normalize_spdx_license
+
+        self.assertEqual(normalize_spdx_license("Apache-2.0/MIT"), "Apache-2.0 OR MIT")
+        self.assertEqual(normalize_spdx_license("Unlicense/MIT"), "Unlicense OR MIT")
+        self.assertEqual(normalize_spdx_license("MIT / Apache-2.0"), "MIT OR Apache-2.0")
+        self.assertEqual(normalize_spdx_license(None), "NOASSERTION")
+
+        meta_slash = json.loads(json.dumps(METADATA))
+        meta_slash["packages"][1]["license"] = "Apache-2.0/MIT"
+        sbom = source_sbom(meta_slash, LOCK, COMMIT, TARGET, 0, "bin/sniff", "f" * 64)
+        dep = next(p for p in sbom["packages"] if p["name"] == "dep")
+        self.assertEqual(dep["licenseDeclared"], "Apache-2.0 OR MIT")
+        self.assertEqual(
+            dep["downloadLocation"],
+            "https://static.crates.io/crates/dep/dep-1.0.0.crate",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

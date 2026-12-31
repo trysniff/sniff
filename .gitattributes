@@ -1,1 +1,4 @@
 *.patch text eol=lf
+*.sh text eol=lf
+npm/sniff/bin/sniff.js text eol=lf
+tools/**/*.py text eol=lf
