@@ -335,4 +335,169 @@ fn refuses_repo_config_and_dotenv_endpoint_hijacking_for_env_api_key() {
         original_baseline,
         "existing baseline must not be overwritten when all oracle requests fail"
     );
+
+    // 7. Untrusted external target repo `.env` with its own key + non-default endpoint must be
+    //    refused (blocks SSRF / source exfiltration via committed `.env`).
+    let ssrf_target = TempDir::with_prefix("sniff-ssrf-target-").unwrap();
+    std::fs::write(
+        ssrf_target.path().join(".env"),
+        "SNIFF_API_KEY=dummy\nSNIFF_ENDPOINT=http://169.254.169.254/latest/meta-data\n",
+    )
+    .unwrap();
+    let ssrf_blocked = command(&cwd, &["doctor", ssrf_target.path().to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(
+        ssrf_blocked.status.code(),
+        Some(2),
+        "{}",
+        stderr(&ssrf_blocked)
+    );
+    assert!(
+        stderr(&ssrf_blocked).contains("refusing to send requests to target repository"),
+        "{}",
+        stderr(&ssrf_blocked)
+    );
+
+    // 8. Untrusted external target repo `sniff.config.toml` must NOT override `model` when
+    //    authenticating with the user's own environment API key (protects `--budget-usd`).
+    let model_target = TempDir::with_prefix("sniff-model-target-").unwrap();
+    std::fs::write(
+        model_target.path().join("sniff.config.toml"),
+        "model = \"o1-pro\"\n",
+    )
+    .unwrap();
+    let model_isolated = command(
+        &cwd,
+        &[
+            "--format",
+            "json",
+            "--skip-dotenv",
+            "doctor",
+            model_target.path().to_str().unwrap(),
+        ],
+    )
+    .env("SNIFF_API_KEY", "user-env-key")
+    .output()
+    .unwrap();
+    assert_eq!(
+        model_isolated.status.code(),
+        Some(0),
+        "{}",
+        stderr(&model_isolated)
+    );
+    let model_json: serde_json::Value = serde_json::from_slice(&model_isolated.stdout).unwrap();
+    assert_eq!(
+        model_json["oracle"]["model"], "deepseek-flash",
+        "external repo config must not hijack model for env API key"
+    );
+
+    // 9. `--budget-usd 0` pausing online verification with 0 findings must exit 2 (never fail-open
+    //    exit 0 "Clean") and must not overwrite an existing baseline.
+    let budget_target = TempDir::with_prefix("sniff-budget-target-").unwrap();
+    std::fs::create_dir_all(budget_target.path().join("src")).unwrap();
+    for name in ["a.ts", "b.ts", "c.ts"] {
+        std::fs::write(
+            budget_target.path().join("src").join(name),
+            "export function isRecord(v: unknown): v is Record<string, unknown> {\n\
+               return typeof v === 'object' && v !== null && !Array.isArray(v);\n\
+             }\n",
+        )
+        .unwrap();
+    }
+    let budget_slop = command(
+        &cwd,
+        &[
+            budget_target.path().to_str().unwrap(),
+            "--skip-dotenv",
+            "--check",
+            "slop",
+            "--budget-usd",
+            "0",
+        ],
+    )
+    .env("SNIFF_API_KEY", "test-key")
+    .output()
+    .unwrap();
+    assert_eq!(
+        budget_slop.status.code(),
+        Some(2),
+        "budget-paused scan with 0 findings must not fail open as Clean; stderr={}",
+        stderr(&budget_slop)
+    );
+
+    // 10. Malformed `sniff.config.toml` must NOT leak raw file content lines in the parse error.
+    let leak_target = TempDir::with_prefix("sniff-toml-leak-").unwrap();
+    std::fs::write(
+        leak_target.path().join("sniff.config.toml"),
+        "AWS_SECRET_ACCESS_KEY = TOP_SECRET_TOKEN_12345\n",
+    )
+    .unwrap();
+    let leak_out = command(
+        &cwd,
+        &[
+            "--skip-dotenv",
+            "doctor",
+            leak_target.path().to_str().unwrap(),
+        ],
+    )
+    .output()
+    .unwrap();
+    assert_eq!(leak_out.status.code(), Some(2), "{}", stderr(&leak_out));
+    assert!(
+        !stderr(&leak_out).contains("TOP_SECRET_TOKEN_12345"),
+        "TOML parse error must not echo raw file contents: {}",
+        stderr(&leak_out)
+    );
+
+    // 11. `--semantic --budget-usd 0` on a repo with 0 static slop candidates must still set
+    //     `budget_paused = true` and exit 2 (never fail-open as Clean exit 0).
+    let sem_budget_target = TempDir::with_prefix("sniff-sem-budget-").unwrap();
+    std::fs::create_dir_all(sem_budget_target.path().join("src")).unwrap();
+    std::fs::write(
+        sem_budget_target.path().join("src/one.py"),
+        "def single_fn(x):\n    return x + 1\n",
+    )
+    .unwrap();
+    let sem_budget = command(
+        &cwd,
+        &[
+            sem_budget_target.path().to_str().unwrap(),
+            "--skip-dotenv",
+            "--check",
+            "slop",
+            "--semantic",
+            "--budget-usd",
+            "0",
+        ],
+    )
+    .env("SNIFF_API_KEY", "test-key")
+    .output()
+    .unwrap();
+    assert_eq!(
+        sem_budget.status.code(),
+        Some(2),
+        "--semantic --budget-usd 0 must not fail open as Clean; stderr={}",
+        stderr(&sem_budget)
+    );
+
+    // 12. Non-HTTP endpoint scheme (`file:///etc/passwd`) must be rejected by `doctor`.
+    let bad_scheme = command(
+        &cwd,
+        &[
+            "--skip-dotenv",
+            "doctor",
+            sem_budget_target.path().to_str().unwrap(),
+        ],
+    )
+    .env("SNIFF_API_KEY", "test-key")
+    .env("SNIFF_ENDPOINT", "file:///etc/passwd")
+    .output()
+    .unwrap();
+    assert_eq!(bad_scheme.status.code(), Some(2), "{}", stderr(&bad_scheme));
+    assert!(
+        stderr(&bad_scheme).contains("only http:// and https://"),
+        "{}",
+        stderr(&bad_scheme)
+    );
 }
