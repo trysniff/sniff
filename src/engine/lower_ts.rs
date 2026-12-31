@@ -774,6 +774,7 @@ fn lower_ts_function(
                 type_nullable,
                 type_can_be_null,
                 type_can_be_undefined,
+                is_kwonly: false,
             },
             start_line,
             &[],
@@ -922,6 +923,12 @@ struct TsLowerCtx<'a> {
 impl TsLowerCtx<'_> {
     fn line_of(&self, span: oxc_span::Span) -> usize {
         offset_to_line(self.starts, span.start as usize)
+    }
+
+    fn end_line_of(&self, span: oxc_span::Span) -> usize {
+        let start = span.start as usize;
+        let end = (span.end as usize).saturating_sub(1).max(start);
+        offset_to_line(self.starts, end)
     }
 
     fn lower_stmts(&mut self, stmts: &[Statement<'_>], env: &mut HashMap<String, NodeId>) {
@@ -1152,7 +1159,8 @@ impl TsLowerCtx<'_> {
                 self.break_targets.pop();
                 self.path_conds.truncate(saved_pcs);
                 let eff_out = self.effect;
-                self.merge_loop_exit_env(&before_env, env, rhs, eff_in, eff_out, line);
+                let exit_line = self.end_line_of(f.span).max(line);
+                self.merge_loop_exit_env(&before_env, env, rhs, eff_in, eff_out, exit_line);
                 self.effect = self.func.push_node(
                     RvsdgOp::Theta {
                         cond: rhs,
@@ -1196,7 +1204,8 @@ impl TsLowerCtx<'_> {
                 self.break_targets.pop();
                 self.path_conds.truncate(saved_pcs);
                 let eff_out = self.effect;
-                self.merge_loop_exit_env(&before_env, env, rhs, eff_in, eff_out, line);
+                let exit_line = self.end_line_of(f.span).max(line);
+                self.merge_loop_exit_env(&before_env, env, rhs, eff_in, eff_out, exit_line);
                 self.effect = self.func.push_node(
                     RvsdgOp::Theta {
                         cond: rhs,
@@ -1287,7 +1296,8 @@ impl TsLowerCtx<'_> {
                 }
                 self.path_conds.truncate(saved_pcs);
                 let eff_out = self.effect;
-                self.merge_loop_exit_env(&before_env, env, cond, eff_in, eff_out, line);
+                let exit_line = self.end_line_of(f.span).max(line);
+                self.merge_loop_exit_env(&before_env, env, cond, eff_in, eff_out, exit_line);
                 self.effect = self.func.push_node(
                     RvsdgOp::Theta {
                         cond,
@@ -1324,7 +1334,8 @@ impl TsLowerCtx<'_> {
                 self.break_targets.pop();
                 self.path_conds.truncate(saved_pcs);
                 let eff_out = self.effect;
-                self.merge_loop_exit_env(&before_env, env, cond, eff_in, eff_out, line);
+                let exit_line = self.end_line_of(w.span).max(line);
+                self.merge_loop_exit_env(&before_env, env, cond, eff_in, eff_out, exit_line);
                 if is_while_true && let Some(break_guard) = find_single_ts_break_guard(&w.body) {
                     let exit_cond = self.lower_expr(break_guard, env);
                     self.path_conds.push(PathCond {
@@ -1358,7 +1369,8 @@ impl TsLowerCtx<'_> {
                 self.break_targets.pop();
                 let cond = self.lower_expr(&dw.test, env);
                 let eff_out = self.effect;
-                self.merge_loop_exit_env(&before_env, env, cond, eff_in, eff_out, line);
+                let exit_line = self.end_line_of(dw.span).max(line);
+                self.merge_loop_exit_env(&before_env, env, cond, eff_in, eff_out, exit_line);
                 self.effect = self.func.push_node(
                     RvsdgOp::Theta {
                         cond,
@@ -2425,20 +2437,28 @@ impl TsLowerCtx<'_> {
                     ),
                     _ => ("<new>".to_string(), None),
                 };
-                let args: Vec<NodeId> = ne
-                    .arguments
-                    .iter()
-                    .filter_map(|a| match a {
-                        Argument::SpreadElement(sp) => Some(self.lower_expr(&sp.argument, env)),
-                        other => other.as_expression().map(|e| self.lower_expr(e, env)),
-                    })
-                    .collect();
+                let mut args: Vec<NodeId> = Vec::with_capacity(ne.arguments.len());
+                let mut kwargs: Vec<(String, NodeId)> = Vec::new();
+                for a in &ne.arguments {
+                    match a {
+                        Argument::SpreadElement(sp) => {
+                            let sid = self.lower_expr(&sp.argument, env);
+                            args.push(sid);
+                            kwargs.push(("_spread".to_string(), sid));
+                        }
+                        other => {
+                            if let Some(e) = other.as_expression() {
+                                args.push(self.lower_expr(e, env));
+                            }
+                        }
+                    }
+                }
                 let cid = self.func.push_node(
                     RvsdgOp::Call {
                         callee,
                         receiver,
                         args,
-                        kwargs: Vec::new(),
+                        kwargs,
                         effect_in: self.effect,
                     },
                     line,
@@ -3020,14 +3040,22 @@ impl TsLowerCtx<'_> {
         };
         let prev_chain = self.in_chain_expr;
         self.in_chain_expr = false;
-        let args: Vec<NodeId> = c
-            .arguments
-            .iter()
-            .filter_map(|a| match a {
-                Argument::SpreadElement(sp) => Some(self.lower_expr(&sp.argument, env)),
-                other => other.as_expression().map(|e| self.lower_expr(e, env)),
-            })
-            .collect();
+        let mut args: Vec<NodeId> = Vec::with_capacity(c.arguments.len());
+        let mut call_kwargs: Vec<(String, NodeId)> = Vec::new();
+        for a in &c.arguments {
+            match a {
+                Argument::SpreadElement(sp) => {
+                    let sid = self.lower_expr(&sp.argument, env);
+                    args.push(sid);
+                    call_kwargs.push(("_spread".to_string(), sid));
+                }
+                other => {
+                    if let Some(e) = other.as_expression() {
+                        args.push(self.lower_expr(e, env));
+                    }
+                }
+            }
+        }
         self.in_chain_expr = prev_chain;
         // Note: JS/TS `String.prototype.substring(start, end)` clamps negative indices to `0`
         // (ECMAScript §22.1.3.25) and never slices from the end like `slice(0, -1)`.
@@ -3066,7 +3094,7 @@ impl TsLowerCtx<'_> {
                 callee: callee.clone(),
                 receiver,
                 args: args.clone(),
-                kwargs: Vec::new(),
+                kwargs: call_kwargs,
                 effect_in: self.effect,
             },
             line,

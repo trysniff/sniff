@@ -1522,9 +1522,10 @@ fn lower_py_function(
     let all_args = args
         .posonlyargs
         .iter()
-        .chain(args.args.iter())
-        .chain(args.kwonlyargs.iter());
-    for arg in all_args {
+        .map(|a| (a, false))
+        .chain(args.args.iter().map(|a| (a, false)))
+        .chain(args.kwonlyargs.iter().map(|a| (a, true)));
+    for (arg, is_kwonly) in all_args {
         let pname = arg.def.arg.to_string();
         if owner_class.is_some() && param_index == 0 && (pname == "self" || pname == "cls") {
             let id = func.push_node(RvsdgOp::Unknown(pname.clone()), start_line, &[]);
@@ -1552,6 +1553,7 @@ fn lower_py_function(
                 type_nullable,
                 type_can_be_null: type_nullable,
                 type_can_be_undefined: false,
+                is_kwonly,
             },
             start_line,
             &[],
@@ -1676,6 +1678,14 @@ struct PyLowerCtx<'a> {
 impl PyLowerCtx<'_> {
     fn line_of(&self, range: rustpython_ast::text_size::TextRange) -> usize {
         offset_to_line(self.starts, u32::from(range.start()) as usize)
+    }
+
+    fn end_line_of(&self, range: rustpython_ast::text_size::TextRange) -> usize {
+        let start = u32::from(range.start()) as usize;
+        let end = (u32::from(range.end()) as usize)
+            .saturating_sub(1)
+            .max(start);
+        offset_to_line(self.starts, end)
     }
 
     fn lower_stmts(&mut self, stmts: &[Stmt], env: &mut HashMap<String, NodeId>) {
@@ -1922,7 +1932,13 @@ impl PyLowerCtx<'_> {
                 self.path_conds.truncate(saved_pcs);
                 let eff_out = self.effect;
                 let body_env = env.clone();
-                self.merge_loop_exit_env(&before_env, env, cond, eff_in, eff_out, line);
+                let body_end_line = w
+                    .body
+                    .last()
+                    .map(|s| self.end_line_of(s.range()))
+                    .unwrap_or(line)
+                    .max(line);
+                self.merge_loop_exit_env(&before_env, env, cond, eff_in, eff_out, body_end_line);
                 if !w.orelse.is_empty() {
                     let orelse_guard = self.func.push_node(
                         RvsdgOp::Unknown("loop_else".into()),
@@ -2905,19 +2921,23 @@ impl PyLowerCtx<'_> {
                         &self.path_conds,
                     );
                 }
-                let args: Vec<NodeId> = c.args.iter().map(|a| self.lower_expr(a, env)).collect();
-                let kwargs: Vec<(String, NodeId)> = c
-                    .keywords
-                    .iter()
-                    .map(|kw| {
-                        let kname = kw
-                            .arg
-                            .as_ref()
-                            .map(|a| a.to_string())
-                            .unwrap_or_else(|| "**".to_string());
-                        (kname, self.lower_expr(&kw.value, env))
-                    })
-                    .collect();
+                let mut args: Vec<NodeId> = Vec::with_capacity(c.args.len());
+                let mut kwargs: Vec<(String, NodeId)> = Vec::with_capacity(c.keywords.len());
+                for a in &c.args {
+                    let aid = self.lower_expr(a, env);
+                    args.push(aid);
+                    if matches!(a, Expr::Starred(_)) {
+                        kwargs.push(("*".to_string(), aid));
+                    }
+                }
+                for kw in &c.keywords {
+                    let kname = kw
+                        .arg
+                        .as_ref()
+                        .map(|a| a.to_string())
+                        .unwrap_or_else(|| "**".to_string());
+                    kwargs.push((kname, self.lower_expr(&kw.value, env)));
+                }
                 // Dict `.get("k")` lowers directly to safe `ObjGet` for deforestation!
                 // When a default argument is provided (`d.get("next", {})` or `d.get("k", fallback)`),
                 // lower non-None defaults via `NullCoalesce` so both non-None literals and non-null
@@ -3469,7 +3489,12 @@ impl PyLowerCtx<'_> {
         self.path_conds.truncate(saved_pcs);
         let eff_out = self.effect;
         let body_env = env.clone();
-        self.merge_loop_exit_env(&before_env, env, iter_node, eff_in, eff_out, line);
+        let body_end_line = body
+            .last()
+            .map(|s| self.end_line_of(s.range()))
+            .unwrap_or(line)
+            .max(line);
+        self.merge_loop_exit_env(&before_env, env, iter_node, eff_in, eff_out, body_end_line);
         if !orelse.is_empty() {
             let orelse_guard =
                 self.func

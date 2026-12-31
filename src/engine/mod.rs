@@ -140,6 +140,8 @@ pub(crate) enum RvsdgOp {
         type_can_be_null: bool,
         #[serde(default)]
         type_can_be_undefined: bool,
+        #[serde(default)]
+        is_kwonly: bool,
     },
     Const(ConstVal),
     Unknown(String),

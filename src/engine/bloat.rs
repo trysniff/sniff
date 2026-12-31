@@ -65,9 +65,13 @@ pub(crate) fn detect_b1_control_flag_spaghetti(
         return None;
     }
 
-    // Build reverse-use table: node_id -> list of (consumer_node_id, is_control_only_use).
+    // Build reverse-use table: node_id -> branch header lines where it acts as a control condition.
+    // Separate explicit `Gamma`/`Theta` headers from `path_conds` body statements so a tall
+    // `if found: ... else: ...` immediately after a loop measures distance to the `if` header
+    // rather than distance to the bottom of the `else` body.
     let mut non_control_escape = HashSet::<NodeId>::new();
     let mut control_use_lines: HashMap<NodeId, Vec<usize>> = HashMap::new();
+    let mut path_cond_lines: HashMap<NodeId, BTreeSet<usize>> = HashMap::new();
 
     for &(id, _, _) in &func.return_nodes {
         non_control_escape.insert(id);
@@ -84,7 +88,7 @@ pub(crate) fn detect_b1_control_flag_spaghetti(
         });
         for pc in &n.path_conds {
             if !in_cleanup_handler {
-                control_use_lines.entry(pc.cond).or_default().push(n.line);
+                path_cond_lines.entry(pc.cond).or_default().insert(n.line);
             }
         }
         match &n.op {
@@ -116,6 +120,14 @@ pub(crate) fn detect_b1_control_flag_spaghetti(
                 // Boolean combinators do NOT themselves prove a control-only use; their own
                 // consumers determine whether they escape as data (`return a || b`) or feed a
                 // real `Gamma`/`Theta`/`path_conds` branch.
+            }
+            RvsdgOp::Binary {
+                op: BinOp::Eq | BinOp::Ne,
+                lhs,
+                rhs,
+            } if is_bool_literal_cmp(func, *lhs, *rhs) => {
+                // Comparing a flag against `true`/`false` (`flag === true`, `flag == False`) is
+                // a boolean combinator, not a non-control data escape.
             }
             RvsdgOp::Unary { arg, .. } => {
                 non_control_escape.insert(*arg);
@@ -187,6 +199,25 @@ pub(crate) fn detect_b1_control_flag_spaghetti(
         }
     }
 
+    // Fold `path_conds` lines into contiguous block start lines (preserving effect-only `if flag:`
+    // branches that emit no `Gamma` while avoiding measuring the bottom of an `if`/`else` body).
+    for (cid, pc_lines) in path_cond_lines {
+        let existing = control_use_lines.entry(cid).or_default();
+        let mut prev_line: Option<usize> = None;
+        for line in pc_lines {
+            let starts_new_block = prev_line.is_none_or(|p| line > p.saturating_add(3));
+            prev_line = Some(line);
+            if starts_new_block {
+                let covered_by_header = existing
+                    .iter()
+                    .any(|&h| line >= h && line <= h.saturating_add(3));
+                if !covered_by_header {
+                    existing.push(line);
+                }
+            }
+        }
+    }
+
     // Propagate `non_control_escape` backward through boolean combinators (`!`, `&&`, `||`,
     // `Truthy`) and pure-bool `Gamma` nodes so `return flag_a || flag_b` marks both flags as
     // escaping data instead of control-only spaghetti.
@@ -206,6 +237,18 @@ pub(crate) fn detect_b1_control_flag_spaghetti(
                 lhs,
                 rhs,
             } => {
+                if non_control_escape.insert(*lhs) {
+                    escape_queue.push_back(*lhs);
+                }
+                if non_control_escape.insert(*rhs) {
+                    escape_queue.push_back(*rhs);
+                }
+            }
+            RvsdgOp::Binary {
+                op: BinOp::Eq | BinOp::Ne,
+                lhs,
+                rhs,
+            } if is_bool_literal_cmp(func, *lhs, *rhs) => {
                 if non_control_escape.insert(*lhs) {
                     escape_queue.push_back(*lhs);
                 }
@@ -249,6 +292,14 @@ pub(crate) fn detect_b1_control_flag_spaghetti(
                 bool_wrappers.entry(*lhs).or_default().push(other.id);
                 bool_wrappers.entry(*rhs).or_default().push(other.id);
             }
+            RvsdgOp::Binary {
+                op: BinOp::Eq | BinOp::Ne,
+                lhs,
+                rhs,
+            } if is_bool_literal_cmp(func, *lhs, *rhs) => {
+                bool_wrappers.entry(*lhs).or_default().push(other.id);
+                bool_wrappers.entry(*rhs).or_default().push(other.id);
+            }
             _ => {}
         }
     }
@@ -262,23 +313,32 @@ pub(crate) fn detect_b1_control_flag_spaghetti(
         if let RvsdgOp::Gamma {
             then_val, else_val, ..
         } = &n.op
-            && is_pure_bool_expr(func, *then_val, 4)
-            && is_pure_bool_expr(func, *else_val, 4)
+            && is_pure_bool_expr(func, *then_val, 16)
+            && is_pure_bool_expr(func, *else_val, 16)
         {
             bool_gamma_ids.push(n.id);
             bool_gamma_set.insert(n.id);
         }
     }
-    // Union-Find over pure-bool Gammas connected via `then_val` / `else_val` (same SSA variable).
+    // Union-Find (with path compression) over pure-bool Gammas connected via `then_val` / `else_val`.
     let mut uf: HashMap<NodeId, NodeId> = bool_gamma_ids.iter().map(|&id| (id, id)).collect();
-    fn uf_find(uf: &mut HashMap<NodeId, NodeId>, mut x: NodeId) -> NodeId {
-        while let Some(&p) = uf.get(&x) {
-            if p == x {
+    fn uf_find(uf: &mut HashMap<NodeId, NodeId>, x: NodeId) -> NodeId {
+        let mut root = x;
+        while let Some(&p) = uf.get(&root) {
+            if p == root {
                 break;
             }
-            x = p;
+            root = p;
         }
-        x
+        let mut cur = x;
+        while let Some(&p) = uf.get(&cur) {
+            if p == root {
+                break;
+            }
+            uf.insert(cur, root);
+            cur = p;
+        }
+        root
     }
     for &gid in &bool_gamma_ids {
         if let RvsdgOp::Gamma {
@@ -304,6 +364,44 @@ pub(crate) fn detect_b1_control_flag_spaghetti(
         }
     }
 
+    // Recursively find the deepest assignment line across a boolean Gamma chain so loop-exit /
+    // nested `if` Gammas stamped at block headers reflect the actual flag mutation line inside
+    // sequential search loops (`for x in items: if check(x): ...; found = True; break; if found:`).
+    fn effective_gamma_def_line(
+        func: &RvsdgFunction,
+        nid: NodeId,
+        visited: &mut HashSet<NodeId>,
+        depth: usize,
+    ) -> usize {
+        let n = func.node(nid);
+        let mut best = n.line;
+        if depth >= 16 || !visited.insert(nid) {
+            return best;
+        }
+        if let RvsdgOp::Gamma {
+            cond,
+            then_val,
+            else_val,
+            ..
+        } = &n.op
+        {
+            best = best.max(func.node(*cond).line);
+            best = best.max(effective_gamma_def_line(
+                func,
+                *then_val,
+                visited,
+                depth + 1,
+            ));
+            best = best.max(effective_gamma_def_line(
+                func,
+                *else_val,
+                visited,
+                depth + 1,
+            ));
+        }
+        best
+    }
+
     // Group qualifying flag chains by distinct root variable.
     let mut root_earliest_line: HashMap<NodeId, usize> = HashMap::new();
     let mut max_span = 0usize;
@@ -313,8 +411,9 @@ pub(crate) fn detect_b1_control_flag_spaghetti(
             continue;
         }
         let n = func.node(gid);
+        let def_line = effective_gamma_def_line(func, gid, &mut HashSet::new(), 0);
         // Check that this flag controls a real branch at least 3 lines after its definition
-        // (either directly or transitively through non-escaping `Not`/`Truthy`/`And`/`Or` wrappers).
+        // (either directly or transitively through non-escaping `Not`/`Truthy`/`And`/`Or`/`== bool` wrappers).
         let mut distant_use = 0usize;
         let mut visited_use = HashSet::<NodeId>::new();
         let mut use_queue: VecDeque<(NodeId, usize)> = VecDeque::new();
@@ -323,8 +422,8 @@ pub(crate) fn detect_b1_control_flag_spaghetti(
         while let Some((uid, depth)) = use_queue.pop_front() {
             if let Some(lines) = control_use_lines.get(&uid) {
                 for &ul in lines {
-                    if ul >= n.line + 3 {
-                        distant_use = distant_use.max(ul - n.line);
+                    if ul >= def_line + 3 {
+                        distant_use = distant_use.max(ul - def_line);
                     }
                 }
             }
@@ -383,6 +482,11 @@ pub(crate) fn detect_b1_control_flag_spaghetti(
         });
     }
     None
+}
+
+fn is_bool_literal_cmp(func: &RvsdgFunction, lhs: NodeId, rhs: NodeId) -> bool {
+    matches!(func.node(lhs).op, RvsdgOp::Const(ConstVal::Bool(_)))
+        || matches!(func.node(rhs).op, RvsdgOp::Const(ConstVal::Bool(_)))
 }
 
 fn is_pure_bool_expr(func: &RvsdgFunction, id: NodeId, depth: usize) -> bool {
@@ -452,6 +556,8 @@ pub(crate) fn detect_b2_mixed_concerns(
         callee: String,
         data_nodes: HashSet<NodeId>,
         lines: BTreeSet<usize>,
+        self_fields: HashSet<String>,
+        mutates_self: bool,
     }
 
     // Compute backward pure-data slice for each root (excluding `EffectToken`, `Param`, and `Const`
@@ -463,6 +569,7 @@ pub(crate) fn detect_b2_mixed_concerns(
         queue.push_back(*root_id);
         let mut data_nodes = HashSet::<NodeId>::new();
         let mut lines = BTreeSet::<usize>::new();
+        let mut self_fields = HashSet::<String>::new();
 
         while let Some(cur) = queue.pop_front() {
             if !visited.insert(cur) {
@@ -471,6 +578,11 @@ pub(crate) fn detect_b2_mixed_concerns(
             let node = func.node(cur);
             match &node.op {
                 RvsdgOp::EffectToken | RvsdgOp::Param { .. } | RvsdgOp::Const(_) => continue,
+                RvsdgOp::ObjGet { base, field, .. } if is_self_or_this(func, *base) => {
+                    self_fields.insert(field.clone());
+                    data_nodes.insert(cur);
+                    lines.insert(node.line);
+                }
                 _ => {
                     data_nodes.insert(cur);
                     lines.insert(node.line);
@@ -485,11 +597,65 @@ pub(crate) fn detect_b2_mixed_concerns(
                 callee: callee.clone(),
                 data_nodes,
                 lines,
+                self_fields,
+                mutates_self: false,
             });
         }
     }
     if slices.len() < 3 {
         return None;
+    }
+
+    // Collect actual `self`/`this` mutations (`EffectKind::MutateObj`) across TS, Python, and Rust
+    // (including `ObjGet` targets like Rust `self.state += x` or Python `del self.field`), plus
+    // their backward data slices, and attach each mutation to any effect slice that overlaps it
+    // in source span or shares data nodes with it.
+    let mut self_mutations: Vec<(usize, Option<String>, HashSet<NodeId>)> = Vec::new();
+    for n in &func.nodes {
+        if let RvsdgOp::Effect {
+            kind: EffectKind::MutateObj,
+            args,
+            ..
+        } = &n.op
+            && let Some(&target_id) = args.first()
+            && let Some(opt_field) = self_or_this_root_field(func, target_id)
+        {
+            let mut mut_nodes = HashSet::<NodeId>::new();
+            let mut mqueue = VecDeque::new();
+            for &aid in args.iter().skip(1) {
+                mqueue.push_back(aid);
+            }
+            while let Some(cur) = mqueue.pop_front() {
+                if !mut_nodes.insert(cur) {
+                    continue;
+                }
+                let mn = func.node(cur);
+                if matches!(
+                    mn.op,
+                    RvsdgOp::EffectToken | RvsdgOp::Param { .. } | RvsdgOp::Const(_)
+                ) {
+                    continue;
+                }
+                for dep in data_operands(&mn.op) {
+                    mqueue.push_back(dep);
+                }
+            }
+            self_mutations.push((n.line, opt_field, mut_nodes));
+        }
+    }
+    for slice in &mut slices {
+        let lo = *slice.lines.iter().next().unwrap_or(&0);
+        let hi = *slice.lines.iter().next_back().unwrap_or(&0);
+        for (mline, opt_field, mut_nodes) in &self_mutations {
+            let in_span = lo <= *mline && *mline <= hi;
+            let shares_mut_data = mut_nodes.iter().any(|nid| slice.data_nodes.contains(nid));
+            if in_span || shares_mut_data {
+                slice.mutates_self = true;
+                if let Some(f) = opt_field {
+                    slice.self_fields.insert(f.clone());
+                }
+            }
+        }
     }
 
     // Collect all nodes that feed into the function's return value(s) so cohesive builders that
@@ -540,12 +706,23 @@ pub(crate) fn detect_b2_mixed_concerns(
                 .any(|nid| slices[j].data_nodes.contains(nid));
             let same_sink_callee = slices[i].callee == slices[j].callee;
             let both_feed_return = slice_feeds_return[i] && slice_feeds_return[j];
+            let shares_self_field = slices[i]
+                .self_fields
+                .iter()
+                .any(|f| slices[j].self_fields.contains(f));
+            let both_mutate_self = slices[i].mutates_self && slices[j].mutates_self;
             let lo_i = *slices[i].lines.iter().next().unwrap_or(&0);
             let hi_i = *slices[i].lines.iter().next_back().unwrap_or(&0);
             let lo_j = *slices[j].lines.iter().next().unwrap_or(&0);
             let hi_j = *slices[j].lines.iter().next_back().unwrap_or(&0);
             let spans_overlap = lo_i <= hi_j && lo_j <= hi_i;
-            if shares_data || spans_overlap || same_sink_callee || both_feed_return {
+            if shares_data
+                || spans_overlap
+                || same_sink_callee
+                || both_feed_return
+                || shares_self_field
+                || both_mutate_self
+            {
                 let ri = find(&mut parent, i);
                 let rj = find(&mut parent, j);
                 if ri != rj {
@@ -817,9 +994,36 @@ fn data_operands(op: &RvsdgOp) -> Vec<NodeId> {
     }
 }
 
+fn is_self_or_this(func: &RvsdgFunction, id: NodeId) -> bool {
+    matches!(
+        &func.node(id).op,
+        RvsdgOp::Param { name, .. } | RvsdgOp::Unknown(name)
+            if matches!(name.as_str(), "self" | "this" | "cls")
+    )
+}
+
+/// Returns `Some(None)` if `id` is `self`/`this`/`cls` directly, or `Some(Some(field))` if `id`
+/// is a field projection rooted at `self`/`this`/`cls` (e.g., Rust `self.state += x`, Python
+/// `del self.field`, or nested `self.inner.buf`).
+fn self_or_this_root_field(func: &RvsdgFunction, mut id: NodeId) -> Option<Option<String>> {
+    let mut root_field: Option<String> = None;
+    for _ in 0..4 {
+        if is_self_or_this(func, id) {
+            return Some(root_field);
+        }
+        if let RvsdgOp::ObjGet { base, field, .. } = &func.node(id).op {
+            root_field = Some(field.clone());
+            id = *base;
+        } else {
+            return None;
+        }
+    }
+    None
+}
+
 fn is_exempt_orchestrator_name(name: &str) -> bool {
     let l = name.to_ascii_lowercase();
-    matches!(
+    if matches!(
         l.as_str(),
         "main" | "constructor" | "__init__" | "setup" | "configure" | "register" | "cli"
     ) || l.starts_with("register_")
@@ -828,6 +1032,18 @@ fn is_exempt_orchestrator_name(name: &str) -> bool {
         || l.starts_with("build_")
         || l.starts_with("create_")
         || l.starts_with("init_")
+    {
+        return true;
+    }
+    // Also exempt camelCase JS/TS orchestrators (`setupMiddleware`, `createServer`, `registerRoutes`).
+    for prefix in ["register", "setup", "configure", "build", "create", "init"] {
+        if let Some(rest) = name.strip_prefix(prefix)
+            && rest.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn is_primitive_or_logging_callee(name: &str) -> bool {
@@ -950,6 +1166,94 @@ fn is_pure_stdlib_primitive(name: &str) -> bool {
             | "clone"
             | "unwrap"
             | "unwrap_or"
+            | "unwrap_or_default"
+            | "unwrap_or_else"
+            | "map_or"
+            | "ok"
+            | "ok_or"
+            | "is_some"
+            | "is_none"
+            | "is_ok"
+            | "is_err"
             | "format"
+            | "format!"
+            | "vec!"
+            | "matches!"
+            | "new"
+            | "with_capacity"
+            | "default"
+            | "Some"
+            | "Ok"
+            | "Err"
+            | "as_str"
+            | "as_slice"
+            | "as_ref"
+            | "next"
+            | "peek"
+            | "peekable"
+            | "from"
+            | "into"
+            | "try_from"
+            | "try_into"
+            | "from_str"
+            | "from_utf8"
+            | "from_utf8_lossy"
+            | "parse"
+            | "to_owned"
+            | "to_vec"
+            | "into_bytes"
+            | "into_string"
+            | "char_indices"
+            | "rev"
+            | "skip"
+            | "take"
+            | "chain"
+            | "flat_map"
+            | "filter_map"
+            | "fold"
+            | "try_fold"
+            | "position"
+            | "rposition"
+            | "split_once"
+            | "rsplit_once"
+            | "split_whitespace"
+            | "lines"
+            | "strip_prefix"
+            | "strip_suffix"
+            | "trim_start_matches"
+            | "trim_end_matches"
+            | "trim_matches"
+            | "is_ascii"
+            | "is_ascii_whitespace"
+            | "is_ascii_hexdigit"
+            | "is_ascii_punctuation"
+            | "is_ascii_uppercase"
+            | "is_ascii_lowercase"
+            | "to_lowercase"
+            | "to_uppercase"
+            | "saturating_add"
+            | "saturating_sub"
+            | "checked_add"
+            | "checked_sub"
+            | "checked_mul"
+            | "wrapping_add"
+            | "clamp"
+            | "remove"
+            | "entry"
+            | "or_insert"
+            | "or_default"
+            | "contains_key"
+            | "copied"
+            | "cloned"
+            | "reserve"
+            | "retain"
+            | "sort"
+            | "sort_unstable"
+            | "dedup"
+            | "reverse"
+            | "swap"
+            | "drain"
+            | "truncate"
+            | "clear"
     )
 }

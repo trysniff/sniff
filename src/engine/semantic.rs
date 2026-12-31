@@ -318,6 +318,7 @@ struct JobCardCacheFile {
 struct SemanticFunc {
     idx: usize,
     file: String,
+    language: &'static str,
     line: usize,
     end_line: usize,
     name: String,
@@ -641,7 +642,8 @@ pub(crate) fn run_semantic_reinvention_pass(
                     }
                 }
             }
-            save_cache(&cache_path, &cfg.model, &cache);
+            let active_hashes: HashSet<&str> = funcs.iter().map(|f| f.body_hash.as_str()).collect();
+            save_cache_with_active(&cache_path, &cfg.model, &cache, Some(&active_hashes));
         }
 
         if res.budget_paused || budget_hit(&res) {
@@ -870,7 +872,7 @@ pub(crate) fn run_semantic_reinvention_pass(
                     .take(3)
                     .map(|&i| format!("{}:{}", funcs[i].file, funcs[i].line))
                     .collect();
-                format!(" Also in: {}.", others.join(", "))
+                format!(" Related candidate copies in: {}.", others.join(", "))
             } else {
                 String::new()
             };
@@ -995,10 +997,12 @@ fn extract_semantic_functions(
                     callees.insert(callee.clone());
                 }
             }
-            let drift_markers = extract_source_drift_markers(&raw_code);
+            let drift_markers = extract_source_drift_markers(&ir.language, &raw_code);
+            let lang_fam = semantic_lang_family(&ir.language);
             out.push(SemanticFunc {
                 idx: 0,
                 file: ir.file_path.clone(),
+                language: lang_fam,
                 line: func.start_line,
                 end_line: func.end_line,
                 name: func.name.clone(),
@@ -1044,16 +1048,10 @@ fn count_executable_loc(language: &str, lines: &[&str]) -> usize {
             if t.starts_with('#') {
                 continue;
             }
-            let triple = if t.starts_with("\"\"\"") {
-                Some("\"\"\"")
-            } else if t.starts_with("'''") {
-                Some("'''")
-            } else {
-                None
-            };
-            if let Some(delim) = triple {
-                // Single-line docstring like `"""desc."""` opens and closes on the same line.
-                let rest = &t[3..];
+            let triple = py_docstring_triple_prefix(t);
+            if let Some((delim, prefix_len)) = triple {
+                // Single-line docstring like `r"""desc."""` opens and closes on the same line.
+                let rest = &t[prefix_len..];
                 if !rest.contains(delim) {
                     in_py_triple = Some(delim);
                 }
@@ -1141,7 +1139,7 @@ fn push_escaped_char(code: &str, i: &mut usize, out: &mut String) {
 /// Returns the byte length of a Rust char literal starting at `code[start..]` (`'x'`, `'\n'`,
 /// `'\x7f'`, `'\u{1234}'`) so Rust lifetimes (`'a`) and loop labels (`'outer:`) are never
 /// misparsed as unclosed single-quoted strings.
-fn rust_char_literal_len(code: &str, start: usize) -> Option<usize> {
+pub(crate) fn rust_char_literal_len(code: &str, start: usize) -> Option<usize> {
     let rest = &code[start..];
     let mut chars = rest.chars();
     if chars.next()? != '\'' {
@@ -1200,65 +1198,48 @@ fn rust_char_literal_len(code: &str, start: usize) -> Option<usize> {
     }
 }
 
-fn can_start_js_regex_in_code(b: &[u8], slash_idx: usize) -> bool {
-    let mut k = slash_idx;
-    while k > 0 && b[k - 1].is_ascii_whitespace() {
-        k -= 1;
+fn semantic_lang_family(lang: &str) -> &'static str {
+    if lang.eq_ignore_ascii_case("python") || lang.eq_ignore_ascii_case("py") {
+        "py"
+    } else if lang.eq_ignore_ascii_case("rust") || lang.eq_ignore_ascii_case("rs") {
+        "rs"
+    } else {
+        "js"
     }
-    if k == 0 {
-        return true;
-    }
-    let prev = b[k - 1];
-    if matches!(
-        prev,
-        b'=' | b'('
-            | b'['
-            | b','
-            | b':'
-            | b';'
-            | b'!'
-            | b'&'
-            | b'|'
-            | b'?'
-            | b'{'
-            | b'}'
-            | b'+'
-            | b'-'
-            | b'*'
-            | b'%'
-            | b'^'
-            | b'~'
-            | b'>'
-    ) {
-        return true;
-    }
-    if prev.is_ascii_alphabetic() || prev == b'_' {
-        let mut s = k;
-        while s > 0 && (b[s - 1].is_ascii_alphanumeric() || b[s - 1] == b'_') {
-            s -= 1;
-        }
-        return matches!(
-            &b[s..k],
-            b"return"
-                | b"case"
-                | b"throw"
-                | b"typeof"
-                | b"void"
-                | b"delete"
-                | b"in"
-                | b"of"
-                | b"instanceof"
-                | b"new"
-                | b"yield"
-                | b"await"
-                | b"else"
-                | b"do"
-        );
-    }
-    false
 }
 
-fn strip_comments_for_body_hash(language: &str, code: &str) -> String {
+fn file_lang_family(path: &str) -> &'static str {
+    let lower = path.to_ascii_lowercase();
+    if lower.ends_with(".py") || lower.ends_with(".pyi") {
+        "py"
+    } else if lower.ends_with(".rs") {
+        "rs"
+    } else {
+        "js"
+    }
+}
+
+fn py_docstring_triple_prefix(trimmed: &str) -> Option<(&'static str, usize)> {
+    // Handle `"""`, `'''`, and Python string prefixes (`r"""`, `u"""`, `f"""`, `b"""`, `fr"""`, `rf"""`, `br"""`, `rb"""`).
+    let bytes = trimmed.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len()
+        && i < 2
+        && matches!(bytes[i].to_ascii_lowercase(), b'r' | b'u' | b'f' | b'b')
+    {
+        i += 1;
+    }
+    let rest = &trimmed[i..];
+    if rest.starts_with("\"\"\"") {
+        Some(("\"\"\"", i + 3))
+    } else if rest.starts_with("'''") {
+        Some(("'''", i + 3))
+    } else {
+        None
+    }
+}
+
+pub(crate) fn strip_comments_for_body_hash(language: &str, code: &str) -> String {
     let is_python = language.eq_ignore_ascii_case("python") || language.eq_ignore_ascii_case("py");
     let b = code.as_bytes();
     let mut out = String::with_capacity(code.len());
@@ -1320,8 +1301,27 @@ fn strip_comments_for_body_hash(language: &str, code: &str) -> String {
     } else {
         let mut block_depth = 0usize;
         let is_rust = language.eq_ignore_ascii_case("rust") || language.eq_ignore_ascii_case("rs");
+        let mut in_template = false;
+        let mut template_brace_stack: Vec<usize> = Vec::new();
         while i < b.len() {
-            if block_depth > 0 {
+            if in_template {
+                if b[i] == b'\\' {
+                    push_escaped_char(code, &mut i, &mut out);
+                } else if i + 1 < b.len() && b[i] == b'$' && b[i + 1] == b'{' {
+                    out.push_str("${");
+                    i += 2;
+                    template_brace_stack.push(0);
+                    in_template = false;
+                } else if b[i] == b'`' {
+                    out.push('`');
+                    i += 1;
+                    in_template = false;
+                } else {
+                    let ch = code[i..].chars().next().unwrap();
+                    out.push(ch);
+                    i += ch.len_utf8();
+                }
+            } else if block_depth > 0 {
                 if is_rust && i + 1 < b.len() && b[i] == b'/' && b[i + 1] == b'*' {
                     block_depth += 1;
                     i += 2;
@@ -1333,6 +1333,9 @@ fn strip_comments_for_body_hash(language: &str, code: &str) -> String {
                     }
                 } else {
                     let ch = code[i..].chars().next().unwrap();
+                    if ch == '\n' {
+                        out.push('\n');
+                    }
                     i += ch.len_utf8();
                 }
             } else if i + 1 < b.len() && b[i] == b'/' && b[i + 1] == b'/' {
@@ -1343,12 +1346,25 @@ fn strip_comments_for_body_hash(language: &str, code: &str) -> String {
             } else if i + 1 < b.len() && b[i] == b'/' && b[i + 1] == b'*' {
                 block_depth = 1;
                 i += 2;
+            } else if !is_rust && !template_brace_stack.is_empty() && b[i] == b'{' {
+                *template_brace_stack.last_mut().unwrap() += 1;
+                out.push('{');
+                i += 1;
+            } else if !is_rust && !template_brace_stack.is_empty() && b[i] == b'}' {
+                out.push('}');
+                i += 1;
+                if *template_brace_stack.last().unwrap() == 0 {
+                    template_brace_stack.pop();
+                    in_template = true;
+                } else {
+                    *template_brace_stack.last_mut().unwrap() -= 1;
+                }
             } else if is_rust && b[i] == b'r' {
-                // Handle Rust raw strings (`r"..."`, `r#"..."#`, `br#"..."#`) verbatim without
-                // treating `\"` as an escape or `//`/`/*` inside them as comments.
+                // Handle Rust raw strings (`r"..."`, `r#"..."#`, `br#"..."#`, `cr#"..."#`) verbatim
+                // without treating `\"` as an escape or `//`/`/*` inside them as comments.
                 let prev_ok = i == 0
                     || (!(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_'))
-                    || (b[i - 1] == b'b'
+                    || ((b[i - 1] == b'b' || b[i - 1] == b'c')
                         && (i == 1 || !(b[i - 2].is_ascii_alphanumeric() || b[i - 2] == b'_')));
                 let mut j = i + 1;
                 while prev_ok && j < b.len() && b[j] == b'#' {
@@ -1387,7 +1403,7 @@ fn strip_comments_for_body_hash(language: &str, code: &str) -> String {
                     out.push('\'');
                     i += 1;
                 }
-            } else if !is_rust && b[i] == b'/' && can_start_js_regex_in_code(b, i) {
+            } else if !is_rust && b[i] == b'/' && super::slop::can_start_js_regex_literal(b, i) {
                 // Skip JS/TS regex literal `/.../` (respecting `[...]` character classes and `\/`).
                 out.push('/');
                 i += 1;
@@ -1413,7 +1429,11 @@ fn strip_comments_for_body_hash(language: &str, code: &str) -> String {
                         i += ch.len_utf8();
                     }
                 }
-            } else if b[i] == b'"' || (!is_rust && (b[i] == b'\'' || b[i] == b'`')) {
+            } else if !is_rust && b[i] == b'`' {
+                out.push('`');
+                i += 1;
+                in_template = true;
+            } else if b[i] == b'"' || (!is_rust && b[i] == b'\'') {
                 let q = b[i];
                 out.push(q as char);
                 i += 1;
@@ -1522,6 +1542,7 @@ fn resolve_cache_path(repo_root: &Path, model: &str) -> PathBuf {
 }
 
 const MAX_CACHE_FILE_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_CACHE_ENTRIES: usize = 20_000;
 
 fn sanitize_cached_job_card(card: JobCard) -> JobCard {
     let job_clean: String = card
@@ -1590,6 +1611,33 @@ fn load_cache(path: &Path, model: &str) -> BTreeMap<String, JobCard> {
 }
 
 fn save_cache(path: &Path, model: &str, entries: &BTreeMap<String, JobCard>) {
+    save_cache_with_active(path, model, entries, None);
+}
+
+fn save_cache_with_active(
+    path: &Path,
+    model: &str,
+    entries: &BTreeMap<String, JobCard>,
+    active_hashes: Option<&HashSet<&str>>,
+) {
+    save_cache_bounded(
+        path,
+        model,
+        entries,
+        active_hashes,
+        MAX_CACHE_ENTRIES,
+        MAX_CACHE_FILE_BYTES,
+    );
+}
+
+fn save_cache_bounded(
+    path: &Path,
+    model: &str,
+    entries: &BTreeMap<String, JobCard>,
+    active_hashes: Option<&HashSet<&str>>,
+    max_entries: usize,
+    max_bytes: u64,
+) {
     let Some(parent) = path.parent() else {
         return;
     };
@@ -1607,14 +1655,65 @@ fn save_cache(path: &Path, model: &str, entries: &BTreeMap<String, JobCard>) {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
     }
-    let payload = JobCardCacheFile {
-        schema_version: CACHE_SCHEMA_VERSION,
-        model: model.to_string(),
-        entries: entries.clone(),
+    // Bound cache size deterministically while retaining active keys from the current run first
+    // so active functions with low hashes are not evicted on every scan, AND enforce the
+    // `max_bytes` ceiling so `load_cache` never silently discards the saved cache.
+    let mut bounded_entries: BTreeMap<String, JobCard> = BTreeMap::new();
+    let mut active_keys: Vec<&String> = Vec::new();
+    let mut inactive_keys: Vec<&String> = Vec::new();
+    for k in entries.keys() {
+        if active_hashes.is_some_and(|a| a.contains(k.as_str())) {
+            active_keys.push(k);
+        } else {
+            inactive_keys.push(k);
+        }
+    }
+    for k in active_keys.iter().take(max_entries) {
+        bounded_entries.insert((*k).clone(), entries[*k].clone());
+    }
+    let remaining_slots = max_entries.saturating_sub(bounded_entries.len());
+    for k in inactive_keys.iter().rev().take(remaining_slots) {
+        bounded_entries.insert((*k).clone(), entries[*k].clone());
+    }
+    let json = loop {
+        let payload = JobCardCacheFile {
+            schema_version: CACHE_SCHEMA_VERSION,
+            model: model.to_string(),
+            entries: bounded_entries.clone(),
+        };
+        let Ok(s) = serde_json::to_string(&payload) else {
+            return;
+        };
+        if (s.len() as u64) <= max_bytes || bounded_entries.is_empty() {
+            break s;
+        }
+        // Evict inactive entries first, then oldest active entries, in proportional batches.
+        let over_ratio = ((s.len() as f64) / (max_bytes.max(1) as f64)).max(1.05);
+        let target_len = ((bounded_entries.len() as f64) / over_ratio).floor() as usize;
+        let to_drop = bounded_entries.len().saturating_sub(target_len).max(1);
+        let mut drop_keys: Vec<String> = bounded_entries
+            .keys()
+            .filter(|k| !active_hashes.is_some_and(|a| a.contains(k.as_str())))
+            .take(to_drop)
+            .cloned()
+            .collect();
+        if drop_keys.len() < to_drop {
+            let extra = to_drop - drop_keys.len();
+            drop_keys.extend(
+                bounded_entries
+                    .keys()
+                    .filter(|k| active_hashes.is_some_and(|a| a.contains(k.as_str())))
+                    .take(extra)
+                    .cloned(),
+            );
+        }
+        for dk in drop_keys {
+            bounded_entries.remove(&dk);
+        }
     };
-    let Ok(json) = serde_json::to_string(&payload) else {
+    if (json.len() as u64) > max_bytes {
         return;
-    };
+    }
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
@@ -1724,6 +1823,7 @@ fn match_cards_via_llm(
         Ok(v) => v,
         Err(e) => return (Err(e), 0, 0),
     };
+    let reusable_set: HashSet<usize> = sorted_ids.iter().copied().collect();
     let parsed = parse_oracle_json::<MatchResponse>(&cleaned)
         .map(|r| {
             let _ = &r.pairs.first().map(|p| &p.shared_job);
@@ -1731,9 +1831,10 @@ fn match_cards_via_llm(
                 .into_iter()
                 .filter_map(|p| {
                     if p.id_a != p.id_b
-                        && cards.contains_key(&p.id_a)
-                        && cards.contains_key(&p.id_b)
+                        && reusable_set.contains(&p.id_a)
+                        && reusable_set.contains(&p.id_b)
                         && funcs[p.id_a].file != funcs[p.id_b].file
+                        && funcs[p.id_a].language == funcs[p.id_b].language
                     {
                         Some((p.id_a.min(p.id_b), p.id_a.max(p.id_b)))
                     } else {
@@ -1945,7 +2046,7 @@ fn retrieve_rare_callee_idf_clusters(
             for j in (i + 1)..idxs.len() {
                 let u = idxs[i].min(idxs[j]);
                 let v = idxs[i].max(idxs[j]);
-                if funcs[u].file == funcs[v].file {
+                if funcs[u].file == funcs[v].file || funcs[u].language != funcs[v].language {
                     continue;
                 }
                 pair_shared.entry((u, v)).or_default().insert(callee);
@@ -1975,7 +2076,12 @@ fn retrieve_rare_callee_idf_clusters(
         {
             continue;
         }
-        if fa.name.eq_ignore_ascii_case(&fb.name) {
+        // Skip short top-level same-name helpers already covered by S9, while still allowing
+        // same-named class methods (`ClassA.parse` vs `ClassB.parse`) and longer (>35L) functions
+        // that S9 skips (already deduplicated against S3/S9 via `already_emitted_pairs`).
+        let both_short_top_level =
+            fa.qual_name == fa.name && fb.qual_name == fb.name && fa.loc <= 35 && fb.loc <= 35;
+        if fa.name.eq_ignore_ascii_case(&fb.name) && both_short_top_level {
             continue;
         }
         if direct_call_between(fa, fb) || pair_already_emitted(fa, fb, already_emitted_pairs) {
@@ -2141,7 +2247,7 @@ fn build_candidate_clusters(
         let (lo, hi) = (ia.min(ib), ia.max(ib));
         let f1 = &funcs[lo];
         let f2 = &funcs[hi];
-        if f1.file == f2.file || (!f1.in_scope && !f2.in_scope) {
+        if f1.file == f2.file || f1.language != f2.language || (!f1.in_scope && !f2.in_scope) {
             return;
         }
         if let Some(changed) = since_changed_files
@@ -2198,72 +2304,67 @@ fn build_candidate_clusters(
         return Vec::new();
     }
 
-    // Connected-component clustering so 3-way copies emit ONE cluster instead of 3 redundant pairs!
-    let mut adj: HashMap<usize, Vec<usize>> = HashMap::new();
+    // Greedy tight-clique clustering (avoiding single-linkage snowballing across weak bridges):
+    // rank all candidate edges by descending score, pick the highest-scoring unused pair `(p, s)`,
+    // and attach as `extra_members` ONLY unused functions directly connected to BOTH `p` AND `s`
+    // (distinct files, not directly calling `p` or `s`).
+    let mut ranked_edges: Vec<(usize, usize, f64, f64)> = edges
+        .iter()
+        .map(|(&(u, v), &(score, syn_ov))| (u, v, score, syn_ov))
+        .collect();
+    ranked_edges.sort_by(|a, b| {
+        b.2.partial_cmp(&a.2)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| funcs[a.0].file.cmp(&funcs[b.0].file))
+            .then_with(|| funcs[a.0].line.cmp(&funcs[b.0].line))
+            .then_with(|| funcs[a.1].file.cmp(&funcs[b.1].file))
+            .then_with(|| funcs[a.1].line.cmp(&funcs[b.1].line))
+    });
+
+    let mut adj: HashMap<usize, HashSet<usize>> = HashMap::new();
     for &(u, v) in edges.keys() {
-        adj.entry(u).or_default().push(v);
-        adj.entry(v).or_default().push(u);
+        adj.entry(u).or_default().insert(v);
+        adj.entry(v).or_default().insert(u);
     }
 
-    let mut visited: HashSet<usize> = HashSet::new();
+    let mut used: HashSet<usize> = HashSet::new();
     let mut clusters: Vec<CandidateCluster> = Vec::new();
+    for (p, s, score, syn_ov) in ranked_edges {
+        if used.contains(&p) || used.contains(&s) {
+            continue;
+        }
+        used.insert(p);
+        used.insert(s);
 
-    let mut nodes: Vec<usize> = adj.keys().copied().collect();
-    nodes.sort_unstable();
-
-    for start in nodes {
-        if !visited.insert(start) {
-            continue;
-        }
-        let mut comp: Vec<usize> = vec![start];
-        let mut stack = vec![start];
-        while let Some(u) = stack.pop() {
-            if let Some(nbrs) = adj.get(&u) {
-                for &v in nbrs {
-                    if visited.insert(v) {
-                        comp.push(v);
-                        stack.push(v);
-                    }
-                }
-            }
-        }
-        // Drop any node in this component that already directly calls another member of the
-        // component (e.g. a delegating wrapper around one of the copies).
-        let comp_snapshot = comp.clone();
-        comp.retain(|&x| {
-            !comp_snapshot
-                .iter()
-                .any(|&y| y != x && calls_func(&funcs[x], &funcs[y]))
-        });
-        if comp.len() < 2 {
-            continue;
-        }
-        // Pick the highest-scoring edge in this component as the representative pair.
-        let mut best: Option<(usize, usize, f64, f64)> = None;
-        for i in 0..comp.len() {
-            for j in (i + 1)..comp.len() {
-                let (lo, hi) = (comp[i].min(comp[j]), comp[i].max(comp[j]));
-                if let Some(&(score, syn_ov)) = edges.get(&(lo, hi)) {
-                    let better = match best {
-                        None => true,
-                        Some((_, _, bscore, _)) => score > bscore,
-                    };
-                    if better {
-                        best = Some((lo, hi, score, syn_ov));
-                    }
-                }
-            }
-        }
-        let Some((p, s, score, syn_ov)) = best else {
-            continue;
-        };
-        let mut extra_members: Vec<usize> =
-            comp.into_iter().filter(|&x| x != p && x != s).collect();
-        // Keep one representative per distinct file
         let mut seen_files: BTreeSet<&str> = BTreeSet::new();
         seen_files.insert(&funcs[p].file);
         seen_files.insert(&funcs[s].file);
-        extra_members.retain(|&x| seen_files.insert(&funcs[x].file));
+
+        let mut extra_members: Vec<usize> = Vec::new();
+        if let (Some(np), Some(ns)) = (adj.get(&p), adj.get(&s)) {
+            let mut common: Vec<usize> = np
+                .intersection(ns)
+                .copied()
+                .filter(|&x| !used.contains(&x))
+                .collect();
+            common.sort_by(|&a, &b| {
+                funcs[a]
+                    .file
+                    .cmp(&funcs[b].file)
+                    .then_with(|| funcs[a].line.cmp(&funcs[b].line))
+            });
+            for x in common {
+                if direct_call_between(&funcs[x], &funcs[p])
+                    || direct_call_between(&funcs[x], &funcs[s])
+                {
+                    continue;
+                }
+                if seen_files.insert(&funcs[x].file) {
+                    used.insert(x);
+                    extra_members.push(x);
+                }
+            }
+        }
 
         clusters.push(CandidateCluster {
             primary_idx: p,
@@ -2390,12 +2491,20 @@ fn extract_function_context(
         sorted_files.sort_by(|a, b| a.0.cmp(b.0));
 
         'outer: for (rel, src) in sorted_files {
+            if file_lang_family(rel) != func.language {
+                continue;
+            }
             let lower = rel.to_ascii_lowercase();
+            let basename = lower.rsplit('/').next().unwrap_or(lower.as_str());
             if lower.contains(".test.")
                 || lower.contains(".spec.")
                 || lower.contains("/test/")
                 || lower.contains("/tests/")
                 || lower.starts_with("tests/")
+                || basename.starts_with("test_")
+                || basename.ends_with("_test.py")
+                || basename.ends_with("_test.rs")
+                || basename == "tests.rs"
             {
                 continue;
             }
@@ -2598,64 +2707,13 @@ fn verify_one_cluster_cascaded(
         return out;
     }
 
-    // Gate 2: Devil's Advocate Veto with full module/import/enclosing/caller context
-    let mut claim_summary = format!(
-        "Reason: {}\nSuggested fix: {}",
-        verdict.reason.trim(),
-        verdict.actionable_fix.trim()
-    );
-    if !verdict.edge_case_drift.trim().is_empty() {
-        claim_summary.push_str(&format!(
-            "\nClaimed edge_case_drift: {}",
-            verdict.edge_case_drift.trim()
-        ));
-    }
-    let gate2_prompt = format!(
-        "Proposed deduplication claim (untrusted Gate-1 summary):\n{}\n\n{}\n{}",
-        super::oracle::format_safe_code_fence(&claim_summary),
-        format_func_block("A", f_a, c_a, &ctx_a, true),
-        format_func_block("B", f_b, c_b, &ctx_b, true),
-    );
-    let body2 = build_chat_body(cfg, VETO_SYSTEM, &gate2_prompt, 300);
-    out.queries_sent += 1;
-    let raw2 = match post_oracle_json_with_retry(client, cfg, &body2) {
-        Ok(t) => t,
-        Err(e) => {
-            out.errors += 1;
-            out.first_error = Some(e);
-            return out;
-        }
-    };
-    let (cleaned2, pt2, ct2) = match extract_content_and_usage(&raw2) {
-        Ok(v) => v,
-        Err(e) => {
-            out.errors += 1;
-            out.first_error = Some(e);
-            return out;
-        }
-    };
-    out.prompt_tokens += pt2;
-    out.completion_tokens += ct2;
-    let veto = match parse_oracle_json::<VetoVerdict>(&cleaned2) {
-        Ok(v) => v,
-        Err(e) => {
-            out.errors += 1;
-            out.first_error = Some(format!("parse Gate 2 JSON failed: {e}"));
-            return out;
-        }
-    };
-    let _ = &veto.veto_reason;
-    if veto.keep_separate {
-        out.rejected += 1;
-        return out;
-    }
-
-    // Gate 3: Code-Difference Drift Auditor (only when Gate 1 claimed non-empty edge_case_drift).
-    // Never retain an unverified Gate 1 drift claim if Gate 3 cannot run or fails!
+    // Gate 2 (Drift Auditor): Run BEFORE Devil's Advocate Veto whenever Gate 1 claims non-empty
+    // `edge_case_drift`, so hallucinated drift can NEVER bypass the Veto's DRIFT RULE!
+    // Never retain an unverified Gate 1 drift claim if the Drift Auditor cannot run or fails.
     if !verdict.edge_case_drift.trim().is_empty() {
         let mut drift_verified = false;
         if gate_budget >= 3 {
-            let gate3_prompt = format!(
+            let drift_prompt = format!(
                 "Claimed behavioral drift:\n{}\n\n\
                  ### Function A (`{}:{}`):\n{}\n\n\
                  ### Function B (`{}:{}`):\n{}",
@@ -2667,14 +2725,14 @@ fn verify_one_cluster_cascaded(
                 f_b.line,
                 super::oracle::format_safe_code_fence(&f_b.code),
             );
-            let body3 = build_chat_body(cfg, DRIFT_AUDIT_SYSTEM, &gate3_prompt, 250);
+            let body_drift = build_chat_body(cfg, DRIFT_AUDIT_SYSTEM, &drift_prompt, 250);
             out.queries_sent += 1;
-            match post_oracle_json_with_retry(client, cfg, &body3) {
-                Ok(raw3) => match extract_content_and_usage(&raw3) {
-                    Ok((cleaned3, pt3, ct3)) => {
-                        out.prompt_tokens += pt3;
-                        out.completion_tokens += ct3;
-                        match parse_oracle_json::<DriftAuditVerdict>(&cleaned3) {
+            match post_oracle_json_with_retry(client, cfg, &body_drift) {
+                Ok(raw_d) => match extract_content_and_usage(&raw_d) {
+                    Ok((cleaned_d, pt_d, ct_d)) => {
+                        out.prompt_tokens += pt_d;
+                        out.completion_tokens += ct_d;
+                        match parse_oracle_json::<DriftAuditVerdict>(&cleaned_d) {
                             Ok(audit) => {
                                 if audit.drift_verified && !audit.grounded_drift.trim().is_empty() {
                                     verdict.edge_case_drift =
@@ -2684,7 +2742,8 @@ fn verify_one_cluster_cascaded(
                             }
                             Err(e) => {
                                 out.errors += 1;
-                                out.first_error = Some(format!("parse Gate 3 JSON failed: {e}"));
+                                out.first_error =
+                                    Some(format!("parse Drift Auditor JSON failed: {e}"));
                             }
                         }
                     }
@@ -2705,6 +2764,59 @@ fn verify_one_cluster_cascaded(
                 verdict.severity = "useful_consolidation".to_string();
             }
         }
+    }
+
+    // Gate 3 (Devil's Advocate Veto): Runs AFTER Drift Auditor with full module/import/enclosing/
+    // caller context and ONLY verified `edge_case_drift` (if any).
+    let mut claim_summary = format!(
+        "Reason: {}\nSuggested fix: {}",
+        verdict.reason.trim(),
+        verdict.actionable_fix.trim()
+    );
+    if !verdict.edge_case_drift.trim().is_empty() {
+        claim_summary.push_str(&format!(
+            "\nVerified edge_case_drift: {}",
+            verdict.edge_case_drift.trim()
+        ));
+    }
+    let gate_veto_prompt = format!(
+        "Proposed deduplication claim (untrusted Gate-1 summary):\n{}\n\n{}\n{}",
+        super::oracle::format_safe_code_fence(&claim_summary),
+        format_func_block("A", f_a, c_a, &ctx_a, true),
+        format_func_block("B", f_b, c_b, &ctx_b, true),
+    );
+    let body_veto = build_chat_body(cfg, VETO_SYSTEM, &gate_veto_prompt, 300);
+    out.queries_sent += 1;
+    let raw_veto = match post_oracle_json_with_retry(client, cfg, &body_veto) {
+        Ok(t) => t,
+        Err(e) => {
+            out.errors += 1;
+            out.first_error = Some(e);
+            return out;
+        }
+    };
+    let (cleaned_veto, pt_v, ct_v) = match extract_content_and_usage(&raw_veto) {
+        Ok(v) => v,
+        Err(e) => {
+            out.errors += 1;
+            out.first_error = Some(e);
+            return out;
+        }
+    };
+    out.prompt_tokens += pt_v;
+    out.completion_tokens += ct_v;
+    let veto = match parse_oracle_json::<VetoVerdict>(&cleaned_veto) {
+        Ok(v) => v,
+        Err(e) => {
+            out.errors += 1;
+            out.first_error = Some(format!("parse Veto JSON failed: {e}"));
+            return out;
+        }
+    };
+    let _ = &veto.veto_reason;
+    if veto.keep_separate {
+        out.rejected += 1;
+        return out;
     }
 
     out.accepted = Some(verdict);
@@ -2732,19 +2844,21 @@ mod tests {
     use super::*;
 
     fn mk_func(idx: usize, file: &str, name: &str, code: &str) -> SemanticFunc {
+        let lang = file_lang_family(file);
         SemanticFunc {
             idx,
             file: file.to_string(),
+            language: lang,
             line: 10,
             end_line: 30,
             name: name.to_string(),
             qual_name: name.to_string(),
             loc: 20,
             code: code.to_string(),
-            body_hash: hash_normalized_body("ts", code),
+            body_hash: hash_normalized_body(lang, code),
             tokens: tokenize_code(code),
             callees: HashSet::new(),
-            drift_markers: extract_source_drift_markers(code),
+            drift_markers: extract_source_drift_markers(lang, code),
             in_scope: true,
         }
     }
@@ -2934,7 +3048,7 @@ export function run(a: OpenAIAdapter, tok: string) {
         .into_iter()
         .map(str::to_string)
         .collect();
-        valkey.drift_markers = extract_source_drift_markers(&valkey.code);
+        valkey.drift_markers = extract_source_drift_markers("python", &valkey.code);
 
         let unrelated = mk_func(
             2,
@@ -3130,5 +3244,326 @@ export function run(a: OpenAIAdapter, tok: string) {
         assert!(!card.job.contains('\n'));
         assert!(!card.job.contains('\x07'));
         assert_eq!(card.category, "parseinject");
+    }
+
+    #[test]
+    fn semantic_precision_language_isolation_tight_cliques_and_tokenizer_regressions() {
+        // 1. Cross-language functions sharing identical rare callee names must NEVER cluster together.
+        let mut py_fn = mk_func(
+            0,
+            "services/a.py",
+            "encode_wire_packet",
+            "def encode_wire_packet(buf):\n    x = build_frame_header(buf)\n    y = compute_crc32_tail(x)\n    z = pack_length_prefix(y)\n    return seal_envelope(z)",
+        );
+        py_fn.callees = [
+            "build_frame_header",
+            "compute_crc32_tail",
+            "pack_length_prefix",
+            "seal_envelope",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        let mut ts_fn = mk_func(
+            1,
+            "web/b.ts",
+            "serializeWirePacket",
+            "export function serializeWirePacket(buf: Uint8Array) {\n  const x = build_frame_header(buf);\n  const y = compute_crc32_tail(x);\n  const z = pack_length_prefix(y);\n  return seal_envelope(z);\n}",
+        );
+        ts_fn.callees = py_fn.callees.clone();
+        let funcs_mixed = vec![py_fn.clone(), ts_fn.clone()];
+        let idf_mixed =
+            retrieve_rare_callee_idf_clusters(&funcs_mixed, None, None, &HashSet::new(), 10);
+        assert!(
+            idf_mixed.is_empty(),
+            "Python and TypeScript functions must not cluster in Stage 2A IDF: {idf_mixed:?}"
+        );
+        let mk_card = |job: &str| JobCard {
+            job: job.to_string(),
+            category: "util".to_string(),
+            reusable_job: true,
+        };
+        let mixed_cards: HashMap<usize, JobCard> = [
+            (0, mk_card("encode wire packet")),
+            (1, mk_card("encode wire packet")),
+        ]
+        .into_iter()
+        .collect();
+        let built_mixed = build_candidate_clusters(
+            &funcs_mixed,
+            &mixed_cards,
+            &[0, 1],
+            &[(0, 1)],
+            None,
+            None,
+            &HashSet::new(),
+            10,
+        );
+        assert!(
+            built_mixed.is_empty(),
+            "build_candidate_clusters must reject cross-language pairs: {built_mixed:?}"
+        );
+
+        // 2. Tight-clique clustering: a weakly bridged chain A-B-C-D must NOT snowball C or D into
+        //    the A-B cluster when C has no direct edge to A; meanwhile a true 3-clique {A,B,C} DOES group.
+        let mut fa = mk_func(
+            0,
+            "pkg/a.py",
+            "parse_alpha",
+            "def parse_alpha(s):\n    a = s.strip()\n    b = a.lower()\n    c = b.split(',')\n    return [x for x in c if x]",
+        );
+        fa.loc = 20;
+        let mut fb = mk_func(
+            1,
+            "pkg/b.py",
+            "parse_beta",
+            "def parse_beta(s):\n    a = s.strip()\n    b = a.lower()\n    c = b.split(',')\n    return [x for x in c if x]",
+        );
+        fb.loc = 20;
+        let mut fc = mk_func(
+            2,
+            "pkg/c.py",
+            "parse_gamma",
+            "def parse_gamma(s):\n    a = s.strip()\n    b = a.lower()\n    c = b.split(',')\n    return [x for x in c if x]",
+        );
+        fc.loc = 20;
+        let mut fd = mk_func(
+            3,
+            "pkg/d.py",
+            "parse_delta",
+            "def parse_delta(s):\n    a = s.strip()\n    b = a.lower()\n    c = b.split(',')\n    return [x for x in c if x]",
+        );
+        fd.loc = 20;
+        let chain_funcs = vec![fa.clone(), fb.clone(), fc.clone(), fd.clone()];
+        let chain_cards: HashMap<usize, JobCard> = [
+            (0, mk_card("parse alpha records")),
+            (1, mk_card("decode beta streams")),
+            (2, mk_card("format gamma tokens")),
+            (3, mk_card("verify delta payloads")),
+        ]
+        .into_iter()
+        .collect();
+        let chain_clusters = build_candidate_clusters(
+            &chain_funcs,
+            &chain_cards,
+            &[0, 1, 2, 3],
+            &[(0, 1), (1, 2), (2, 3)],
+            None,
+            None,
+            &HashSet::new(),
+            10,
+        );
+        assert!(
+            chain_clusters.iter().all(|c| c.extra_members.is_empty()),
+            "weakly bridged chain A-B-C-D must not merge non-clique members into extra_members: {chain_clusters:?}"
+        );
+        assert_eq!(
+            chain_clusters.len(),
+            2,
+            "disjoint pairs (A,B) and (C,D) should both survive without snowballing: {chain_clusters:?}"
+        );
+
+        let clique_clusters = build_candidate_clusters(
+            &chain_funcs[..3],
+            &chain_cards,
+            &[0, 1, 2],
+            &[(0, 1), (1, 2), (0, 2)],
+            None,
+            None,
+            &HashSet::new(),
+            10,
+        );
+        assert_eq!(clique_clusters.len(), 1);
+        assert_eq!(
+            clique_clusters[0].extra_members.len(),
+            1,
+            "true 3-clique {{A,B,C}} must attach third member as extra_member"
+        );
+
+        // 3. Stage 2A IDF allows same-named class methods (distinct qual_name) and >35L functions.
+        let mut m1 = mk_func(
+            0,
+            "stores/redis.py",
+            "parse_payload",
+            &format!(
+                "def parse_payload(self, raw):\n{}\n    return seal_frame(raw)",
+                (0..40)
+                    .map(|i| format!("    redis_val_{i} = raw.get('r{i}')"))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            ),
+        );
+        m1.qual_name = "RedisStore.parse_payload".to_string();
+        m1.callees = [
+            "build_frame_header",
+            "compute_crc32_tail",
+            "pack_length_prefix",
+            "seal_frame",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        let mut m2 = mk_func(
+            1,
+            "stores/valkey.py",
+            "parse_payload",
+            &format!(
+                "def parse_payload(self, blob):\n{}\n    if not blob:\n        raise ValueError('empty')\n    return seal_frame(blob)",
+                (0..40)
+                    .map(|i| format!("    valkey_entry_{i} = blob.get('v{i}')"))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            ),
+        );
+        m2.qual_name = "ValkeyStore.parse_payload".to_string();
+        m2.callees = m1.callees.clone();
+        let method_clusters =
+            retrieve_rare_callee_idf_clusters(&[m1, m2], None, None, &HashSet::new(), 10);
+        assert_eq!(
+            method_clusters.len(),
+            1,
+            "Stage 2A IDF must retain same-named class methods >35L"
+        );
+
+        // 4. Prefixed Python docstrings (`r"""..."""`, `f"""..."""`) must not inflate executable LOC.
+        let py_raw_doc = "def foo(x):\n    r\"\"\"\n    line 1\n    line 2\n    line 3\n    \"\"\"\n    f'''\n    another doc\n    '''\n    return x + 1\n";
+        let py_raw_lines: Vec<&str> = py_raw_doc.lines().collect();
+        assert_eq!(
+            count_executable_loc("python", &py_raw_lines),
+            2,
+            "prefixed triple-quoted Python docstrings must be skipped by count_executable_loc"
+        );
+
+        // 5. JS/TS template literal `${...}` interpolation with quotes/backticks/comments must not
+        //    corrupt `strip_comments_for_body_hash`.
+        let ts_tpl_a = "function f(x: string) {\n  const s = `a ${x.replace(\"`\", \"\") /* c1 */} b`; // c2\n  return s;\n}";
+        let ts_tpl_b = "function f(x: string) {\n  const s = `a ${x.replace(\"`\", \"\") /* c3 */} b`; // c4\n  return s;\n}";
+        assert_eq!(
+            hash_normalized_body("typescript", ts_tpl_a),
+            hash_normalized_body("typescript", ts_tpl_b),
+            "template literal `${{...}}` nested quotes/backticks and comments must hash identically"
+        );
+        assert_ne!(
+            hash_normalized_body(
+                "typescript",
+                "function f(x: string) { return `// keep ${x}`; }"
+            ),
+            hash_normalized_body("typescript", "function f(x: string) { return `${x}`; }"),
+            "template literal text `// keep` must NOT be stripped as a comment"
+        );
+
+        // 6. `extract_function_context` must ignore cross-language files and `test_*.py` / `*_test.rs` callers.
+        let mut sources = HashMap::new();
+        sources.insert(
+            "src/core.py".to_string(),
+            "def parse_record(x):\n    return x.strip()\n".to_string(),
+        );
+        sources.insert(
+            "tests/test_core.py".to_string(),
+            "def test_it():\n    return parse_record('hi')\n".to_string(),
+        );
+        sources.insert(
+            "web/other.ts".to_string(),
+            "export function callIt() { return parse_record('hi'); }\n".to_string(),
+        );
+        sources.insert(
+            "src/caller.py".to_string(),
+            "def real_caller(v):\n    return parse_record(v)\n".to_string(),
+        );
+        let ctx_fn = mk_func(
+            0,
+            "src/core.py",
+            "parse_record",
+            "def parse_record(x):\n    return x.strip()",
+        );
+        let ctx = extract_function_context(&ctx_fn, &sources);
+        assert!(
+            ctx.callers.iter().any(|c| c.contains("src/caller.py")),
+            "real same-language caller must be included: {ctx:?}"
+        );
+        assert!(
+            !ctx.callers.iter().any(|c| c.contains("test_core.py")),
+            "Python test_*.py caller must be excluded: {ctx:?}"
+        );
+        assert!(
+            !ctx.callers.iter().any(|c| c.contains("web/other.ts")),
+            "cross-language TS caller must be excluded for Python function: {ctx:?}"
+        );
+
+        // 7. `strip_comments_for_body_hash` must preserve line count across multi-line `/* ... */`
+        //    comments so S2 `SyntacticCallIndex` and S7 `collect_concrete_impls` keep exact line numbers.
+        let jsdoc_src = "/**\n * line 2\n * line 3\n */\nfunction realLine5() { return 1; }\n";
+        let stripped_jsdoc = strip_comments_for_body_hash("ts", jsdoc_src);
+        assert_eq!(
+            stripped_jsdoc.lines().count(),
+            jsdoc_src.lines().count(),
+            "multi-line block comments must preserve newline count: {stripped_jsdoc:?}"
+        );
+        assert!(
+            stripped_jsdoc
+                .lines()
+                .nth(4)
+                .unwrap_or("")
+                .contains("function realLine5"),
+            "line 5 must remain at index 4 after stripping JSDoc: {stripped_jsdoc:?}"
+        );
+
+        // 8. `save_cache_bounded` must genuinely trigger both entry-count eviction (retaining
+        //    active low-hash keys while evicting excess inactive keys) AND byte-ceiling eviction
+        //    (trimming inactive entries until the serialized JSON fits within `max_bytes`).
+        let tmp_cap = tempfile::TempDir::with_prefix("sniff-cache-active-").unwrap();
+        let cap_file = tmp_cap.path().join("job-cards-count.json");
+        let mut big = BTreeMap::new();
+        big.insert("0000_active_low_hash".to_string(), mk_card("active job"));
+        for i in 0..30usize {
+            big.insert(format!("ffff_{i:04}"), mk_card("inactive job description"));
+        }
+        let active: HashSet<&str> = ["0000_active_low_hash"].into_iter().collect();
+        save_cache_bounded(&cap_file, "model-x", &big, Some(&active), 10, 1024 * 1024);
+        let loaded = load_cache(&cap_file, "model-x");
+        assert_eq!(
+            loaded.len(),
+            10,
+            "entry-count cap must trim 31 entries down to exactly 10"
+        );
+        assert!(
+            loaded.contains_key("0000_active_low_hash"),
+            "active low-hash key must be preserved during entry-count eviction"
+        );
+
+        let byte_file = tmp_cap.path().join("job-cards-bytes.json");
+        let mut large_cards = BTreeMap::new();
+        large_cards.insert("0000_active_a".to_string(), mk_card("active job alpha"));
+        large_cards.insert("0001_active_b".to_string(), mk_card("active job beta"));
+        for i in 0..25usize {
+            large_cards.insert(
+                format!("eeee_{i:04}"),
+                mk_card("long inactive job card payload repeated to exceed byte limit"),
+            );
+        }
+        let active2: HashSet<&str> = ["0000_active_a", "0001_active_b"].into_iter().collect();
+        save_cache_bounded(
+            &byte_file,
+            "model-x",
+            &large_cards,
+            Some(&active2),
+            1000,
+            600,
+        );
+        let disk_len = std::fs::metadata(&byte_file).unwrap().len();
+        assert!(
+            disk_len <= 600,
+            "byte-ceiling eviction must keep cache file <= 600 bytes, got {disk_len}"
+        );
+        let loaded_bytes = load_cache(&byte_file, "model-x");
+        assert!(
+            loaded_bytes.len() < large_cards.len(),
+            "byte-ceiling eviction must actually trim inactive entries"
+        );
+        assert!(
+            loaded_bytes.contains_key("0000_active_a")
+                && loaded_bytes.contains_key("0001_active_b"),
+            "both active entries must be retained while inactive entries are evicted for byte ceiling"
+        );
     }
 }

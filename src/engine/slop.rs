@@ -150,30 +150,33 @@ pub(crate) fn analyze_cross_file_slop_with_sources(
     cone: &LocalConeIndex,
     sources: Option<&HashMap<String, String>>,
 ) -> Vec<StructuralSlopCandidate> {
-    // 1. Index every function by short name to distinguish uniquely-resolvable internal functions
-    //    from polymorphic method names shared across multiple classes (e.g. `parse`, `run`, `get`).
-    let mut funcs_by_name: HashMap<&str, Vec<(&str, &RvsdgFunction)>> = HashMap::new();
+    // 1. Index every function by (lang_family, short_name) to distinguish uniquely-resolvable
+    //    internal functions from polymorphic method names and prevent polyglot collisions.
+    let mut funcs_by_name: HashMap<(&'static str, &str), Vec<(&str, &RvsdgFunction)>> =
+        HashMap::new();
     let mut all_funcs: Vec<(&str, &RvsdgFunction)> = Vec::new();
     for (rel, ir) in &cone.files {
+        let lf = lang_family(&ir.language);
         for f in &ir.functions {
             funcs_by_name
-                .entry(f.name.as_str())
+                .entry((lf, f.name.as_str()))
                 .or_default()
                 .push((rel.as_str(), f));
             all_funcs.push((rel.as_str(), f));
         }
     }
 
-    // 2. Collect every call site & first-class value reference (callbacks!) across the whole cone.
-    let mut calls_by_callee: HashMap<&str, Vec<CallSiteInfo<'_>>> = HashMap::new();
-    let mut referenced_as_value: HashSet<&str> = HashSet::new();
+    // 2. Collect every call site & first-class value reference (callbacks!) scoped by language family.
+    let mut calls_by_callee: HashMap<(&'static str, &str), Vec<CallSiteInfo<'_>>> = HashMap::new();
+    let mut referenced_as_value: HashSet<(&'static str, &str)> = HashSet::new();
 
     for (rel, ir) in &cone.files {
+        let lf = lang_family(&ir.language);
         for func in &ir.functions {
             for node in &func.nodes {
                 match &node.op {
                     RvsdgOp::Unknown(name) => {
-                        referenced_as_value.insert(name.as_str());
+                        referenced_as_value.insert((lf, name.as_str()));
                     }
                     RvsdgOp::Call {
                         callee,
@@ -194,7 +197,7 @@ pub(crate) fn analyze_cross_file_slop_with_sources(
                         }
                         let mut kwarg_consts = HashMap::new();
                         for (k, kid) in kwargs {
-                            if k == "**" || k == "_spread" {
+                            if k == "**" || k == "*" || k == "_spread" {
                                 has_spread_or_star = true;
                                 continue;
                             }
@@ -207,7 +210,7 @@ pub(crate) fn analyze_cross_file_slop_with_sources(
                             kwarg_consts.insert(k.clone(), cv);
                         }
                         calls_by_callee
-                            .entry(callee.as_str())
+                            .entry((lf, callee.as_str()))
                             .or_default()
                             .push(CallSiteInfo {
                                 caller_file: rel.as_str(),
@@ -253,17 +256,18 @@ pub(crate) fn analyze_cross_file_slop_with_sources(
 /// S1: Single-caller or chained pass-through indirection (`A -> B -> C`) where `B` performs
 /// zero branching, zero looping, zero throws, and forwards its arguments directly to `C`.
 fn detect_s1_pass_through_wrappers(
-    funcs_by_name: &HashMap<&str, Vec<(&str, &RvsdgFunction)>>,
-    calls_by_callee: &HashMap<&str, Vec<CallSiteInfo<'_>>>,
-    referenced_as_value: &HashSet<&str>,
+    funcs_by_name: &HashMap<(&'static str, &str), Vec<(&str, &RvsdgFunction)>>,
+    calls_by_callee: &HashMap<(&'static str, &str), Vec<CallSiteInfo<'_>>>,
+    referenced_as_value: &HashSet<(&'static str, &str)>,
 ) -> Vec<StructuralSlopCandidate> {
     let mut results = Vec::new();
-    // Pre-identify every trivial pass-through or field-repacking delegate `B -> C`.
-    let mut pass_through_target: HashMap<&str, (&str, &RvsdgFunction, String, usize, usize)> =
+    // Pre-identify every trivial pass-through or field-repacking delegate `B -> C` per language.
+    type PassThroughEntry<'a> = (&'a str, &'a RvsdgFunction, String, usize, usize);
+    let mut pass_through_target: HashMap<(&'static str, &str), PassThroughEntry<'_>> =
         HashMap::new();
 
-    for (&name, defs) in funcs_by_name {
-        if defs.len() != 1 || referenced_as_value.contains(name) {
+    for (&(lf, name), defs) in funcs_by_name {
+        if defs.len() != 1 || referenced_as_value.contains(&(lf, name)) {
             continue;
         }
         let (file, func) = defs[0];
@@ -274,16 +278,16 @@ fn detect_s1_pass_through_wrappers(
             extract_pass_through_target(func)
         {
             pass_through_target.insert(
-                name,
+                (lf, name),
                 (file, func, target_callee, forwarded_params, repacked_ops),
             );
         }
     }
 
-    for (&b_name, &(b_file, b_func, ref c_name, forwarded_params, repacked_ops)) in
+    for (&(lf, b_name), &(b_file, b_func, ref c_name, forwarded_params, repacked_ops)) in
         &pass_through_target
     {
-        let Some(callers) = calls_by_callee.get(b_name) else {
+        let Some(callers) = calls_by_callee.get(&(lf, b_name)) else {
             continue;
         };
         if callers.is_empty() {
@@ -297,7 +301,7 @@ fn detect_s1_pass_through_wrappers(
         // Case 1a: Multi-hop chain `B -> C -> D` where BOTH `B` and `C` are trivial pass-throughs
         // or pure field-repacking delegates (catches cross-file `service -> adapter -> repo` chains).
         // Skip multi-caller config builders (`distinct_callers > 2` with repacked config fields).
-        let is_chain = pass_through_target.contains_key(c_name.as_str())
+        let is_chain = pass_through_target.contains_key(&(lf, c_name.as_str()))
             && (repacked_ops == 0 || distinct_callers.len() <= 2);
         // Case 1b: Single-caller internal pass-through forwarding >= 3 parameters (or repacking >= 2 fields).
         let is_single_caller_internal = !b_func.is_exported
@@ -311,7 +315,8 @@ fn detect_s1_pass_through_wrappers(
 
         let first_caller = &callers[0];
         let (sec_file, sec_fn, sec_line, sec_end) = if is_chain
-            && let Some(&(c_file, c_func, _, _, _)) = pass_through_target.get(c_name.as_str())
+            && let Some(&(c_file, c_func, _, _, _)) =
+                pass_through_target.get(&(lf, c_name.as_str()))
         {
             (
                 Some(c_file.to_string()),
@@ -329,7 +334,7 @@ fn detect_s1_pass_through_wrappers(
         };
 
         let (proof_fact, binary_question, score) = if is_chain {
-            let d_name = &pass_through_target[c_name.as_str()].2;
+            let d_name = &pass_through_target[&(lf, c_name.as_str())].2;
             let repack_note = if repacked_ops > 0 {
                 format!(" (repacking {repacked_ops} field op(s))")
             } else {
@@ -413,9 +418,14 @@ fn extract_pass_through_target(func: &RvsdgFunction) -> Option<(String, usize, u
     let mut calls = Vec::new();
     let mut repacked_ops = 0usize;
     let mut injected_const_fields = 0usize;
+    let mut injected_const_args = 0usize;
     for n in &func.nodes {
         match &n.op {
-            RvsdgOp::Gamma { .. } | RvsdgOp::Theta { .. } | RvsdgOp::Effect { .. } => {
+            RvsdgOp::Gamma { .. }
+            | RvsdgOp::Theta { .. }
+            | RvsdgOp::Effect { .. }
+            | RvsdgOp::IndexGet { .. }
+            | RvsdgOp::Slice { .. } => {
                 return None;
             }
             RvsdgOp::Binary { .. } | RvsdgOp::Unary { .. } => return None,
@@ -436,14 +446,25 @@ fn extract_pass_through_target(func: &RvsdgFunction) -> Option<(String, usize, u
                 kwargs,
                 ..
             } => {
+                for &a in args {
+                    if matches!(func.node(a).op, RvsdgOp::Const(_)) {
+                        injected_const_args += 1;
+                    }
+                }
+                for (_, a) in kwargs {
+                    if matches!(func.node(*a).op, RvsdgOp::Const(_)) {
+                        injected_const_args += 1;
+                    }
+                }
                 calls.push((n.id, callee.clone(), args.len() + kwargs.len()));
             }
             _ => {}
         }
     }
-    // Helpers that inject >= 2 new literal configuration constants into packed objects are
-    // meaningful preset/config builders, not zero-transformation pass-through wrappers.
-    if injected_const_fields >= 2 {
+    // Helpers that inject literal constants directly into call arguments (`fetch(url, "GET")`)
+    // or >= 2 new literal configuration constants into packed objects are meaningful preset/config
+    // builders, not zero-transformation pass-through wrappers.
+    if injected_const_args >= 1 || injected_const_fields >= 2 {
         return None;
     }
     if calls.len() != 1 {
@@ -498,16 +519,16 @@ fn is_ignored_wrapper_name(name: &str) -> bool {
 fn detect_s2_constant_plumbed_params(
     cone: &LocalConeIndex,
     sources: Option<&HashMap<String, String>>,
-    funcs_by_name: &HashMap<&str, Vec<(&str, &RvsdgFunction)>>,
-    calls_by_callee: &HashMap<&str, Vec<CallSiteInfo<'_>>>,
-    referenced_as_value: &HashSet<&str>,
+    funcs_by_name: &HashMap<(&'static str, &str), Vec<(&str, &RvsdgFunction)>>,
+    calls_by_callee: &HashMap<(&'static str, &str), Vec<CallSiteInfo<'_>>>,
+    referenced_as_value: &HashSet<(&'static str, &str)>,
 ) -> Vec<StructuralSlopCandidate> {
     let mut results = Vec::new();
     let mut const_candidates: Vec<S2ConstCheck<'_>> = Vec::new();
     let mut syntactic_call_index: Option<SyntacticCallIndex<'_>> = None;
 
-    for (&name, defs) in funcs_by_name {
-        if defs.len() != 1 || referenced_as_value.contains(name) {
+    for (&(lf, name), defs) in funcs_by_name {
+        if defs.len() != 1 || referenced_as_value.contains(&(lf, name)) {
             continue;
         }
         let (file, func) = defs[0];
@@ -515,7 +536,7 @@ fn detect_s2_constant_plumbed_params(
         if func.is_exported || is_ignored_wrapper_name(&func.name) {
             continue;
         }
-        let Some(all_callers) = calls_by_callee.get(name) else {
+        let Some(all_callers) = calls_by_callee.get(&(lf, name)) else {
             continue;
         };
         let has_self = func.params.first().is_some_and(|&pid| {
@@ -551,6 +572,7 @@ fn detect_s2_constant_plumbed_params(
                 name: pname,
                 has_default,
                 default_val,
+                is_kwonly,
                 ..
             } = &func.node(pid).op
             else {
@@ -566,6 +588,8 @@ fn detect_s2_constant_plumbed_params(
             };
 
             // Check if EVERY call site passes the exact same constant (or omits a defaulted param)!
+            // Python keyword-only parameters (`def f(a, *args, flag=False)`) NEVER receive positional
+            // arguments — only match them via `kwarg_consts` or their default value.
             let mut observed_vals: Vec<ConstVal> = Vec::with_capacity(callers.len());
             let mut all_const = true;
             let mut all_omitted = true;
@@ -578,7 +602,7 @@ fn detect_s2_constant_plumbed_params(
                         all_const = false;
                         break;
                     }
-                } else if let Some(pos_val) = cs.arg_consts.get(pos_idx) {
+                } else if !*is_kwonly && let Some(pos_val) = cs.arg_consts.get(pos_idx) {
                     all_omitted = false;
                     if let Some(cv) = pos_val {
                         observed_vals.push(cv.clone());
@@ -644,7 +668,8 @@ fn detect_s2_constant_plumbed_params(
                     if let Some(srcs) = sources {
                         let idx = syntactic_call_index
                             .get_or_insert_with(|| SyntacticCallIndex::build(srcs));
-                        if idx.count_excluding_def(file, func.start_line, name) > all_callers.len()
+                        if idx.count_excluding_def(lf, file, func.start_line, name)
+                            > all_callers.len()
                         {
                             continue;
                         }
@@ -678,9 +703,10 @@ fn detect_s2_constant_plumbed_params(
                     let sample_caller = &callers[0];
                     const_candidates.push(S2ConstCheck {
                         func_name: name,
-                        lang_family: lang_family(&func.language),
+                        lang_family: lf,
                         pname: pname.clone(),
                         pos_idx,
+                        is_kwonly: *is_kwonly,
                         has_self,
                         is_nested_or_method,
                         has_default: *has_default,
@@ -750,6 +776,7 @@ struct S2ConstCheck<'a> {
     lang_family: &'static str,
     pname: String,
     pos_idx: usize,
+    is_kwonly: bool,
     has_self: bool,
     is_nested_or_method: bool,
     has_default: bool,
@@ -774,7 +801,9 @@ fn s2_call_refutes_check(
     if let Some(kw_val) = kwarg_consts.get(&check.pname) {
         return kw_val.as_ref() != Some(&check.expected_val);
     }
-    if let Some(pos_val) = arg_consts.get(check.pos_idx) {
+    if !check.is_kwonly
+        && let Some(pos_val) = arg_consts.get(check.pos_idx)
+    {
         return pos_val.as_ref() != Some(&check.expected_val);
     }
     if check.has_default {
@@ -3562,7 +3591,7 @@ fn s2_const_candidates_refuted_by_non_indexed_files(
         if !entry.file_type().is_some_and(|ft| ft.is_file()) {
             continue;
         }
-        if entry.metadata().is_ok_and(|m| m.len() > 262_144) {
+        if entry.metadata().is_ok_and(|m| m.len() > 524_288) {
             continue;
         }
         let p = entry.path();
@@ -5126,7 +5155,7 @@ pub(crate) fn detect_s5_ceremony_compression(
 }
 
 /// S7: Detect single-implementation behavioral abstractions (`interface`, `abstract class`,
-/// Python `ABC`/`Protocol`, or internal Rust `trait` with `>= 2` methods) that have literally
+/// Python `ABC`, or internal Rust `trait` with `>= 2` methods) that have literally
 /// ONE concrete implementation across the entire repository (including tests/mocks) and are not
 /// re-exported as public package SDK contracts.
 pub(crate) fn detect_s7_single_impl_abstractions(
@@ -5233,10 +5262,12 @@ pub(crate) fn detect_s7_single_impl_abstractions(
                 };
                 let name = name_raw.trim();
                 let bases = bases_raw.split(')').next().unwrap_or("");
+                // Skip PEP 544 `Protocol` (structural subtyping): conformers do not inherit from
+                // the Protocol class, so inheritance-based counting systematically undercounts them.
                 let is_abc = bases
                     .split(',')
                     .map(|b| b.trim().rsplit('.').next().unwrap_or(""))
-                    .any(|b| matches!(b, "ABC" | "Protocol"));
+                    .any(|b| b == "ABC");
                 if !is_abc || name.len() < 4 || barrel_exports.contains(name) {
                     continue;
                 }
@@ -5245,11 +5276,7 @@ pub(crate) fn detect_s7_single_impl_abstractions(
                     decls.push(AbsDecl {
                         file: file.clone(),
                         lang: "py",
-                        kind_label: if bases.contains("Protocol") {
-                            "Protocol"
-                        } else {
-                            "ABC"
-                        },
+                        kind_label: "ABC",
                         name: name.to_string(),
                         start_line: idx + 1,
                         end_line: end_idx + 1,
@@ -5411,7 +5438,7 @@ pub(crate) fn detect_s7_single_impl_abstractions(
             ) {
                 continue;
             }
-            if entry.metadata().is_ok_and(|m| m.len() > 262_144) {
+            if entry.metadata().is_ok_and(|m| m.len() > 524_288) {
                 continue;
             }
             let Ok(rel_p) = p.strip_prefix(&cone.repo_root) else {
@@ -5512,14 +5539,15 @@ fn is_test_source_path(lower: &str) -> bool {
 
 /// Returns `mask[i] == true` when line `i` starts inside an open multiline string literal
 /// (Rust raw strings `r#"..."#`, Python `"""`/`'''`, TS/JS template literals / block comments).
-fn compute_multiline_string_mask(lines: &[&str], lang: &str) -> Vec<bool> {
+pub(crate) fn compute_multiline_string_mask(lines: &[&str], lang: &str) -> Vec<bool> {
     let mut mask = vec![false; lines.len()];
     match lang {
         "rs" => {
             let mut raw_hashes: Option<usize> = None;
+            let mut in_str = false;
             let mut block_comment_depth: usize = 0;
             for (idx, line) in lines.iter().enumerate() {
-                mask[idx] = raw_hashes.is_some() || block_comment_depth > 0;
+                mask[idx] = raw_hashes.is_some() || in_str || block_comment_depth > 0;
                 let b = line.as_bytes();
                 let mut i = 0;
                 while i < b.len() {
@@ -5536,6 +5564,15 @@ fn compute_multiline_string_mask(lines: &[&str], lang: &str) -> Vec<bool> {
                             }
                         }
                         i += 1;
+                    } else if in_str {
+                        if b[i] == b'\\' {
+                            i += 2;
+                        } else if b[i] == b'"' {
+                            in_str = false;
+                            i += 1;
+                        } else {
+                            i += 1;
+                        }
                     } else if block_comment_depth > 0 {
                         if i + 1 < b.len() && b[i] == b'/' && b[i + 1] == b'*' {
                             block_comment_depth += 1;
@@ -5554,7 +5591,7 @@ fn compute_multiline_string_mask(lines: &[&str], lang: &str) -> Vec<bool> {
                     } else if b[i] == b'r' {
                         let prev_ok = i == 0
                             || (!(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_'))
-                            || (b[i - 1] == b'b'
+                            || ((b[i - 1] == b'b' || b[i - 1] == b'c')
                                 && (i == 1
                                     || !(b[i - 2].is_ascii_alphanumeric() || b[i - 2] == b'_')));
                         if prev_ok {
@@ -5569,18 +5606,17 @@ fn compute_multiline_string_mask(lines: &[&str], lang: &str) -> Vec<bool> {
                             }
                         }
                         i += 1;
-                    } else if b[i] == b'"' {
-                        i += 1;
-                        while i < b.len() {
-                            if b[i] == b'\\' {
-                                i += 2;
-                            } else if b[i] == b'"' {
-                                i += 1;
-                                break;
-                            } else {
-                                i += 1;
-                            }
+                    } else if b[i] == b'\'' {
+                        // Skip Rust char literals (`'"'`, `'\''`, `'\n'`, `'\x7f'`, `'\u{1234}'`)
+                        // so `'"'` does not falsely open a double-quoted string literal!
+                        if let Some(clen) = super::semantic::rust_char_literal_len(line, i) {
+                            i += clen;
+                        } else {
+                            i += 1;
                         }
+                    } else if b[i] == b'"' {
+                        in_str = true;
+                        i += 1;
                     } else {
                         i += 1;
                     }
@@ -5633,6 +5669,7 @@ fn compute_multiline_string_mask(lines: &[&str], lang: &str) -> Vec<bool> {
         }
         _ => {
             let mut in_template = false;
+            let mut template_brace_stack: Vec<usize> = Vec::new();
             let mut in_block_comment = false;
             for (idx, line) in lines.iter().enumerate() {
                 mask[idx] = in_template || in_block_comment;
@@ -5649,6 +5686,10 @@ fn compute_multiline_string_mask(lines: &[&str], lang: &str) -> Vec<bool> {
                     } else if in_template {
                         if b[i] == b'\\' {
                             i += 2;
+                        } else if i + 1 < b.len() && b[i] == b'$' && b[i + 1] == b'{' {
+                            template_brace_stack.push(0);
+                            in_template = false;
+                            i += 2;
                         } else if b[i] == b'`' {
                             in_template = false;
                             i += 1;
@@ -5660,6 +5701,17 @@ fn compute_multiline_string_mask(lines: &[&str], lang: &str) -> Vec<bool> {
                     } else if i + 1 < b.len() && b[i] == b'/' && b[i + 1] == b'*' {
                         in_block_comment = true;
                         i += 2;
+                    } else if !template_brace_stack.is_empty() && b[i] == b'{' {
+                        *template_brace_stack.last_mut().unwrap() += 1;
+                        i += 1;
+                    } else if !template_brace_stack.is_empty() && b[i] == b'}' {
+                        if *template_brace_stack.last().unwrap() == 0 {
+                            template_brace_stack.pop();
+                            in_template = true;
+                        } else {
+                            *template_brace_stack.last_mut().unwrap() -= 1;
+                        }
+                        i += 1;
                     } else if b[i] == b'/' && can_start_js_regex_literal(b, i) {
                         // Skip JS/TS regex literal `/.../` (including `[...]` char classes) so
                         // backticks inside regexes like `/\`/` never start a template literal.
@@ -5707,7 +5759,7 @@ fn compute_multiline_string_mask(lines: &[&str], lang: &str) -> Vec<bool> {
     mask
 }
 
-fn can_start_js_regex_literal(line: &[u8], slash_idx: usize) -> bool {
+pub(crate) fn can_start_js_regex_literal(line: &[u8], slash_idx: usize) -> bool {
     let mut k = slash_idx;
     while k > 0 && line[k - 1].is_ascii_whitespace() {
         k -= 1;
@@ -5877,6 +5929,88 @@ fn scan_py_class_methods(lines: &[&str], start_idx: usize, class_indent: usize) 
     (end_idx, methods)
 }
 
+fn strip_balanced_angle_brackets(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut depth = 0usize;
+    let mut prev: Option<char> = None;
+    for ch in s.chars() {
+        match ch {
+            '<' => depth += 1,
+            '>' if depth > 0 && !matches!(prev, Some('-') | Some('=')) => depth -= 1,
+            _ if depth == 0 => out.push(ch),
+            _ => {}
+        }
+        prev = Some(ch);
+    }
+    out
+}
+
+/// Checks whether a single comment-stripped TypeScript/JS line structurally implements or mocks
+/// `target` (e.g. `const m: Target = { ... }`, `{ ... } as Target`, `{ ... } satisfies Target`,
+/// `Mocked<Target>`), without false-matching ordinary function signatures (`fn(x: Target, opts = {})`)
+/// or unrelated casts (`return x as number`).
+fn ts_line_structurally_implements(line: &str, target: &str) -> bool {
+    // 1. Typed object-literal binding: `: Target = {` or `: Readonly<Target> = {` (no `,` or `)`
+    //    between `:` and `=`, which excludes parameter lists like `(store: Target, opts = {})`).
+    if let Some((lhs, rhs)) = line.split_once('=') {
+        let rhs_trim = rhs.trim_start();
+        if rhs_trim.starts_with('{')
+            && let Some((_, type_ann)) = lhs.rsplit_once(':')
+            && !type_ann.contains(',')
+            && !type_ann.contains(')')
+            && !type_ann.contains('(')
+            && extract_ident_tokens(type_ann)
+                .into_iter()
+                .any(|t| t == target)
+        {
+            return true;
+        }
+    }
+    // 2. Direct type assertion or `satisfies` targeting `target`: `as Target`, `satisfies Target`.
+    for kw in [" as ", " satisfies ", "satisfies "] {
+        let mut rest = line;
+        while let Some((_, after)) = rest.split_once(kw) {
+            let trimmed = after.trim_start();
+            let first = extract_leading_ident(trimmed);
+            if first == target {
+                return true;
+            }
+            // Handle `as Readonly<Target>` / `as Partial<Target>` / `as unknown as Target`
+            if matches!(first, "Readonly" | "Partial" | "Required" | "Mocked")
+                && let Some((_, inner)) = trimmed.split_once('<')
+            {
+                let inner_before = inner.split('>').next().unwrap_or("");
+                if extract_ident_tokens(inner_before)
+                    .into_iter()
+                    .any(|t| t == target)
+                {
+                    return true;
+                }
+            }
+            rest = after;
+        }
+    }
+    // 3. Explicit typed mock helpers: `Mocked<Target>`, `mock<Target>`, `createMock<Target>`, `mockDeep<Target>`.
+    for prefix in [
+        "Mocked<",
+        "mock<",
+        "createMock<",
+        "mockDeep<",
+        "jest.Mocked<",
+        "vi.Mocked<",
+    ] {
+        let mut rest = line;
+        while let Some((_, after)) = rest.split_once(prefix) {
+            let inner = after.split('>').next().unwrap_or("");
+            if extract_ident_tokens(inner).into_iter().any(|t| t == target) {
+                return true;
+            }
+            rest = after;
+        }
+    }
+    false
+}
+
 fn collect_concrete_impls<'a>(
     src: &str,
     file: &'a str,
@@ -5884,47 +6018,110 @@ fn collect_concrete_impls<'a>(
     target_names: &HashSet<&'a str>,
     out: &mut HashMap<&'a str, Vec<(&'a str, String, usize)>>,
 ) {
-    let lines: Vec<&str> = src.lines().collect();
+    // Strip comments first so commented-out `// class Fake implements I` or `/* impl T for S */`
+    // never produce phantom implementations (while preserving line numbers via `\n`).
+    let stripped = super::semantic::strip_comments_for_body_hash(lang, src);
+    let lines: Vec<&str> = stripped.lines().collect();
     let in_str = compute_multiline_string_mask(&lines, lang);
     for (idx, line) in lines.iter().enumerate() {
         if in_str[idx] {
             continue;
         }
         let t = line.trim();
+        if t.is_empty() {
+            continue;
+        }
         match lang {
             "ts" => {
-                if !t.contains("class ") || (!t.contains("implements ") && !t.contains("extends "))
-                {
+                // 1. Concrete class `extends` / `implements` (supporting Prettier-wrapped multi-line headers).
+                if let Some((before_class, after_class_first)) = t.split_once("class ") {
+                    let is_abstract = before_class.split_whitespace().any(|w| w == "abstract");
+                    if !is_abstract {
+                        let cls_name = extract_leading_ident(after_class_first);
+                        let mut header = after_class_first.to_string();
+                        if !header.contains('{') {
+                            for next_idx in (idx + 1)..(idx + 8).min(lines.len()) {
+                                if in_str[next_idx] {
+                                    break;
+                                }
+                                let nt = lines[next_idx].trim();
+                                header.push(' ');
+                                header.push_str(nt);
+                                if nt.contains('{') {
+                                    break;
+                                }
+                            }
+                        }
+                        let header_before_brace = header.split('{').next().unwrap_or(&header);
+                        if header_before_brace.contains("implements ")
+                            || header_before_brace.contains("extends ")
+                        {
+                            let mut clauses: Vec<&str> = Vec::new();
+                            if let Some((_, ext_rest)) = header_before_brace.split_once("extends ")
+                            {
+                                let ext_part = ext_rest
+                                    .split_once("implements ")
+                                    .map(|(e, _)| e)
+                                    .unwrap_or(ext_rest);
+                                clauses.push(ext_part);
+                            }
+                            if let Some((_, imp_rest)) =
+                                header_before_brace.split_once("implements ")
+                            {
+                                clauses.push(imp_rest);
+                            }
+                            let mut matched_in_decl = HashSet::<&str>::new();
+                            for clause in clauses {
+                                for tok in extract_ident_tokens(clause) {
+                                    if let Some(&key) = target_names.get(tok)
+                                        && matched_in_decl.insert(key)
+                                    {
+                                        out.entry(key).or_default().push((
+                                            file,
+                                            cls_name.to_string(),
+                                            idx + 1,
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    // Never fall through into structural-typing checks on a `class` declaration line
+                    // (prevents double-counting single-line `class C implements I { cache = {}; }`).
                     continue;
                 }
-                let cls_name = t
-                    .split_once("class ")
-                    .map(|(_, r)| extract_leading_ident(r))
-                    .unwrap_or("class");
-                let after_class = t.split_once("class ").map(|(_, r)| r).unwrap_or("");
-                let header = after_class.split('{').next().unwrap_or(after_class);
-                // Extract BOTH `extends ...` and `implements ...` clauses when both appear
-                // (e.g. `class Foo extends BaseClass implements BarIface, BazIface {`).
-                let mut clauses: Vec<&str> = Vec::new();
-                if let Some((_, ext_rest)) = header.split_once("extends ") {
-                    let ext_part = ext_rest
-                        .split_once("implements ")
-                        .map(|(e, _)| e)
-                        .unwrap_or(ext_rest);
-                    clauses.push(ext_part);
-                }
-                if let Some((_, imp_rest)) = header.split_once("implements ") {
-                    clauses.push(imp_rest);
-                }
-                let mut matched_in_line = HashSet::<&str>::new();
-                for clause in clauses {
-                    for tok in extract_ident_tokens(clause) {
+                // 2. Structural typing / object-literal implementations & test mocks:
+                //    `const m: Store = { ... }`, `{ ... } satisfies Store`, `{ ... } as Store`, `Mocked<Store>`.
+                let excluded_decl = t.starts_with("interface ")
+                    || t.starts_with("export interface ")
+                    || t.starts_with("type ")
+                    || t.starts_with("export type ")
+                    || t.starts_with("import ")
+                    || t.starts_with("declare ")
+                    || t.starts_with("function ")
+                    || t.starts_with("export function ")
+                    || t.starts_with("async function ")
+                    || t.starts_with("export async function ");
+                if !excluded_decl
+                    && (t.contains('=')
+                        || t.contains("satisfies ")
+                        || t.contains(" as ")
+                        || t.contains("Mocked<")
+                        || t.contains("mock<")
+                        || t.contains("createMock<")
+                        || t.contains("mockDeep<"))
+                {
+                    let mut matched_struct = HashSet::<&str>::new();
+                    for tok in extract_ident_tokens(t) {
                         if let Some(&key) = target_names.get(tok)
-                            && matched_in_line.insert(key)
+                            && matched_struct.insert(key)
+                            && ts_line_structurally_implements(t, key)
                         {
-                            out.entry(key)
-                                .or_default()
-                                .push((file, cls_name.to_string(), idx + 1));
+                            out.entry(key).or_default().push((
+                                file,
+                                format!("structural:{key}"),
+                                idx + 1,
+                            ));
                         }
                     }
                 }
@@ -5947,21 +6144,78 @@ fn collect_concrete_impls<'a>(
                 }
             }
             "rs" => {
-                if !t.starts_with("impl") || !t.contains(" for ") {
+                let mut header = t.to_string();
+                let t_no_unsafe = header
+                    .strip_prefix("unsafe ")
+                    .unwrap_or(&header)
+                    .trim_start();
+                if !t_no_unsafe.starts_with("impl") {
                     continue;
                 }
-                let Some((lhs, rhs)) = t.split_once(" for ") else {
+                if !t_no_unsafe.contains(" for ") && !t_no_unsafe.contains('{') {
+                    for next_idx in (idx + 1)..(idx + 5).min(lines.len()) {
+                        if in_str[next_idx] {
+                            break;
+                        }
+                        let nt = lines[next_idx].trim();
+                        header.push(' ');
+                        header.push_str(nt);
+                        if nt.contains(" for ") || nt.contains('{') {
+                            break;
+                        }
+                    }
+                }
+                let h = header
+                    .strip_prefix("unsafe ")
+                    .unwrap_or(&header)
+                    .trim_start();
+                let Some(after_impl) = h.strip_prefix("impl") else {
                     continue;
                 };
-                let target_type = extract_leading_ident(rhs);
-                for tok in extract_ident_tokens(lhs) {
-                    if let Some(&key) = target_names.get(tok) {
-                        out.entry(key).or_default().push((
-                            file,
-                            format!("impl {key} for {target_type}"),
-                            idx + 1,
-                        ));
+                if after_impl
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+                {
+                    continue;
+                }
+                // Strip generic parameter lists (`impl<T: MyTrait> OtherTrait for S`) so trait
+                // bounds in `<...>` are NEVER miscounted as implementations of `MyTrait`!
+                let no_generics = strip_balanced_angle_brackets(after_impl);
+                let Some((trait_part, rhs_raw)) = no_generics.split_once(" for ") else {
+                    continue;
+                };
+                // Extract the trait name (last path segment before ` for `, e.g. `crate::MyTrait`).
+                let trait_ident = trait_part
+                    .trim()
+                    .rsplit("::")
+                    .next()
+                    .map(extract_leading_ident)
+                    .unwrap_or("");
+                if trait_ident.is_empty() {
+                    continue;
+                }
+                // Unwrap reference prefixes (`impl Trait for &mut MyType`).
+                let mut target_rhs = rhs_raw.trim();
+                while let Some(r) = target_rhs.strip_prefix('&') {
+                    target_rhs = r.trim_start();
+                    if target_rhs.starts_with('\'') {
+                        target_rhs = target_rhs
+                            .split_once(char::is_whitespace)
+                            .map(|(_, rest)| rest.trim_start())
+                            .unwrap_or("");
                     }
+                    if let Some(r2) = target_rhs.strip_prefix("mut ") {
+                        target_rhs = r2.trim_start();
+                    }
+                }
+                let target_type = extract_leading_ident(target_rhs);
+                if let Some(&key) = target_names.get(trait_ident) {
+                    out.entry(key).or_default().push((
+                        file,
+                        format!("impl {key} for {target_type}"),
+                        idx + 1,
+                    ));
                 }
             }
             _ => {}
@@ -6009,24 +6263,26 @@ pub(crate) fn contains_exact_ident_token(text: &str, token: &str) -> bool {
 /// comments and definition lines), so `S2` avoids rescanning the full repo per candidate while
 /// still catching calls inside unlowered callback bodies (e.g. `setTimeout(() => { this.foo(true); })`).
 struct SyntacticCallIndex<'a> {
-    total_by_name: HashMap<&'a str, usize>,
-    by_loc: HashMap<(&'a str, &'a str, usize), usize>,
+    total_by_lang_name: HashMap<(&'static str, String), usize>,
+    by_loc: HashMap<(&'static str, String, &'a str, usize), usize>,
 }
 
 impl<'a> SyntacticCallIndex<'a> {
     fn build(sources: &'a HashMap<String, String>) -> Self {
-        let mut total_by_name: HashMap<&'a str, usize> = HashMap::new();
-        let mut by_loc: HashMap<(&'a str, &'a str, usize), usize> = HashMap::new();
+        let mut total_by_lang_name: HashMap<(&'static str, String), usize> = HashMap::new();
+        let mut by_loc: HashMap<(&'static str, String, &'a str, usize), usize> = HashMap::new();
         for (file, src) in sources {
             let file_str = file.as_str();
-            for (idx, raw_line) in src.lines().enumerate() {
+            let lf = std::path::Path::new(file_str)
+                .extension()
+                .and_then(|e| e.to_str())
+                .and_then(s2_ext_lang_family)
+                .unwrap_or("js");
+            // Strip comments cleanly (preserving string literals like `"https://..."` and Python
+            // `a // b` floor division, as well as exact line numbers).
+            let stripped = super::semantic::strip_comments_for_body_hash(lf, src);
+            for (idx, line) in stripped.lines().enumerate() {
                 let lno = idx + 1;
-                let trimmed = raw_line.trim_start();
-                if trimmed.starts_with("//") || trimmed.starts_with('#') || trimmed.starts_with('*')
-                {
-                    continue;
-                }
-                let line = raw_line.split("//").next().unwrap_or(raw_line);
                 if !line.contains('(') {
                     continue;
                 }
@@ -6066,26 +6322,37 @@ impl<'a> SyntacticCallIndex<'a> {
                     if is_def_kw {
                         continue;
                     }
-                    let ident = &line[tok_start..end];
-                    *total_by_name.entry(ident).or_insert(0) += 1;
-                    *by_loc.entry((ident, file_str, lno)).or_insert(0) += 1;
+                    let ident = line[tok_start..end].to_string();
+                    *total_by_lang_name.entry((lf, ident.clone())).or_insert(0) += 1;
+                    *by_loc.entry((lf, ident, file_str, lno)).or_insert(0) += 1;
                 }
             }
         }
         Self {
-            total_by_name,
+            total_by_lang_name,
             by_loc,
         }
     }
 
-    fn count_excluding_def(&self, def_file: &str, def_start_line: usize, name: &str) -> usize {
+    fn count_excluding_def(
+        &self,
+        lf: &'static str,
+        def_file: &str,
+        def_start_line: usize,
+        name: &str,
+    ) -> usize {
         if name.is_empty() {
             return 0;
         }
-        let total = self.total_by_name.get(name).copied().unwrap_or(0);
+        let key_name = name.to_string();
+        let total = self
+            .total_by_lang_name
+            .get(&(lf, key_name.clone()))
+            .copied()
+            .unwrap_or(0);
         let on_def_line = self
             .by_loc
-            .get(&(name, def_file, def_start_line))
+            .get(&(lf, key_name, def_file, def_start_line))
             .copied()
             .unwrap_or(0);
         total.saturating_sub(on_def_line)
@@ -6193,7 +6460,7 @@ fn find_idents_in_non_indexed_files(
         if !entry.file_type().is_some_and(|ft| ft.is_file()) {
             continue;
         }
-        if entry.metadata().is_ok_and(|m| m.len() > 262_144) {
+        if entry.metadata().is_ok_and(|m| m.len() > 524_288) {
             continue;
         }
         let p = entry.path();
@@ -6232,6 +6499,16 @@ fn find_idents_in_non_indexed_files(
         for tok in extract_ident_tokens(&src) {
             if targets.contains(tok) {
                 found.insert(tok.to_string());
+            }
+        }
+        // Also handle Rust raw identifiers (`r#move`, `r#type`) which `extract_ident_tokens`
+        // splits at `#`.
+        for &target in targets {
+            if target.starts_with("r#")
+                && !found.contains(target)
+                && contains_exact_ident_token(&src, target)
+            {
+                found.insert(target.to_string());
             }
         }
     }
@@ -7203,44 +7480,14 @@ fn token_set_jaccard(a: &HashSet<String>, b: &HashSet<String>) -> f64 {
     }
 }
 
-/// Strip line/block comments, `use` imports, and leading visibility/export modifiers so
-/// comment-only or `export`/`pub`-only copies are not misreported by `S9-Drift` as diverged logic.
-fn normalize_logic_for_drift_eq(src: &str) -> String {
-    let mut out = String::with_capacity(src.len());
-    let mut in_block_comment = false;
-    for raw_line in src.lines() {
+/// Strip line/block comments (language-aware via `strip_comments_for_body_hash`), `use` imports,
+/// and leading visibility/export modifiers so comment-only or `export`/`pub`-only copies are not
+/// misreported by `S9-Drift` as diverged logic, while preserving Python `//`, `*count += 1`, and `"src/*"`.
+pub(crate) fn normalize_logic_for_drift_eq(lang: &str, src: &str) -> String {
+    let stripped = super::semantic::strip_comments_for_body_hash(lang, src);
+    let mut out = String::with_capacity(stripped.len());
+    for raw_line in stripped.lines() {
         let mut s = raw_line.trim();
-        if in_block_comment {
-            if let Some(idx) = s.find("*/") {
-                s = s[idx + 2..].trim();
-                in_block_comment = false;
-            } else {
-                continue;
-            }
-        }
-        if let Some(idx) = s.find("/*") {
-            if let Some(end) = s[idx + 2..].find("*/") {
-                let before = s[..idx].trim();
-                let after = s[idx + 2 + end + 2..].trim();
-                if before.is_empty() && after.is_empty() {
-                    continue;
-                }
-            } else {
-                s = s[..idx].trim();
-                in_block_comment = true;
-            }
-        }
-        if s.is_empty() || s.starts_with("//") || s.starts_with('#') || s.starts_with('*') {
-            continue;
-        }
-        // Strip trailing `//` comment outside string literals (conservative: only when no quotes follow)
-        if let Some(idx) = s.find("//")
-            && !s[..idx].contains("://")
-            && !s[idx..].contains('"')
-            && !s[idx..].contains('\'')
-        {
-            s = s[..idx].trim_end();
-        }
         if s.is_empty() || s.starts_with("use ") {
             continue;
         }
@@ -7283,9 +7530,12 @@ fn is_intentional_null_stub(func: &RvsdgFunction, src: &str) -> bool {
     lower.contains("null") || lower.contains("none") || lower.contains("undefined")
 }
 
-/// Detect concrete defensive/guard constructs in source code so `S9-Drift` can spot when one
-/// copy of a duplicated helper has a fix/guard the other copy omits.
-pub(crate) fn extract_source_drift_markers(code: &str) -> BTreeSet<&'static str> {
+/// Detect concrete defensive/guard constructs in comment-stripped source code so `S9-Drift` can
+/// spot when one copy of a duplicated helper has a fix/guard the other copy omits (without
+/// triggering on commented-out code).
+pub(crate) fn extract_source_drift_markers(lang: &str, raw_code: &str) -> BTreeSet<&'static str> {
+    let stripped = super::semantic::strip_comments_for_body_hash(lang, raw_code);
+    let code = stripped.as_str();
     let mut m = BTreeSet::new();
     if code.contains("try {") || code.contains("try{") || code.contains("try:") {
         m.insert("try/catch");
@@ -7457,7 +7707,7 @@ pub(crate) fn detect_s9_scattered_helpers_with_sources(
             .map(|&i| (entries[i].0, entries[i].1))
             .collect();
         let files: Vec<&str> = cluster.iter().map(|(f, _)| *f).collect();
-        if is_cross_sdk_mirror_cluster(&files) {
+        if is_sibling_api_version_cluster(&files) || is_cross_sdk_mirror_cluster(&files) {
             continue;
         }
 
@@ -7609,7 +7859,7 @@ pub(crate) fn detect_s9_scattered_helpers_with_sources(
             continue;
         }
         let files: Vec<&str> = entries.iter().map(|(f, _)| *f).collect();
-        if is_cross_sdk_mirror_cluster(&files) {
+        if is_sibling_api_version_cluster(&files) || is_cross_sdk_mirror_cluster(&files) {
             continue;
         }
 
@@ -7624,6 +7874,10 @@ pub(crate) fn detect_s9_scattered_helpers_with_sources(
             (first.0, first.1, last.0, last.1)
         };
 
+        if is_sync_async_mirror_pair(file_a, &fn_a.qual_name, file_b, &fn_b.qual_name) {
+            continue;
+        }
+
         let src_a = extract_func_source_slice(sources, file_a, fn_a);
         let src_b = extract_func_source_slice(sources, file_b, fn_b);
 
@@ -7636,16 +7890,16 @@ pub(crate) fn detect_s9_scattered_helpers_with_sources(
                 if is_intentional_null_stub(fn_a, sa) || is_intentional_null_stub(fn_b, sb) {
                     continue;
                 }
-                let norm_a = normalize_logic_for_drift_eq(sa);
-                let norm_b = normalize_logic_for_drift_eq(sb);
+                let norm_a = normalize_logic_for_drift_eq(lf, sa);
+                let norm_b = normalize_logic_for_drift_eq(lf, sb);
                 if norm_a == norm_b {
                     continue;
                 }
                 let tok_a = extract_ident_token_set(sa);
                 let tok_b = extract_ident_token_set(sb);
                 let jac = token_set_jaccard(&tok_a, &tok_b);
-                let ma = extract_source_drift_markers(sa);
-                let mb = extract_source_drift_markers(sb);
+                let ma = extract_source_drift_markers(lf, sa);
+                let mb = extract_source_drift_markers(lf, sb);
                 let asym: Vec<&'static str> = ma.symmetric_difference(&mb).copied().collect();
                 // Allow single-line missing-guard drift (up to `jac <= 1.0`, since `norm_a == norm_b`
                 // already filtered identical copies) when concrete asymmetric drift markers / throw /
@@ -7687,12 +7941,12 @@ pub(crate) fn detect_s9_scattered_helpers_with_sources(
         let a_guard_score = usize::from(!fn_a.throw_nodes.is_empty()) * 2
             + src_a
                 .as_deref()
-                .map(|s| extract_source_drift_markers(s).len())
+                .map(|s| extract_source_drift_markers(lf, s).len())
                 .unwrap_or(0);
         let b_guard_score = usize::from(!fn_b.throw_nodes.is_empty()) * 2
             + src_b
                 .as_deref()
-                .map(|s| extract_source_drift_markers(s).len())
+                .map(|s| extract_source_drift_markers(lf, s).len())
                 .unwrap_or(0);
         let ((prim_file, prim_fn), (sec_file, sec_fn)) =
             if (a_guard_score, fn_a.loc()) <= (b_guard_score, fn_b.loc()) {
@@ -8063,46 +8317,41 @@ pub(crate) fn detect_s11_repeated_inline_blocks_capped(
             .then_with(|| a.files[0].0.cmp(&b.files[0].0))
     });
 
-    // Deduplicate overlapping windows touching >= 50% of the same files within +-20 lines.
-    let mut kept: Vec<InlineCluster> = Vec::new();
+    // Deduplicate overlapping windows touching >= 50% of the same files within +-20 lines,
+    // caching each kept cluster's file->start_line map once to avoid repeated allocations.
+    let mut kept: Vec<(InlineCluster, HashMap<String, usize>)> = Vec::new();
     for cand in ranked {
-        let c_map: HashMap<&str, usize> = cand
-            .files
-            .iter()
-            .map(|(f, s, _)| (f.as_str(), *s))
-            .collect();
-        let overlaps = kept.iter().any(|k| {
+        let c_map: HashMap<String, usize> =
+            cand.files.iter().map(|(f, s, _)| (f.clone(), *s)).collect();
+        let overlaps = kept.iter().any(|(k, k_map)| {
             if k.pkg != cand.pkg {
                 return false;
             }
-            let k_map: HashMap<&str, usize> =
-                k.files.iter().map(|(f, s, _)| (f.as_str(), *s)).collect();
             let min_files = c_map.len().min(k_map.len());
-            let shared: Vec<&str> = c_map
-                .keys()
-                .copied()
-                .filter(|f| k_map.contains_key(f))
-                .collect();
-            if shared.len() < (min_files / 2).max(2) {
-                return false;
+            let mut shared_cnt = 0usize;
+            let mut close_cnt = 0usize;
+            for (f, &c_line) in &c_map {
+                if let Some(&k_line) = k_map.get(f) {
+                    shared_cnt += 1;
+                    if c_line.abs_diff(k_line) <= 20 {
+                        close_cnt += 1;
+                    }
+                }
             }
-            let close = shared
-                .iter()
-                .filter(|&&f| c_map[f].abs_diff(k_map[f]) <= 20)
-                .count();
-            close >= (shared.len() / 2).max(2)
+            let need_shared = (min_files / 2).max(2);
+            shared_cnt >= need_shared && close_cnt >= (shared_cnt / 2).max(2)
         });
         if overlaps {
             continue;
         }
-        kept.push(cand);
+        kept.push((cand, c_map));
         if max_results.is_some_and(|cap| kept.len() >= cap) {
             break;
         }
     }
 
     kept.into_iter()
-        .map(|c| {
+        .map(|(c, _)| {
             let (ref prim_file, prim_start, prim_end) = c.files[0];
             let (ref sec_file, sec_start, sec_end) = c.files[1];
             let file_strs: Vec<&str> = c.files.iter().map(|(f, _, _)| f.as_str()).collect();
