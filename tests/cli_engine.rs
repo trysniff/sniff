@@ -543,25 +543,19 @@ export function caller() {
     assert_eq!(on_rej_json["stats"]["sat_proven"], 0);
     assert_eq!(on_rej_json["stats"]["oracle_rejected"], 1);
 
-    // Non-sentinel SAT (`DerefNonNull` null-in-loop) MUST ALSO route through the online oracle
-    // instead of bypassing it as unverified CRITICAL, AND `open-contract-boundary` must be
+    // Non-sentinel SAT (`DerefNonNull` on concrete null branch) MUST ALSO route through the online
+    // oracle instead of bypassing it as unverified CRITICAL, AND `open-contract-boundary` must be
     // skipped by default online (`open_boundaries_skipped > 0`) unless `--include-open` is passed.
     let sat_and_open = TempDir::with_prefix("sniff-sat-open-").unwrap();
     std::fs::write(
-        sat_and_open.path().join("loop_and_open.js"),
+        sat_and_open.path().join("branch_and_open.js"),
         r#"
-export function getStrongest(items) {
-    const out = [];
+export function getStrongest(flag) {
     let strongest = null;
-    for (const item of items) {
-        if (out.length === 0) {
-            out.push(item);
-            strongest = item;
-            continue;
-        }
-        out.push(strongest.alg);
+    if (flag) {
+        strongest = { alg: "rs256" };
     }
-    return out;
+    return strongest.alg;
 }
 
 export function openBoundary(app = null) {

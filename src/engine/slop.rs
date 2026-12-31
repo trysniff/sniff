@@ -796,7 +796,11 @@ fn s2_ext_lang_family(ext: &str) -> Option<&'static str> {
 fn s2_is_immutable_scalar(cv: &ConstVal) -> bool {
     matches!(
         cv,
-        ConstVal::Null | ConstVal::Bool(_) | ConstVal::Int(_) | ConstVal::Str(_)
+        ConstVal::Null
+            | ConstVal::Undefined
+            | ConstVal::Bool(_)
+            | ConstVal::Int(_)
+            | ConstVal::Str(_)
     )
 }
 
@@ -3972,7 +3976,10 @@ fn node_always_non_null(func: &RvsdgFunction, nid: super::NodeId, depth: usize) 
     }
     match &func.node(nid).op {
         RvsdgOp::ObjPack { .. } => true,
-        RvsdgOp::Const(c) => !matches!(c, super::ConstVal::Null | super::ConstVal::Unknown),
+        RvsdgOp::Const(c) => !matches!(
+            c,
+            super::ConstVal::Null | super::ConstVal::Undefined | super::ConstVal::Unknown
+        ),
         RvsdgOp::Gamma {
             then_val, else_val, ..
         } => {
@@ -4326,6 +4333,10 @@ fn compare_twin_guards(
                     op:
                         super::UnOp::IsNull
                         | super::UnOp::IsNotNull
+                        | super::UnOp::IsStrictNull
+                        | super::UnOp::IsNotStrictNull
+                        | super::UnOp::IsUndefined
+                        | super::UnOp::IsNotUndefined
                         | super::UnOp::Not
                         | super::UnOp::Truthy,
                     arg,
@@ -7052,7 +7063,11 @@ fn func_returns_empty_or_false(func: &RvsdgFunction) -> bool {
         .iter()
         .any(|(nid, _, _)| match &func.node(*nid).op {
             RvsdgOp::Const(
-                ConstVal::Null | ConstVal::Bool(false) | ConstVal::EmptyList | ConstVal::EmptyObj,
+                ConstVal::Null
+                | ConstVal::Undefined
+                | ConstVal::Bool(false)
+                | ConstVal::EmptyList
+                | ConstVal::EmptyObj,
             ) => true,
             RvsdgOp::Const(ConstVal::Str(s)) => s.is_empty(),
             _ => false,

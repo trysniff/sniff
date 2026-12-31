@@ -436,22 +436,32 @@ pub(crate) fn compress_subsystem(
             for node in &nodes_snap {
                 match node {
                     // R2: Deforestation — `ObjGet(ObjPack(..., k -> v, ...), k) == v`
+                    // Stop scanning if a trailing spread (`_spread` / `..`) appears after `field`,
+                    // since `{ a: 1, ...overrides }.a` can be overridden by the spread.
                     ENode::ObjGet(base, field, _) => {
                         let base_root = eg.find_ro(*base);
                         if let Some(base_cls) = eg.classes.get(&base_root.0) {
                             for bnode in &base_cls.nodes {
-                                if let ENode::ObjPack(fields) = bnode
-                                    && let Some((_, val_ec)) =
-                                        fields.iter().rev().find(|(k, _)| k == field)
-                                {
-                                    unions.push((
-                                        EClassId(cid),
-                                        *val_ec,
-                                        Some((
-                                            "R2_DEFOREST",
-                                            format!("eliminated intermediate pack/unpack of field `{field}`"),
-                                        )),
-                                    ));
+                                if let ENode::ObjPack(fields) = bnode {
+                                    for (k, val_ec) in fields.iter().rev() {
+                                        if matches!(
+                                            k.as_str(),
+                                            "_spread" | ".." | "_dyn" | "_dyn_key"
+                                        ) {
+                                            break;
+                                        }
+                                        if k == field {
+                                            unions.push((
+                                                EClassId(cid),
+                                                *val_ec,
+                                                Some((
+                                                    "R2_DEFOREST",
+                                                    format!("eliminated intermediate pack/unpack of field `{field}`"),
+                                                )),
+                                            ));
+                                            break;
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -480,8 +490,12 @@ pub(crate) fn compress_subsystem(
                                 )),
                             ));
                         }
-                        // R3: Constant branch condition
-                        if let Some(c_cls) = eg.classes.get(&c_root.0) {
+                        // R3: Constant branch condition — only fold pure value Gammas
+                        // (`te_root == ee_root`) so distinct branch effect chains are never dropped
+                        // and value Gammas are never unioned with an effect token.
+                        if te_root == ee_root
+                            && let Some(c_cls) = eg.classes.get(&c_root.0)
+                        {
                             for cn in &c_cls.nodes {
                                 if let ENode::Const(ConstVal::Bool(b)) = cn {
                                     let chosen = if *b { t_root } else { e_root };
@@ -575,8 +589,19 @@ pub(crate) fn compress_subsystem(
                         }
                     }
                     // R3/R6/R9: Unary simplifications
-                    ENode::Unary(UnOp::IsNull | UnOp::IsNotNull, arg) => {
-                        let is_null_op = matches!(node, ENode::Unary(UnOp::IsNull, _));
+                    ENode::Unary(
+                        UnOp::IsNull
+                        | UnOp::IsNotNull
+                        | UnOp::IsStrictNull
+                        | UnOp::IsNotStrictNull
+                        | UnOp::IsUndefined
+                        | UnOp::IsNotUndefined,
+                        arg,
+                    ) => {
+                        let is_null_op = matches!(
+                            node,
+                            ENode::Unary(UnOp::IsNull | UnOp::IsStrictNull | UnOp::IsUndefined, _)
+                        );
                         let a_root = eg.find_ro(*arg);
                         if let Some(a_cls) = eg.classes.get(&a_root.0) {
                             let definitely_nonnull = a_cls.nodes.iter().any(|an| {
@@ -584,7 +609,7 @@ pub(crate) fn compress_subsystem(
                                     || matches!(
                                         an,
                                         ENode::Const(c)
-                                            if *c != ConstVal::Null && *c != ConstVal::Unknown
+                                            if !c.is_nullish() && *c != ConstVal::Unknown
                                     )
                             });
                             if definitely_nonnull {
@@ -628,37 +653,22 @@ pub(crate) fn compress_subsystem(
                         {
                             unions.push((EClassId(cid), l_root, None));
                         }
-                        if l_root == r_root && matches!(op, BinOp::Eq) {
-                            new_nodes.push((
-                                EClassId(cid),
-                                ENode::Const(ConstVal::Bool(true)),
-                                "R3_TAUTOLOGY",
-                                "folded tautological `x == x` to `true`".to_string(),
-                            ));
-                        }
-                        if l_root == r_root && matches!(op, BinOp::Ne) {
-                            new_nodes.push((
-                                EClassId(cid),
-                                ENode::Const(ConstVal::Bool(false)),
-                                "R3_CONTRADICTION",
-                                "folded contradictory `x != x` to `false`".to_string(),
-                            ));
-                        }
+                        // Note: Do NOT fold `x == x => true` or `x != x => false` (breaks `NaN`
+                        // checks like `x !== x` in JS/Python/Rust), and do NOT fold `x + 0 => x`
+                        // in JS/TS (where `"5" + 0 === "50"` performs string concatenation).
                         if matches!(op, BinOp::NullCoalesce)
                             && let Some(l_cls) = eg.classes.get(&l_root.0)
                         {
-                            if l_cls
-                                .nodes
-                                .iter()
-                                .any(|n| matches!(n, ENode::Const(ConstVal::Null)))
-                            {
+                            if l_cls.nodes.iter().any(|n| {
+                                matches!(n, ENode::Const(ConstVal::Null | ConstVal::Undefined))
+                            }) {
                                 unions.push((EClassId(cid), r_root, None));
                             } else if l_cls.nodes.iter().any(|n| {
                                 matches!(n, ENode::ObjPack(_))
                                     || matches!(
                                         n,
                                         ENode::Const(c)
-                                            if *c != ConstVal::Null && *c != ConstVal::Unknown
+                                            if !c.is_nullish() && *c != ConstVal::Unknown
                                     )
                             }) {
                                 unions.push((
@@ -673,6 +683,7 @@ pub(crate) fn compress_subsystem(
                             }
                         }
                         if matches!(op, BinOp::Add | BinOp::Sub)
+                            && !matches!(root.language.as_str(), "javascript" | "typescript")
                             && let Some(r_cls) = eg.classes.get(&r_root.0)
                             && r_cls
                                 .nodes
@@ -687,7 +698,8 @@ pub(crate) fn compress_subsystem(
                             for ln in &l_cls.nodes {
                                 for rn in &r_cls.nodes {
                                     if let (ENode::Const(lc), ENode::Const(rc)) = (ln, rn)
-                                        && let Some(folded) = fold_const_binop(*op, lc, rc)
+                                        && let Some(folded) =
+                                            fold_const_binop(&root.language, *op, lc, rc)
                                     {
                                         new_nodes.push((
                                             EClassId(cid),
@@ -957,11 +969,58 @@ fn lower_fn_into_egraph(
                                 if matches!(name.as_str(), "self" | "cls" | "&self" | "&mut self")
                         )
                     });
-                    // Never inline a `self`-taking method without a receiver.
-                    if has_self_param && receiver.is_none() {
+                    // Never inline a `self`-taking method without a receiver, variadic/rest helpers
+                    // (`*args`, `**kwargs`, `...rest`), calls with extra positional or unknown
+                    // keyword args, or omitted params with unmodeled default expressions.
+                    let has_variadic_param = helper.has_variadic_params
+                        || helper.params.iter().any(|&pid| {
+                            matches!(
+                                &helper.node(pid).op,
+                                RvsdgOp::Param { name, .. }
+                                    if name.starts_with('*') || name.starts_with("...")
+                            )
+                        });
+                    let non_self_param_count = if has_self_param {
+                        helper.params.len().saturating_sub(1)
+                    } else {
+                        helper.params.len()
+                    };
+                    let has_unknown_kwarg = kwargs.iter().any(|(k, _)| {
+                        !helper.params.iter().any(|&pid| {
+                            matches!(&helper.node(pid).op, RvsdgOp::Param { name, .. } if name == k)
+                        })
+                    });
+                    let has_unmodeled_omitted_default =
+                        helper.params.iter().enumerate().any(|(i, &hpid)| {
+                            if i == 0 && has_self_param {
+                                return false;
+                            }
+                            let pos_idx = if has_self_param { i - 1 } else { i };
+                            if let RvsdgOp::Param {
+                                name,
+                                has_default,
+                                default_val,
+                                ..
+                            } = &helper.node(hpid).op
+                            {
+                                let provided = kwargs.iter().any(|(k, _)| k == name)
+                                    || args.get(pos_idx).is_some();
+                                !provided
+                                    && *has_default
+                                    && matches!(default_val, None | Some(ConstVal::Unknown))
+                            } else {
+                                false
+                            }
+                        });
+                    if (has_self_param && receiver.is_none())
+                        || has_variadic_param
+                        || args.len() > non_self_param_count
+                        || has_unknown_kwarg
+                        || has_unmodeled_omitted_default
+                    {
                         eg.add(ENode::Call {
                             callee: callee.clone(),
-                            receiver: None,
+                            receiver: receiver.map(|r| node_map[r.0]),
                             args: args.iter().map(|a| node_map[a.0]).collect(),
                             kwargs: kwargs
                                 .iter()
@@ -1266,11 +1325,58 @@ fn find_dominating_cond(
         .find(|pc| eg.find_ro(node_map[pc.cond.0]) == target)
 }
 
-fn fold_const_binop(op: BinOp, l: &ConstVal, r: &ConstVal) -> Option<ConstVal> {
+fn fold_const_binop(language: &str, op: BinOp, l: &ConstVal, r: &ConstVal) -> Option<ConstVal> {
+    let is_js = matches!(language, "javascript" | "typescript");
     match (op, l, r) {
         (BinOp::Add, ConstVal::Int(a), ConstVal::Int(b)) => a.checked_add(*b).map(ConstVal::Int),
         (BinOp::Sub, ConstVal::Int(a), ConstVal::Int(b)) => a.checked_sub(*b).map(ConstVal::Int),
         (BinOp::Mul, ConstVal::Int(a), ConstVal::Int(b)) => a.checked_mul(*b).map(ConstVal::Int),
+        (BinOp::BitAnd, ConstVal::Int(a), ConstVal::Int(b)) => Some(ConstVal::Int(if is_js {
+            ((*a as i32) & (*b as i32)) as i64
+        } else {
+            a & b
+        })),
+        (BinOp::BitOr, ConstVal::Int(a), ConstVal::Int(b)) => Some(ConstVal::Int(if is_js {
+            ((*a as i32) | (*b as i32)) as i64
+        } else {
+            a | b
+        })),
+        (BinOp::BitXor, ConstVal::Int(a), ConstVal::Int(b)) => Some(ConstVal::Int(if is_js {
+            ((*a as i32) ^ (*b as i32)) as i64
+        } else {
+            a ^ b
+        })),
+        (BinOp::Shl, ConstVal::Int(a), ConstVal::Int(b)) => {
+            if is_js {
+                Some(ConstVal::Int(
+                    ((*a as i32).wrapping_shl((*b as u32) & 31)) as i64,
+                ))
+            } else if *a == 0 && *b >= 0 {
+                Some(ConstVal::Int(0))
+            } else if (0..63).contains(b) {
+                let wide = (*a as i128) << (*b as u32);
+                i64::try_from(wide).ok().map(ConstVal::Int)
+            } else {
+                None
+            }
+        }
+        (BinOp::Shr, ConstVal::Int(a), ConstVal::Int(b)) => {
+            if is_js {
+                Some(ConstVal::Int(
+                    ((*a as i32).wrapping_shr((*b as u32) & 31)) as i64,
+                ))
+            } else if (0..64).contains(b) {
+                a.checked_shr(*b as u32).map(ConstVal::Int)
+            } else {
+                None
+            }
+        }
+        (BinOp::UShr, ConstVal::Int(a), ConstVal::Int(b)) if is_js => Some(ConstVal::Int(
+            ((*a as u32).wrapping_shr((*b as u32) & 31)) as i64,
+        )),
+        (BinOp::Pow, ConstVal::Int(a), ConstVal::Int(b)) if (0..=62).contains(b) => {
+            a.checked_pow(*b as u32).map(ConstVal::Int)
+        }
         (BinOp::Eq, ConstVal::Int(a), ConstVal::Int(b)) => Some(ConstVal::Bool(a == b)),
         (BinOp::Ne, ConstVal::Int(a), ConstVal::Int(b)) => Some(ConstVal::Bool(a != b)),
         (BinOp::Lt, ConstVal::Int(a), ConstVal::Int(b)) => Some(ConstVal::Bool(a < b)),

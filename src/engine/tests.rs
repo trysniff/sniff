@@ -9904,3 +9904,1702 @@ class DelHolder:
         py_del_ir.class_nonnull_fields
     );
 }
+
+#[test]
+fn core_static_analysis_soundness_regressions() {
+    use super::RvsdgOp;
+    use super::aar::{ResolutionVerdict, resolve_function_assumptions};
+    use super::csc::compress_subsystem;
+    use super::summaries::{FunctionSummary, OutcomeFact};
+
+    // 1. Conditional `raise` in void helper or `for`-loop must NOT be classified as `AlwaysThrows`,
+    //    and method `controller.abort()` must NOT match a free `abort()` function.
+    let cond_throw_py = r#"
+def validate_positive(n: int) -> None:
+    if n < 0:
+        raise ValueError("negative")
+
+def loop_throw(xs) -> None:
+    for x in xs:
+        raise ValueError(str(x))
+
+def abort() -> None:
+    raise RuntimeError("abort")
+
+def handler(x: object | None, n: int, controller):
+    if x is None:
+        validate_positive(n)
+    a = x.name
+    y = None
+    if n > 0:
+        controller.abort()
+    return a, y
+"#;
+    let ir = lower_source_file("validate.py", cond_throw_py).unwrap();
+    let val_sum = FunctionSummary::from_rvsdg(&ir.functions[0]);
+    assert!(
+        !val_sum.outcomes.contains(&OutcomeFact::AlwaysThrows),
+        "conditional raise must not be AlwaysThrows: {:?}",
+        val_sum.outcomes
+    );
+    let loop_sum = FunctionSummary::from_rvsdg(&ir.functions[1]);
+    assert!(
+        !loop_sum.outcomes.contains(&OutcomeFact::AlwaysThrows),
+        "for-loop raise must not be AlwaysThrows: {:?}",
+        loop_sum.outcomes
+    );
+    let abort_sum = FunctionSummary::from_rvsdg(&ir.functions[2]);
+    assert!(
+        abort_sum.outcomes.contains(&OutcomeFact::AlwaysThrows),
+        "unconditional raise must still be AlwaysThrows: {:?}",
+        abort_sum.outcomes
+    );
+    let handler_res = resolve_function_assumptions(&ir.functions[3], &ir, None);
+    assert!(
+        handler_res.iter().any(|r| {
+            r.predicate.contains("x") && !matches!(r.verdict, ResolutionVerdict::ProvenImpossible)
+        }),
+        "x.name after conditional validate_positive must NOT be proved impossible: {handler_res:?}"
+    );
+
+    // 2. `if ... elif ... return` (Python) and `if ... else if ... return` (TS) must preserve
+    //    early-exit guards from `elif` / `else if`.
+    let py_elif = r#"
+def split_prefix(s: str, skip: bool):
+    idx = s.find(":")
+    if skip:
+        return ""
+    elif idx == -1:
+        return s
+    return s[:idx]
+"#;
+    let py_elif_ir = lower_source_file("elif.py", py_elif).unwrap();
+    let py_elif_res = resolve_function_assumptions(&py_elif_ir.functions[0], &py_elif_ir, None);
+    assert!(
+        !py_elif_res
+            .iter()
+            .any(|r| matches!(r.verdict, ResolutionVerdict::ProvenViolated { .. })),
+        "elif idx == -1 early return must guard s[:idx]: {py_elif_res:?}"
+    );
+
+    let ts_elseif = r#"
+function splitPrefix(s: string, skip: boolean): string {
+    const idx = s.indexOf(":");
+    if (skip) {
+        return "";
+    } else if (idx === -1) {
+        return s;
+    }
+    return s.slice(0, idx);
+}
+"#;
+    let ts_elseif_ir = lower_source_file("elseif.ts", ts_elseif).unwrap();
+    let ts_elseif_res =
+        resolve_function_assumptions(&ts_elseif_ir.functions[0], &ts_elseif_ir, None);
+    assert!(
+        !ts_elseif_res
+            .iter()
+            .any(|r| matches!(r.verdict, ResolutionVerdict::ProvenViolated { .. })),
+        "else if idx === -1 early return must guard s.slice(0, idx): {ts_elseif_res:?}"
+    );
+
+    // 3. Bitwise/shift operators must NOT lower to `BinOp::Add`.
+    let py_bit = r#"
+def bit_ops():
+    safe_div = 10 / ((-2) & 2)
+    zero_div = 10 / (1 ^ 1)
+    if (1 << 3) == 8:
+        bad = 1 / 0
+    return safe_div, zero_div
+"#;
+    let py_bit_ir = lower_source_file("bit.py", py_bit).unwrap();
+    let py_bit_res = resolve_function_assumptions(&py_bit_ir.functions[0], &py_bit_ir, None);
+    let violated_lines: Vec<usize> = py_bit_res
+        .iter()
+        .filter(|r| matches!(r.verdict, ResolutionVerdict::ProvenViolated { .. }))
+        .map(|r| r.line)
+        .collect();
+    assert!(
+        !violated_lines.contains(&3),
+        "10 / ((-2) & 2) == 10 / 2 must NOT be flagged as div-by-zero: {py_bit_res:?}"
+    );
+    assert!(
+        violated_lines.contains(&4),
+        "10 / (1 ^ 1) == 10 / 0 must be flagged as div-by-zero: {py_bit_res:?}"
+    );
+    assert!(
+        violated_lines.contains(&6),
+        "if (1 << 3) == 8 must be reachable (not UNSAT): {py_bit_res:?}"
+    );
+
+    // 4. Python chained comparisons (`len(s) > idx >= 0`) must preserve all comparators.
+    let py_chain = r#"
+def slice_chained(s: str):
+    idx = s.find(":")
+    if len(s) > idx >= 0:
+        return s[:idx]
+    return s
+"#;
+    let py_chain_ir = lower_source_file("chain.py", py_chain).unwrap();
+    let py_chain_res = resolve_function_assumptions(&py_chain_ir.functions[0], &py_chain_ir, None);
+    assert!(
+        !py_chain_res
+            .iter()
+            .any(|r| matches!(r.verdict, ResolutionVerdict::ProvenViolated { .. })),
+        "chained `len(s) > idx >= 0` must guard s[:idx]: {py_chain_res:?}"
+    );
+
+    // 5. JS/TS strict `=== undefined` must NOT render a subsequent `=== null` branch UNSAT.
+    let ts_strict = r#"
+function checkNullAfterUndef(arg: { name: string } | null | undefined): string {
+    if (arg === undefined) return "undef";
+    if (arg === null) {
+        const x = null;
+        return x.name;
+    }
+    return arg.name;
+}
+"#;
+    let ts_strict_ir = lower_source_file("strict.ts", ts_strict).unwrap();
+    let ts_strict_res =
+        resolve_function_assumptions(&ts_strict_ir.functions[0], &ts_strict_ir, None);
+    assert!(
+        ts_strict_res.iter().any(|r| {
+            r.line == 6 && matches!(r.verdict, ResolutionVerdict::ProvenViolated { .. })
+        }),
+        "branch `if (arg === null)` after `if (arg === undefined) return` must stay reachable: {ts_strict_res:?}"
+    );
+
+    // 6. Float-safe `refine_int_cmp`: `0 < p < 1` must NOT become UNSAT, and `x < 0` sets nonzero.
+    let py_float = r#"
+def float_band(p: float, neg: float):
+    if p > 0 and p < 1:
+        bad = 1 / 0
+    if neg < 0:
+        ok = 1 / neg
+    return 0
+"#;
+    let py_float_ir = lower_source_file("flt.py", py_float).unwrap();
+    let py_float_res = resolve_function_assumptions(&py_float_ir.functions[0], &py_float_ir, None);
+    assert!(
+        py_float_res
+            .iter()
+            .any(|r| r.line == 4 && matches!(r.verdict, ResolutionVerdict::ProvenViolated { .. })),
+        "float branch `0 < p < 1` must stay reachable: {py_float_res:?}"
+    );
+    assert!(
+        py_float_res
+            .iter()
+            .any(|r| r.line == 6 && matches!(r.verdict, ResolutionVerdict::ProvenImpossible)),
+        "`neg < 0` must prove `1 / neg` safe: {py_float_res:?}"
+    );
+
+    // 7. `ResourceLeak`: mutating an attribute on `conn` (`conn.row_factory = ...`) is NOT ownership transfer.
+    let py_leak = r#"
+def query_rows(db_path: str, bad: bool):
+    conn = sqlite3.connect(db_path)
+    conn.row_factory = sqlite3.Row
+    if bad:
+        return []
+    rows = conn.execute("SELECT 1").fetchall()
+    conn.close()
+    return rows
+"#;
+    let py_leak_ir = lower_source_file("db.py", py_leak).unwrap();
+    let py_leak_res = resolve_function_assumptions(&py_leak_ir.functions[0], &py_leak_ir, None);
+    assert!(
+        py_leak_res.iter().any(|r| {
+            r.predicate.contains("connect")
+                && !matches!(r.verdict, ResolutionVerdict::ProvenImpossible)
+        }),
+        "conn.row_factory assignment must NOT suppress ResourceLeak: {py_leak_res:?}"
+    );
+
+    // 8. TS missing constructs (`export default class`, class arrow field, `do..while`, `LabeledStatement`,
+    //    `arr?.length` optionality, and `x!.prop` non-null assertion).
+    let ts_constructs = r#"
+export default class Widget {
+    run = (arr: string[] | null, flag: boolean, x: { prop: { sub: string } } | null) => {
+        const n = arr?.length;
+        const bad = n.toFixed();
+        const ok = x!.prop.sub;
+        let step = 0;
+        outer: do {
+            step += flag ? 1 : 2;
+        } while (step < 1);
+        return [bad, ok, step];
+    };
+}
+"#;
+    let ts_c_ir = lower_source_file("widget.ts", ts_constructs).unwrap();
+    assert!(
+        ts_c_ir
+            .functions
+            .iter()
+            .any(|f| f.qual_name == "Widget.run"),
+        "export default class + arrow field must be lowered: {:?}",
+        ts_c_ir
+            .functions
+            .iter()
+            .map(|f| &f.qual_name)
+            .collect::<Vec<_>>()
+    );
+    let run_fn = ts_c_ir
+        .functions
+        .iter()
+        .find(|f| f.qual_name == "Widget.run")
+        .unwrap();
+    let run_sum = FunctionSummary::from_rvsdg(run_fn);
+    assert!(
+        run_sum.param_interferes[1],
+        "param used only inside labeled `do..while` must interfere: {:?}",
+        run_sum.param_interferes
+    );
+    let run_res = resolve_function_assumptions(run_fn, &ts_c_ir, None);
+    assert!(
+        run_res
+            .iter()
+            .any(|r| { r.line == 5 && !matches!(r.verdict, ResolutionVerdict::ProvenImpossible) }),
+        "`arr?.length` followed by `n.toFixed()` must not be proved non-null: {run_res:?}"
+    );
+    assert!(
+        !run_res
+            .iter()
+            .any(|r| r.line == 6 && !matches!(r.verdict, ResolutionVerdict::ProvenImpossible)),
+        "`x!.prop.sub` must not falsely mark `x!.prop` as nullable: {run_res:?}"
+    );
+
+    // 9. Rust early-exit `if`, `match` excluding `return` arms, `if let None`, and enum `match` scrutinee binding.
+    let rs_sound = r#"
+enum Mode { A, B }
+fn rust_soundness(opt: Option<i32>, opt2: Option<i32>, m: Mode, out: &mut i32) -> i32 {
+    if opt.is_none() {
+        return 0;
+    }
+    let a = opt.unwrap();
+    if let None = opt2 {
+        return a;
+    }
+    let b = opt2.unwrap();
+    let c = match a > 0 {
+        true => Some(a + b),
+        false => return 0,
+    };
+    let d = c.unwrap();
+    match m {
+        Mode::A => { *out += 1; }
+        Mode::B => { *out += 2; }
+    }
+    d
+}
+"#;
+    let rs_ir = lower_source_file("sound.rs", rs_sound).unwrap();
+    let rs_fn = &rs_ir.functions[0];
+    let rs_res = resolve_function_assumptions(rs_fn, &rs_ir, None);
+    assert!(
+        !rs_res
+            .iter()
+            .any(|r| !matches!(r.verdict, ResolutionVerdict::ProvenImpossible)),
+        "guarded Rust unwraps (is_none return, if let None return, match return arm) must be UNSAT: {rs_res:?}"
+    );
+    let rs_sum = FunctionSummary::from_rvsdg(rs_fn);
+    assert!(
+        rs_sum.param_interferes[2],
+        "enum param `m` matched for side effects must interfere (no S2 FP): {:?}",
+        rs_sum.param_interferes
+    );
+
+    // 10. `ValueFact::join` preserves concrete null witness, default string param doesn't pin `str_tags`,
+    //     and `py_annotation_is_nullable` handles `list[str | None]` vs `typing.Optional[str]`.
+    let py_misc = r#"
+import typing
+VALID_MODES = {"fast": 1, "slow": 2}
+
+def concrete_null_join(flag: bool):
+    x = None
+    if flag:
+        x = fetch_user()
+    return x.name
+
+def default_str_key(mode: str = "fast"):
+    return VALID_MODES[mode]
+
+def annotations_check(xs: list[str | None], opt: typing.Optional[str]):
+    return xs.append("a"), opt.strip()
+"#;
+    let py_misc_ir = lower_source_file("misc.py", py_misc).unwrap();
+    let join_res = resolve_function_assumptions(&py_misc_ir.functions[0], &py_misc_ir, None);
+    assert!(
+        join_res
+            .iter()
+            .any(|r| matches!(r.verdict, ResolutionVerdict::ProvenViolated { .. })),
+        "concrete `x = None; if flag: x = fetch_user(); x.name` must remain ProvenViolated: {join_res:?}"
+    );
+    let def_res = resolve_function_assumptions(&py_misc_ir.functions[1], &py_misc_ir, None);
+    assert!(
+        def_res
+            .iter()
+            .any(|r| matches!(r.verdict, ResolutionVerdict::AbductivelyOpen { .. })),
+        "default string param `mode='fast'` must NOT prove VALID_MODES[mode] impossible: {def_res:?}"
+    );
+    let ann_fn = &py_misc_ir.functions[2];
+    let xs_nullable = matches!(
+        ann_fn.node(ann_fn.params[0]).op,
+        RvsdgOp::Param {
+            type_nullable: true,
+            ..
+        }
+    );
+    let opt_nullable = matches!(
+        ann_fn.node(ann_fn.params[1]).op,
+        RvsdgOp::Param {
+            type_nullable: true,
+            ..
+        }
+    );
+    assert!(
+        !xs_nullable,
+        "`list[str | None]` must NOT be marked nullable"
+    );
+    assert!(
+        opt_nullable,
+        "`typing.Optional[str]` MUST be marked nullable"
+    );
+
+    // 11. CSC soundness: `{ a: 1, ...overrides }.a` must NOT deforest to `1`, and `x !== x` must NOT fold.
+    let ts_csc = r#"
+function spreadAndNan(overrides: { a?: number }, x: number): [number, boolean] {
+    const obj = { a: 1, ...overrides };
+    const isNan = x !== x;
+    return [obj.a, isNan];
+}
+"#;
+    let ts_csc_ir = lower_source_file("csc_sound.ts", ts_csc).unwrap();
+    let csc_res = compress_subsystem(&ts_csc_ir.functions[0], &[]);
+    assert!(
+        !csc_res.proof_steps.iter().any(|s| s.rule == "R2_DEFOREST"),
+        "trailing spread must block R2_DEFOREST: {:?}",
+        csc_res.proof_steps
+    );
+    assert!(
+        !csc_res
+            .proof_steps
+            .iter()
+            .any(|s| s.rule == "R3_CONTRADICTION"),
+        "NaN check `x !== x` must not fold to false: {:?}",
+        csc_res.proof_steps
+    );
+
+    // 12. `FunctionSummary::is_pure` must detect side-effecting calls inside branches.
+    let py_impure = r#"
+def maybe_log(flag: bool) -> int:
+    if flag:
+        log_event("hi")
+    return 1
+"#;
+    let py_imp_ir = lower_source_file("impure.py", py_impure).unwrap();
+    let imp_sum = FunctionSummary::from_rvsdg(&py_imp_ir.functions[0]);
+    assert!(
+        !imp_sum.is_pure,
+        "function with side-effecting call inside branch must not be pure"
+    );
+}
+
+#[test]
+fn core_static_analysis_soundness_round2_regressions() {
+    // 1. Single strict guard narrows `null`-only / `undefined`-only bindings and typed params.
+    let ts_single_strict = r#"
+function singleStrictNull(flag: boolean): string {
+    let strongest: { alg: string } | null = null;
+    if (flag) {
+        strongest = { alg: "rs256" };
+    }
+    if (strongest !== null) {
+        return strongest.alg;
+    }
+    return "none";
+}
+
+function singleStrictUndef(flag: boolean): string {
+    let picked: { alg: string } | undefined;
+    if (flag) {
+        picked = { alg: "hs256" };
+    }
+    if (picked !== undefined) {
+        return picked.alg;
+    }
+    return "none";
+}
+
+function typedNullableParam(x: { alg: string } | null): string {
+    if (x !== null) {
+        return x.alg;
+    }
+    return "none";
+}
+"#;
+    let ts_ss_ir = lower_source_file("single_strict.ts", ts_single_strict).unwrap();
+    for f in &ts_ss_ir.functions {
+        let res = resolve_function_assumptions(f, &ts_ss_ir, None);
+        assert!(
+            !res.iter()
+                .any(|r| !matches!(r.verdict, ResolutionVerdict::ProvenImpossible)),
+            "single strict guard in `{}` must prove deref safe: {res:?}",
+            f.name
+        );
+    }
+
+    // 2. `pc_implies_cond` correlates `if (x !== null) out = ...; if (x === null) return; out.a`.
+    let ts_corr = r#"
+function correlatedStrict(x: { v: number } | null): number {
+    let out: { a: number } | null = null;
+    if (x !== null) {
+        out = { a: x.v };
+    }
+    if (x === null) {
+        return 0;
+    }
+    return out.a;
+}
+"#;
+    let ts_corr_ir = lower_source_file("corr.ts", ts_corr).unwrap();
+    let ts_corr_res = resolve_function_assumptions(&ts_corr_ir.functions[0], &ts_corr_ir, None);
+    assert!(
+        !ts_corr_res
+            .iter()
+            .any(|r| !matches!(r.verdict, ResolutionVerdict::ProvenImpossible)),
+        "correlated strict `x !== null` / `x === null` must prove `out.a` safe: {ts_corr_res:?}"
+    );
+
+    // 3. `a?.b !== null` must NOT guard `a`, while `if (arr?.length)` and `if (arr?.length > 0)` must guard `arr`.
+    let ts_opt = r#"
+function optStrictNullDoesNotGuard(a: { b: { c: number } } | null): number {
+    if (a?.b !== null) {
+        return a.b.c;
+    }
+    return 0;
+}
+
+function optLenGuards(arr: number[] | null): number[] {
+    if (arr?.length) {
+        return arr.slice(0);
+    }
+    return [];
+}
+
+function optLenGtZeroGuards(arr: number[] | null): number[] {
+    if (arr?.length > 0) {
+        return arr.slice(0);
+    }
+    return [];
+}
+"#;
+    let ts_opt_ir = lower_source_file("opt_guard.ts", ts_opt).unwrap();
+    let res_bad = resolve_function_assumptions(&ts_opt_ir.functions[0], &ts_opt_ir, None);
+    assert!(
+        res_bad
+            .iter()
+            .any(|r| !matches!(r.verdict, ResolutionVerdict::ProvenImpossible)),
+        "`a?.b !== null` is true when `a === null` (undefined !== null) and must NOT guard `a`: {res_bad:?}"
+    );
+    for idx in [1usize, 2] {
+        let res_ok = resolve_function_assumptions(&ts_opt_ir.functions[idx], &ts_opt_ir, None);
+        assert!(
+            !res_ok.is_empty(),
+            "`{}` must emit a DerefNonNull safety check on `arr.slice(0)`",
+            ts_opt_ir.functions[idx].name
+        );
+        assert!(
+            !res_ok
+                .iter()
+                .any(|r| !matches!(r.verdict, ResolutionVerdict::ProvenImpossible)),
+            "`{}` with `arr?.length` guard must prove `arr.slice(0)` safe: {res_ok:?}",
+            ts_opt_ir.functions[idx].name
+        );
+    }
+
+    // 4. `isDefined(x)` (`x !== undefined`) must NOT emit `GuardsParamNonNull`, while
+    //    `typeof x === "object" && x !== null` MUST emit `GuardsParamNonNull`.
+    let ts_guards = r#"
+function isDefined(x: unknown): boolean {
+    return x !== undefined;
+}
+function isObj(x: unknown): boolean {
+    return typeof x === "object" && x !== null;
+}
+"#;
+    let ts_g_ir = lower_source_file("guards.ts", ts_guards).unwrap();
+    let is_def_sum = FunctionSummary::from_rvsdg(&ts_g_ir.functions[0]);
+    assert!(
+        !is_def_sum
+            .outcomes
+            .iter()
+            .any(|f| matches!(f, super::summaries::OutcomeFact::GuardsParamNonNull(0))),
+        "`x !== undefined` alone must NOT emit GuardsParamNonNull: {:?}",
+        is_def_sum.outcomes
+    );
+    let is_obj_sum = FunctionSummary::from_rvsdg(&ts_g_ir.functions[1]);
+    assert!(
+        is_obj_sum
+            .outcomes
+            .iter()
+            .any(|f| matches!(f, super::summaries::OutcomeFact::GuardsParamNonNull(0))),
+        "`typeof x === 'object' && x !== null` MUST emit GuardsParamNonNull: {:?}",
+        is_obj_sum.outcomes
+    );
+
+    // 5. Shift overflow (`2 << 63` in Python), TS unsigned shift `(-1) >>> 1`, and negative `Pow`.
+    let py_shift = r#"
+def py_shift_and_pow():
+    safe = 10 / (2 << 63)
+    p = 2 ** -1
+    if p > 0 and p < 1:
+        bad = 1 / 0
+    return safe
+"#;
+    let py_sh_ir = lower_source_file("shift_pow.py", py_shift).unwrap();
+    let py_sh_res = resolve_function_assumptions(&py_sh_ir.functions[0], &py_sh_ir, None);
+    assert!(
+        !py_sh_res
+            .iter()
+            .any(|r| r.line == 3 && matches!(r.verdict, ResolutionVerdict::ProvenViolated { .. })),
+        "Python `10 / (2 << 63)` must NOT wrap to 0 and trigger div-by-zero: {py_sh_res:?}"
+    );
+    assert!(
+        py_sh_res
+            .iter()
+            .any(|r| r.line == 6 && matches!(r.verdict, ResolutionVerdict::ProvenViolated { .. })),
+        "Python `2 ** -1` must not be tagged integer (0 < 0.5 < 1 stays reachable): {py_sh_res:?}"
+    );
+
+    let ts_ushr = r#"
+function tsUnsignedShift(): number {
+    if (((-1) >>> 1) > 0) {
+        const x: { a: number } | null = null;
+        return x.a;
+    }
+    return 0;
+}
+"#;
+    let ts_ushr_ir = lower_source_file("ushr.ts", ts_ushr).unwrap();
+    let ts_ushr_res = resolve_function_assumptions(&ts_ushr_ir.functions[0], &ts_ushr_ir, None);
+    assert!(
+        ts_ushr_res
+            .iter()
+            .any(|r| r.line == 5 && matches!(r.verdict, ResolutionVerdict::ProvenViolated { .. })),
+        "TS `((-1) >>> 1) > 0` must be true/reachable: {ts_ushr_res:?}"
+    );
+
+    // 6. Labeled-block `break` (TS & Rust) and Python `contextlib.suppress` must NOT terminate the function.
+    let ts_lbl = r#"
+function labeledBreakDoesNotExit(x: { a: number } | null): number {
+    if (x === null) {
+        done: {
+            break done;
+        }
+    }
+    return x.a;
+}
+"#;
+    let ts_lbl_ir = lower_source_file("lbl.ts", ts_lbl).unwrap();
+    let ts_lbl_res = resolve_function_assumptions(&ts_lbl_ir.functions[0], &ts_lbl_ir, None);
+    assert!(
+        ts_lbl_res
+            .iter()
+            .any(|r| !matches!(r.verdict, ResolutionVerdict::ProvenImpossible)),
+        "labeled block `break done;` falls through and must NOT guard `x.a`: {ts_lbl_res:?}"
+    );
+
+    let rs_lbl = r#"
+fn rust_labeled_break(opt: Option<i32>) -> i32 {
+    if opt.is_none() {
+        'blk: {
+            break 'blk;
+        }
+    }
+    opt.unwrap()
+}
+"#;
+    let rs_lbl_ir = lower_source_file("lbl.rs", rs_lbl).unwrap();
+    let rs_lbl_res = resolve_function_assumptions(&rs_lbl_ir.functions[0], &rs_lbl_ir, None);
+    assert!(
+        rs_lbl_res
+            .iter()
+            .any(|r| !matches!(r.verdict, ResolutionVerdict::ProvenImpossible)),
+        "Rust labeled block `break 'blk;` falls through and must NOT guard `opt.unwrap()`: {rs_lbl_res:?}"
+    );
+
+    let py_sup = r#"
+import contextlib
+def suppressed_raise(x: dict | None):
+    if x is None:
+        with contextlib.suppress(ValueError):
+            raise ValueError("ignored")
+    return x["k"]
+"#;
+    let py_sup_ir = lower_source_file("sup.py", py_sup).unwrap();
+    let py_sup_res = resolve_function_assumptions(&py_sup_ir.functions[0], &py_sup_ir, None);
+    assert!(
+        py_sup_res
+            .iter()
+            .any(|r| !matches!(r.verdict, ResolutionVerdict::ProvenImpossible)),
+        "`with contextlib.suppress(...)` catches raise and must NOT prove `x['k']` safe: {py_sup_res:?}"
+    );
+
+    // 7. Rust refutable `if let Err(MyErr::NotFound)` / `if let Some(0)` must NOT prove full None/Some elimination.
+    let rs_refut = r#"
+enum MyErr { NotFound, Other }
+fn refutable_if_let(res: Result<i32, MyErr>, opt: Option<i32>) -> i32 {
+    if let Err(MyErr::NotFound) = res {
+        return 0;
+    }
+    let a = res.unwrap();
+    if let Some(0) = opt {
+        return a;
+    }
+    let b = opt.unwrap();
+    a + b
+}
+"#;
+    let rs_ref_ir = lower_source_file("refut.rs", rs_refut).unwrap();
+    let rs_ref_res = resolve_function_assumptions(&rs_ref_ir.functions[0], &rs_ref_ir, None);
+    let open_or_sat = rs_ref_res
+        .iter()
+        .filter(|r| !matches!(r.verdict, ResolutionVerdict::ProvenImpossible))
+        .count();
+    assert!(
+        open_or_sat >= 2,
+        "both `res.unwrap()` and `opt.unwrap()` must remain unguarded after refutable `if let`: {rs_ref_res:?}"
+    );
+
+    // 8. Rust `match` excluding returning arm from `merged_env`.
+    let rs_match_env = r#"
+fn match_mut_env(x: Option<i32>) -> i32 {
+    let mut y: Option<i32> = None;
+    match x {
+        Some(v) => { y = Some(v); }
+        None => return 0,
+    }
+    y.unwrap()
+}
+"#;
+    let rs_me_ir = lower_source_file("match_env.rs", rs_match_env).unwrap();
+    let rs_me_res = resolve_function_assumptions(&rs_me_ir.functions[0], &rs_me_ir, None);
+    assert!(
+        !rs_me_res
+            .iter()
+            .any(|r| !matches!(r.verdict, ResolutionVerdict::ProvenImpossible)),
+        "terminating `None => return 0` arm must be excluded from `merged_env` so `y.unwrap()` is safe: {rs_me_res:?}"
+    );
+
+    // 9. CSC soundness: variadic/unknown-kwarg calls not inlined, R2_DEFOREST stops at computed `[k]`,
+    //    and R3_CONST_BRANCH does not fold when branch effects diverge.
+    let py_var = r#"
+def helper(a, *args, **kwargs):
+    return a + len(args)
+
+def caller(x, y, z):
+    return helper(x, y, z)
+"#;
+    let py_var_ir = lower_source_file("var_csc.py", py_var).unwrap();
+    let var_csc = compress_subsystem(&py_var_ir.functions[1], &[&py_var_ir.functions[0]]);
+    assert!(
+        !var_csc
+            .proof_steps
+            .iter()
+            .any(|s| s.rule.starts_with("R1_INLINE")),
+        "variadic helper must NOT be inlined by R1_INLINE: {:?}",
+        var_csc.proof_steps
+    );
+
+    let ts_dyn = r#"
+function computedProp(k: string): number {
+    const obj = { a: 1, [k]: 2 };
+    return obj.a;
+}
+"#;
+    let ts_dyn_ir = lower_source_file("dyn_csc.ts", ts_dyn).unwrap();
+    let dyn_csc = compress_subsystem(&ts_dyn_ir.functions[0], &[]);
+    assert!(
+        !dyn_csc.proof_steps.iter().any(|s| s.rule == "R2_DEFOREST"),
+        "computed key `[k]: 2` after `a: 1` must block R2_DEFOREST: {:?}",
+        dyn_csc.proof_steps
+    );
+
+    // 10. Rust `super::` resolution for non-`mod.rs` files.
+    let tmp = std::env::temp_dir().join(format!("sniff_rs_super_resolve_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(tmp.join("src/engine")).unwrap();
+    std::fs::write(tmp.join("src/engine/aar.rs"), "use super::summaries;\n").unwrap();
+    std::fs::write(tmp.join("src/engine/summaries.rs"), "pub fn f() {}\n").unwrap();
+    let resolved = super::summaries::resolve_import_to_repo_file(
+        &tmp,
+        "src/engine/aar.rs",
+        "rust",
+        "super::summaries",
+    );
+    let _ = std::fs::remove_dir_all(&tmp);
+    assert_eq!(
+        resolved.as_deref(),
+        Some("src/engine/summaries.rs"),
+        "Rust `super::summaries` from `src/engine/aar.rs` must resolve to sibling `src/engine/summaries.rs`"
+    );
+
+    // 11. Single strict guard on `UnprovenNonNull` joined with `null` or `undefined` (non-literal `obj`),
+    //     while wrong-kind guard (`x !== undefined` when `x = null`) still flags `ProvenViolated`.
+    let ts_unproven_strict = r#"
+function nullJoinUnproven(flag: boolean, obj: { a: string }): string {
+    let x: { a: string } | null = null;
+    if (flag) {
+        x = obj;
+    }
+    if (x !== null) {
+        return x.a;
+    }
+    return "";
+}
+
+function undefJoinUnproven(flag: boolean, obj: { a: string }): string {
+    let x: { a: string } | undefined;
+    if (flag) {
+        x = obj;
+    }
+    if (x !== undefined) {
+        return x.a;
+    }
+    return "";
+}
+
+function wrongStrictGuardStillFlags(flag: boolean, obj: { a: string }): string {
+    let x: { a: string } | null = null;
+    if (flag) {
+        x = obj;
+    }
+    if (x !== undefined) {
+        return x.a;
+    }
+    return "";
+}
+"#;
+    let ts_us_ir = lower_source_file("unproven_strict.ts", ts_unproven_strict).unwrap();
+    for idx in [0usize, 1] {
+        let res = resolve_function_assumptions(&ts_us_ir.functions[idx], &ts_us_ir, None);
+        assert!(
+            !res.is_empty()
+                && res
+                    .iter()
+                    .all(|r| matches!(r.verdict, ResolutionVerdict::ProvenImpossible)),
+            "`{}` must narrow `UnprovenNonNull | null/undefined` safely on matching strict guard: {res:?}",
+            ts_us_ir.functions[idx].name
+        );
+    }
+    let res_wrong = resolve_function_assumptions(&ts_us_ir.functions[2], &ts_us_ir, None);
+    assert!(
+        res_wrong
+            .iter()
+            .any(|r| matches!(r.verdict, ResolutionVerdict::ProvenViolated { .. })),
+        "`x !== undefined` must NOT silence `x = null` dereference: {res_wrong:?}"
+    );
+
+    // 12. `!isUndefined(x)` must NOT eliminate `x === null` branch or prove `x.a` safe on `T | null | undefined`.
+    let ts_is_undef = r#"
+function checkIsUndefinedHelper(x: { a: number } | null | undefined): number {
+    if (isUndefined(x)) return 0;
+    if (x === null) {
+        const z: { b: number } | null = null;
+        return z.b;
+    }
+    return x.a;
+}
+"#;
+    let ts_iu_ir = lower_source_file("is_undef.ts", ts_is_undef).unwrap();
+    let ts_iu_res = resolve_function_assumptions(&ts_iu_ir.functions[0], &ts_iu_ir, None);
+    assert!(
+        ts_iu_res
+            .iter()
+            .any(|r| r.line == 6 && matches!(r.verdict, ResolutionVerdict::ProvenViolated { .. })),
+        "`if (x === null)` after `if (isUndefined(x)) return` must stay reachable: {ts_iu_res:?}"
+    );
+
+    // 13. Conditional labeled `break` before `return` (TS & Rust) and `with contextlib.suppress` before `return` (Python)
+    //     must NOT prove branch termination.
+    let ts_cond_brk = r#"
+function condBreakBeforeReturn(c: boolean, x: { a: number } | null): number {
+    if (x === null) {
+        done: {
+            if (c) break done;
+            return 0;
+        }
+    }
+    return x.a;
+}
+"#;
+    let ts_cb_ir = lower_source_file("cond_brk.ts", ts_cond_brk).unwrap();
+    let ts_cb_res = resolve_function_assumptions(&ts_cb_ir.functions[0], &ts_cb_ir, None);
+    assert!(
+        ts_cb_res
+            .iter()
+            .any(|r| !matches!(r.verdict, ResolutionVerdict::ProvenImpossible)),
+        "conditional `break done;` before `return 0;` can fall through and must NOT guard `x.a`: {ts_cb_res:?}"
+    );
+
+    let rs_cond_brk = r#"
+fn rust_cond_break_before_return(c: bool, opt: Option<i32>) -> i32 {
+    if opt.is_none() {
+        'blk: {
+            if c {
+                break 'blk;
+            }
+            return 0;
+        }
+    }
+    opt.unwrap()
+}
+"#;
+    let rs_cb_ir = lower_source_file("cond_brk.rs", rs_cond_brk).unwrap();
+    let rs_cb_res = resolve_function_assumptions(&rs_cb_ir.functions[0], &rs_cb_ir, None);
+    assert!(
+        rs_cb_res
+            .iter()
+            .any(|r| !matches!(r.verdict, ResolutionVerdict::ProvenImpossible)),
+        "Rust conditional `break 'blk;` before `return 0;` can fall through: {rs_cb_res:?}"
+    );
+
+    let py_sup_ret = r#"
+import contextlib
+def suppressed_call_before_return(x: dict | None):
+    if x is None:
+        with contextlib.suppress(ValueError):
+            might_raise()
+            return 0
+    return x["k"]
+"#;
+    let py_sr_ir = lower_source_file("sup_ret.py", py_sup_ret).unwrap();
+    let py_sr_res = resolve_function_assumptions(&py_sr_ir.functions[0], &py_sr_ir, None);
+    assert!(
+        py_sr_res
+            .iter()
+            .any(|r| !matches!(r.verdict, ResolutionVerdict::ProvenImpossible)),
+        "`with contextlib.suppress` before `return 0` can fall through on exception: {py_sr_res:?}"
+    );
+
+    // 14. TS `switch` fallthrough (`case null: case undefined:`) must NOT push `IsUndefined(x)`
+    //     and mark nested `if (x === null)` UNSAT.
+    let ts_sw_ft = r#"
+function switchFallthroughNullUndef(x: { a: number } | null | undefined): number {
+    switch (x) {
+        case null:
+        case undefined:
+            if (x === null) {
+                const bad: { b: number } | null = null;
+                return bad.b;
+            }
+            return 0;
+        default:
+            return x.a;
+    }
+}
+"#;
+    let ts_sw_ir = lower_source_file("sw_ft.ts", ts_sw_ft).unwrap();
+    let ts_sw_res = resolve_function_assumptions(&ts_sw_ir.functions[0], &ts_sw_ir, None);
+    assert!(
+        ts_sw_res
+            .iter()
+            .any(|r| r.line == 8 && matches!(r.verdict, ResolutionVerdict::ProvenViolated { .. })),
+        "`case null: case undefined:` must keep `if (x === null)` reachable: {ts_sw_res:?}"
+    );
+    assert!(
+        !ts_sw_res
+            .iter()
+            .any(|r| r.line == 12 && !matches!(r.verdict, ResolutionVerdict::ProvenImpossible)),
+        "`default:` after `case null: case undefined: return 0;` must prove `x.a` safe: {ts_sw_res:?}"
+    );
+
+    // 15. Float `p >= -1 and p != -1` must NOT upgrade `lo` to `0` (`x > p` can still be `0`).
+    let py_flt_ne = r#"
+def float_ne_neg1(p: float, x: float):
+    if p >= -1 and p != -1:
+        if x > p:
+            return 1 / x
+    return 0
+"#;
+    let py_fne_ir = lower_source_file("flt_ne.py", py_flt_ne).unwrap();
+    let py_fne_res = resolve_function_assumptions(&py_fne_ir.functions[0], &py_fne_ir, None);
+    assert!(
+        !py_fne_res
+            .iter()
+            .any(|r| r.line == 5 && matches!(r.verdict, ResolutionVerdict::ProvenImpossible)),
+        "float `p >= -1 and p != -1` allows `p = -0.5, x = 0` so `1 / x` must NOT be ProvenImpossible: {py_fne_res:?}"
+    );
+
+    // 16. Rust closure `return None;` must NOT pollute the enclosing function's `return_nodes` / `CanReturnNull`.
+    let rs_cl = r#"
+fn outer_non_null() -> Option<i32> {
+    let _cb = || -> Option<i32> {
+        return None;
+    };
+    Some(42)
+}
+"#;
+    let rs_cl_ir = lower_source_file("rs_closure.rs", rs_cl).unwrap();
+    let rs_cl_sum = FunctionSummary::from_rvsdg(&rs_cl_ir.functions[0]);
+    assert!(
+        !rs_cl_sum
+            .outcomes
+            .iter()
+            .any(|o| matches!(o, super::summaries::OutcomeFact::CanReturnNull)),
+        "closure `return None;` must NOT leak `CanReturnNull` into enclosing Rust function: {:?}",
+        rs_cl_sum.outcomes
+    );
+
+    // 17. Truthiness narrowing (`if (flag && a)`) must keep `ValueFact` nullish flags in sync
+    //     so joining with `null` and checking `if (x !== null)` does not false-positive!
+    let ts_sync = r#"
+function pickWhenTruthy(flag: boolean, a: { prop: number } | null | undefined): number {
+    let x: { prop: number } | null = null;
+    if (flag && a) {
+        x = a;
+    }
+    if (x !== null) {
+        return x.prop;
+    }
+    return 0;
+}
+"#;
+    let ts_sync_ir = lower_source_file("sync_truthy.ts", ts_sync).unwrap();
+    let ts_sync_res = resolve_function_assumptions(&ts_sync_ir.functions[0], &ts_sync_ir, None);
+    assert!(
+        !ts_sync_res.is_empty()
+            && ts_sync_res
+                .iter()
+                .all(|r| matches!(r.verdict, ResolutionVerdict::ProvenImpossible)),
+        "`if (flag && a) x = a; if (x !== null) return x.prop;` must be safe: {ts_sync_res:?}"
+    );
+
+    // 18. JS `f(x = undefined)` and TS `g(x?: unknown)` must NOT mark `if (x === null)` UNSAT.
+    let ts_def_undef = r#"
+function fDefUndef(x = undefined) {
+    if (x === null) {
+        const bad: { a: number } | null = null;
+        return bad.a;
+    }
+    return 0;
+}
+
+function gOptUnknown(x?: unknown) {
+    if (x === null) {
+        const bad: { a: number } | null = null;
+        return bad.a;
+    }
+    return 0;
+}
+"#;
+    let ts_du_ir = lower_source_file("def_undef.ts", ts_def_undef).unwrap();
+    for idx in [0usize, 1] {
+        let res = resolve_function_assumptions(&ts_du_ir.functions[idx], &ts_du_ir, None);
+        assert!(
+            res.iter()
+                .any(|r| matches!(r.verdict, ResolutionVerdict::ProvenViolated { .. })),
+            "`{}` must keep `if (x === null)` reachable (not UNSAT): {res:?}",
+            ts_du_ir.functions[idx].name
+        );
+    }
+
+    // 19. Labeled-block exit must not leak `path_conds` or drop break-path `env` (TS & Rust).
+    let ts_lbl_leak = r#"
+function leakAfterLabel(x: { a: number } | null): number {
+    done: {
+        if (x === null) break done;
+        return 0;
+    }
+    return x.a;
+}
+
+function droppedBreakEnv(flag: boolean): number {
+    let x: { a: number } | null = null;
+    done: {
+        if (flag) break done;
+        x = { a: 1 };
+    }
+    return x.a;
+}
+"#;
+    let ts_ll_ir = lower_source_file("lbl_leak.ts", ts_lbl_leak).unwrap();
+    for idx in [0usize, 1] {
+        let res = resolve_function_assumptions(&ts_ll_ir.functions[idx], &ts_ll_ir, None);
+        assert!(
+            res.iter()
+                .any(|r| !matches!(r.verdict, ResolutionVerdict::ProvenImpossible)),
+            "TS `{}` must NOT falsely prove `x.a` safe after labeled break: {res:?}",
+            ts_ll_ir.functions[idx].name
+        );
+    }
+
+    let rs_lbl_leak = r#"
+fn leak_after_label(opt: Option<i32>) -> i32 {
+    'blk: {
+        if opt.is_none() {
+            break 'blk;
+        }
+        return 0;
+    }
+    opt.unwrap()
+}
+
+fn dropped_break_env(flag: bool) -> i32 {
+    let mut x: Option<i32> = None;
+    'blk: {
+        if flag {
+            break 'blk;
+        }
+        x = Some(1);
+    }
+    x.unwrap()
+}
+"#;
+    let rs_ll_ir = lower_source_file("lbl_leak.rs", rs_lbl_leak).unwrap();
+    for idx in [0usize, 1] {
+        let res = resolve_function_assumptions(&rs_ll_ir.functions[idx], &rs_ll_ir, None);
+        assert!(
+            res.iter()
+                .any(|r| !matches!(r.verdict, ResolutionVerdict::ProvenImpossible)),
+            "Rust `{}` must NOT falsely prove `.unwrap()` safe after labeled break: {res:?}",
+            rs_ll_ir.functions[idx].name
+        );
+    }
+
+    // 20. TS `switch` case with conditional `break` before `return` must preserve break-out env.
+    let ts_sw_brk = r#"
+function switchCondBreakBeforeReturn(tag: number, cond: boolean): number {
+    let x: { a: number } | null = null;
+    switch (tag) {
+        case 1:
+            if (cond) break;
+            return 0;
+        default:
+            x = { a: 1 };
+            break;
+    }
+    return x.a;
+}
+"#;
+    let ts_sb_ir = lower_source_file("sw_brk.ts", ts_sw_brk).unwrap();
+    let ts_sb_res = resolve_function_assumptions(&ts_sb_ir.functions[0], &ts_sb_ir, None);
+    assert!(
+        ts_sb_res
+            .iter()
+            .any(|r| matches!(r.verdict, ResolutionVerdict::ProvenViolated { .. })),
+        "TS `case 1: if (cond) break; return 0;` must preserve `x = null` break path: {ts_sb_res:?}"
+    );
+
+    // 21. Break-site environment & value precision for labeled blocks, labeled loops, and switch cases.
+    let ts_break_prec = r#"
+function pickObjLabel(flag: boolean): number {
+    let x: { a: number } | null = null;
+    done: {
+        if (flag) {
+            x = { a: 1 };
+            break done;
+        }
+        x = { a: 2 };
+    }
+    return x.a;
+}
+
+function pickOrReturnLabel(flag: boolean): number {
+    let x: { a: number } | null = null;
+    done: {
+        if (flag) {
+            x = { a: 1 };
+            break done;
+        }
+        return 0;
+    }
+    return x.a;
+}
+
+function findInMatrixLabeledLoop(rows: any[][]): number {
+    let found: { prop: number } | null = null;
+    outer: for (const row of rows) {
+        for (const cell of row) {
+            if (cell) {
+                found = cell;
+                break outer;
+            }
+        }
+    }
+    return found.prop;
+}
+
+function blockScopedSwitch(tag: number): number {
+    let x: { a: number } | null = null;
+    switch (tag) {
+        case 1: {
+            const v = 1;
+            x = { a: v };
+            break;
+        }
+        default: {
+            x = { a: 2 };
+            break;
+        }
+    }
+    return x.a;
+}
+
+function switchAssignBeforeBreak(tag: number, cond: boolean): number {
+    let x: { a: number } | null = null;
+    switch (tag) {
+        case 1:
+            if (cond) {
+                x = { a: 1 };
+                break;
+            }
+            x = { a: 2 };
+            break;
+        default:
+            x = { a: 3 };
+            break;
+    }
+    return x.a;
+}
+
+function switchAssignBeforeBreakThenReturn(tag: number, cond: boolean): number {
+    let x: { a: number } | null = null;
+    switch (tag) {
+        case 1:
+            if (cond) {
+                x = { a: 1 };
+                break;
+            }
+            return 0;
+        default:
+            return 0;
+    }
+    return x.a;
+}
+"#;
+    let ts_bp_ir = lower_source_file("break_prec.ts", ts_break_prec).unwrap();
+    for idx in [0usize, 1, 3, 4, 5] {
+        let res = resolve_function_assumptions(&ts_bp_ir.functions[idx], &ts_bp_ir, None);
+        assert!(
+            !res.is_empty()
+                && res
+                    .iter()
+                    .all(|r| matches!(r.verdict, ResolutionVerdict::ProvenImpossible)),
+            "TS `{}` must preserve break-site non-null assignment without false SAT: {res:?}",
+            ts_bp_ir.functions[idx].name
+        );
+    }
+    let mat_res = resolve_function_assumptions(&ts_bp_ir.functions[2], &ts_bp_ir, None);
+    assert!(
+        !mat_res
+            .iter()
+            .any(|r| matches!(r.verdict, ResolutionVerdict::ProvenViolated { .. })),
+        "labeled loop `outer: for ... break outer;` must NOT bypass loop_exit_gammas into false SAT: {mat_res:?}"
+    );
+
+    let rs_break_prec = r#"
+fn pick_val_label(flag: bool) -> i32 {
+    let mut x: Option<i32> = None;
+    'blk: {
+        if flag {
+            x = Some(1);
+            break 'blk;
+        }
+        x = Some(2);
+    }
+    x.unwrap()
+}
+
+fn pick_or_return_label(flag: bool) -> i32 {
+    let mut x: Option<i32> = None;
+    'blk: {
+        if flag {
+            x = Some(1);
+            break 'blk;
+        }
+        return 0;
+    }
+    x.unwrap()
+}
+
+fn val_from_label_none(flag: bool) -> i32 {
+    let x: Option<i32> = 'blk: {
+        if flag {
+            break 'blk None;
+        }
+        Some(1)
+    };
+    x.unwrap()
+}
+"#;
+    let rs_bp_ir = lower_source_file("break_prec.rs", rs_break_prec).unwrap();
+    for idx in [0usize, 1] {
+        let res = resolve_function_assumptions(&rs_bp_ir.functions[idx], &rs_bp_ir, None);
+        assert!(
+            !res.is_empty()
+                && res
+                    .iter()
+                    .all(|r| matches!(r.verdict, ResolutionVerdict::ProvenImpossible)),
+            "Rust `{}` must preserve break-site non-null assignment without false SAT: {res:?}",
+            rs_bp_ir.functions[idx].name
+        );
+    }
+    let rs_val_res = resolve_function_assumptions(&rs_bp_ir.functions[2], &rs_bp_ir, None);
+    assert!(
+        rs_val_res
+            .iter()
+            .any(|r| matches!(r.verdict, ResolutionVerdict::ProvenViolated { .. })),
+        "Rust value-bearing `break 'blk None;` must be caught as ProvenViolated: {rs_val_res:?}"
+    );
+
+    // 22. Multi-branch Gamma merge soundness (no erased middle exits, no outer-guard/nested collisions,
+    //     and no guarded Rust match-arm erasure).
+    let rs_multi_merge = r#"
+fn bad_labeled_block_three_exits(a: bool, b: bool) -> i32 {
+    let val = 'blk: {
+        if a {
+            break 'blk Some(1);
+        }
+        if b {
+            break 'blk None;
+        }
+        Some(2)
+    };
+    val.unwrap()
+}
+
+fn bad_guarded_match(opt: Option<i32>, a: bool) -> i32 {
+    let res = match opt {
+        Some(_) if a => None,
+        Some(v) => Some(v),
+        None => Some(0),
+    };
+    res.unwrap()
+}
+"#;
+    let rs_mm_ir = lower_source_file("multi_merge.rs", rs_multi_merge).unwrap();
+    for idx in [0usize, 1] {
+        let res = resolve_function_assumptions(&rs_mm_ir.functions[idx], &rs_mm_ir, None);
+        assert!(
+            res.iter()
+                .any(|r| matches!(r.verdict, ResolutionVerdict::ProvenViolated { .. })),
+            "Rust `{}` must preserve middle/guarded None branch as ProvenViolated: {res:?}",
+            rs_mm_ir.functions[idx].name
+        );
+    }
+
+    let ts_multi_merge = r#"
+function badSwitchUnderGuard(k: number): number {
+    if (k > 5) {
+        let x: { a: number } | null = null;
+        switch (k) {
+            case 6:
+                x = null;
+                break;
+            default:
+                x = { a: 1 };
+                break;
+        }
+        return x.a;
+    }
+    return 0;
+}
+
+function badNestedLabeledBlocks(a: boolean, b: boolean): number {
+    let x: { a: number } | null = null;
+    outer: {
+        inner: {
+            if (a) {
+                x = null;
+                break inner;
+            }
+            x = { a: 1 };
+        }
+        if (b) {
+            x = { a: 2 };
+            break outer;
+        }
+    }
+    return x.a;
+}
+"#;
+    let ts_mm_ir = lower_source_file("multi_merge.ts", ts_multi_merge).unwrap();
+    for idx in [0usize, 1] {
+        let res = resolve_function_assumptions(&ts_mm_ir.functions[idx], &ts_mm_ir, None);
+        assert!(
+            res.iter()
+                .any(|r| matches!(r.verdict, ResolutionVerdict::ProvenViolated { .. })),
+            "TS `{}` must not erase surviving branch under outer guard or nested label: {res:?}",
+            ts_mm_ir.functions[idx].name
+        );
+    }
+
+    let py_multi_merge = r#"
+def bad_match_three_arms(k):
+    x = {"a": 1}
+    match k:
+        case 1:
+            x = {"a": 1}
+        case 2:
+            x = None
+        case _:
+            x = {"a": 3}
+    return x.a
+
+def bad_try_two_excepts():
+    x = {"a": 1}
+    try:
+        x = {"a": 1}
+    except ValueError:
+        x = None
+    except KeyError:
+        x = {"a": 2}
+    return x.a
+
+def bad_match_under_truthy_guard(k):
+    x = {"a": 1}
+    if k:
+        match k:
+            case 1:
+                x = {"a": 1}
+            case _:
+                x = None
+        return x.a
+    return 0
+"#;
+    let py_mm_ir = lower_source_file("multi_merge.py", py_multi_merge).unwrap();
+    for idx in [0usize, 1, 2] {
+        let res = resolve_function_assumptions(&py_mm_ir.functions[idx], &py_mm_ir, None);
+        assert!(
+            res.iter()
+                .any(|r| matches!(r.verdict, ResolutionVerdict::ProvenViolated { .. })),
+            "Python `{}` must not erase middle match/except or guarded match arm: {res:?}",
+            py_mm_ir.functions[idx].name
+        );
+    }
+
+    // 23. Rust refutable match arms, distinct `if let` patterns, and nested `try`/`with` partial Gammas
+    //     must never collide or erase null paths!
+    let rs_r6 = r#"
+pub fn bad_nested_pat_match(opt: Option<i32>) -> i32 {
+    let res = match opt {
+        Some(0) => None,
+        Some(v) => Some(v),
+        None => Some(0),
+    };
+    res.unwrap()
+}
+
+pub fn bad_two_if_lets(x: Option<i32>) -> i32 {
+    let mut out: Option<i32> = None;
+    if let Some(0) = x {
+        out = Some(1);
+    }
+    if let Some(1) = x {
+        return out.unwrap();
+    }
+    0
+}
+"#;
+    let rs_r6_ir = lower_source_file("r6_rust.rs", rs_r6).unwrap();
+    for idx in [0usize, 1] {
+        let res = resolve_function_assumptions(&rs_r6_ir.functions[idx], &rs_r6_ir, None);
+        assert!(
+            res.iter()
+                .any(|r| matches!(r.verdict, ResolutionVerdict::ProvenViolated { .. })),
+            "Rust `{}` must preserve None path as ProvenViolated: {res:?}",
+            rs_r6_ir.functions[idx].name
+        );
+    }
+
+    let ts_nested_try = r#"
+function nestedTry(): number {
+    let x: { a: number } | null = null;
+    try {
+        try {
+            mightThrow();
+            x = { a: 1 };
+        } catch (e) {
+            return x.a;
+        }
+    } catch (e2) {}
+    return 0;
+}
+"#;
+    let ts_nt_ir = lower_source_file("nested_try.ts", ts_nested_try).unwrap();
+    let ts_nt_res = resolve_function_assumptions(&ts_nt_ir.functions[0], &ts_nt_ir, None);
+    assert!(
+        ts_nt_res
+            .iter()
+            .any(|r| matches!(r.verdict, ResolutionVerdict::ProvenViolated { .. })),
+        "TS nested `try` must preserve pre-try `null` inside inner `catch`: {ts_nt_res:?}"
+    );
+
+    let py_nested_try = r#"
+def nested_try():
+    x = None
+    try:
+        try:
+            might_throw()
+            x = {"a": 1}
+        except ValueError:
+            return x.a
+    except Exception:
+        pass
+    return 0
+"#;
+    let py_nt_ir = lower_source_file("nested_try.py", py_nested_try).unwrap();
+    let py_nt_res = resolve_function_assumptions(&py_nt_ir.functions[0], &py_nt_ir, None);
+    assert!(
+        py_nt_res
+            .iter()
+            .any(|r| matches!(r.verdict, ResolutionVerdict::ProvenViolated { .. })),
+        "Python nested `try` must preserve pre-try `None` inside inner `except`: {py_nt_res:?}"
+    );
+
+    // 24. Rust `while let` and `if let` chains must lower refutable patterns through unique
+    //     `let_pat_{N}` predicates instead of bare `scrut` (which falsely marks `scrut` non-null
+    //     and collides across distinct patterns).
+    let rs_let_cond = r#"
+pub fn while_let_err(res: Result<i32, i32>) -> i32 {
+    while let Err(0) = res {
+        return res.unwrap();
+    }
+    0
+}
+
+pub fn two_while_lets(x: Option<i32>) -> i32 {
+    let mut out: Option<i32> = None;
+    while let Some(0) = x {
+        out = Some(1);
+    }
+    while let Some(1) = x {
+        return out.unwrap();
+    }
+    0
+}
+
+pub fn if_let_chain_err(res: Result<i32, i32>, flag: bool) -> i32 {
+    if let Err(0) = res && flag {
+        return res.unwrap();
+    }
+    0
+}
+"#;
+    let rs_lc_ir = lower_source_file("let_cond.rs", rs_let_cond).unwrap();
+    for idx in [0usize, 2] {
+        let res = resolve_function_assumptions(&rs_lc_ir.functions[idx], &rs_lc_ir, None);
+        assert!(
+            res.iter()
+                .any(|r| !matches!(r.verdict, ResolutionVerdict::ProvenImpossible)),
+            "Rust `{}` must report unguarded `.unwrap()` (not ProvenImpossible): {res:?}",
+            rs_lc_ir.functions[idx].name
+        );
+    }
+    let res_two_wl = resolve_function_assumptions(&rs_lc_ir.functions[1], &rs_lc_ir, None);
+    assert!(
+        !res_two_wl
+            .iter()
+            .any(|r| matches!(r.verdict, ResolutionVerdict::ProvenImpossible)),
+        "Rust `two_while_lets` must NOT collide on bare `x` and falsely prove `out.unwrap()` ProvenImpossible: {res_two_wl:?}"
+    );
+
+    // 25. Python `BoolOp`/`IfExp` and TS `LogicalExpression`/`ConditionalExpression` must merge
+    //     branch mutations back into `env` via `Gamma` (preserving both guarded walrus/assignment
+    //     safety and unguarded conditional null assignments).
+    let py_expr_env = r#"
+def parse_tag(cond, data):
+    val = None
+    if cond and (val := data.get("tag")):
+        return val.strip()
+    return ""
+
+def parse_tag_chained(cond, data):
+    val = None
+    if cond and (val := data.get("tag")) and val.startswith("x"):
+        return val.strip()
+    return ""
+
+def conditional_null(cond):
+    x = {"a": 1}
+    _ = cond and (x := None)
+    return x.a
+
+def ifexp_null(cond):
+    x = {"a": 1}
+    _ = (x := None) if cond else (x := {"a": 2})
+    return x.a
+"#;
+    let py_ee_ir = lower_source_file("expr_env.py", py_expr_env).unwrap();
+    for idx in [0usize, 1] {
+        let res = resolve_function_assumptions(&py_ee_ir.functions[idx], &py_ee_ir, None);
+        assert!(
+            !res.is_empty()
+                && res
+                    .iter()
+                    .all(|r| matches!(r.verdict, ResolutionVerdict::ProvenImpossible)),
+            "Python `{}` walrus inside `and` must prove `val` safe: {res:?}",
+            py_ee_ir.functions[idx].name
+        );
+    }
+    for idx in [2usize, 3] {
+        let res = resolve_function_assumptions(&py_ee_ir.functions[idx], &py_ee_ir, None);
+        assert!(
+            res.iter()
+                .any(|r| matches!(r.verdict, ResolutionVerdict::ProvenViolated { .. })),
+            "Python `{}` conditional `x := None` must be caught as ProvenViolated: {res:?}",
+            py_ee_ir.functions[idx].name
+        );
+    }
+
+    let ts_expr_env = r#"
+function parseMatch(cond: boolean, text: string): string {
+    let m: RegExpExecArray | null = null;
+    if (cond && (m = /foo/.exec(text))) {
+        return m.input;
+    }
+    return "";
+}
+
+function conditionalNull(cond: boolean): number {
+    let x: { a: number } | null = { a: 1 };
+    cond && (x = null);
+    return x.a;
+}
+
+function ternaryNull(cond: boolean): number {
+    let x: { a: number } | null = { a: 1 };
+    const _ = cond ? (x = null) : (x = { a: 2 });
+    return x.a;
+}
+"#;
+    let ts_ee_ir = lower_source_file("expr_env.ts", ts_expr_env).unwrap();
+    let res_pm = resolve_function_assumptions(&ts_ee_ir.functions[0], &ts_ee_ir, None);
+    assert!(
+        !res_pm.is_empty()
+            && res_pm
+                .iter()
+                .all(|r| matches!(r.verdict, ResolutionVerdict::ProvenImpossible)),
+        "TS `if (cond && (m = ...)) return m.input;` must prove `m` safe: {res_pm:?}"
+    );
+    for idx in [1usize, 2] {
+        let res = resolve_function_assumptions(&ts_ee_ir.functions[idx], &ts_ee_ir, None);
+        assert!(
+            res.iter()
+                .any(|r| matches!(r.verdict, ResolutionVerdict::ProvenViolated { .. })),
+            "TS `{}` conditional `x = null` must be caught as ProvenViolated: {res:?}",
+            ts_ee_ir.functions[idx].name
+        );
+    }
+
+    // 26. TS outer/module-level bindings assigned inside `||`/`??`/`&&`/`?:` must NOT synthesize
+    //     a fake `Const(Undefined)` witness, and Rust `&&`/`||` must short-circuit with `PathCond`
+    //     + `Gamma` env merging.
+    let ts_outer_singleton = r#"
+let telemetrySingleton: { loggerAttached: boolean } | undefined;
+export function getTelemetry() {
+    telemetrySingleton || (telemetrySingleton = { loggerAttached: false });
+    return telemetrySingleton.loggerAttached;
+}
+export function getTelemetryNullish() {
+    telemetrySingleton ?? (telemetrySingleton = { loggerAttached: false });
+    return telemetrySingleton.loggerAttached;
+}
+let state = { count: 0 };
+export function maybeReset(flag: boolean) {
+    flag && (state = { count: 1 });
+    return state.count;
+}
+export function maybeResetTernary(flag: boolean) {
+    flag ? (state = { count: 1 }) : 0;
+    return state.count;
+}
+"#;
+    let ts_os_ir = lower_source_file("outer_singleton.ts", ts_outer_singleton).unwrap();
+    for f in &ts_os_ir.functions {
+        let res = resolve_function_assumptions(f, &ts_os_ir, None);
+        assert!(
+            !res.iter()
+                .any(|r| matches!(r.verdict, ResolutionVerdict::ProvenViolated { .. })),
+            "TS `{}` outer/module binding must NOT emit false ProvenViolated SAT: {res:?}",
+            f.name
+        );
+    }
+
+    let rs_short_circuit = r#"
+pub fn safe_and_unwrap(flag: bool) -> i32 {
+    let mut opt: Option<i32> = None;
+    if flag {
+        opt = Some(1);
+    }
+    if opt.is_some() && opt.unwrap() > 0 {
+        return 1;
+    }
+    0
+}
+
+pub fn safe_or_unwrap(flag: bool) -> i32 {
+    let mut opt: Option<i32> = None;
+    if flag {
+        opt = Some(1);
+    }
+    if opt.is_none() || opt.unwrap() > 0 {
+        return 1;
+    }
+    0
+}
+
+pub fn bad_short_circuit_assign(flag: bool) -> i32 {
+    let mut x: Option<i32> = None;
+    let _ = flag && {
+        x = Some(1);
+        true
+    };
+    x.unwrap()
+}
+"#;
+    let rs_sc_ir = lower_source_file("rs_sc.rs", rs_short_circuit).unwrap();
+    for idx in [0usize, 1] {
+        let res = resolve_function_assumptions(&rs_sc_ir.functions[idx], &rs_sc_ir, None);
+        assert!(
+            !res.is_empty()
+                && res
+                    .iter()
+                    .all(|r| matches!(r.verdict, ResolutionVerdict::ProvenImpossible)),
+            "Rust `{}` short-circuit guarded `.unwrap()` must be ProvenImpossible: {res:?}",
+            rs_sc_ir.functions[idx].name
+        );
+    }
+    let res_bad_sc = resolve_function_assumptions(&rs_sc_ir.functions[2], &rs_sc_ir, None);
+    assert!(
+        res_bad_sc
+            .iter()
+            .any(|r| matches!(r.verdict, ResolutionVerdict::ProvenViolated { .. })),
+        "Rust `flag && {{ x = Some(1); true }}; x.unwrap()` must be ProvenViolated: {res_bad_sc:?}"
+    );
+
+    // 27. TS `try/catch` reassigning an outer/module-level binding must NOT synthesize `Const(Null)`
+    //     on the `catch` path and falsely report `ProvenViolated` SAT.
+    let ts_try_outer = r#"
+let client = { send(msg: string) { return msg; } };
+
+export function reconnect() {
+    try {
+        client = connectNewClient();
+    } catch (err) {
+        console.error(err);
+    }
+    return client.send("ping");
+}
+"#;
+    let ts_to_ir = lower_source_file("try_outer.ts", ts_try_outer).unwrap();
+    let ts_to_res = resolve_function_assumptions(&ts_to_ir.functions[0], &ts_to_ir, None);
+    assert!(
+        !ts_to_res
+            .iter()
+            .any(|r| matches!(r.verdict, ResolutionVerdict::ProvenViolated { .. })),
+        "TS `try {{ client = connectNewClient(); }} catch ... return client.send(...)` must NOT emit false SAT: {ts_to_res:?}"
+    );
+}

@@ -3379,7 +3379,9 @@ pub(crate) fn build_caller_snippet_index(
                     .filter_map(|(i, &aid)| {
                         matches!(
                             func.node(aid).op,
-                            super::RvsdgOp::Const(super::ConstVal::Null)
+                            super::RvsdgOp::Const(
+                                super::ConstVal::Null | super::ConstVal::Undefined
+                            )
                         )
                         .then_some(i)
                     })
@@ -3391,7 +3393,9 @@ pub(crate) fn build_caller_snippet_index(
                             k.clone(),
                             matches!(
                                 func.node(*vid).op,
-                                super::RvsdgOp::Const(super::ConstVal::Null)
+                                super::RvsdgOp::Const(
+                                    super::ConstVal::Null | super::ConstVal::Undefined
+                                )
                             ),
                         )
                     })

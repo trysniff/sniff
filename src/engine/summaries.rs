@@ -27,6 +27,7 @@ pub(crate) enum OutcomeFact {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct FunctionSummary {
     pub(crate) file_path: String,
+    pub(crate) language: String,
     pub(crate) name: String,
     pub(crate) qual_name: String,
     pub(crate) start_line: usize,
@@ -41,6 +42,42 @@ pub(crate) struct FunctionSummary {
     pub(crate) is_pure: bool,
 }
 
+fn is_known_pure_callee(callee: &str) -> bool {
+    matches!(
+        callee,
+        "len"
+            | "str"
+            | "int"
+            | "float"
+            | "bool"
+            | "isinstance"
+            | "hasattr"
+            | "getattr"
+            | "isArray"
+            | "min"
+            | "max"
+            | "abs"
+            | "trim"
+            | "trimStart"
+            | "trimEnd"
+            | "toLowerCase"
+            | "toUpperCase"
+            | "split"
+            | "join"
+            | "slice"
+            | "substring"
+            | "includes"
+            | "indexOf"
+            | "lastIndexOf"
+            | "startsWith"
+            | "endsWith"
+            | "startswith"
+            | "endswith"
+            | "find"
+            | "rfind"
+    )
+}
+
 impl FunctionSummary {
     pub(crate) fn from_rvsdg(func: &RvsdgFunction) -> Self {
         let param_interferes = compute_param_interference(func);
@@ -51,7 +88,7 @@ impl FunctionSummary {
             match &node.op {
                 RvsdgOp::Call { callee, .. } => {
                     callees.insert(callee.clone());
-                    if func.final_effect == node.id {
+                    if !is_known_pure_callee(callee.as_str()) {
                         is_pure = false;
                     }
                 }
@@ -72,6 +109,7 @@ impl FunctionSummary {
 
         Self {
             file_path: func.file_path.clone(),
+            language: func.language.clone(),
             name: func.name.clone(),
             qual_name: func.qual_name.clone(),
             start_line: func.start_line,
@@ -236,9 +274,52 @@ fn compute_param_interference(func: &RvsdgFunction) -> Vec<bool> {
     func.params.iter().map(|pid| live[pid.0]).collect()
 }
 
+pub(crate) fn py_find_looks_like_dom_or_xml(
+    func: &RvsdgFunction,
+    receiver: Option<NodeId>,
+    kwargs: &[(String, NodeId)],
+) -> bool {
+    func.language == "python"
+        && (!kwargs.is_empty()
+            || receiver.is_some_and(|r| match &func.node(r).op {
+                RvsdgOp::Param { name, .. }
+                | RvsdgOp::Unknown(name)
+                | RvsdgOp::ObjGet { field: name, .. } => {
+                    let l = name.to_ascii_lowercase();
+                    matches!(
+                        l.as_str(),
+                        "soup"
+                            | "tree"
+                            | "root"
+                            | "elem"
+                            | "element"
+                            | "node"
+                            | "xml"
+                            | "html"
+                            | "dom"
+                            | "doc"
+                            | "document"
+                            | "parent"
+                            | "child"
+                            | "tag"
+                            | "body"
+                            | "head"
+                            | "et"
+                    ) || l.ends_with("_elem")
+                        || l.ends_with("_element")
+                        || l.ends_with("_node")
+                        || l.ends_with("_soup")
+                        || l.ends_with("_tree")
+                        || l.ends_with("_xml")
+                }
+                _ => false,
+            }))
+}
+
 fn compute_outcome_facts(func: &RvsdgFunction) -> Vec<OutcomeFact> {
     let mut facts = Vec::new();
-    if func.return_nodes.is_empty() && !func.throw_nodes.is_empty() {
+    let has_unconditional_throw = func.throw_nodes.iter().any(|(_, pcs, _)| pcs.is_empty());
+    if func.return_nodes.is_empty() && has_unconditional_throw {
         facts.push(OutcomeFact::AlwaysThrows);
     }
     let mut can_null = false;
@@ -246,7 +327,7 @@ fn compute_outcome_facts(func: &RvsdgFunction) -> Vec<OutcomeFact> {
     let mut can_empty = false;
     for &(ret_id, ref pcs, _) in &func.return_nodes {
         match &func.node(ret_id).op {
-            RvsdgOp::Const(ConstVal::Null) => can_null = true,
+            RvsdgOp::Const(ConstVal::Null | ConstVal::Undefined) => can_null = true,
             RvsdgOp::Const(ConstVal::Int(-1)) => can_neg1 = true,
             RvsdgOp::Const(ConstVal::EmptyList | ConstVal::EmptyObj) => can_empty = true,
             RvsdgOp::Const(ConstVal::Str(s)) if s.is_empty() => can_empty = true,
@@ -256,13 +337,19 @@ fn compute_outcome_facts(func: &RvsdgFunction) -> Vec<OutcomeFact> {
                     facts.push(f);
                 }
             }
-            RvsdgOp::Call { callee, .. }
-                if (func.language == "python" && matches!(callee.as_str(), "find" | "rfind"))
-                    || (matches!(func.language.as_str(), "typescript" | "javascript")
-                        && matches!(
-                            callee.as_str(),
-                            "indexOf" | "lastIndexOf" | "findIndex" | "findLastIndex"
-                        )) =>
+            RvsdgOp::Call {
+                callee,
+                receiver,
+                kwargs,
+                ..
+            } if (func.language == "python"
+                && matches!(callee.as_str(), "find" | "rfind")
+                && !py_find_looks_like_dom_or_xml(func, *receiver, kwargs))
+                || (matches!(func.language.as_str(), "typescript" | "javascript")
+                    && matches!(
+                        callee.as_str(),
+                        "indexOf" | "lastIndexOf" | "findIndex" | "findLastIndex"
+                    )) =>
             {
                 // Only report `CanReturnNegOne` if the return path does NOT already guard
                 // `ret_id != -1` / `ret_id >= 0` / `ret_id > -1` (including compound guards like
@@ -279,7 +366,10 @@ fn compute_outcome_facts(func: &RvsdgFunction) -> Vec<OutcomeFact> {
                 rhs,
                 ..
             } => {
-                if matches!(func.node(*rhs).op, RvsdgOp::Const(ConstVal::Null)) {
+                if matches!(
+                    func.node(*rhs).op,
+                    RvsdgOp::Const(ConstVal::Null | ConstVal::Undefined)
+                ) {
                     can_null = true;
                 }
             }
@@ -296,6 +386,7 @@ fn compute_outcome_facts(func: &RvsdgFunction) -> Vec<OutcomeFact> {
         facts.push(OutcomeFact::CanReturnEmpty);
     }
     if func.return_nodes.len() == 1
+        && func.return_nodes[0].1.is_empty()
         && let RvsdgOp::Const(c) = &func.node(func.return_nodes[0].0).op
         && !matches!(c, ConstVal::Unknown)
     {
@@ -310,16 +401,18 @@ fn compute_outcome_facts(func: &RvsdgFunction) -> Vec<OutcomeFact> {
             for &(ret_id, ref pcs, _) in &func.return_nodes {
                 if matches!(
                     func.node(ret_id).op,
-                    RvsdgOp::Const(ConstVal::Bool(false) | ConstVal::Null)
+                    RvsdgOp::Const(ConstVal::Bool(false) | ConstVal::Null | ConstVal::Undefined)
                 ) {
                     continue;
                 }
                 saw_truthy_return = true;
-                let expr_guards = expr_guards_node_nonnull(func, ret_id, false, p_node, 0);
-                let path_guards = pcs
-                    .iter()
-                    .any(|pc| expr_guards_node_nonnull(func, pc.cond, pc.negated, p_node, 0));
-                if !expr_guards && !path_guards {
+                let expr_mask = expr_null_guard_mask(func, ret_id, false, p_node, 0);
+                let mut combined = expr_mask;
+                for pc in pcs {
+                    let m = expr_null_guard_mask(func, pc.cond, pc.negated, p_node, 0);
+                    combined = (combined.0 || m.0, combined.1 || m.1);
+                }
+                if !(combined.0 && combined.1) {
                     all_guard_param = false;
                     break;
                 }
@@ -363,9 +456,14 @@ fn cond_guards_non_neg(
             cond_guards_non_neg(func, *lhs, true, target, depth + 1)
                 || cond_guards_non_neg(func, *rhs, true, target, depth + 1)
         }
-        RvsdgOp::Binary { op, lhs, rhs } if *lhs == target => {
-            if let RvsdgOp::Const(ConstVal::Int(k)) = &func.node(*rhs).op {
-                let eff_op = if negated {
+        RvsdgOp::Binary { op, lhs, rhs } if *lhs == target || *rhs == target => {
+            let (const_side, flip) = if *lhs == target {
+                (*rhs, false)
+            } else {
+                (*lhs, true)
+            };
+            if let RvsdgOp::Const(ConstVal::Int(k)) = &func.node(const_side).op {
+                let mut eff_op = if negated {
                     match op {
                         BinOp::Eq => BinOp::Ne,
                         BinOp::Ne => BinOp::Eq,
@@ -378,6 +476,15 @@ fn cond_guards_non_neg(
                 } else {
                     *op
                 };
+                if flip {
+                    eff_op = match eff_op {
+                        BinOp::Lt => BinOp::Gt,
+                        BinOp::Le => BinOp::Ge,
+                        BinOp::Gt => BinOp::Lt,
+                        BinOp::Ge => BinOp::Le,
+                        other => other,
+                    };
+                }
                 (eff_op == BinOp::Ne && *k == -1)
                     || (eff_op == BinOp::Ge && *k >= 0)
                     || (eff_op == BinOp::Gt && *k >= -1)
@@ -389,35 +496,54 @@ fn cond_guards_non_neg(
     }
 }
 
-fn expr_guards_node_nonnull(
+/// Return `(proves_not_null, proves_not_undefined)` when `expr` evaluates to `!negated`.
+/// Only predicates proving BOTH (`(true, true)`) qualify for `OutcomeFact::GuardsParamNonNull`
+/// so a lone `x !== undefined` (`isDefined`) or `typeof x !== "undefined"` never silences `null`.
+fn expr_null_guard_mask(
     func: &RvsdgFunction,
     expr: NodeId,
     negated: bool,
     target: NodeId,
     depth: u8,
-) -> bool {
+) -> (bool, bool) {
     if depth > 4 || expr.0 >= func.nodes.len() {
-        return false;
+        return (false, false);
     }
     if !negated && expr == target {
-        return true;
+        return (true, true);
     }
     match &func.node(expr).op {
         super::RvsdgOp::Unary {
             op: super::UnOp::Not,
             arg,
-        } => expr_guards_node_nonnull(func, *arg, !negated, target, depth + 1),
+        } => expr_null_guard_mask(func, *arg, !negated, target, depth + 1),
         super::RvsdgOp::Unary {
             op: super::UnOp::IsNull,
             arg,
-        } => negated && *arg == target,
+        } if negated && *arg == target => (true, true),
         super::RvsdgOp::Unary {
             op: super::UnOp::IsNotNull,
             arg,
-        } => !negated && *arg == target,
+        } if !negated && *arg == target => (true, true),
+        super::RvsdgOp::Unary {
+            op: super::UnOp::IsStrictNull,
+            arg,
+        } if negated && *arg == target => (true, false),
+        super::RvsdgOp::Unary {
+            op: super::UnOp::IsNotStrictNull,
+            arg,
+        } if !negated && *arg == target => (true, false),
+        super::RvsdgOp::Unary {
+            op: super::UnOp::IsUndefined,
+            arg,
+        } if negated && *arg == target => (false, true),
+        super::RvsdgOp::Unary {
+            op: super::UnOp::IsNotUndefined,
+            arg,
+        } if !negated && *arg == target => (false, true),
         super::RvsdgOp::Call { callee, args, .. } => {
             if !negated {
-                matches!(
+                if matches!(
                     callee.as_str(),
                     "isinstance"
                         | "instanceof"
@@ -428,11 +554,20 @@ fn expr_guards_node_nonnull(
                         | "hasattr"
                         | "callable"
                 ) && args.first() == Some(&target)
+                {
+                    (true, true)
+                } else {
+                    (false, false)
+                }
+            } else if args.first() == Some(&target) {
+                match callee.as_str() {
+                    "isNil" | "isNullOrUndefined" => (true, true),
+                    "isNull" => (true, false),
+                    "isUndefined" => (false, true),
+                    _ => (false, false),
+                }
             } else {
-                matches!(
-                    callee.as_str(),
-                    "isUndefined" | "isNil" | "isNull" | "isNullOrUndefined"
-                ) && args.first() == Some(&target)
+                (false, false)
             }
         }
         super::RvsdgOp::Binary {
@@ -440,16 +575,18 @@ fn expr_guards_node_nonnull(
             lhs,
             rhs,
         } if !negated => {
-            expr_guards_node_nonnull(func, *lhs, false, target, depth + 1)
-                || expr_guards_node_nonnull(func, *rhs, false, target, depth + 1)
+            let a = expr_null_guard_mask(func, *lhs, false, target, depth + 1);
+            let b = expr_null_guard_mask(func, *rhs, false, target, depth + 1);
+            (a.0 || b.0, a.1 || b.1)
         }
         super::RvsdgOp::Binary {
             op: BinOp::Or,
             lhs,
             rhs,
         } if negated => {
-            expr_guards_node_nonnull(func, *lhs, true, target, depth + 1)
-                || expr_guards_node_nonnull(func, *rhs, true, target, depth + 1)
+            let a = expr_null_guard_mask(func, *lhs, true, target, depth + 1);
+            let b = expr_null_guard_mask(func, *rhs, true, target, depth + 1);
+            (a.0 || b.0, a.1 || b.1)
         }
         super::RvsdgOp::Binary {
             op: BinOp::Eq | BinOp::Ne,
@@ -460,27 +597,41 @@ fn expr_guards_node_nonnull(
                 &func.node(expr).op,
                 super::RvsdgOp::Binary { op: BinOp::Eq, .. }
             )) ^ negated;
-            let is_typeof_target = |side: NodeId, other: NodeId| -> bool {
-                matches!(
+            let typeof_mask = |side: NodeId, other: NodeId| -> (bool, bool) {
+                if !matches!(
                     &func.node(side).op,
                     super::RvsdgOp::Unary {
                         op: super::UnOp::Truthy,
                         arg,
                     } if *arg == target
-                ) && matches!(
-                    &func.node(other).op,
-                    super::RvsdgOp::Const(ConstVal::Str(tag))
-                        if (eff_eq
+                ) {
+                    return (false, false);
+                }
+                match &func.node(other).op {
+                    super::RvsdgOp::Const(ConstVal::Str(tag)) => {
+                        if eff_eq
                             && matches!(
                                 tag.as_str(),
                                 "string" | "number" | "boolean" | "function" | "symbol" | "bigint"
-                            ))
+                            )
+                        {
+                            (true, true)
+                        } else if (eff_eq && tag.as_str() == "object")
                             || (!eff_eq && tag.as_str() == "undefined")
-                )
+                        {
+                            (false, true)
+                        } else {
+                            (false, false)
+                        }
+                    }
+                    _ => (false, false),
+                }
             };
-            is_typeof_target(*lhs, *rhs) || is_typeof_target(*rhs, *lhs)
+            let a = typeof_mask(*lhs, *rhs);
+            let b = typeof_mask(*rhs, *lhs);
+            (a.0 || b.0, a.1 || b.1)
         }
-        _ => false,
+        _ => (false, false),
     }
 }
 
@@ -517,11 +668,18 @@ impl LocalConeIndex {
         }
 
         // 1. Forward cone: follow local imports from targets up to `max_depth`.
+        const MAX_CONE_FILE_BYTES: u64 = 512 * 1024;
         while let Some((rel, depth)) = queue.pop_front() {
             if files.len() >= max_files {
                 break;
             }
             let full = repo_root.join(&rel);
+            let Ok(meta) = fs::metadata(&full) else {
+                continue;
+            };
+            if meta.len() > MAX_CONE_FILE_BYTES {
+                continue;
+            }
             let Ok(src) = fs::read_to_string(&full) else {
                 continue;
             };
@@ -584,6 +742,12 @@ impl LocalConeIndex {
                 if is_ignored_cone_path(&rel) || files.contains_key(&rel) {
                     continue;
                 }
+                let Ok(meta) = fs::metadata(path) else {
+                    continue;
+                };
+                if meta.len() > MAX_CONE_FILE_BYTES {
+                    continue;
+                }
                 let Ok(src) = fs::read_to_string(path) else {
                     continue;
                 };
@@ -644,12 +808,14 @@ fn matches_lang_family(path: &Path, target_langs: &HashSet<String>) -> bool {
     let ext = ext.to_ascii_lowercase();
     let want_py = target_langs.contains("python");
     let want_ts = target_langs.contains("typescript") || target_langs.contains("javascript");
+    let want_rs = target_langs.contains("rust");
     (want_py && matches!(ext.as_str(), "py" | "pyi"))
         || (want_ts
             && matches!(
                 ext.as_str(),
                 "ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs"
             ))
+        || (want_rs && ext == "rs")
 }
 
 fn is_ignored_cone_path(rel: &str) -> bool {
@@ -674,7 +840,7 @@ fn is_ignored_cone_path(rel: &str) -> bool {
     })
 }
 
-fn resolve_import_to_repo_file(
+pub(crate) fn resolve_import_to_repo_file(
     repo_root: &Path,
     from_rel: &str,
     language: &str,
@@ -683,7 +849,53 @@ fn resolve_import_to_repo_file(
     let from_dir = Path::new(from_rel)
         .parent()
         .unwrap_or_else(|| Path::new(""));
-    if language == "python" {
+    if language == "rust" {
+        let mut base = if let Some(rest) = module_spec.strip_prefix("crate::") {
+            PathBuf::from("src").join(rest.replace("::", "/"))
+        } else if let Some(rest) = module_spec.strip_prefix("self::") {
+            from_dir.join(rest.replace("::", "/"))
+        } else if module_spec.starts_with("super::") {
+            // For a regular Rust file module like `src/engine/aar.rs`, its parent module is
+            // `src/engine` (`from_dir`), so the FIRST `super::` resolves siblings inside `from_dir`.
+            // Only `mod.rs`/`lib.rs`/`main.rs` already sit at their own module directory and pop
+            // `from_dir` on the first `super::`.
+            let file_name = Path::new(from_rel)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("");
+            let is_dir_module = matches!(file_name, "mod.rs" | "lib.rs" | "main.rs");
+            let mut cur = from_dir.to_path_buf();
+            let mut rem = module_spec;
+            let mut first = true;
+            while let Some(next) = rem.strip_prefix("super::") {
+                if !first || is_dir_module {
+                    cur = cur.parent()?.to_path_buf();
+                }
+                first = false;
+                rem = next;
+            }
+            if rem.is_empty() {
+                cur
+            } else {
+                cur.join(rem.replace("::", "/"))
+            }
+        } else {
+            return None;
+        };
+        // Strip trailing symbol segment if `crate::foo::bar::sym` imports a function from `bar.rs`.
+        for trim_last in [false, true] {
+            if trim_last && !base.pop() {
+                break;
+            }
+            for suffix in [".rs", "/mod.rs"] {
+                let rel = format!("{}{suffix}", base.to_string_lossy().replace('\\', "/"));
+                if repo_root.join(&rel).is_file() {
+                    return Some(rel);
+                }
+            }
+        }
+        None
+    } else if language == "python" {
         let mut base = if module_spec.starts_with('.') {
             let dots = module_spec.bytes().take_while(|&b| b == b'.').count();
             let mut cur = from_dir.to_path_buf();
