@@ -10,13 +10,17 @@
 
 ## Verification
 
-- [ ] `cargo fmt --check`
-- [ ] `cargo clippy --all-targets --all-features -- -D warnings`
-- [ ] `cargo test --all --locked`
+- [ ] `cargo fmt --all -- --check`
+- [ ] `cargo clippy --all-targets --all-features --locked -- -D warnings`
+- [ ] `cargo test --all-targets --locked`
+- [ ] `python3 -m unittest discover -s tools/action -p 'test_*.py' -v`
+- [ ] `python3 -m unittest discover -s tools/npm -p 'test_*.py' -v`
+- [ ] `python3 -m unittest discover -s tools/release -p 'test_*.py' -v`
+- [ ] `node --check npm/sniff/bin/sniff.js`
 - [ ] `cargo package --locked --target-dir target/package-check`
 
 ## Checklist
 
 - [ ] No secrets, `.env` files, private source, or generated reports are included.
 - [ ] Documentation is updated when user-visible behavior changes.
-- [ ] This PR does not weaken the no-partial-report failure policy.
+- [ ] Online oracle failures and budget caps surface clearly without silently reporting clean.

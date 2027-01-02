@@ -20,10 +20,13 @@ pub(crate) fn lower_python_file(file_path: &str, source: &str) -> Option<FileIr>
     let mut exports = Vec::new();
     let mut functions = Vec::new();
     let mut const_map_keys = HashMap::new();
+    let mut literal_aliases: HashMap<String, Vec<String>> = HashMap::new();
     let mut module_consts: HashMap<String, ConstVal> = HashMap::new();
     let mut class_nonnull_fields: HashMap<String, Vec<String>> = HashMap::new();
 
-    // Pre-collect module-level scalar constants (`MAX_LEN = 78`) so functions resolve them accurately.
+    // Pre-collect module-level scalar constants (`MAX_LEN = 78`), constant dict keys
+    // (`DURATION_VALUES = {...}`), and `Literal[...]` type aliases (`DurationUnit = Literal[...]`)
+    // so functions and class methods resolve them accurately regardless of declaration order.
     for stmt in &module.body {
         match stmt {
             Stmt::Assign(assign) if assign.targets.len() == 1 => {
@@ -31,6 +34,13 @@ pub(crate) fn lower_python_file(file_path: &str, source: &str) -> Option<FileIr>
                     let cv = eval_simple_py_const(&assign.value);
                     if matches!(cv, ConstVal::Int(_) | ConstVal::Bool(_) | ConstVal::Str(_)) {
                         module_consts.insert(n.id.to_string(), cv);
+                    }
+                    if let Some(keys) = extract_const_dict_keys(&assign.value) {
+                        const_map_keys.insert(n.id.to_string(), keys);
+                    }
+                    if let Some(lits) = extract_py_literal_strings(&assign.value, &literal_aliases)
+                    {
+                        literal_aliases.insert(n.id.to_string(), lits);
                     }
                 }
             }
@@ -42,12 +52,20 @@ pub(crate) fn lower_python_file(file_path: &str, source: &str) -> Option<FileIr>
                     if matches!(cv, ConstVal::Int(_) | ConstVal::Bool(_) | ConstVal::Str(_)) {
                         module_consts.insert(n.id.to_string(), cv);
                     }
+                    if let Some(keys) = extract_const_dict_keys(val) {
+                        const_map_keys.insert(n.id.to_string(), keys);
+                    }
+                    if let Some(lits) = extract_py_literal_strings(val, &literal_aliases) {
+                        literal_aliases.insert(n.id.to_string(), lits);
+                    }
                 }
             }
             _ => {}
         }
     }
+    refine_py_const_map_keys(&module.body, &mut const_map_keys);
 
+    let empty_literal_attrs: HashMap<String, Vec<String>> = HashMap::new();
     for stmt in &module.body {
         match stmt {
             Stmt::Import(imp) => {
@@ -83,22 +101,6 @@ pub(crate) fn lower_python_file(file_path: &str, source: &str) -> Option<FileIr>
                     });
                 }
             }
-            Stmt::Assign(assign) => {
-                if assign.targets.len() == 1
-                    && let Expr::Name(n) = &assign.targets[0]
-                    && let Some(keys) = extract_const_dict_keys(&assign.value)
-                {
-                    const_map_keys.insert(n.id.to_string(), keys);
-                }
-            }
-            Stmt::AnnAssign(assign) => {
-                if let Expr::Name(n) = assign.target.as_ref()
-                    && let Some(val) = assign.value.as_deref()
-                    && let Some(keys) = extract_const_dict_keys(val)
-                {
-                    const_map_keys.insert(n.id.to_string(), keys);
-                }
-            }
             Stmt::FunctionDef(f) => {
                 let name = f.name.to_string();
                 let is_exported = !name.starts_with('_');
@@ -109,6 +111,9 @@ pub(crate) fn lower_python_file(file_path: &str, source: &str) -> Option<FileIr>
                     file_path,
                     &starts,
                     &module_consts,
+                    &const_map_keys,
+                    &literal_aliases,
+                    &empty_literal_attrs,
                     None,
                     &name,
                     &f.args,
@@ -130,6 +135,9 @@ pub(crate) fn lower_python_file(file_path: &str, source: &str) -> Option<FileIr>
                     file_path,
                     &starts,
                     &module_consts,
+                    &const_map_keys,
+                    &literal_aliases,
+                    &empty_literal_attrs,
                     None,
                     &name,
                     &f.args,
@@ -145,6 +153,9 @@ pub(crate) fn lower_python_file(file_path: &str, source: &str) -> Option<FileIr>
                 if !cls_name.starts_with('_') {
                     exports.push(cls_name.clone());
                 }
+                let class_literal_attrs =
+                    collect_py_class_literal_attrs(&cls.body, &literal_aliases);
+                let class_fn_start = functions.len();
                 for item in &cls.body {
                     match item {
                         Stmt::FunctionDef(f) => {
@@ -154,6 +165,9 @@ pub(crate) fn lower_python_file(file_path: &str, source: &str) -> Option<FileIr>
                                 file_path,
                                 &starts,
                                 &module_consts,
+                                &const_map_keys,
+                                &literal_aliases,
+                                &class_literal_attrs,
                                 Some(&cls_name),
                                 &mname,
                                 &f.args,
@@ -182,6 +196,9 @@ pub(crate) fn lower_python_file(file_path: &str, source: &str) -> Option<FileIr>
                                 file_path,
                                 &starts,
                                 &module_consts,
+                                &const_map_keys,
+                                &literal_aliases,
+                                &class_literal_attrs,
                                 Some(&cls_name),
                                 &mname,
                                 &f.args,
@@ -193,6 +210,16 @@ pub(crate) fn lower_python_file(file_path: &str, source: &str) -> Option<FileIr>
                             );
                         }
                         _ => {}
+                    }
+                }
+                if let Some(fields) = class_nonnull_fields.get_mut(&cls_name) {
+                    let nulled: HashSet<&str> = functions[class_fn_start..]
+                        .iter()
+                        .flat_map(|f| f.nulled_self_fields.iter().map(String::as_str))
+                        .collect();
+                    fields.retain(|f| !nulled.contains(f.as_str()));
+                    if fields.is_empty() {
+                        class_nonnull_fields.remove(&cls_name);
                     }
                 }
             }
@@ -210,6 +237,7 @@ pub(crate) fn lower_python_file(file_path: &str, source: &str) -> Option<FileIr>
             value_sets: &mut value_sets,
             regex_literals: &mut regex_literals,
             type_schemas: &mut type_schemas,
+            depth: 0,
         };
         for stmt in module.body {
             collector.visit_stmt(stmt);
@@ -236,6 +264,7 @@ struct PyKnowledgeCollector<'s> {
     value_sets: &'s mut Vec<ValueSetFact>,
     regex_literals: &'s mut Vec<RegexLiteralFact>,
     type_schemas: &'s mut Vec<TypeSchemaFact>,
+    depth: u16,
 }
 
 impl PyKnowledgeCollector<'_> {
@@ -343,6 +372,33 @@ impl Visitor for PyKnowledgeCollector<'_> {
         self.owner_stack.pop();
     }
 
+    fn visit_stmt(&mut self, node: Stmt) {
+        if self.depth >= MAX_LOWER_DEPTH {
+            return;
+        }
+        self.depth += 1;
+        self.generic_visit_stmt(node);
+        self.depth -= 1;
+    }
+
+    fn visit_expr(&mut self, node: Expr) {
+        if self.depth >= MAX_LOWER_DEPTH {
+            return;
+        }
+        self.depth += 1;
+        self.generic_visit_expr(node);
+        self.depth -= 1;
+    }
+
+    fn visit_pattern(&mut self, node: rustpython_ast::Pattern) {
+        if self.depth >= MAX_LOWER_DEPTH {
+            return;
+        }
+        self.depth += 1;
+        self.generic_visit_pattern(node);
+        self.depth -= 1;
+    }
+
     fn visit_expr_list(&mut self, node: rustpython_ast::ExprList) {
         self.record_str_elts(&node.elts, node.range);
         self.generic_visit_expr_list(node);
@@ -426,6 +482,9 @@ fn extract_const_dict_keys(expr: &Expr) -> Option<Vec<String>> {
                     && let Constant::Str(s) = &c.value
                 {
                     keys.push(s.clone());
+                } else {
+                    // Spread (`{**other, ...}`) or dynamic key means key set is not closed.
+                    return None;
                 }
             }
             (!keys.is_empty()).then_some(keys)
@@ -434,11 +493,1185 @@ fn extract_const_dict_keys(expr: &Expr) -> Option<Vec<String>> {
     }
 }
 
+/// Refines module-level `const_map_keys` by walking the entire module AST for dict mutations:
+/// - Module-level literal key additions (`reloader_loops["auto"] = ...`, `d.setdefault("k", v)`,
+///   `d.update({"k": v})`, `d |= {"k": v}` — including inside module-level `if`/`try`/`with`)
+///   are merged into `const_map_keys`.
+/// - Dynamic key assignments, deletions, unanalyzable `.update(...)`/reassignments, or ANY
+///   mutation inside a loop/function/class invalidate the map from `const_map_keys` so mutable
+///   registries never produce false-positive `DictKeyPresent` violations.
+fn refine_py_const_map_keys(stmts: &[Stmt], const_map_keys: &mut HashMap<String, Vec<String>>) {
+    if const_map_keys.is_empty() {
+        return;
+    }
+
+    fn merge_keys(map: &mut HashMap<String, Vec<String>>, name: &str, new_keys: Vec<String>) {
+        if let Some(existing) = map.get_mut(name) {
+            for k in new_keys {
+                if !existing.contains(&k) {
+                    existing.push(k);
+                }
+            }
+        }
+    }
+
+    fn collect_global_names(stmts: &[Stmt], out: &mut HashSet<String>) {
+        fn rec(stmts: &[Stmt], out: &mut HashSet<String>, depth: u16) {
+            if depth >= MAX_LOWER_DEPTH {
+                return;
+            }
+            let next = depth + 1;
+            for stmt in stmts {
+                match stmt {
+                    Stmt::Global(g) => {
+                        for name in &g.names {
+                            out.insert(name.to_string());
+                        }
+                    }
+                    Stmt::If(i) => {
+                        rec(&i.body, out, next);
+                        rec(&i.orelse, out, next);
+                    }
+                    Stmt::Try(t) => {
+                        rec(&t.body, out, next);
+                        for h in &t.handlers {
+                            let rustpython_ast::ExceptHandler::ExceptHandler(eh) = h;
+                            rec(&eh.body, out, next);
+                        }
+                        rec(&t.orelse, out, next);
+                        rec(&t.finalbody, out, next);
+                    }
+                    Stmt::TryStar(t) => {
+                        rec(&t.body, out, next);
+                        for h in &t.handlers {
+                            let rustpython_ast::ExceptHandler::ExceptHandler(eh) = h;
+                            rec(&eh.body, out, next);
+                        }
+                        rec(&t.orelse, out, next);
+                        rec(&t.finalbody, out, next);
+                    }
+                    Stmt::With(w) => rec(&w.body, out, next),
+                    Stmt::AsyncWith(w) => rec(&w.body, out, next),
+                    Stmt::For(f) => {
+                        rec(&f.body, out, next);
+                        rec(&f.orelse, out, next);
+                    }
+                    Stmt::AsyncFor(f) => {
+                        rec(&f.body, out, next);
+                        rec(&f.orelse, out, next);
+                    }
+                    Stmt::While(w) => {
+                        rec(&w.body, out, next);
+                        rec(&w.orelse, out, next);
+                    }
+                    Stmt::Match(m) => {
+                        for c in &m.cases {
+                            rec(&c.body, out, next);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        rec(stmts, out, 0);
+    }
+
+    fn scan_expr_for_mutations(
+        expr: &Expr,
+        in_lexical_scope: bool,
+        allow_literal_merge: bool,
+        shadowed: &HashSet<String>,
+        globals: &HashSet<String>,
+        map: &mut HashMap<String, Vec<String>>,
+    ) {
+        struct ExprMutScanner<'a> {
+            in_lexical_scope: bool,
+            allow_literal_merge: bool,
+            shadowed: &'a HashSet<String>,
+            globals: &'a HashSet<String>,
+            map: &'a mut HashMap<String, Vec<String>>,
+            depth: u16,
+        }
+        impl rustpython_ast::Visitor for ExprMutScanner<'_> {
+            fn visit_expr(&mut self, node: Expr) {
+                if self.depth >= MAX_LOWER_DEPTH {
+                    return;
+                }
+                self.depth += 1;
+                self.generic_visit_expr(node);
+                self.depth -= 1;
+            }
+            fn visit_expr_lambda(&mut self, node: rustpython_ast::ExprLambda) {
+                // Default argument expressions evaluate in the enclosing scope; only the body
+                // runs inside the deferred lambda scope.
+                let prev_scope = self.in_lexical_scope;
+                let prev_merge = self.allow_literal_merge;
+                self.allow_literal_merge = false;
+                for arg in node
+                    .args
+                    .posonlyargs
+                    .iter()
+                    .chain(node.args.args.iter())
+                    .chain(node.args.kwonlyargs.iter())
+                {
+                    if let Some(def) = &arg.default {
+                        self.visit_expr(def.as_ref().clone());
+                    }
+                }
+                self.in_lexical_scope = true;
+                self.visit_expr(*node.body);
+                self.in_lexical_scope = prev_scope;
+                self.allow_literal_merge = prev_merge;
+            }
+            fn visit_expr_named_expr(&mut self, node: rustpython_ast::ExprNamedExpr) {
+                handle_assign_target(
+                    node.target.as_ref(),
+                    None,
+                    self.in_lexical_scope,
+                    false,
+                    self.shadowed,
+                    self.globals,
+                    self.map,
+                );
+                self.generic_visit_expr_named_expr(node);
+            }
+            fn visit_expr_call(&mut self, node: rustpython_ast::ExprCall) {
+                if let Expr::Attribute(attr) = node.func.as_ref()
+                    && let Expr::Name(n) = attr.value.as_ref()
+                {
+                    let name = n.id.as_str();
+                    if !self.shadowed.contains(name) && self.map.contains_key(name) {
+                        match attr.attr.as_str() {
+                            "setdefault" if self.allow_literal_merge => {
+                                if let Some(Expr::Constant(c)) = node.args.first()
+                                    && let Constant::Str(k) = &c.value
+                                {
+                                    merge_keys(self.map, name, vec![k.clone()]);
+                                } else {
+                                    self.map.remove(name);
+                                }
+                            }
+                            "update" if self.allow_literal_merge => {
+                                if node.args.len() == 1
+                                    && node.keywords.is_empty()
+                                    && let Some(keys) = extract_const_dict_keys(&node.args[0])
+                                {
+                                    merge_keys(self.map, name, keys);
+                                } else if node.args.is_empty()
+                                    && !node.keywords.is_empty()
+                                    && node.keywords.iter().all(|kw| kw.arg.is_some())
+                                {
+                                    let keys = node
+                                        .keywords
+                                        .iter()
+                                        .filter_map(|kw| kw.arg.as_ref().map(|a| a.to_string()))
+                                        .collect();
+                                    merge_keys(self.map, name, keys);
+                                } else {
+                                    self.map.remove(name);
+                                }
+                            }
+                            "update" | "setdefault" | "pop" | "popitem" | "clear"
+                            | "__setitem__" | "__delitem__" => {
+                                self.map.remove(name);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                self.generic_visit_expr_call(node);
+            }
+        }
+        let mut scanner = ExprMutScanner {
+            in_lexical_scope,
+            allow_literal_merge,
+            shadowed,
+            globals,
+            map,
+            depth: 0,
+        };
+        rustpython_ast::Visitor::visit_expr(&mut scanner, expr.clone());
+    }
+
+    fn handle_assign_target(
+        target: &Expr,
+        rhs: Option<&Expr>,
+        in_lexical_scope: bool,
+        allow_literal_merge: bool,
+        shadowed: &HashSet<String>,
+        globals: &HashSet<String>,
+        map: &mut HashMap<String, Vec<String>>,
+    ) {
+        handle_assign_target_depth(
+            target,
+            rhs,
+            in_lexical_scope,
+            allow_literal_merge,
+            shadowed,
+            globals,
+            map,
+            0,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_assign_target_depth(
+        target: &Expr,
+        rhs: Option<&Expr>,
+        in_lexical_scope: bool,
+        allow_literal_merge: bool,
+        shadowed: &HashSet<String>,
+        globals: &HashSet<String>,
+        map: &mut HashMap<String, Vec<String>>,
+        depth: u16,
+    ) {
+        if depth >= MAX_LOWER_DEPTH {
+            return;
+        }
+        let next = depth + 1;
+        match target {
+            Expr::Subscript(sub) => {
+                if let Expr::Name(n) = sub.value.as_ref() {
+                    let name = n.id.as_str();
+                    if !shadowed.contains(name) && map.contains_key(name) {
+                        if allow_literal_merge
+                            && let Expr::Constant(c) = sub.slice.as_ref()
+                            && let Constant::Str(k) = &c.value
+                        {
+                            merge_keys(map, name, vec![k.clone()]);
+                        } else {
+                            map.remove(name);
+                        }
+                    }
+                }
+            }
+            Expr::Name(n) => {
+                let name = n.id.as_str();
+                if (!in_lexical_scope || globals.contains(name))
+                    && !shadowed.contains(name)
+                    && map.contains_key(name)
+                {
+                    if allow_literal_merge
+                        && let Some(val) = rhs
+                        && let Some(keys) = extract_const_dict_keys(val)
+                    {
+                        merge_keys(map, name, keys);
+                    } else {
+                        map.remove(name);
+                    }
+                }
+            }
+            Expr::Tuple(t) => {
+                for elt in &t.elts {
+                    handle_assign_target_depth(
+                        elt,
+                        None,
+                        in_lexical_scope,
+                        allow_literal_merge,
+                        shadowed,
+                        globals,
+                        map,
+                        next,
+                    );
+                }
+            }
+            Expr::List(l) => {
+                for elt in &l.elts {
+                    handle_assign_target_depth(
+                        elt,
+                        None,
+                        in_lexical_scope,
+                        allow_literal_merge,
+                        shadowed,
+                        globals,
+                        map,
+                        next,
+                    );
+                }
+            }
+            Expr::Starred(s) => {
+                handle_assign_target_depth(
+                    &s.value,
+                    None,
+                    in_lexical_scope,
+                    allow_literal_merge,
+                    shadowed,
+                    globals,
+                    map,
+                    next,
+                );
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_delete_target(
+        target: &Expr,
+        in_lexical_scope: bool,
+        shadowed: &HashSet<String>,
+        globals: &HashSet<String>,
+        map: &mut HashMap<String, Vec<String>>,
+    ) {
+        handle_delete_target_depth(target, in_lexical_scope, shadowed, globals, map, 0);
+    }
+
+    fn handle_delete_target_depth(
+        target: &Expr,
+        in_lexical_scope: bool,
+        shadowed: &HashSet<String>,
+        globals: &HashSet<String>,
+        map: &mut HashMap<String, Vec<String>>,
+        depth: u16,
+    ) {
+        if depth >= MAX_LOWER_DEPTH {
+            return;
+        }
+        match target {
+            Expr::Subscript(sub) => {
+                if let Expr::Name(n) = sub.value.as_ref()
+                    && !shadowed.contains(n.id.as_str())
+                {
+                    map.remove(n.id.as_str());
+                }
+            }
+            Expr::Name(n)
+                if (!in_lexical_scope || globals.contains(n.id.as_str()))
+                    && !shadowed.contains(n.id.as_str()) =>
+            {
+                map.remove(n.id.as_str());
+            }
+            Expr::Tuple(t) => {
+                for elt in &t.elts {
+                    handle_delete_target_depth(
+                        elt,
+                        in_lexical_scope,
+                        shadowed,
+                        globals,
+                        map,
+                        depth + 1,
+                    );
+                }
+            }
+            Expr::List(l) => {
+                for elt in &l.elts {
+                    handle_delete_target_depth(
+                        elt,
+                        in_lexical_scope,
+                        shadowed,
+                        globals,
+                        map,
+                        depth + 1,
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn scan_stmts(
+        stmts: &[Stmt],
+        in_lexical_scope: bool,
+        allow_literal_merge: bool,
+        shadowed: &HashSet<String>,
+        globals: &HashSet<String>,
+        map: &mut HashMap<String, Vec<String>>,
+        depth: u16,
+    ) {
+        if map.is_empty() || depth >= MAX_LOWER_DEPTH {
+            return;
+        }
+        let next = depth + 1;
+        for stmt in stmts {
+            match stmt {
+                Stmt::Assign(a) => {
+                    scan_expr_for_mutations(
+                        &a.value,
+                        in_lexical_scope,
+                        allow_literal_merge,
+                        shadowed,
+                        globals,
+                        map,
+                    );
+                    for target in &a.targets {
+                        handle_assign_target(
+                            target,
+                            Some(&a.value),
+                            in_lexical_scope,
+                            allow_literal_merge,
+                            shadowed,
+                            globals,
+                            map,
+                        );
+                    }
+                }
+                Stmt::AnnAssign(a) => {
+                    if let Some(val) = a.value.as_deref() {
+                        scan_expr_for_mutations(
+                            val,
+                            in_lexical_scope,
+                            allow_literal_merge,
+                            shadowed,
+                            globals,
+                            map,
+                        );
+                        handle_assign_target(
+                            a.target.as_ref(),
+                            Some(val),
+                            in_lexical_scope,
+                            allow_literal_merge,
+                            shadowed,
+                            globals,
+                            map,
+                        );
+                    }
+                }
+                Stmt::AugAssign(aug) => {
+                    scan_expr_for_mutations(
+                        &aug.value,
+                        in_lexical_scope,
+                        allow_literal_merge,
+                        shadowed,
+                        globals,
+                        map,
+                    );
+                    match aug.target.as_ref() {
+                        Expr::Name(n) => {
+                            let name = n.id.as_str();
+                            if (!in_lexical_scope || globals.contains(name))
+                                && !shadowed.contains(name)
+                                && map.contains_key(name)
+                            {
+                                if allow_literal_merge
+                                    && matches!(aug.op, Operator::BitOr)
+                                    && let Some(keys) = extract_const_dict_keys(&aug.value)
+                                {
+                                    merge_keys(map, name, keys);
+                                } else {
+                                    map.remove(name);
+                                }
+                            }
+                        }
+                        Expr::Subscript(sub) => {
+                            if let Expr::Name(n) = sub.value.as_ref()
+                                && !shadowed.contains(n.id.as_str())
+                            {
+                                map.remove(n.id.as_str());
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                Stmt::Delete(d) => {
+                    for target in &d.targets {
+                        handle_delete_target(target, in_lexical_scope, shadowed, globals, map);
+                    }
+                }
+                Stmt::Expr(e) => {
+                    scan_expr_for_mutations(
+                        &e.value,
+                        in_lexical_scope,
+                        allow_literal_merge,
+                        shadowed,
+                        globals,
+                        map,
+                    );
+                }
+                Stmt::Return(r) => {
+                    if let Some(v) = &r.value {
+                        scan_expr_for_mutations(
+                            v,
+                            in_lexical_scope,
+                            allow_literal_merge,
+                            shadowed,
+                            globals,
+                            map,
+                        );
+                    }
+                }
+                Stmt::If(i) => {
+                    scan_expr_for_mutations(
+                        &i.test,
+                        in_lexical_scope,
+                        allow_literal_merge,
+                        shadowed,
+                        globals,
+                        map,
+                    );
+                    scan_stmts(
+                        &i.body,
+                        in_lexical_scope,
+                        allow_literal_merge,
+                        shadowed,
+                        globals,
+                        map,
+                        next,
+                    );
+                    scan_stmts(
+                        &i.orelse,
+                        in_lexical_scope,
+                        allow_literal_merge,
+                        shadowed,
+                        globals,
+                        map,
+                        next,
+                    );
+                }
+                Stmt::Try(t) => {
+                    scan_stmts(
+                        &t.body,
+                        in_lexical_scope,
+                        allow_literal_merge,
+                        shadowed,
+                        globals,
+                        map,
+                        next,
+                    );
+                    for h in &t.handlers {
+                        let rustpython_ast::ExceptHandler::ExceptHandler(eh) = h;
+                        scan_stmts(
+                            &eh.body,
+                            in_lexical_scope,
+                            allow_literal_merge,
+                            shadowed,
+                            globals,
+                            map,
+                            next,
+                        );
+                    }
+                    scan_stmts(
+                        &t.orelse,
+                        in_lexical_scope,
+                        allow_literal_merge,
+                        shadowed,
+                        globals,
+                        map,
+                        next,
+                    );
+                    scan_stmts(
+                        &t.finalbody,
+                        in_lexical_scope,
+                        allow_literal_merge,
+                        shadowed,
+                        globals,
+                        map,
+                        next,
+                    );
+                }
+                Stmt::TryStar(t) => {
+                    scan_stmts(
+                        &t.body,
+                        in_lexical_scope,
+                        allow_literal_merge,
+                        shadowed,
+                        globals,
+                        map,
+                        next,
+                    );
+                    for h in &t.handlers {
+                        let rustpython_ast::ExceptHandler::ExceptHandler(eh) = h;
+                        scan_stmts(
+                            &eh.body,
+                            in_lexical_scope,
+                            allow_literal_merge,
+                            shadowed,
+                            globals,
+                            map,
+                            next,
+                        );
+                    }
+                    scan_stmts(
+                        &t.orelse,
+                        in_lexical_scope,
+                        allow_literal_merge,
+                        shadowed,
+                        globals,
+                        map,
+                        next,
+                    );
+                    scan_stmts(
+                        &t.finalbody,
+                        in_lexical_scope,
+                        allow_literal_merge,
+                        shadowed,
+                        globals,
+                        map,
+                        next,
+                    );
+                }
+                Stmt::With(w) => {
+                    for item in &w.items {
+                        scan_expr_for_mutations(
+                            &item.context_expr,
+                            in_lexical_scope,
+                            allow_literal_merge,
+                            shadowed,
+                            globals,
+                            map,
+                        );
+                        if let Some(opt_vars) = item.optional_vars.as_deref() {
+                            handle_assign_target(
+                                opt_vars,
+                                None,
+                                in_lexical_scope,
+                                false,
+                                shadowed,
+                                globals,
+                                map,
+                            );
+                        }
+                    }
+                    scan_stmts(
+                        &w.body,
+                        in_lexical_scope,
+                        allow_literal_merge,
+                        shadowed,
+                        globals,
+                        map,
+                        next,
+                    );
+                }
+                Stmt::AsyncWith(w) => {
+                    for item in &w.items {
+                        scan_expr_for_mutations(
+                            &item.context_expr,
+                            in_lexical_scope,
+                            allow_literal_merge,
+                            shadowed,
+                            globals,
+                            map,
+                        );
+                        if let Some(opt_vars) = item.optional_vars.as_deref() {
+                            handle_assign_target(
+                                opt_vars,
+                                None,
+                                in_lexical_scope,
+                                false,
+                                shadowed,
+                                globals,
+                                map,
+                            );
+                        }
+                    }
+                    scan_stmts(
+                        &w.body,
+                        in_lexical_scope,
+                        allow_literal_merge,
+                        shadowed,
+                        globals,
+                        map,
+                        next,
+                    );
+                }
+                Stmt::Match(m) => {
+                    scan_expr_for_mutations(
+                        &m.subject,
+                        in_lexical_scope,
+                        allow_literal_merge,
+                        shadowed,
+                        globals,
+                        map,
+                    );
+                    for c in &m.cases {
+                        if let Some(g) = &c.guard {
+                            scan_expr_for_mutations(
+                                g,
+                                in_lexical_scope,
+                                allow_literal_merge,
+                                shadowed,
+                                globals,
+                                map,
+                            );
+                        }
+                        scan_stmts(
+                            &c.body,
+                            in_lexical_scope,
+                            allow_literal_merge,
+                            shadowed,
+                            globals,
+                            map,
+                            next,
+                        );
+                    }
+                }
+                // Python loops do not introduce a new lexical scope, so reassignments to a
+                // module-level dict inside a module-level loop still mutate the module binding.
+                Stmt::For(f) => {
+                    scan_expr_for_mutations(
+                        &f.iter,
+                        in_lexical_scope,
+                        false,
+                        shadowed,
+                        globals,
+                        map,
+                    );
+                    handle_assign_target(
+                        f.target.as_ref(),
+                        None,
+                        in_lexical_scope,
+                        false,
+                        shadowed,
+                        globals,
+                        map,
+                    );
+                    scan_stmts(
+                        &f.body,
+                        in_lexical_scope,
+                        false,
+                        shadowed,
+                        globals,
+                        map,
+                        next,
+                    );
+                    scan_stmts(
+                        &f.orelse,
+                        in_lexical_scope,
+                        false,
+                        shadowed,
+                        globals,
+                        map,
+                        next,
+                    );
+                }
+                Stmt::AsyncFor(f) => {
+                    scan_expr_for_mutations(
+                        &f.iter,
+                        in_lexical_scope,
+                        false,
+                        shadowed,
+                        globals,
+                        map,
+                    );
+                    handle_assign_target(
+                        f.target.as_ref(),
+                        None,
+                        in_lexical_scope,
+                        false,
+                        shadowed,
+                        globals,
+                        map,
+                    );
+                    scan_stmts(
+                        &f.body,
+                        in_lexical_scope,
+                        false,
+                        shadowed,
+                        globals,
+                        map,
+                        next,
+                    );
+                    scan_stmts(
+                        &f.orelse,
+                        in_lexical_scope,
+                        false,
+                        shadowed,
+                        globals,
+                        map,
+                        next,
+                    );
+                }
+                Stmt::While(w) => {
+                    scan_expr_for_mutations(
+                        &w.test,
+                        in_lexical_scope,
+                        false,
+                        shadowed,
+                        globals,
+                        map,
+                    );
+                    scan_stmts(
+                        &w.body,
+                        in_lexical_scope,
+                        false,
+                        shadowed,
+                        globals,
+                        map,
+                        next,
+                    );
+                    scan_stmts(
+                        &w.orelse,
+                        in_lexical_scope,
+                        false,
+                        shadowed,
+                        globals,
+                        map,
+                        next,
+                    );
+                }
+                Stmt::Import(imp) => {
+                    for alias in &imp.names {
+                        let local =
+                            alias
+                                .asname
+                                .as_ref()
+                                .map(|a| a.as_str())
+                                .unwrap_or_else(|| {
+                                    alias
+                                        .name
+                                        .as_str()
+                                        .split('.')
+                                        .next()
+                                        .unwrap_or(alias.name.as_str())
+                                });
+                        if (!in_lexical_scope || globals.contains(local))
+                            && !shadowed.contains(local)
+                        {
+                            map.remove(local);
+                        }
+                    }
+                }
+                Stmt::ImportFrom(imp) => {
+                    for alias in &imp.names {
+                        let local = alias
+                            .asname
+                            .as_ref()
+                            .map(|a| a.as_str())
+                            .unwrap_or_else(|| alias.name.as_str());
+                        if (!in_lexical_scope || globals.contains(local))
+                            && !shadowed.contains(local)
+                        {
+                            map.remove(local);
+                        }
+                    }
+                }
+                Stmt::Assert(a) => {
+                    scan_expr_for_mutations(
+                        &a.test,
+                        in_lexical_scope,
+                        false,
+                        shadowed,
+                        globals,
+                        map,
+                    );
+                    if let Some(msg) = a.msg.as_deref() {
+                        scan_expr_for_mutations(
+                            msg,
+                            in_lexical_scope,
+                            false,
+                            shadowed,
+                            globals,
+                            map,
+                        );
+                    }
+                }
+                Stmt::Raise(r) => {
+                    if let Some(exc) = r.exc.as_deref() {
+                        scan_expr_for_mutations(
+                            exc,
+                            in_lexical_scope,
+                            false,
+                            shadowed,
+                            globals,
+                            map,
+                        );
+                    }
+                    if let Some(cause) = r.cause.as_deref() {
+                        scan_expr_for_mutations(
+                            cause,
+                            in_lexical_scope,
+                            false,
+                            shadowed,
+                            globals,
+                            map,
+                        );
+                    }
+                }
+                Stmt::FunctionDef(f) => {
+                    for dec in &f.decorator_list {
+                        scan_expr_for_mutations(
+                            dec,
+                            in_lexical_scope,
+                            false,
+                            shadowed,
+                            globals,
+                            map,
+                        );
+                    }
+                    let mut child_globals = HashSet::new();
+                    collect_global_names(&f.body, &mut child_globals);
+                    let mut child_shadowed = shadowed.clone();
+                    for a in f
+                        .args
+                        .posonlyargs
+                        .iter()
+                        .chain(f.args.args.iter())
+                        .chain(f.args.kwonlyargs.iter())
+                    {
+                        if let Some(def) = a.default.as_deref() {
+                            scan_expr_for_mutations(
+                                def,
+                                in_lexical_scope,
+                                false,
+                                shadowed,
+                                globals,
+                                map,
+                            );
+                        }
+                        child_shadowed.insert(a.def.arg.to_string());
+                    }
+                    if let Some(va) = &f.args.vararg {
+                        child_shadowed.insert(va.arg.to_string());
+                    }
+                    if let Some(ka) = &f.args.kwarg {
+                        child_shadowed.insert(ka.arg.to_string());
+                    }
+                    for g in &child_globals {
+                        child_shadowed.remove(g);
+                    }
+                    scan_stmts(
+                        &f.body,
+                        true,
+                        false,
+                        &child_shadowed,
+                        &child_globals,
+                        map,
+                        next,
+                    );
+                }
+                Stmt::AsyncFunctionDef(f) => {
+                    for dec in &f.decorator_list {
+                        scan_expr_for_mutations(
+                            dec,
+                            in_lexical_scope,
+                            false,
+                            shadowed,
+                            globals,
+                            map,
+                        );
+                    }
+                    let mut child_globals = HashSet::new();
+                    collect_global_names(&f.body, &mut child_globals);
+                    let mut child_shadowed = shadowed.clone();
+                    for a in f
+                        .args
+                        .posonlyargs
+                        .iter()
+                        .chain(f.args.args.iter())
+                        .chain(f.args.kwonlyargs.iter())
+                    {
+                        if let Some(def) = a.default.as_deref() {
+                            scan_expr_for_mutations(
+                                def,
+                                in_lexical_scope,
+                                false,
+                                shadowed,
+                                globals,
+                                map,
+                            );
+                        }
+                        child_shadowed.insert(a.def.arg.to_string());
+                    }
+                    if let Some(va) = &f.args.vararg {
+                        child_shadowed.insert(va.arg.to_string());
+                    }
+                    if let Some(ka) = &f.args.kwarg {
+                        child_shadowed.insert(ka.arg.to_string());
+                    }
+                    for g in &child_globals {
+                        child_shadowed.remove(g);
+                    }
+                    scan_stmts(
+                        &f.body,
+                        true,
+                        false,
+                        &child_shadowed,
+                        &child_globals,
+                        map,
+                        next,
+                    );
+                }
+                Stmt::ClassDef(cls) => {
+                    for dec in &cls.decorator_list {
+                        scan_expr_for_mutations(
+                            dec,
+                            in_lexical_scope,
+                            false,
+                            shadowed,
+                            globals,
+                            map,
+                        );
+                    }
+                    for base in &cls.bases {
+                        scan_expr_for_mutations(
+                            base,
+                            in_lexical_scope,
+                            false,
+                            shadowed,
+                            globals,
+                            map,
+                        );
+                    }
+                    for kw in &cls.keywords {
+                        scan_expr_for_mutations(
+                            &kw.value,
+                            in_lexical_scope,
+                            false,
+                            shadowed,
+                            globals,
+                            map,
+                        );
+                    }
+                    let mut child_globals = HashSet::new();
+                    collect_global_names(&cls.body, &mut child_globals);
+                    scan_stmts(&cls.body, true, false, shadowed, &child_globals, map, next);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let empty = HashSet::new();
+    scan_stmts(stmts, false, true, &empty, &empty, const_map_keys, 0);
+}
+
+fn extract_py_literal_strings(
+    expr: &Expr,
+    aliases: &HashMap<String, Vec<String>>,
+) -> Option<Vec<String>> {
+    match expr {
+        Expr::Name(n) => aliases.get(n.id.as_str()).cloned(),
+        Expr::Subscript(s) => {
+            let is_literal = match s.value.as_ref() {
+                Expr::Name(n) => n.id.as_str() == "Literal",
+                Expr::Attribute(a) => a.attr.as_str() == "Literal",
+                _ => false,
+            };
+            if !is_literal {
+                return None;
+            }
+            let mut out = Vec::new();
+            match s.slice.as_ref() {
+                Expr::Tuple(t) => {
+                    for elt in &t.elts {
+                        if let Expr::Constant(c) = elt
+                            && let Constant::Str(sv) = &c.value
+                        {
+                            out.push(sv.clone());
+                        } else {
+                            return None;
+                        }
+                    }
+                }
+                Expr::Constant(c) => {
+                    if let Constant::Str(sv) = &c.value {
+                        out.push(sv.clone());
+                    } else {
+                        return None;
+                    }
+                }
+                _ => return None,
+            }
+            (!out.is_empty()).then_some(out)
+        }
+        _ => None,
+    }
+}
+
+fn collect_py_class_literal_attrs(
+    cls_body: &[Stmt],
+    aliases: &HashMap<String, Vec<String>>,
+) -> HashMap<String, Vec<String>> {
+    let mut attrs = HashMap::new();
+    for item in cls_body {
+        match item {
+            Stmt::AnnAssign(a) => {
+                if let Expr::Name(n) = a.target.as_ref()
+                    && let Some(lits) = extract_py_literal_strings(&a.annotation, aliases)
+                {
+                    attrs.insert(n.id.to_string(), lits);
+                }
+            }
+            Stmt::FunctionDef(f) if f.name.as_str() == "__init__" => {
+                for s in &f.body {
+                    if let Stmt::AnnAssign(a) = s
+                        && let Expr::Attribute(attr) = a.target.as_ref()
+                        && matches!(attr.value.as_ref(), Expr::Name(n) if n.id.as_str() == "self")
+                        && let Some(lits) = extract_py_literal_strings(&a.annotation, aliases)
+                    {
+                        attrs.insert(attr.attr.to_string(), lits);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    attrs
+}
+
+fn py_handler_catches_keyerror(h: &rustpython_ast::ExceptHandler) -> bool {
+    let rustpython_ast::ExceptHandler::ExceptHandler(eh) = h;
+    let Some(ty) = eh.type_.as_deref() else {
+        return false;
+    };
+    fn matches_keyerror(e: &Expr) -> bool {
+        match e {
+            Expr::Name(n) => n.id.as_str() == "KeyError",
+            Expr::Tuple(t) => t.elts.iter().any(matches_keyerror),
+            _ => false,
+        }
+    }
+    matches_keyerror(ty)
+}
+
+fn py_expr_has_subscript(expr: &Expr) -> bool {
+    match expr {
+        Expr::Subscript(_) => true,
+        Expr::Attribute(a) => py_expr_has_subscript(&a.value),
+        Expr::Call(c) => {
+            py_expr_has_subscript(&c.func)
+                || c.args.iter().any(py_expr_has_subscript)
+                || c.keywords.iter().any(|k| py_expr_has_subscript(&k.value))
+        }
+        Expr::BinOp(b) => py_expr_has_subscript(&b.left) || py_expr_has_subscript(&b.right),
+        Expr::UnaryOp(u) => py_expr_has_subscript(&u.operand),
+        Expr::BoolOp(b) => b.values.iter().any(py_expr_has_subscript),
+        Expr::Compare(c) => {
+            py_expr_has_subscript(&c.left) || c.comparators.iter().any(py_expr_has_subscript)
+        }
+        Expr::IfExp(i) => {
+            py_expr_has_subscript(&i.test)
+                || py_expr_has_subscript(&i.body)
+                || py_expr_has_subscript(&i.orelse)
+        }
+        Expr::NamedExpr(n) => py_expr_has_subscript(&n.value),
+        Expr::Await(a) => py_expr_has_subscript(&a.value),
+        Expr::List(l) => l.elts.iter().any(py_expr_has_subscript),
+        Expr::Tuple(t) => t.elts.iter().any(py_expr_has_subscript),
+        Expr::Dict(d) => {
+            d.keys.iter().flatten().any(py_expr_has_subscript)
+                || d.values.iter().any(py_expr_has_subscript)
+        }
+        _ => false,
+    }
+}
+
+fn py_stmts_have_subscript(stmts: &[Stmt]) -> bool {
+    stmts.iter().any(|s| match s {
+        Stmt::Assign(a) => {
+            a.targets.iter().any(py_expr_has_subscript) || py_expr_has_subscript(&a.value)
+        }
+        Stmt::AnnAssign(a) => {
+            py_expr_has_subscript(&a.target)
+                || a.value.as_deref().is_some_and(py_expr_has_subscript)
+        }
+        Stmt::Expr(e) => py_expr_has_subscript(&e.value),
+        Stmt::Return(r) => r.value.as_deref().is_some_and(py_expr_has_subscript),
+        Stmt::If(i) => {
+            py_expr_has_subscript(&i.test)
+                || py_stmts_have_subscript(&i.body)
+                || py_stmts_have_subscript(&i.orelse)
+        }
+        _ => false,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn lower_py_function(
     file_path: &str,
     starts: &[usize],
     module_consts: &HashMap<String, ConstVal>,
+    const_map_keys: &HashMap<String, Vec<String>>,
+    literal_aliases: &HashMap<String, Vec<String>>,
+    class_literal_attrs: &HashMap<String, Vec<String>>,
     owner_class: Option<&str>,
     name: &str,
     args: &rustpython_ast::Arguments,
@@ -448,6 +1681,46 @@ fn lower_py_function(
     is_async: bool,
     out: &mut Vec<RvsdgFunction>,
 ) {
+    lower_py_function_with_depth(
+        file_path,
+        starts,
+        module_consts,
+        const_map_keys,
+        literal_aliases,
+        class_literal_attrs,
+        owner_class,
+        name,
+        args,
+        body,
+        range,
+        is_exported,
+        is_async,
+        0,
+        out,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn lower_py_function_with_depth(
+    file_path: &str,
+    starts: &[usize],
+    module_consts: &HashMap<String, ConstVal>,
+    const_map_keys: &HashMap<String, Vec<String>>,
+    literal_aliases: &HashMap<String, Vec<String>>,
+    class_literal_attrs: &HashMap<String, Vec<String>>,
+    owner_class: Option<&str>,
+    name: &str,
+    args: &rustpython_ast::Arguments,
+    body: &[Stmt],
+    range: rustpython_ast::text_size::TextRange,
+    is_exported: bool,
+    is_async: bool,
+    initial_depth: u16,
+    out: &mut Vec<RvsdgFunction>,
+) {
+    if initial_depth >= MAX_LOWER_DEPTH {
+        return;
+    }
     let start_line = offset_to_line(starts, u32::from(range.start()) as usize);
     let end_line = offset_to_line(starts, u32::from(range.end()) as usize);
     let qual_name = match owner_class {
@@ -464,32 +1737,30 @@ fn lower_py_function(
         is_exported,
     );
     func.is_async = is_async;
+    func.has_variadic_params = args.vararg.is_some() || args.kwarg.is_some();
 
     let mut env = HashMap::<String, NodeId>::new();
+    let mut var_literal_tags: HashMap<String, Vec<String>> = HashMap::new();
     let mut param_index = 0usize;
     let all_args = args
         .posonlyargs
         .iter()
-        .chain(args.args.iter())
-        .chain(args.kwonlyargs.iter());
-    for arg in all_args {
+        .map(|a| (a, false))
+        .chain(args.args.iter().map(|a| (a, false)))
+        .chain(args.kwonlyargs.iter().map(|a| (a, true)));
+    for (arg, is_kwonly) in all_args {
         let pname = arg.def.arg.to_string();
         if owner_class.is_some() && param_index == 0 && (pname == "self" || pname == "cls") {
-            let id = func.push_node(
-                RvsdgOp::Param {
-                    index: 0,
-                    name: pname.clone(),
-                    has_default: false,
-                    default_val: None,
-                    type_nullable: false,
-                },
-                start_line,
-                &[],
-            );
+            let id = func.push_node(RvsdgOp::Unknown(pname.clone()), start_line, &[]);
             env.insert(pname, id);
             continue;
         }
         let default_val = arg.default.as_deref().map(eval_simple_py_const);
+        if let Some(ann) = arg.def.annotation.as_deref()
+            && let Some(lits) = extract_py_literal_strings(ann, literal_aliases)
+        {
+            var_literal_tags.insert(pname.clone(), lits);
+        }
         let type_nullable = arg
             .def
             .annotation
@@ -503,6 +1774,9 @@ fn lower_py_function(
                 has_default: arg.default.is_some(),
                 default_val,
                 type_nullable,
+                type_can_be_null: type_nullable,
+                type_can_be_undefined: false,
+                is_kwonly,
             },
             start_line,
             &[],
@@ -515,6 +1789,10 @@ fn lower_py_function(
     let mut ctx = PyLowerCtx {
         starts,
         module_consts,
+        const_map_keys,
+        literal_aliases,
+        class_literal_attrs,
+        var_literal_tags,
         func: &mut func,
         effect: NodeId(0),
         path_conds: Vec::new(),
@@ -526,7 +1804,10 @@ fn lower_py_function(
         },
         is_init: name == "__init__" && owner_class.is_some(),
         in_with_context: false,
+        in_keyerror_try: false,
+        in_raw_keyerror_try: false,
         global_or_nonlocal_vars: HashSet::new(),
+        depth: initial_depth,
     };
     ctx.lower_stmts(body, &mut env);
     let final_eff = ctx.effect;
@@ -536,7 +1817,81 @@ fn lower_py_function(
     out.extend(nested);
 }
 
+const MAX_LOWER_DEPTH: u16 = 64;
+
+fn is_py_io_or_client_get_receiver(expr: &Expr) -> bool {
+    let raw_name = match expr {
+        Expr::Name(n) => Some(n.id.as_str()),
+        Expr::Attribute(a) => Some(a.attr.as_str()),
+        _ => None,
+    };
+    let Some(name) = raw_name else {
+        return false;
+    };
+    let lower = name.to_ascii_lowercase();
+    const IO_CLIENT_TOKENS: &[&str] = &[
+        "requests",
+        "httpx",
+        "urllib",
+        "aiohttp",
+        "session",
+        "client",
+        "http",
+        "redis",
+        "cache",
+        "memcache",
+        "db",
+        "database",
+        "conn",
+        "connection",
+        "cursor",
+        "pool",
+        "socket",
+        "app",
+        "router",
+        "api",
+        "fetch",
+        "axios",
+        "bot",
+        "store",
+        "storage",
+        "bucket",
+        "s3",
+        "gcs",
+        "kv",
+        "table",
+        "collection",
+        "repo",
+        "repository",
+        "service",
+        "transport",
+        "opener",
+        "browser",
+        "driver",
+        "page",
+        "backend",
+        "provider",
+        "broker",
+        "queue",
+        "channel",
+        "engine",
+        "manager",
+    ];
+    IO_CLIENT_TOKENS.iter().any(|tok| {
+        lower == *tok
+            || lower.ends_with(&format!("_{tok}"))
+            || lower.starts_with(&format!("{tok}_"))
+    })
+}
+
 fn eval_simple_py_const(expr: &Expr) -> ConstVal {
+    eval_simple_py_const_depth(expr, 0)
+}
+
+fn eval_simple_py_const_depth(expr: &Expr, depth: u16) -> ConstVal {
+    if depth >= MAX_LOWER_DEPTH {
+        return ConstVal::Unknown;
+    }
     match expr {
         Expr::Constant(c) => match &c.value {
             Constant::None => ConstVal::Null,
@@ -553,8 +1908,10 @@ fn eval_simple_py_const(expr: &Expr) -> ConstVal {
         Expr::Tuple(t) if t.elts.is_empty() => ConstVal::EmptyList,
         Expr::Dict(d) if d.keys.is_empty() => ConstVal::EmptyObj,
         Expr::UnaryOp(u) if matches!(u.op, UnaryOp::USub) => {
-            if let ConstVal::Int(n) = eval_simple_py_const(&u.operand) {
-                ConstVal::Int(-n)
+            if let ConstVal::Int(n) = eval_simple_py_const_depth(&u.operand, depth + 1) {
+                n.checked_neg()
+                    .map(ConstVal::Int)
+                    .unwrap_or(ConstVal::Unknown)
             } else {
                 ConstVal::Unknown
             }
@@ -568,13 +1925,32 @@ fn py_annotation_is_nullable(expr: &Expr) -> bool {
         Expr::Constant(c) => matches!(c.value, Constant::None),
         Expr::Name(n) => n.id.as_str() == "None" || n.id.as_str() == "Optional",
         Expr::Subscript(s) => {
-            matches!(s.value.as_ref(), Expr::Name(n) if n.id.as_str() == "Optional")
-                || py_annotation_is_nullable(&s.slice)
+            let is_optional_head = match s.value.as_ref() {
+                Expr::Name(n) => n.id.as_str() == "Optional",
+                Expr::Attribute(a) => a.attr.as_str() == "Optional",
+                _ => false,
+            };
+            if is_optional_head {
+                return true;
+            }
+            let is_union_head = match s.value.as_ref() {
+                Expr::Name(n) => n.id.as_str() == "Union",
+                Expr::Attribute(a) => a.attr.as_str() == "Union",
+                _ => false,
+            };
+            if is_union_head {
+                return match s.slice.as_ref() {
+                    Expr::Tuple(t) => t.elts.iter().any(py_annotation_is_nullable),
+                    other => py_annotation_is_nullable(other),
+                };
+            }
+            // Do NOT recurse into container/callable type arguments (`list[str | None]`,
+            // `Callable[..., None]`, `dict[str, Optional[int]]`).
+            false
         }
         Expr::BinOp(b) if matches!(b.op, Operator::BitOr) => {
             py_annotation_is_nullable(&b.left) || py_annotation_is_nullable(&b.right)
         }
-        Expr::Tuple(t) => t.elts.iter().any(py_annotation_is_nullable),
         _ => false,
     }
 }
@@ -582,6 +1958,10 @@ fn py_annotation_is_nullable(expr: &Expr) -> bool {
 struct PyLowerCtx<'a> {
     starts: &'a [usize],
     module_consts: &'a HashMap<String, ConstVal>,
+    const_map_keys: &'a HashMap<String, Vec<String>>,
+    literal_aliases: &'a HashMap<String, Vec<String>>,
+    class_literal_attrs: &'a HashMap<String, Vec<String>>,
+    var_literal_tags: HashMap<String, Vec<String>>,
     func: &'a mut RvsdgFunction,
     effect: NodeId,
     path_conds: Vec<PathCond>,
@@ -590,12 +1970,23 @@ struct PyLowerCtx<'a> {
     owner_prefix: String,
     is_init: bool,
     in_with_context: bool,
+    in_keyerror_try: bool,
+    in_raw_keyerror_try: bool,
     global_or_nonlocal_vars: HashSet<String>,
+    depth: u16,
 }
 
 impl PyLowerCtx<'_> {
     fn line_of(&self, range: rustpython_ast::text_size::TextRange) -> usize {
         offset_to_line(self.starts, u32::from(range.start()) as usize)
+    }
+
+    fn end_line_of(&self, range: rustpython_ast::text_size::TextRange) -> usize {
+        let start = u32::from(range.start()) as usize;
+        let end = (u32::from(range.end()) as usize)
+            .saturating_sub(1)
+            .max(start);
+        offset_to_line(self.starts, end)
     }
 
     fn lower_stmts(&mut self, stmts: &[Stmt], env: &mut HashMap<String, NodeId>) {
@@ -605,6 +1996,15 @@ impl PyLowerCtx<'_> {
     }
 
     fn lower_stmt(&mut self, stmt: &Stmt, env: &mut HashMap<String, NodeId>) {
+        if self.depth >= MAX_LOWER_DEPTH {
+            return;
+        }
+        self.depth += 1;
+        self.lower_stmt_inner(stmt, env);
+        self.depth -= 1;
+    }
+
+    fn lower_stmt_inner(&mut self, stmt: &Stmt, env: &mut HashMap<String, NodeId>) {
         match stmt {
             Stmt::Assign(a) => {
                 let val = self.lower_expr(&a.value, env);
@@ -625,6 +2025,15 @@ impl PyLowerCtx<'_> {
                 let rhs = self.lower_expr(&a.value, env);
                 let line = self.line_of(a.range);
                 let op = map_py_binop(a.op);
+                if op == BinOp::Div || op == BinOp::Mod {
+                    self.func.safety_checks.push(SafetyCheck {
+                        sink: SinkKind::DivNonZero,
+                        target: rhs,
+                        target_name: py_expr_ident(&a.value),
+                        line,
+                        path_conds: self.path_conds.clone(),
+                    });
+                }
                 let res =
                     self.func
                         .push_node(RvsdgOp::Binary { op, lhs, rhs }, line, &self.path_conds);
@@ -699,20 +2108,15 @@ impl PyLowerCtx<'_> {
                 self.path_conds.truncate(saved_pcs);
 
                 if then_terminates && !else_terminates {
-                    // Guarded early exit: remaining statements execute strictly under `!cond`!
+                    // Guarded early exit: preserve ALL guards accumulated in `orelse`
+                    // (including `!cond` AND any `elif ... return` early-exit negations)!
                     *env = else_env;
                     self.effect = else_eff;
-                    self.path_conds.push(PathCond {
-                        cond,
-                        negated: true,
-                    });
+                    self.path_conds.extend(else_extra_pcs);
                 } else if else_terminates && !then_terminates {
                     *env = then_env;
                     self.effect = then_eff;
-                    self.path_conds.push(PathCond {
-                        cond,
-                        negated: false,
-                    });
+                    self.path_conds.extend(then_extra_pcs);
                 } else {
                     // Merge modified bindings via RVSDG Gamma nodes.
                     let keys: Vec<String> = then_env
@@ -825,8 +2229,10 @@ impl PyLowerCtx<'_> {
                 );
                 let eff_in = self.effect;
                 self.widen_py_mutated_empty_collections(&w.body, line, "loop_mutated", env);
-                self.widen_py_loop_assigned_consts(&w.body, line, env);
+                // Snapshot pre-loop env BEFORE widening loop-assigned constants so 0-iteration
+                // pre-loop `None` / `-1` / `0` values survive the post-loop `Gamma` merge.
                 let before_env = env.clone();
+                self.widen_py_loop_assigned_consts(&w.body, line, env);
                 let saved_pcs = self.path_conds.len();
                 self.path_conds.push(PathCond {
                     cond,
@@ -836,7 +2242,13 @@ impl PyLowerCtx<'_> {
                 self.path_conds.truncate(saved_pcs);
                 let eff_out = self.effect;
                 let body_env = env.clone();
-                self.merge_loop_exit_env(&before_env, env, cond, eff_in, eff_out, line);
+                let body_end_line = w
+                    .body
+                    .last()
+                    .map(|s| self.end_line_of(s.range()))
+                    .unwrap_or(line)
+                    .max(line);
+                self.merge_loop_exit_env(&before_env, env, cond, eff_in, eff_out, body_end_line);
                 if !w.orelse.is_empty() {
                     let orelse_guard = self.func.push_node(
                         RvsdgOp::Unknown("loop_else".into()),
@@ -893,6 +2305,7 @@ impl PyLowerCtx<'_> {
                 let pre_eff = self.effect;
                 let mut surviving: Vec<(HashMap<String, NodeId>, NodeId)> = Vec::new();
                 let mut has_exhaustive_wildcard = false;
+                let mut prior_negated_conds: Vec<NodeId> = Vec::new();
 
                 for (i, case) in m.cases.iter().enumerate() {
                     let is_wildcard = case.guard.is_none()
@@ -903,20 +2316,137 @@ impl PyLowerCtx<'_> {
                     if is_wildcard {
                         has_exhaustive_wildcard = true;
                     }
-                    let idx_c = self.func.push_node(
-                        RvsdgOp::Const(ConstVal::Int(i as i64)),
-                        line,
-                        &self.path_conds,
-                    );
-                    let arm_cond = self.func.push_node(
-                        RvsdgOp::Binary {
-                            op: BinOp::Eq,
-                            lhs: subj,
-                            rhs: idx_c,
+                    let is_exact_pattern = case.guard.is_none()
+                        && matches!(
+                            &case.pattern,
+                            rustpython_ast::Pattern::MatchSingleton(_)
+                                | rustpython_ast::Pattern::MatchValue(_)
+                        );
+                    let arm_cond = match &case.pattern {
+                        rustpython_ast::Pattern::MatchSingleton(ms) => match &ms.value {
+                            Constant::None => self.func.push_node(
+                                RvsdgOp::Unary {
+                                    op: UnOp::IsNull,
+                                    arg: subj,
+                                },
+                                line,
+                                &self.path_conds,
+                            ),
+                            Constant::Bool(b) => {
+                                let bc = self.func.push_node(
+                                    RvsdgOp::Const(ConstVal::Bool(*b)),
+                                    line,
+                                    &self.path_conds,
+                                );
+                                self.func.push_node(
+                                    RvsdgOp::Binary {
+                                        op: BinOp::Eq,
+                                        lhs: subj,
+                                        rhs: bc,
+                                    },
+                                    line,
+                                    &self.path_conds,
+                                )
+                            }
+                            _ => self.func.push_node(
+                                RvsdgOp::Unknown(format!("match_arm_{i}")),
+                                line,
+                                &self.path_conds,
+                            ),
                         },
-                        line,
-                        &self.path_conds,
-                    );
+                        rustpython_ast::Pattern::MatchValue(mv) => {
+                            if let Expr::Constant(ec) = mv.value.as_ref() {
+                                match &ec.value {
+                                    Constant::Int(iv) => {
+                                        if let Ok(n) = i64::try_from(iv) {
+                                            let nc = self.func.push_node(
+                                                RvsdgOp::Const(ConstVal::Int(n)),
+                                                line,
+                                                &self.path_conds,
+                                            );
+                                            self.func.push_node(
+                                                RvsdgOp::Binary {
+                                                    op: BinOp::Eq,
+                                                    lhs: subj,
+                                                    rhs: nc,
+                                                },
+                                                line,
+                                                &self.path_conds,
+                                            )
+                                        } else {
+                                            self.func.push_node(
+                                                RvsdgOp::Unknown(format!("match_arm_{i}")),
+                                                line,
+                                                &self.path_conds,
+                                            )
+                                        }
+                                    }
+                                    Constant::Str(s) => {
+                                        let sc = self.func.push_node(
+                                            RvsdgOp::Const(ConstVal::Str(s.clone())),
+                                            line,
+                                            &self.path_conds,
+                                        );
+                                        self.func.push_node(
+                                            RvsdgOp::Binary {
+                                                op: BinOp::Eq,
+                                                lhs: subj,
+                                                rhs: sc,
+                                            },
+                                            line,
+                                            &self.path_conds,
+                                        )
+                                    }
+                                    Constant::Bool(b) => {
+                                        let bc = self.func.push_node(
+                                            RvsdgOp::Const(ConstVal::Bool(*b)),
+                                            line,
+                                            &self.path_conds,
+                                        );
+                                        self.func.push_node(
+                                            RvsdgOp::Binary {
+                                                op: BinOp::Eq,
+                                                lhs: subj,
+                                                rhs: bc,
+                                            },
+                                            line,
+                                            &self.path_conds,
+                                        )
+                                    }
+                                    Constant::None => self.func.push_node(
+                                        RvsdgOp::Unary {
+                                            op: UnOp::IsNull,
+                                            arg: subj,
+                                        },
+                                        line,
+                                        &self.path_conds,
+                                    ),
+                                    _ => self.func.push_node(
+                                        RvsdgOp::Unknown(format!("match_arm_{i}")),
+                                        line,
+                                        &self.path_conds,
+                                    ),
+                                }
+                            } else {
+                                self.func.push_node(
+                                    RvsdgOp::Unknown(format!("match_arm_{i}")),
+                                    line,
+                                    &self.path_conds,
+                                )
+                            }
+                        }
+                        _ => self.func.push_node(
+                            RvsdgOp::Unknown(format!("match_arm_{i}")),
+                            line,
+                            &self.path_conds,
+                        ),
+                    };
+                    for &prev_c in &prior_negated_conds {
+                        self.path_conds.push(PathCond {
+                            cond: prev_c,
+                            negated: true,
+                        });
+                    }
                     self.path_conds.push(PathCond {
                         cond: arm_cond,
                         negated: false,
@@ -941,6 +2471,11 @@ impl PyLowerCtx<'_> {
                     if !stmts_always_terminate(&case.body) {
                         surviving.push((arm_env, arm_eff));
                     }
+                    if is_exact_pattern
+                        && !matches!(self.func.node(arm_cond).op, RvsdgOp::Unknown(_))
+                    {
+                        prior_negated_conds.push(arm_cond);
+                    }
                 }
                 if !has_exhaustive_wildcard {
                     surviving.push((pre_env, pre_eff));
@@ -950,157 +2485,10 @@ impl PyLowerCtx<'_> {
                 }
             }
             Stmt::Try(t) => {
-                let line = self.line_of(t.range);
-                let saved_pcs = self.path_conds.len();
-                let pre_env = env.clone();
-                let pre_eff = self.effect;
-
-                // Isolate `try` body under a synthetic scope guard so derefs inside `try`
-                // never falsely dominate null-checks in `except`/`finally`!
-                let try_guard = self.func.push_node(
-                    RvsdgOp::Unknown("try_body".into()),
-                    line,
-                    &self.path_conds,
-                );
-                self.path_conds.push(PathCond {
-                    cond: try_guard,
-                    negated: false,
-                });
-                let mut try_env = pre_env.clone();
-                self.lower_stmts(&t.body, &mut try_env);
-                let try_eff = self.effect;
-                let try_term = stmts_always_terminate(&t.body);
-                let try_env_snap = try_env.clone();
-                let try_env_for_fin = if !t.finalbody.is_empty() && try_term {
-                    Some((try_env_snap.clone(), try_eff))
-                } else {
-                    None
-                };
-                self.path_conds.truncate(saved_pcs);
-
-                let mut surviving_envs: Vec<(HashMap<String, NodeId>, NodeId)> = Vec::new();
-                if !try_term {
-                    if !t.orelse.is_empty() {
-                        let orelse_guard = self.func.push_node(
-                            RvsdgOp::Unknown("try_orelse".into()),
-                            line,
-                            &self.path_conds,
-                        );
-                        self.path_conds.push(PathCond {
-                            cond: orelse_guard,
-                            negated: false,
-                        });
-                        self.lower_stmts(&t.orelse, &mut try_env);
-                        let oe = self.effect;
-                        self.path_conds.truncate(saved_pcs);
-                        if !stmts_always_terminate(&t.orelse) {
-                            surviving_envs.push((try_env, oe));
-                        }
-                    } else {
-                        surviving_envs.push((try_env, try_eff));
-                    }
-                }
-
-                for h in &t.handlers {
-                    let rustpython_ast::ExceptHandler::ExceptHandler(eh) = h;
-                    let hline = self.line_of(eh.range);
-                    let catch_guard = self.func.push_node(
-                        RvsdgOp::Unknown("except_body".into()),
-                        hline,
-                        &self.path_conds,
-                    );
-                    self.path_conds.push(PathCond {
-                        cond: catch_guard,
-                        negated: false,
-                    });
-                    let mut h_env = pre_env.clone();
-                    for (k, &tv) in &try_env_snap {
-                        if pre_env.get(k) != Some(&tv) {
-                            let pv = pre_env.get(k).copied().unwrap_or_else(|| {
-                                self.func.push_node(
-                                    RvsdgOp::Const(ConstVal::Null),
-                                    hline,
-                                    &self.path_conds,
-                                )
-                            });
-                            let g = self.func.push_node(
-                                RvsdgOp::Gamma {
-                                    cond: try_guard,
-                                    then_val: tv,
-                                    else_val: pv,
-                                    then_effect: try_eff,
-                                    else_effect: pre_eff,
-                                },
-                                hline,
-                                &self.path_conds,
-                            );
-                            h_env.insert(k.clone(), g);
-                        }
-                    }
-                    self.effect = pre_eff;
-                    if let Some(name) = &eh.name {
-                        let ex = self.func.push_node(
-                            RvsdgOp::Unknown(name.to_string()),
-                            hline,
-                            &self.path_conds,
-                        );
-                        h_env.insert(name.to_string(), ex);
-                    }
-                    self.lower_stmts(&eh.body, &mut h_env);
-                    let h_eff = self.effect;
-                    self.path_conds.truncate(saved_pcs);
-                    // Detect broad silent exception swallow (`except:` / `except Exception:`)
-                    // over an effectful `try` block with no logging/re-raise.
-                    if try_eff != pre_eff
-                        && py_except_is_broad(eh.type_.as_deref())
-                        && py_handler_is_silent(&eh.body)
-                    {
-                        let catch_kind = if eh.type_.is_none() {
-                            "bare except:".to_string()
-                        } else {
-                            "except Exception".to_string()
-                        };
-                        self.func.safety_checks.push(SafetyCheck {
-                            sink: SinkKind::SilentExceptionSwallow {
-                                try_line: line,
-                                catch_kind,
-                            },
-                            target: try_guard,
-                            target_name: Some("exception".to_string()),
-                            line: hline,
-                            path_conds: self.path_conds.clone(),
-                        });
-                    }
-                    if !stmts_always_terminate(&eh.body) {
-                        surviving_envs.push((h_env, h_eff));
-                    }
-                }
-
-                self.merge_py_branch_envs(surviving_envs, try_guard, line, env);
-                if !t.finalbody.is_empty() {
-                    let fline = self.line_of(t.finalbody[0].range());
-                    if let Some((t_env, t_eff)) = try_env_for_fin {
-                        let cur_env = env.clone();
-                        let cur_eff = self.effect;
-                        self.merge_py_branch_envs(
-                            vec![(t_env, t_eff), (cur_env, cur_eff)],
-                            try_guard,
-                            fline,
-                            env,
-                        );
-                    }
-                    let fin_guard = self.func.push_node(
-                        RvsdgOp::Unknown("finally_body".into()),
-                        fline,
-                        &self.path_conds,
-                    );
-                    self.path_conds.push(PathCond {
-                        cond: fin_guard,
-                        negated: false,
-                    });
-                    self.lower_stmts(&t.finalbody, env);
-                    self.path_conds.truncate(saved_pcs);
-                }
+                self.lower_py_try(t.range, &t.body, &t.handlers, &t.orelse, &t.finalbody, env);
+            }
+            Stmt::TryStar(t) => {
+                self.lower_py_try(t.range, &t.body, &t.handlers, &t.orelse, &t.finalbody, env);
             }
             Stmt::With(w) => {
                 self.lower_py_with(&w.items, &w.body, w.range, env);
@@ -1119,10 +2507,13 @@ impl PyLowerCtx<'_> {
                 );
                 env.insert(f.name.to_string(), closure_node);
                 let mut sub = Vec::new();
-                lower_py_function(
+                lower_py_function_with_depth(
                     self.file_path,
                     self.starts,
                     self.module_consts,
+                    self.const_map_keys,
+                    self.literal_aliases,
+                    self.class_literal_attrs,
                     Some(&self.owner_prefix),
                     f.name.as_str(),
                     &f.args,
@@ -1130,6 +2521,7 @@ impl PyLowerCtx<'_> {
                     f.range,
                     false,
                     false,
+                    self.depth,
                     &mut sub,
                 );
                 self.nested_out.extend(sub);
@@ -1145,10 +2537,13 @@ impl PyLowerCtx<'_> {
                 );
                 env.insert(f.name.to_string(), closure_node);
                 let mut sub = Vec::new();
-                lower_py_function(
+                lower_py_function_with_depth(
                     self.file_path,
                     self.starts,
                     self.module_consts,
+                    self.const_map_keys,
+                    self.literal_aliases,
+                    self.class_literal_attrs,
                     Some(&self.owner_prefix),
                     f.name.as_str(),
                     &f.args,
@@ -1156,6 +2551,7 @@ impl PyLowerCtx<'_> {
                     f.range,
                     false,
                     true,
+                    self.depth,
                     &mut sub,
                 );
                 self.nested_out.extend(sub);
@@ -1184,6 +2580,19 @@ impl PyLowerCtx<'_> {
             }
             Stmt::Delete(d) => {
                 let line = self.line_of(d.range);
+                for t in &d.targets {
+                    if let Expr::Attribute(attr) = t
+                        && matches!(attr.value.as_ref(), Expr::Name(n) if n.id.as_str() == "self")
+                    {
+                        let fname = attr.attr.to_string();
+                        if self.is_init {
+                            self.func.guaranteed_nonnull_fields.retain(|f| f != &fname);
+                        }
+                        if !self.func.nulled_self_fields.contains(&fname) {
+                            self.func.nulled_self_fields.push(fname);
+                        }
+                    }
+                }
                 let args: Vec<NodeId> = d.targets.iter().map(|t| self.lower_expr(t, env)).collect();
                 self.effect = self.func.push_node(
                     RvsdgOp::Effect {
@@ -1222,6 +2631,21 @@ impl PyLowerCtx<'_> {
     }
 
     fn bind_target(
+        &mut self,
+        target: &Expr,
+        val: NodeId,
+        line: usize,
+        env: &mut HashMap<String, NodeId>,
+    ) {
+        if self.depth >= MAX_LOWER_DEPTH {
+            return;
+        }
+        self.depth += 1;
+        self.bind_target_inner(target, val, line, env);
+        self.depth -= 1;
+    }
+
+    fn bind_target_inner(
         &mut self,
         target: &Expr,
         val: NodeId,
@@ -1282,14 +2706,22 @@ impl PyLowerCtx<'_> {
                 }
             }
             Expr::Attribute(attr) => {
-                if self.is_init
-                    && matches!(attr.value.as_ref(), Expr::Name(n) if n.id.as_str() == "self")
-                    && self.path_conds.is_empty()
-                    && !matches!(self.func.node(val).op, RvsdgOp::Const(ConstVal::Null))
-                {
+                if matches!(attr.value.as_ref(), Expr::Name(n) if n.id.as_str() == "self") {
                     let fname = attr.attr.to_string();
-                    if !self.func.guaranteed_nonnull_fields.contains(&fname) {
-                        self.func.guaranteed_nonnull_fields.push(fname);
+                    if self.func.is_provably_nonnull_node(val, 0) {
+                        if self.is_init
+                            && self.path_conds.is_empty()
+                            && !self.func.guaranteed_nonnull_fields.contains(&fname)
+                        {
+                            self.func.guaranteed_nonnull_fields.push(fname);
+                        }
+                    } else {
+                        if self.is_init {
+                            self.func.guaranteed_nonnull_fields.retain(|f| f != &fname);
+                        }
+                        if !self.func.nulled_self_fields.contains(&fname) {
+                            self.func.nulled_self_fields.push(fname);
+                        }
                     }
                 }
                 let base = self.lower_expr(&attr.value, env);
@@ -1321,6 +2753,21 @@ impl PyLowerCtx<'_> {
     }
 
     fn lower_expr(&mut self, expr: &Expr, env: &mut HashMap<String, NodeId>) -> NodeId {
+        if self.depth >= MAX_LOWER_DEPTH {
+            let line = self.line_of(expr.range());
+            return self.func.push_node(
+                RvsdgOp::Unknown("depth_limit".into()),
+                line,
+                &self.path_conds,
+            );
+        }
+        self.depth += 1;
+        let res = self.lower_expr_inner(expr, env);
+        self.depth -= 1;
+        res
+    }
+
+    fn lower_expr_inner(&mut self, expr: &Expr, env: &mut HashMap<String, NodeId>) -> NodeId {
         let line = self.line_of(expr.range());
         match expr {
             Expr::Constant(_) => {
@@ -1345,6 +2792,7 @@ impl PyLowerCtx<'_> {
                 let arg = self.lower_expr(&u.operand, env);
                 let op = match u.op {
                     UnaryOp::Not => UnOp::Not,
+                    UnaryOp::Invert => UnOp::BitNot,
                     UnaryOp::USub => {
                         if let RvsdgOp::Const(ConstVal::Int(n)) = self.func.node(arg).op {
                             return self.func.push_node(
@@ -1395,100 +2843,253 @@ impl PyLowerCtx<'_> {
                     BoolOp::Or => BinOp::Or,
                 };
                 let mut acc = self.lower_expr(&b.values[0], env);
-                let mut pushed = 0usize;
                 for v in &b.values[1..] {
                     // Short-circuit path conditioning: `A or B` evaluates `B` only when `!A`;
-                    // `A and B` evaluates `B` only when `A`.
+                    // `A and B` evaluates `B` only when `A`. Merge any RHS env mutations (e.g.
+                    // walrus `cond and (val := ...)`) back into `env` via `Gamma` so both taken
+                    // and skipped paths remain exact.
+                    let saved_eff = self.effect;
+                    let mut rhs_env = env.clone();
                     self.path_conds.push(PathCond {
                         cond: acc,
                         negated: op == BinOp::Or,
                     });
-                    pushed += 1;
-                    let rhs = self.lower_expr(v, env);
+                    let rhs = self.lower_expr(v, &mut rhs_env);
+                    let rhs_eff = self.effect;
+                    self.path_conds.pop();
+                    let rhs_keys: Vec<String> = rhs_env
+                        .keys()
+                        .cloned()
+                        .collect::<std::collections::BTreeSet<_>>()
+                        .into_iter()
+                        .collect();
+                    for k in rhs_keys {
+                        let rv = rhs_env[&k];
+                        if env.get(&k).copied() != Some(rv) {
+                            let orig = env.get(&k).copied().unwrap_or_else(|| {
+                                self.func.push_node(
+                                    RvsdgOp::Const(ConstVal::Null),
+                                    line,
+                                    &self.path_conds,
+                                )
+                            });
+                            let (then_val, else_val, then_effect, else_effect) = if op == BinOp::And
+                            {
+                                (rv, orig, rhs_eff, saved_eff)
+                            } else {
+                                (orig, rv, saved_eff, rhs_eff)
+                            };
+                            let g = self.func.push_node(
+                                RvsdgOp::Gamma {
+                                    cond: acc,
+                                    then_val,
+                                    else_val,
+                                    then_effect,
+                                    else_effect,
+                                },
+                                line,
+                                &self.path_conds,
+                            );
+                            env.insert(k, g);
+                        }
+                    }
+                    self.effect = if rhs_eff != saved_eff {
+                        let unit = self.func.push_node(
+                            RvsdgOp::Const(ConstVal::Null),
+                            line,
+                            &self.path_conds,
+                        );
+                        self.func.push_node(
+                            RvsdgOp::Gamma {
+                                cond: acc,
+                                then_val: unit,
+                                else_val: unit,
+                                then_effect: if op == BinOp::And { rhs_eff } else { saved_eff },
+                                else_effect: if op == BinOp::And { saved_eff } else { rhs_eff },
+                            },
+                            line,
+                            &self.path_conds,
+                        )
+                    } else {
+                        saved_eff
+                    };
                     acc = self.func.push_node(
                         RvsdgOp::Binary { op, lhs: acc, rhs },
                         line,
                         &self.path_conds,
                     );
                 }
-                for _ in 0..pushed {
-                    self.path_conds.pop();
-                }
                 acc
             }
             Expr::Compare(c) => {
-                let lhs = self.lower_expr(&c.left, env);
+                let mut prev_expr = c.left.as_ref();
+                let mut prev_node = self.lower_expr(prev_expr, env);
                 if c.ops.is_empty() || c.comparators.is_empty() {
-                    return lhs;
+                    return prev_node;
                 }
-                let rhs = self.lower_expr(&c.comparators[0], env);
-                match c.ops[0] {
-                    CmpOp::Is if matches!(c.comparators[0], Expr::Constant(ref k) if matches!(k.value, Constant::None)) => {
-                        self.func.push_node(
+                let mut acc: Option<NodeId> = None;
+                for (cmp_op, rhs_expr) in c.ops.iter().zip(c.comparators.iter()) {
+                    let rhs_node = self.lower_expr(rhs_expr, env);
+                    let lhs_is_none =
+                        matches!(prev_expr, Expr::Constant(k) if matches!(k.value, Constant::None));
+                    let rhs_is_none =
+                        matches!(rhs_expr, Expr::Constant(k) if matches!(k.value, Constant::None));
+                    let pair_node = match cmp_op {
+                        CmpOp::Is if rhs_is_none => self.func.push_node(
                             RvsdgOp::Unary {
                                 op: UnOp::IsNull,
-                                arg: lhs,
+                                arg: prev_node,
                             },
                             line,
                             &self.path_conds,
-                        )
-                    }
-                    CmpOp::IsNot if matches!(c.comparators[0], Expr::Constant(ref k) if matches!(k.value, Constant::None)) => {
-                        self.func.push_node(
+                        ),
+                        CmpOp::Is if lhs_is_none => self.func.push_node(
+                            RvsdgOp::Unary {
+                                op: UnOp::IsNull,
+                                arg: rhs_node,
+                            },
+                            line,
+                            &self.path_conds,
+                        ),
+                        CmpOp::IsNot if rhs_is_none => self.func.push_node(
                             RvsdgOp::Unary {
                                 op: UnOp::IsNotNull,
-                                arg: lhs,
+                                arg: prev_node,
                             },
                             line,
                             &self.path_conds,
-                        )
-                    }
-                    other => {
-                        let op = match other {
-                            CmpOp::Eq | CmpOp::Is => BinOp::Eq,
-                            CmpOp::NotEq | CmpOp::IsNot => BinOp::Ne,
-                            CmpOp::Lt => BinOp::Lt,
-                            CmpOp::LtE => BinOp::Le,
-                            CmpOp::Gt => BinOp::Gt,
-                            CmpOp::GtE => BinOp::Ge,
-                            CmpOp::In => BinOp::In,
-                            CmpOp::NotIn => BinOp::NotIn,
-                        };
-                        self.func.push_node(
-                            RvsdgOp::Binary { op, lhs, rhs },
+                        ),
+                        CmpOp::IsNot if lhs_is_none => self.func.push_node(
+                            RvsdgOp::Unary {
+                                op: UnOp::IsNotNull,
+                                arg: rhs_node,
+                            },
                             line,
                             &self.path_conds,
-                        )
-                    }
+                        ),
+                        other => {
+                            let op = match other {
+                                CmpOp::Eq | CmpOp::Is => BinOp::Eq,
+                                CmpOp::NotEq | CmpOp::IsNot => BinOp::Ne,
+                                CmpOp::Lt => BinOp::Lt,
+                                CmpOp::LtE => BinOp::Le,
+                                CmpOp::Gt => BinOp::Gt,
+                                CmpOp::GtE => BinOp::Ge,
+                                CmpOp::In => BinOp::In,
+                                CmpOp::NotIn => BinOp::NotIn,
+                            };
+                            self.func.push_node(
+                                RvsdgOp::Binary {
+                                    op,
+                                    lhs: prev_node,
+                                    rhs: rhs_node,
+                                },
+                                line,
+                                &self.path_conds,
+                            )
+                        }
+                    };
+                    acc = Some(match acc {
+                        Some(existing) => self.func.push_node(
+                            RvsdgOp::Binary {
+                                op: BinOp::And,
+                                lhs: existing,
+                                rhs: pair_node,
+                            },
+                            line,
+                            &self.path_conds,
+                        ),
+                        None => pair_node,
+                    });
+                    prev_expr = rhs_expr;
+                    prev_node = rhs_node;
                 }
+                acc.unwrap_or(prev_node)
             }
             Expr::IfExp(i) => {
                 let cond = self.lower_expr(&i.test, env);
+                let saved_eff = self.effect;
+                let mut then_env = env.clone();
                 self.path_conds.push(PathCond {
                     cond,
                     negated: false,
                 });
-                let then_val = self.lower_expr(&i.body, env);
+                let then_val = self.lower_expr(&i.body, &mut then_env);
+                let then_eff = self.effect;
                 self.path_conds.pop();
+                let mut else_env = env.clone();
+                self.effect = saved_eff;
                 self.path_conds.push(PathCond {
                     cond,
                     negated: true,
                 });
-                let else_val = self.lower_expr(&i.orelse, env);
+                let else_val = self.lower_expr(&i.orelse, &mut else_env);
+                let else_eff = self.effect;
                 self.path_conds.pop();
-                self.func.push_node(
+                let g = self.func.push_node(
                     RvsdgOp::Gamma {
                         cond,
                         then_val,
                         else_val,
-                        then_effect: self.effect,
-                        else_effect: self.effect,
+                        then_effect: then_eff,
+                        else_effect: else_eff,
                     },
                     line,
                     &self.path_conds,
-                )
+                );
+                let branch_keys: Vec<String> = then_env
+                    .keys()
+                    .chain(else_env.keys())
+                    .cloned()
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .into_iter()
+                    .collect();
+                for k in branch_keys {
+                    let tv = then_env.get(&k).copied();
+                    let ev = else_env.get(&k).copied();
+                    if tv == ev && env.get(&k).copied() == tv {
+                        continue;
+                    }
+                    let t_node = tv.unwrap_or_else(|| {
+                        self.func
+                            .push_node(RvsdgOp::Const(ConstVal::Null), line, &self.path_conds)
+                    });
+                    let e_node = ev.unwrap_or_else(|| {
+                        self.func
+                            .push_node(RvsdgOp::Const(ConstVal::Null), line, &self.path_conds)
+                    });
+                    let merged = if t_node == e_node {
+                        t_node
+                    } else {
+                        self.func.push_node(
+                            RvsdgOp::Gamma {
+                                cond,
+                                then_val: t_node,
+                                else_val: e_node,
+                                then_effect: then_eff,
+                                else_effect: else_eff,
+                            },
+                            line,
+                            &self.path_conds,
+                        )
+                    };
+                    env.insert(k, merged);
+                }
+                if then_eff != saved_eff || else_eff != saved_eff {
+                    self.effect = g;
+                } else {
+                    self.effect = saved_eff;
+                }
+                g
             }
             Expr::Dict(d) => {
+                if d.keys.is_empty() {
+                    return self.func.push_node(
+                        RvsdgOp::Const(ConstVal::EmptyObj),
+                        line,
+                        &self.path_conds,
+                    );
+                }
                 let mut fields = Vec::new();
                 for (k, v) in d.keys.iter().zip(d.values.iter()) {
                     let vn = self.lower_expr(v, env);
@@ -1546,6 +3147,22 @@ impl PyLowerCtx<'_> {
             }
             Expr::Subscript(s) => {
                 let base = self.lower_expr(&s.value, env);
+                let base_ident = py_expr_ident(&s.value);
+                let is_const_module_map = base_ident
+                    .as_deref()
+                    .is_some_and(|n| !env.contains_key(n) && self.const_map_keys.contains_key(n));
+                if base_ident.as_deref() != Some("self")
+                    && base_ident.as_deref() != Some("cls")
+                    && !is_const_module_map
+                {
+                    self.func.safety_checks.push(SafetyCheck {
+                        sink: SinkKind::DerefNonNull,
+                        target: base,
+                        target_name: base_ident.clone(),
+                        line,
+                        path_conds: self.path_conds.clone(),
+                    });
+                }
                 match s.slice.as_ref() {
                     Expr::Slice(sl) => {
                         let start = sl.lower.as_deref().map(|e| self.lower_expr(e, env));
@@ -1567,7 +3184,7 @@ impl PyLowerCtx<'_> {
                     }
                     other => {
                         let index = self.lower_expr(other, env);
-                        if let Some(map_name) = py_expr_ident(&s.value) {
+                        if let Some(map_name) = base_ident {
                             if matches!(eval_simple_py_const(other), ConstVal::Int(0)) {
                                 self.func.safety_checks.push(SafetyCheck {
                                     sink: SinkKind::SeqNonEmpty,
@@ -1576,14 +3193,36 @@ impl PyLowerCtx<'_> {
                                     line,
                                     path_conds: self.path_conds.clone(),
                                 });
-                            } else {
-                                self.func.safety_checks.push(SafetyCheck {
-                                    sink: SinkKind::DictKeyPresent { map_name },
-                                    target: index,
-                                    target_name: py_expr_ident(other),
-                                    line,
-                                    path_conds: self.path_conds.clone(),
-                                });
+                            } else if !self.in_raw_keyerror_try && !env.contains_key(&map_name) {
+                                let literal_key_proven = self
+                                    .const_map_keys
+                                    .get(&map_name)
+                                    .is_some_and(|allowed| {
+                                        let key_lits: Option<&Vec<String>> = match other {
+                                            Expr::Attribute(a)
+                                                if matches!(a.value.as_ref(), Expr::Name(n) if n.id.as_str() == "self") =>
+                                            {
+                                                self.class_literal_attrs.get(a.attr.as_str())
+                                            }
+                                            Expr::Name(n) => {
+                                                self.var_literal_tags.get(n.id.as_str())
+                                            }
+                                            _ => None,
+                                        };
+                                        key_lits.is_some_and(|lits| {
+                                            !lits.is_empty()
+                                                && lits.iter().all(|k| allowed.contains(k))
+                                        })
+                                    });
+                                if !literal_key_proven {
+                                    self.func.safety_checks.push(SafetyCheck {
+                                        sink: SinkKind::DictKeyPresent { map_name },
+                                        target: index,
+                                        target_name: py_expr_ident(other),
+                                        line,
+                                        path_conds: self.path_conds.clone(),
+                                    });
+                                }
                             }
                         }
                         self.func.push_node(
@@ -1624,27 +3263,46 @@ impl PyLowerCtx<'_> {
                         &self.path_conds,
                     );
                 }
-                let args: Vec<NodeId> = c.args.iter().map(|a| self.lower_expr(a, env)).collect();
-                let kwargs: Vec<(String, NodeId)> = c
-                    .keywords
-                    .iter()
-                    .map(|kw| {
-                        let kname = kw
-                            .arg
-                            .as_ref()
-                            .map(|a| a.to_string())
-                            .unwrap_or_else(|| "**".to_string());
-                        (kname, self.lower_expr(&kw.value, env))
-                    })
-                    .collect();
-                // Dict `.get("k")` lowers directly to safe `ObjGet` for deforestation!
-                // When a default argument is provided (`d.get("next", {})` or `d.get("k", fallback)`),
-                // lower non-None defaults via `NullCoalesce` so both non-None literals and non-null
-                // local/param fallbacks propagate their exact nullability!
+                let mut args: Vec<NodeId> = Vec::with_capacity(c.args.len());
+                let mut kwargs: Vec<(String, NodeId)> = Vec::with_capacity(c.keywords.len());
+                for a in &c.args {
+                    let aid = self.lower_expr(a, env);
+                    args.push(aid);
+                    if matches!(a, Expr::Starred(_)) {
+                        kwargs.push(("*".to_string(), aid));
+                    }
+                }
+                for kw in &c.keywords {
+                    let kname = kw
+                        .arg
+                        .as_ref()
+                        .map(|a| a.to_string())
+                        .unwrap_or_else(|| "**".to_string());
+                    kwargs.push((kname, self.lower_expr(&kw.value, env)));
+                }
+                // Dict `.get("k")` lowers directly to safe `ObjGet` for deforestation,
+                // ONLY when the call matches `dict.get(key[, default])` (<= 2 positional args,
+                // no extra kwargs, non-URL key, and non-HTTP/DB/client receiver) so calls like
+                // `requests.get("https://...", timeout=5, headers=h)` or `redis.get("k")` keep
+                // their real `RvsdgOp::Call`, effect token, and kwargs!
+                let is_dict_get_shape = args.len() <= 2
+                    && (kwargs.is_empty()
+                        || (args.len() == 1 && kwargs.len() == 1 && kwargs[0].0 == "default"));
+                let receiver_is_io_client = match c.func.as_ref() {
+                    Expr::Attribute(a) => is_py_io_or_client_get_receiver(&a.value),
+                    _ => false,
+                };
                 if callee == "get"
+                    && is_dict_get_shape
+                    && !receiver_is_io_client
                     && let Some(recv) = receiver
                     && let Some(Expr::Constant(k)) = c.args.first()
                     && let Constant::Str(field) = &k.value
+                    && !field.starts_with("http://")
+                    && !field.starts_with("https://")
+                    && !field.starts_with("ws://")
+                    && !field.starts_with("wss://")
+                    && !field.starts_with('/')
                 {
                     let default_node = if args.len() >= 2 {
                         Some(args[1])
@@ -1676,15 +3334,17 @@ impl PyLowerCtx<'_> {
                             &self.path_conds,
                         );
                     }
-                    return self.func.push_node(
-                        RvsdgOp::ObjGet {
-                            base: recv,
-                            field: field.clone(),
-                            safe_default: true,
-                        },
-                        line,
-                        &self.path_conds,
-                    );
+                    if !(self.in_keyerror_try && default_node.is_none()) {
+                        return self.func.push_node(
+                            RvsdgOp::ObjGet {
+                                base: recv,
+                                field: field.clone(),
+                                safe_default: true,
+                            },
+                            line,
+                            &self.path_conds,
+                        );
+                    }
                 }
                 let call_id = self.func.push_node(
                     RvsdgOp::Call {
@@ -1859,7 +3519,37 @@ impl PyLowerCtx<'_> {
                     );
                     local.insert(a.def.arg.to_string(), n);
                 }
-                self.lower_expr(&lam.body, &mut local)
+                if let Some(vararg) = &lam.args.vararg {
+                    let n = self.func.push_node(
+                        RvsdgOp::Unknown(vararg.arg.to_string()),
+                        line,
+                        &self.path_conds,
+                    );
+                    local.insert(vararg.arg.to_string(), n);
+                }
+                if let Some(kwarg) = &lam.args.kwarg {
+                    let n = self.func.push_node(
+                        RvsdgOp::Unknown(kwarg.arg.to_string()),
+                        line,
+                        &self.path_conds,
+                    );
+                    local.insert(kwarg.arg.to_string(), n);
+                }
+                let saved_pcs = self.path_conds.len();
+                let saved_eff = self.effect;
+                let cb_guard = self.func.push_node(
+                    RvsdgOp::Unknown("closure_body".into()),
+                    line,
+                    &self.path_conds,
+                );
+                self.path_conds.push(PathCond {
+                    cond: cb_guard,
+                    negated: false,
+                });
+                let res = self.lower_expr(&lam.body, &mut local);
+                self.path_conds.truncate(saved_pcs);
+                self.effect = saved_eff;
+                res
             }
             Expr::Yield(y) => {
                 let emitted = y.value.as_deref().map(|e| self.lower_expr(e, env));
@@ -1896,7 +3586,13 @@ impl PyLowerCtx<'_> {
                     &self.path_conds,
                 )
             }
-            Expr::NamedExpr(ne) => self.lower_expr(&ne.value, env),
+            Expr::NamedExpr(ne) => {
+                let val = self.lower_expr(&ne.value, env);
+                if let Expr::Name(n) = ne.target.as_ref() {
+                    env.insert(n.id.to_string(), val);
+                }
+                val
+            }
             Expr::Starred(st) => self.lower_expr(&st.value, env),
             _ => self
                 .func
@@ -1962,6 +3658,189 @@ impl PyLowerCtx<'_> {
         }
     }
 
+    fn lower_py_try(
+        &mut self,
+        range: rustpython_ast::text_size::TextRange,
+        body: &[Stmt],
+        handlers: &[rustpython_ast::ExceptHandler],
+        orelse: &[Stmt],
+        finalbody: &[Stmt],
+        env: &mut HashMap<String, NodeId>,
+    ) {
+        let line = self.line_of(range);
+        let saved_pcs = self.path_conds.len();
+        let pre_env = env.clone();
+        let pre_eff = self.effect;
+
+        // Isolate `try` body under a synthetic scope guard so derefs inside `try`
+        // never falsely dominate null-checks in `except`/`finally`! Only mark
+        // `try_body` (caught) when at least one `except` handler exists — a bare
+        // `try..finally` does not catch exceptions.
+        let try_tag = if !handlers.is_empty() {
+            "try_body"
+        } else {
+            "try_finally_body"
+        };
+        let try_guard =
+            self.func
+                .push_node(RvsdgOp::Unknown(try_tag.into()), line, &self.path_conds);
+        self.path_conds.push(PathCond {
+            cond: try_guard,
+            negated: false,
+        });
+        let prev_keyerror_try = self.in_keyerror_try;
+        let prev_raw_keyerror_try = self.in_raw_keyerror_try;
+        let catches_keyerror = handlers.iter().any(py_handler_catches_keyerror);
+        if catches_keyerror {
+            self.in_raw_keyerror_try = true;
+            if !py_stmts_have_subscript(body) {
+                self.in_keyerror_try = true;
+            }
+        }
+        let mut try_env = pre_env.clone();
+        self.lower_stmts(body, &mut try_env);
+        self.in_keyerror_try = prev_keyerror_try;
+        self.in_raw_keyerror_try = prev_raw_keyerror_try;
+        let try_eff = self.effect;
+        let try_term = stmts_always_terminate(body);
+        let try_env_snap = try_env.clone();
+        let try_env_for_fin = if !finalbody.is_empty() && try_term {
+            Some((try_env_snap.clone(), try_eff))
+        } else {
+            None
+        };
+        self.path_conds.truncate(saved_pcs);
+
+        let mut surviving_envs: Vec<(HashMap<String, NodeId>, NodeId)> = Vec::new();
+        if !try_term {
+            if !orelse.is_empty() {
+                let orelse_guard = self.func.push_node(
+                    RvsdgOp::Unknown("try_orelse".into()),
+                    line,
+                    &self.path_conds,
+                );
+                self.path_conds.push(PathCond {
+                    cond: orelse_guard,
+                    negated: false,
+                });
+                self.lower_stmts(orelse, &mut try_env);
+                let oe = self.effect;
+                self.path_conds.truncate(saved_pcs);
+                if !stmts_always_terminate(orelse) {
+                    surviving_envs.push((try_env, oe));
+                }
+            } else {
+                surviving_envs.push((try_env, try_eff));
+            }
+        }
+
+        for h in handlers {
+            let rustpython_ast::ExceptHandler::ExceptHandler(eh) = h;
+            let hline = self.line_of(eh.range);
+            let catch_guard = self.func.push_node(
+                RvsdgOp::Unknown("except_body".into()),
+                hline,
+                &self.path_conds,
+            );
+            self.path_conds.push(PathCond {
+                cond: catch_guard,
+                negated: false,
+            });
+            let mut h_env = pre_env.clone();
+            let partial_cond = self.func.push_node(
+                RvsdgOp::Unknown(format!("try_partial_{}", self.func.nodes.len())),
+                hline,
+                &self.path_conds,
+            );
+            let mut try_keys: Vec<String> = try_env_snap.keys().cloned().collect();
+            try_keys.sort();
+            for k in try_keys {
+                let tv = try_env_snap[&k];
+                if pre_env.get(&k) != Some(&tv) {
+                    let pv = pre_env.get(&k).copied().unwrap_or_else(|| {
+                        self.func
+                            .push_node(RvsdgOp::Const(ConstVal::Null), hline, &self.path_conds)
+                    });
+                    let g = self.func.push_node(
+                        RvsdgOp::Gamma {
+                            cond: partial_cond,
+                            then_val: tv,
+                            else_val: pv,
+                            then_effect: try_eff,
+                            else_effect: pre_eff,
+                        },
+                        hline,
+                        &self.path_conds,
+                    );
+                    h_env.insert(k, g);
+                }
+            }
+            self.effect = pre_eff;
+            if let Some(name) = &eh.name {
+                let ex = self.func.push_node(
+                    RvsdgOp::Unknown(name.to_string()),
+                    hline,
+                    &self.path_conds,
+                );
+                h_env.insert(name.to_string(), ex);
+            }
+            self.lower_stmts(&eh.body, &mut h_env);
+            let h_eff = self.effect;
+            self.path_conds.truncate(saved_pcs);
+            // Detect broad silent exception swallow (`except:` / `except Exception:`)
+            // over an effectful `try` block with no logging/re-raise.
+            if try_eff != pre_eff
+                && py_except_is_broad(eh.type_.as_deref())
+                && py_handler_is_silent(&eh.body)
+            {
+                let catch_kind = if eh.type_.is_none() {
+                    "bare except:".to_string()
+                } else {
+                    "except Exception".to_string()
+                };
+                self.func.safety_checks.push(SafetyCheck {
+                    sink: SinkKind::SilentExceptionSwallow {
+                        try_line: line,
+                        catch_kind,
+                    },
+                    target: try_guard,
+                    target_name: Some("exception".to_string()),
+                    line: hline,
+                    path_conds: self.path_conds.clone(),
+                });
+            }
+            if !stmts_always_terminate(&eh.body) {
+                surviving_envs.push((h_env, h_eff));
+            }
+        }
+
+        self.merge_py_branch_envs(surviving_envs, try_guard, line, env);
+        if !finalbody.is_empty() {
+            let fline = self.line_of(finalbody[0].range());
+            if let Some((t_env, t_eff)) = try_env_for_fin {
+                let cur_env = env.clone();
+                let cur_eff = self.effect;
+                self.merge_py_branch_envs(
+                    vec![(t_env, t_eff), (cur_env, cur_eff)],
+                    try_guard,
+                    fline,
+                    env,
+                );
+            }
+            let fin_guard = self.func.push_node(
+                RvsdgOp::Unknown("finally_body".into()),
+                fline,
+                &self.path_conds,
+            );
+            self.path_conds.push(PathCond {
+                cond: fin_guard,
+                negated: false,
+            });
+            self.lower_stmts(finalbody, env);
+            self.path_conds.truncate(saved_pcs);
+        }
+    }
+
     fn lower_py_for(
         &mut self,
         iter: &Expr,
@@ -1975,9 +3854,20 @@ impl PyLowerCtx<'_> {
         let iter_node = self.lower_expr(iter, env);
         let eff_in = self.effect;
         self.widen_py_mutated_empty_collections(body, line, "loop_mutated", env);
-        self.widen_py_loop_assigned_consts(body, line, env);
+        // Snapshot pre-loop env BEFORE widening loop-assigned constants so 0-iteration
+        // pre-loop `None` / `-1` / `0` values survive the post-loop `Gamma` merge.
         let before_env = env.clone();
+        self.widen_py_loop_assigned_consts(body, line, env);
         let saved_pcs = self.path_conds.len();
+        // Guard the loop body with a synthetic loop condition so a `raise` inside a `for` loop
+        // (which executes 0 times on an empty iterable) is never treated as an unconditional throw.
+        let loop_guard =
+            self.func
+                .push_node(RvsdgOp::Unknown("for_body".into()), line, &self.path_conds);
+        self.path_conds.push(PathCond {
+            cond: loop_guard,
+            negated: false,
+        });
         let item =
             self.func
                 .push_node(RvsdgOp::Unknown("loop_item".into()), line, &self.path_conds);
@@ -1986,7 +3876,12 @@ impl PyLowerCtx<'_> {
         self.path_conds.truncate(saved_pcs);
         let eff_out = self.effect;
         let body_env = env.clone();
-        self.merge_loop_exit_env(&before_env, env, iter_node, eff_in, eff_out, line);
+        let body_end_line = body
+            .last()
+            .map(|s| self.end_line_of(s.range()))
+            .unwrap_or(line)
+            .max(line);
+        self.merge_loop_exit_env(&before_env, env, iter_node, eff_in, eff_out, body_end_line);
         if !orelse.is_empty() {
             let orelse_guard =
                 self.func
@@ -2184,6 +4079,23 @@ impl PyLowerCtx<'_> {
             return;
         };
         for (b_env, b_eff) in iter {
+            // Allocate a globally unique opaque predicate tied to `cond` (preserving control
+            // dependence for S2 `param_interferes`) via `BinOp::Other` so `>= 3` match/except
+            // branches and outer guards on `subj` (e.g. `if k: match k:`) never collapse branches.
+            let tag = self.func.push_node(
+                RvsdgOp::Unknown(format!("branch_merge_{}", self.func.nodes.len())),
+                line,
+                &self.path_conds,
+            );
+            let merge_cond = self.func.push_node(
+                RvsdgOp::Binary {
+                    op: BinOp::Other,
+                    lhs: cond,
+                    rhs: tag,
+                },
+                line,
+                &self.path_conds,
+            );
             let keys: Vec<String> = acc_env
                 .keys()
                 .chain(b_env.keys())
@@ -2196,7 +4108,7 @@ impl PyLowerCtx<'_> {
                     (Some(a), Some(b)) if a != b => {
                         let g = self.func.push_node(
                             RvsdgOp::Gamma {
-                                cond,
+                                cond: merge_cond,
                                 then_val: a,
                                 else_val: b,
                                 then_effect: acc_eff,
@@ -2219,7 +4131,7 @@ impl PyLowerCtx<'_> {
                         .push_node(RvsdgOp::Const(ConstVal::Null), line, &self.path_conds);
                 acc_eff = self.func.push_node(
                     RvsdgOp::Gamma {
-                        cond,
+                        cond: merge_cond,
                         then_val: unit,
                         else_val: unit,
                         then_effect: acc_eff,
@@ -2280,8 +4192,33 @@ fn collect_py_mutated_collections(
     struct MutCollector<'a> {
         candidates: &'a HashSet<String>,
         mutated: std::collections::BTreeSet<String>,
+        depth: u16,
     }
     impl rustpython_ast::Visitor for MutCollector<'_> {
+        fn visit_stmt(&mut self, node: Stmt) {
+            if self.depth >= MAX_LOWER_DEPTH {
+                return;
+            }
+            self.depth += 1;
+            self.generic_visit_stmt(node);
+            self.depth -= 1;
+        }
+        fn visit_expr(&mut self, node: Expr) {
+            if self.depth >= MAX_LOWER_DEPTH {
+                return;
+            }
+            self.depth += 1;
+            self.generic_visit_expr(node);
+            self.depth -= 1;
+        }
+        fn visit_pattern(&mut self, node: rustpython_ast::Pattern) {
+            if self.depth >= MAX_LOWER_DEPTH {
+                return;
+            }
+            self.depth += 1;
+            self.generic_visit_pattern(node);
+            self.depth -= 1;
+        }
         fn visit_expr_call(&mut self, node: rustpython_ast::ExprCall) {
             let callee_name = match node.func.as_ref() {
                 Expr::Name(n) => n.id.as_str(),
@@ -2329,6 +4266,7 @@ fn collect_py_mutated_collections(
     let mut collector = MutCollector {
         candidates,
         mutated: std::collections::BTreeSet::new(),
+        depth: 0,
     };
     for s in stmts {
         rustpython_ast::Visitor::visit_stmt(&mut collector, s.clone());
@@ -2341,22 +4279,44 @@ fn collect_py_assigned_names(
     candidates: &HashSet<String>,
     out: &mut HashSet<String>,
 ) {
-    fn record_target(target: &Expr, candidates: &HashSet<String>, out: &mut HashSet<String>) {
+    collect_py_assigned_names_depth(stmts, candidates, out, 0);
+}
+
+fn collect_py_assigned_names_depth(
+    stmts: &[Stmt],
+    candidates: &HashSet<String>,
+    out: &mut HashSet<String>,
+    depth: u16,
+) {
+    if depth >= MAX_LOWER_DEPTH {
+        return;
+    }
+    let next = depth + 1;
+    fn record_target(
+        target: &Expr,
+        candidates: &HashSet<String>,
+        out: &mut HashSet<String>,
+        depth: u16,
+    ) {
+        if depth >= MAX_LOWER_DEPTH {
+            return;
+        }
+        let next = depth + 1;
         match target {
             Expr::Name(n) if candidates.contains(n.id.as_str()) => {
                 out.insert(n.id.to_string());
             }
             Expr::Tuple(t) => {
                 for elt in &t.elts {
-                    record_target(elt, candidates, out);
+                    record_target(elt, candidates, out, next);
                 }
             }
             Expr::List(l) => {
                 for elt in &l.elts {
-                    record_target(elt, candidates, out);
+                    record_target(elt, candidates, out, next);
                 }
             }
-            Expr::Starred(s) => record_target(&s.value, candidates, out),
+            Expr::Starred(s) => record_target(&s.value, candidates, out, next),
             _ => {}
         }
     }
@@ -2364,44 +4324,44 @@ fn collect_py_assigned_names(
         match s {
             Stmt::Assign(a) => {
                 for t in &a.targets {
-                    record_target(t, candidates, out);
+                    record_target(t, candidates, out, next);
                 }
             }
             Stmt::AnnAssign(a) if a.value.is_some() => {
-                record_target(&a.target, candidates, out);
+                record_target(&a.target, candidates, out, next);
             }
             Stmt::AugAssign(a) => {
-                record_target(&a.target, candidates, out);
+                record_target(&a.target, candidates, out, next);
             }
             Stmt::If(i) => {
-                collect_py_assigned_names(&i.body, candidates, out);
-                collect_py_assigned_names(&i.orelse, candidates, out);
+                collect_py_assigned_names_depth(&i.body, candidates, out, next);
+                collect_py_assigned_names_depth(&i.orelse, candidates, out, next);
             }
             Stmt::For(f) => {
-                record_target(&f.target, candidates, out);
-                collect_py_assigned_names(&f.body, candidates, out);
-                collect_py_assigned_names(&f.orelse, candidates, out);
+                record_target(&f.target, candidates, out, next);
+                collect_py_assigned_names_depth(&f.body, candidates, out, next);
+                collect_py_assigned_names_depth(&f.orelse, candidates, out, next);
             }
             Stmt::AsyncFor(f) => {
-                record_target(&f.target, candidates, out);
-                collect_py_assigned_names(&f.body, candidates, out);
-                collect_py_assigned_names(&f.orelse, candidates, out);
+                record_target(&f.target, candidates, out, next);
+                collect_py_assigned_names_depth(&f.body, candidates, out, next);
+                collect_py_assigned_names_depth(&f.orelse, candidates, out, next);
             }
             Stmt::While(w) => {
-                collect_py_assigned_names(&w.body, candidates, out);
-                collect_py_assigned_names(&w.orelse, candidates, out);
+                collect_py_assigned_names_depth(&w.body, candidates, out, next);
+                collect_py_assigned_names_depth(&w.orelse, candidates, out, next);
             }
             Stmt::Try(t) => {
-                collect_py_assigned_names(&t.body, candidates, out);
-                collect_py_assigned_names(&t.orelse, candidates, out);
-                collect_py_assigned_names(&t.finalbody, candidates, out);
+                collect_py_assigned_names_depth(&t.body, candidates, out, next);
+                collect_py_assigned_names_depth(&t.orelse, candidates, out, next);
+                collect_py_assigned_names_depth(&t.finalbody, candidates, out, next);
                 for h in &t.handlers {
                     let rustpython_ast::ExceptHandler::ExceptHandler(eh) = h;
-                    collect_py_assigned_names(&eh.body, candidates, out);
+                    collect_py_assigned_names_depth(&eh.body, candidates, out, next);
                 }
             }
-            Stmt::With(w) => collect_py_assigned_names(&w.body, candidates, out),
-            Stmt::AsyncWith(w) => collect_py_assigned_names(&w.body, candidates, out),
+            Stmt::With(w) => collect_py_assigned_names_depth(&w.body, candidates, out, next),
+            Stmt::AsyncWith(w) => collect_py_assigned_names_depth(&w.body, candidates, out, next),
             _ => {}
         }
     }
@@ -2414,8 +4374,33 @@ fn collect_py_captured_env_nodes(
     struct NameCollector<'a> {
         env: &'a HashMap<String, NodeId>,
         found: std::collections::BTreeMap<String, NodeId>,
+        depth: u16,
     }
     impl rustpython_ast::Visitor for NameCollector<'_> {
+        fn visit_stmt(&mut self, node: Stmt) {
+            if self.depth >= MAX_LOWER_DEPTH {
+                return;
+            }
+            self.depth += 1;
+            self.generic_visit_stmt(node);
+            self.depth -= 1;
+        }
+        fn visit_expr(&mut self, node: Expr) {
+            if self.depth >= MAX_LOWER_DEPTH {
+                return;
+            }
+            self.depth += 1;
+            self.generic_visit_expr(node);
+            self.depth -= 1;
+        }
+        fn visit_pattern(&mut self, node: rustpython_ast::Pattern) {
+            if self.depth >= MAX_LOWER_DEPTH {
+                return;
+            }
+            self.depth += 1;
+            self.generic_visit_pattern(node);
+            self.depth -= 1;
+        }
         fn visit_expr_name(&mut self, node: rustpython_ast::ExprName) {
             if let Some(&id) = self.env.get(node.id.as_str()) {
                 self.found.insert(node.id.to_string(), id);
@@ -2425,6 +4410,7 @@ fn collect_py_captured_env_nodes(
     let mut collector = NameCollector {
         env,
         found: std::collections::BTreeMap::new(),
+        depth: 0,
     };
     for s in stmts {
         rustpython_ast::Visitor::visit_stmt(&mut collector, s.clone());
@@ -2433,11 +4419,17 @@ fn collect_py_captured_env_nodes(
 }
 
 fn py_expr_ident(expr: &Expr) -> Option<String> {
-    match expr {
-        Expr::Name(n) => Some(n.id.to_string()),
-        Expr::Attribute(a) => py_expr_ident(&a.value).map(|b| format!("{b}.{}", a.attr)),
-        _ => None,
+    fn rec(expr: &Expr, depth: u16) -> Option<String> {
+        if depth >= MAX_LOWER_DEPTH {
+            return None;
+        }
+        match expr {
+            Expr::Name(n) => Some(n.id.to_string()),
+            Expr::Attribute(a) => rec(&a.value, depth + 1).map(|b| format!("{b}.{}", a.attr)),
+            _ => None,
+        }
     }
+    rec(expr, 0)
 }
 
 fn map_py_binop(op: Operator) -> BinOp {
@@ -2447,7 +4439,13 @@ fn map_py_binop(op: Operator) -> BinOp {
         Operator::Mult => BinOp::Mul,
         Operator::Div | Operator::FloorDiv => BinOp::Div,
         Operator::Mod => BinOp::Mod,
-        _ => BinOp::Add,
+        Operator::BitAnd => BinOp::BitAnd,
+        Operator::BitOr => BinOp::BitOr,
+        Operator::BitXor => BinOp::BitXor,
+        Operator::LShift => BinOp::Shl,
+        Operator::RShift => BinOp::Shr,
+        Operator::Pow => BinOp::Pow,
+        _ => BinOp::Other,
     }
 }
 
@@ -2463,18 +4461,129 @@ fn py_expr_is_suppress_call(expr: &Expr) -> bool {
 }
 
 fn stmts_always_terminate(stmts: &[Stmt]) -> bool {
-    stmts.last().is_some_and(|s| {
-        matches!(
-            s,
-            Stmt::Return(_) | Stmt::Raise(_) | Stmt::Continue(_) | Stmt::Break(_)
-        )
-    })
+    fn stmt_terminates(s: &Stmt, depth: u8) -> bool {
+        if depth > 16 {
+            return false;
+        }
+        match s {
+            Stmt::Return(_) | Stmt::Raise(_) | Stmt::Continue(_) | Stmt::Break(_) => true,
+            Stmt::If(i) => {
+                !i.orelse.is_empty()
+                    && stmts_term(&i.body, depth + 1)
+                    && stmts_term(&i.orelse, depth + 1)
+            }
+            // `with contextlib.suppress(...):` catches exceptions and falls through past the block
+            // (semantically `try: ... except ...: pass`), so a later `return` is not guaranteed.
+            Stmt::With(w) => {
+                if w.items
+                    .iter()
+                    .any(|it| py_expr_is_suppress_call(&it.context_expr))
+                {
+                    false
+                } else {
+                    stmts_term(&w.body, depth + 1)
+                }
+            }
+            Stmt::AsyncWith(w) => {
+                if w.items
+                    .iter()
+                    .any(|it| py_expr_is_suppress_call(&it.context_expr))
+                {
+                    false
+                } else {
+                    stmts_term(&w.body, depth + 1)
+                }
+            }
+            Stmt::Try(t) => {
+                stmts_term(&t.finalbody, depth + 1)
+                    || ((stmts_term(&t.body, depth + 1) || stmts_term(&t.orelse, depth + 1))
+                        && t.handlers.iter().all(|h| {
+                            let rustpython_ast::ExceptHandler::ExceptHandler(eh) = h;
+                            stmts_term(&eh.body, depth + 1)
+                        }))
+            }
+            Stmt::TryStar(t) => {
+                stmts_term(&t.finalbody, depth + 1)
+                    || ((stmts_term(&t.body, depth + 1) || stmts_term(&t.orelse, depth + 1))
+                        && t.handlers.iter().all(|h| {
+                            let rustpython_ast::ExceptHandler::ExceptHandler(eh) = h;
+                            stmts_term(&eh.body, depth + 1)
+                        }))
+            }
+            Stmt::Match(m) => {
+                let has_wildcard = m.cases.iter().any(|c| {
+                    c.guard.is_none()
+                        && matches!(
+                            &c.pattern,
+                            rustpython_ast::Pattern::MatchAs(ma) if ma.pattern.is_none()
+                        )
+                });
+                has_wildcard && m.cases.iter().all(|c| stmts_term(&c.body, depth + 1))
+            }
+            _ => false,
+        }
+    }
+    fn stmts_term(stmts: &[Stmt], depth: u8) -> bool {
+        stmts.iter().any(|s| stmt_terminates(s, depth))
+    }
+    stmts_term(stmts, 0)
 }
 
 fn stmts_always_exit_fn(stmts: &[Stmt]) -> bool {
-    stmts
-        .last()
-        .is_some_and(|s| matches!(s, Stmt::Return(_) | Stmt::Raise(_)))
+    fn stmt_exits(s: &Stmt, depth: u8) -> bool {
+        if depth > 16 {
+            return false;
+        }
+        match s {
+            Stmt::Return(_) | Stmt::Raise(_) => true,
+            Stmt::If(i) => {
+                !i.orelse.is_empty()
+                    && stmts_exit(&i.body, depth + 1)
+                    && stmts_exit(&i.orelse, depth + 1)
+            }
+            Stmt::With(w) => {
+                if w.items
+                    .iter()
+                    .any(|it| py_expr_is_suppress_call(&it.context_expr))
+                {
+                    false
+                } else {
+                    stmts_exit(&w.body, depth + 1)
+                }
+            }
+            Stmt::AsyncWith(w) => {
+                if w.items
+                    .iter()
+                    .any(|it| py_expr_is_suppress_call(&it.context_expr))
+                {
+                    false
+                } else {
+                    stmts_exit(&w.body, depth + 1)
+                }
+            }
+            Stmt::Try(t) => {
+                stmts_exit(&t.finalbody, depth + 1)
+                    || ((stmts_exit(&t.body, depth + 1) || stmts_exit(&t.orelse, depth + 1))
+                        && t.handlers.iter().all(|h| {
+                            let rustpython_ast::ExceptHandler::ExceptHandler(eh) = h;
+                            stmts_exit(&eh.body, depth + 1)
+                        }))
+            }
+            Stmt::TryStar(t) => {
+                stmts_exit(&t.finalbody, depth + 1)
+                    || ((stmts_exit(&t.body, depth + 1) || stmts_exit(&t.orelse, depth + 1))
+                        && t.handlers.iter().all(|h| {
+                            let rustpython_ast::ExceptHandler::ExceptHandler(eh) = h;
+                            stmts_exit(&eh.body, depth + 1)
+                        }))
+            }
+            _ => false,
+        }
+    }
+    fn stmts_exit(stmts: &[Stmt], depth: u8) -> bool {
+        stmts.iter().any(|s| stmt_exits(s, depth))
+    }
+    stmts_exit(stmts, 0)
 }
 
 fn py_except_is_broad(ty: Option<&Expr>) -> bool {

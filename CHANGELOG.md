@@ -2,6 +2,20 @@
 
 All notable changes to Sniff will be documented here.
 
+## [Unreleased]
+
+- Add opt-in `--semantic` Type-4 semantic reinvention detection (`S10`) with cached job-card distillation, strict `--max-queries` budget enforcement, word-boundary call filtering, atomic cache writes, and Gate 1–3 error propagation.
+- Add `S9-Drift` (diverged 2-copy helpers), `S11` (repeated inline blocks), and IDF-weighted clone bucketing for `S3`.
+- Route deterministic `SAT` contract findings through the binary oracle in online mode, gate speculative `OPEN` boundary probes behind `--include-open`, and harden `A3`, `try..finally`, string-literal narrowing, and resource-leak checks.
+- Support space/colon-separated (`sniff-ignore <rule>`) and bracketed (`sniff-ignore[<rule>]`) inline suppressions: bare `sniff-ignore` (or `*` / `-- reason` / `(reason)`) remains a wildcard, while unknown or malformed rule tokens fail closed.
+- Harden untrusted-repository boundaries (refuse symlinked report outputs and dangling/escaping config or `.env` symlinks, block repo-configured custom endpoints/models when using environment API keys, disable oracle HTTP redirects, and exit with code `2` instead of reporting Clean or overwriting baselines whenever online verification is incomplete).
+- Fix `sniff.config.toml` root table layout, reject unknown config fields, and propagate config parse errors during scans and oracle resolution.
+- Harden git revision handling (`--diff`, `--since`, Action `since`) with `--end-of-options` and validated commit SHAs, fix UTF-8 byte-slicing in oracle HTTP error truncation, and HTML-escape GitHub Action PR comment `<summary>` fields.
+- Index `.cts` files across repo discovery, `--since` baselines, cross-file scanning, and TS/JS module resolution; prefix new `--since` contract findings with `[New since <rev>] `.
+- Add provider-aware cost estimation (`$0` for localhost/loopback endpoints and model-specific cloud rates).
+- Improve CLI ergonomics: `--format json` support in `sniff doctor`, scan-only flag guards on `doctor`, `--diff`/`--since` conflict enforcement, automatic parent directory creation for `--output`, and `<repo_root>/.env` loading.
+- Deduplicate chat-completion request/response plumbing across `oracle.rs` and `semantic.rs`, fix absolute links in `README.md` for npm/crates.io, add Windows Python fallback in `action.yml`, and align CI workflows and documentation.
+
 ## 0.5.3 - 2026-12-28
 
 - Rank high-signal duplication and drift (`s9` scattered helpers, `s3` clones, 3+ file `s8` spreads, and 5+ field duplicated schemas) ahead of smaller 2-file patterns and single-caller wrappers in terminal and Markdown output.
@@ -24,7 +38,7 @@ All notable changes to Sniff will be documented here.
 ## 0.5.0 - 2026-12-27
 
 - Replace the legacy external-indexer stack with a standalone whole-repo Rust static analysis engine (`oxc_parser`, `rustpython-parser`, `syn`) supporting TypeScript/JavaScript, Python, and Rust with zero language-server setup.
-- Add structural slop and drift detection for duplicated domain knowledge (`s8-duplicated-knowledge`), scattered helpers with behavioral drift (`s9-scattered-helper`), semantic clones (`s3`), dead helpers (`s4`), constant-plumbed parameters (`s2`), pass-through wrappers (`s1`), and optional cross-caller contract checks (`--check contracts`).
+- Add structural slop and drift detection for duplicated domain knowledge (`s8-duplicated-knowledge`), scattered helpers with behavioral drift (`s9-scattered-helper`), semantic clones (`s3`), dead helpers (`s4`), constant-plumbed parameters (`s2`), pass-through wrappers (`s1`), and cross-caller contract checks (`--check contracts`; CLI defaults to `--check all`).
 - Add `--since <rev>` delta mode to compare against any baseline commit or tag in memory and report only newly introduced findings and grown duplications (`[New]` / `[Grew M -> N files]`), staying silent when nothing drifted.
 - Add `$0` local `--offline` mode, `--format json`, `--baseline` / `--write-baseline`, inline `sniff-ignore` suppressions, and OpenAI-compatible online verification defaulting to DeepSeek `deepseek-flash`.
 - Add a composite GitHub Action (`action.yml`) for PR comments, release tag checks, and on-demand `--since` runs.

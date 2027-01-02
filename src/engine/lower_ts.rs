@@ -24,6 +24,9 @@ pub(crate) fn lower_ts_file(file_path: &str, source: &str) -> Option<FileIr> {
         .unwrap_or_else(|_| SourceType::default().with_typescript(true));
     let allocator = oxc_allocator::Allocator::default();
     let parsed = oxc_parser::Parser::new(&allocator, source, source_type).parse();
+    if parsed.panicked || (!parsed.errors.is_empty() && parsed.program.body.is_empty()) {
+        return None;
+    }
     let starts = line_starts(source);
     let language = if source_type.is_typescript() {
         "typescript"
@@ -88,6 +91,7 @@ pub(crate) fn lower_ts_file(file_path: &str, source: &str) -> Option<FileIr> {
             value_sets: &mut value_sets,
             regex_literals: &mut regex_literals,
             type_schemas: &mut type_schemas,
+            depth: 0,
         };
         collector.visit_program(&parsed.program);
     }
@@ -113,6 +117,7 @@ struct TsKnowledgeCollector<'s> {
     value_sets: &'s mut Vec<ValueSetFact>,
     regex_literals: &'s mut Vec<RegexLiteralFact>,
     type_schemas: &'s mut Vec<TypeSchemaFact>,
+    depth: u16,
 }
 
 impl<'s> TsKnowledgeCollector<'s> {
@@ -248,6 +253,51 @@ impl<'a> Visit<'a> for TsKnowledgeCollector<'_> {
             }
         }
         walk::walk_ts_union_type(self, ty);
+    }
+
+    fn visit_statement(&mut self, stmt: &Statement<'a>) {
+        if self.depth >= MAX_LOWER_DEPTH {
+            return;
+        }
+        self.depth += 1;
+        walk::walk_statement(self, stmt);
+        self.depth -= 1;
+    }
+
+    fn visit_expression(&mut self, expr: &Expression<'a>) {
+        if self.depth >= MAX_LOWER_DEPTH {
+            return;
+        }
+        self.depth += 1;
+        walk::walk_expression(self, expr);
+        self.depth -= 1;
+    }
+
+    fn visit_assignment_target(&mut self, target: &AssignmentTarget<'a>) {
+        if self.depth >= MAX_LOWER_DEPTH {
+            return;
+        }
+        self.depth += 1;
+        walk::walk_assignment_target(self, target);
+        self.depth -= 1;
+    }
+
+    fn visit_binding_pattern(&mut self, pat: &oxc_ast::ast::BindingPattern<'a>) {
+        if self.depth >= MAX_LOWER_DEPTH {
+            return;
+        }
+        self.depth += 1;
+        walk::walk_binding_pattern(self, pat);
+        self.depth -= 1;
+    }
+
+    fn visit_ts_type(&mut self, ty: &TSType<'a>) {
+        if self.depth >= MAX_LOWER_DEPTH {
+            return;
+        }
+        self.depth += 1;
+        walk::walk_ts_type(self, ty);
+        self.depth -= 1;
     }
 
     fn visit_array_expression(&mut self, expr: &ArrayExpression<'a>) {
@@ -414,6 +464,19 @@ fn lower_top_stmt(
                     functions,
                 );
             }
+            oxc_ast::ast::ExportDefaultDeclarationKind::ClassDeclaration(cls) => {
+                lower_ts_class(
+                    cls,
+                    file_path,
+                    language,
+                    starts,
+                    true,
+                    module_consts,
+                    exports,
+                    functions,
+                    class_nonnull_fields,
+                );
+            }
             _ => {}
         },
         _ => {
@@ -525,15 +588,25 @@ fn lower_decl(
                         }
                     }
                     Expression::ObjectExpression(obj) => {
-                        let keys: Vec<String> = obj
-                            .properties
-                            .iter()
-                            .filter_map(|p| match p {
-                                ObjectPropertyKind::ObjectProperty(op) => prop_key_name(&op.key),
-                                _ => None,
-                            })
-                            .collect();
-                        if !keys.is_empty() {
+                        let mut keys = Vec::new();
+                        let mut closed = true;
+                        for p in &obj.properties {
+                            match p {
+                                ObjectPropertyKind::ObjectProperty(op) if !op.computed => {
+                                    if let Some(k) = prop_key_name(&op.key) {
+                                        keys.push(k);
+                                    } else {
+                                        closed = false;
+                                        break;
+                                    }
+                                }
+                                _ => {
+                                    closed = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if closed && !keys.is_empty() {
                             const_map_keys.insert(name, keys);
                         }
                     }
@@ -542,17 +615,49 @@ fn lower_decl(
             }
         }
         Declaration::ClassDeclaration(cls) => {
-            let cls_name = cls
-                .id
-                .as_ref()
-                .map(|i| i.name.to_string())
-                .unwrap_or_else(|| "<class>".to_string());
-            if exported {
-                exports.push(cls_name.clone());
-            }
-            for el in &cls.body.body {
-                if let ClassElement::MethodDefinition(m) = el
-                    && let Some(body) = &m.value.body
+            lower_ts_class(
+                cls,
+                file_path,
+                language,
+                starts,
+                exported,
+                module_consts,
+                exports,
+                functions,
+                class_nonnull_fields,
+            );
+        }
+        _ => {}
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn lower_ts_class(
+    cls: &oxc_ast::ast::Class<'_>,
+    file_path: &str,
+    language: &str,
+    starts: &[usize],
+    exported: bool,
+    module_consts: &HashMap<String, ConstVal>,
+    exports: &mut Vec<String>,
+    functions: &mut Vec<RvsdgFunction>,
+    class_nonnull_fields: &mut HashMap<String, Vec<String>>,
+) {
+    let cls_name = cls
+        .id
+        .as_ref()
+        .map(|i| i.name.to_string())
+        .unwrap_or_else(|| "default".to_string());
+    if exported {
+        exports.push(cls_name.clone());
+    }
+    let class_fn_start = functions.len();
+    let mut prop_mutated_fields: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
+    for el in &cls.body.body {
+        match el {
+            ClassElement::MethodDefinition(m) => {
+                if let Some(body) = &m.value.body
                     && let Some(mname) = prop_key_name(&m.key)
                 {
                     let is_pub = exported
@@ -585,8 +690,71 @@ fn lower_decl(
                     }
                 }
             }
+            ClassElement::PropertyDefinition(prop) => {
+                if let Some(val) = &prop.value {
+                    collect_ts_this_assigned_fields_in_expr(val, &mut prop_mutated_fields);
+                    if let Some(pname) = prop_key_name(&prop.key) {
+                        let is_pub = exported
+                            && !matches!(
+                                prop.accessibility,
+                                Some(oxc_ast::ast::TSAccessibility::Private)
+                            )
+                            && !pname.starts_with('_');
+                        match val.without_parenthesized() {
+                            Expression::ArrowFunctionExpression(arrow) => {
+                                lower_ts_function(
+                                    file_path,
+                                    language,
+                                    starts,
+                                    module_consts,
+                                    Some(&cls_name),
+                                    &pname,
+                                    &arrow.params,
+                                    &arrow.body,
+                                    arrow.expression,
+                                    arrow.span,
+                                    is_pub,
+                                    arrow.r#async,
+                                    functions,
+                                );
+                            }
+                            Expression::FunctionExpression(f) => {
+                                if let Some(body) = &f.body {
+                                    lower_ts_function(
+                                        file_path,
+                                        language,
+                                        starts,
+                                        module_consts,
+                                        Some(&cls_name),
+                                        &pname,
+                                        &f.params,
+                                        body,
+                                        false,
+                                        f.span,
+                                        is_pub,
+                                        f.r#async,
+                                        functions,
+                                    );
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            _ => {}
         }
-        _ => {}
+    }
+    if let Some(fields) = class_nonnull_fields.get_mut(&cls_name) {
+        let nulled: std::collections::HashSet<&str> = functions[class_fn_start..]
+            .iter()
+            .flat_map(|f| f.nulled_self_fields.iter().map(String::as_str))
+            .chain(prop_mutated_fields.iter().map(String::as_str))
+            .collect();
+        fields.retain(|f| !nulled.contains(f.as_str()));
+        if fields.is_empty() {
+            class_nonnull_fields.remove(&cls_name);
+        }
     }
 }
 
@@ -606,6 +774,44 @@ fn lower_ts_function(
     is_async: bool,
     out: &mut Vec<RvsdgFunction>,
 ) {
+    lower_ts_function_with_depth(
+        file_path,
+        language,
+        starts,
+        module_consts,
+        owner_class,
+        name,
+        params,
+        body,
+        is_expression_body,
+        span,
+        is_exported,
+        is_async,
+        0,
+        out,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn lower_ts_function_with_depth(
+    file_path: &str,
+    language: &str,
+    starts: &[usize],
+    module_consts: &HashMap<String, ConstVal>,
+    owner_class: Option<&str>,
+    name: &str,
+    params: &FormalParameters<'_>,
+    body: &FunctionBody<'_>,
+    is_expression_body: bool,
+    span: oxc_span::Span,
+    is_exported: bool,
+    is_async: bool,
+    initial_depth: u16,
+    out: &mut Vec<RvsdgFunction>,
+) {
+    if initial_depth >= MAX_LOWER_DEPTH {
+        return;
+    }
     let start_line = offset_to_line(starts, span.start as usize);
     let end_line = offset_to_line(starts, span.end as usize);
     let qual_name = match owner_class {
@@ -622,6 +828,7 @@ fn lower_ts_function(
         is_exported,
     );
     func.is_async = is_async;
+    func.has_variadic_params = params.rest.is_some();
     let mut env = HashMap::<String, NodeId>::new();
     for (idx, p) in params.items.iter().enumerate() {
         let (pname, has_default, default_val) = match &p.pattern.kind {
@@ -635,12 +842,17 @@ fn lower_ts_function(
             }
             _ => (format!("_arg{idx}"), false, None),
         };
-        let type_nullable = p.pattern.optional
-            || p.pattern
-                .type_annotation
-                .as_ref()
-                .is_some_and(|ta| ts_type_is_nullable(&ta.type_annotation))
-            || matches!(default_val, Some(ConstVal::Null));
+        let (ann_null, ann_undef) = p
+            .pattern
+            .type_annotation
+            .as_ref()
+            .map_or((false, false), |ta| {
+                ts_type_nullability(&ta.type_annotation)
+            });
+        let type_can_be_null = ann_null || matches!(default_val, Some(ConstVal::Null));
+        let type_can_be_undefined =
+            p.pattern.optional || ann_undef || matches!(default_val, Some(ConstVal::Undefined));
+        let type_nullable = type_can_be_null || type_can_be_undefined;
         let id = func.push_node(
             RvsdgOp::Param {
                 index: idx,
@@ -648,6 +860,9 @@ fn lower_ts_function(
                 has_default,
                 default_val,
                 type_nullable,
+                type_can_be_null,
+                type_can_be_undefined,
+                is_kwonly: false,
             },
             start_line,
             &[],
@@ -657,6 +872,7 @@ fn lower_ts_function(
     }
 
     let hoisted_fn_mutations = collect_ts_hoisted_fn_mutations(&body.statements);
+    let owner_prefix = func.qual_name.clone();
     let mut ctx = TsLowerCtx {
         starts,
         module_consts,
@@ -666,6 +882,12 @@ fn lower_ts_function(
         is_ctor: name == "constructor" && owner_class.is_some(),
         in_chain_expr: false,
         hoisted_fn_mutations,
+        nested_out: Vec::new(),
+        file_path,
+        language,
+        owner_prefix,
+        break_targets: Vec::new(),
+        depth: initial_depth,
     };
     // Bind destructured parameter patterns (`({ children, fallback })`) into `env` so
     // they resolve as real parameters instead of falling through as unbound/null.
@@ -687,27 +909,42 @@ fn lower_ts_function(
         ctx.lower_stmts(&body.statements, &mut env);
     }
     let final_eff = ctx.effect;
+    let nested = ctx.nested_out;
     func.final_effect = final_eff;
     out.push(func);
+    out.extend(nested);
 }
 
-fn ts_type_is_nullable(ty: &oxc_ast::ast::TSType<'_>) -> bool {
+fn ts_type_nullability(ty: &oxc_ast::ast::TSType<'_>) -> (bool, bool) {
     match ty {
-        oxc_ast::ast::TSType::TSNullKeyword(_) | oxc_ast::ast::TSType::TSUndefinedKeyword(_) => {
-            true
+        oxc_ast::ast::TSType::TSNullKeyword(_) => (true, false),
+        oxc_ast::ast::TSType::TSUndefinedKeyword(_) => (false, true),
+        oxc_ast::ast::TSType::TSUnionType(u) => {
+            let mut can_null = false;
+            let mut can_undef = false;
+            for t in &u.types {
+                let (n, un) = ts_type_nullability(t);
+                can_null |= n;
+                can_undef |= un;
+            }
+            (can_null, can_undef)
         }
-        oxc_ast::ast::TSType::TSUnionType(u) => u.types.iter().any(ts_type_is_nullable),
-        _ => false,
+        _ => (false, false),
     }
 }
 
 fn eval_simple_ts_const(expr: &Expression<'_>) -> ConstVal {
     match expr.without_parenthesized() {
         Expression::NullLiteral(_) => ConstVal::Null,
-        Expression::Identifier(id) if id.name.as_str() == "undefined" => ConstVal::Null,
+        Expression::Identifier(id) if id.name.as_str() == "undefined" => ConstVal::Undefined,
         Expression::BooleanLiteral(b) => ConstVal::Bool(b.value),
         Expression::NumericLiteral(n) => {
-            if n.value.fract() == 0.0 {
+            // Avoid saturating floats >= 2^63 to `i64::MAX` (`i64::MAX as f64` rounds to 2^63).
+            if n.value.is_finite()
+                && n.value.fract() == 0.0
+                && n.value >= (i64::MIN as f64)
+                && n.value < 9223372036854775808.0
+            {
                 ConstVal::Int(n.value as i64)
             } else {
                 ConstVal::Unknown
@@ -718,13 +955,24 @@ fn eval_simple_ts_const(expr: &Expression<'_>) -> ConstVal {
         Expression::ObjectExpression(o) if o.properties.is_empty() => ConstVal::EmptyObj,
         Expression::UnaryExpression(u) if matches!(u.operator, UnaryOperator::UnaryNegation) => {
             if let ConstVal::Int(v) = eval_simple_ts_const(&u.argument) {
-                ConstVal::Int(-v)
+                v.checked_neg().map_or(ConstVal::Unknown, ConstVal::Int)
             } else {
                 ConstVal::Unknown
             }
         }
         _ => ConstVal::Unknown,
     }
+}
+
+fn ts_expr_is_null_literal(expr: &Expression<'_>) -> bool {
+    matches!(expr.without_parenthesized(), Expression::NullLiteral(_))
+}
+
+fn ts_expr_is_undefined_ident(expr: &Expression<'_>) -> bool {
+    matches!(
+        expr.without_parenthesized(),
+        Expression::Identifier(id) if id.name.as_str() == "undefined"
+    )
 }
 
 fn prop_key_name(key: &PropertyKey<'_>) -> Option<String> {
@@ -736,6 +984,15 @@ fn prop_key_name(key: &PropertyKey<'_>) -> Option<String> {
     }
 }
 
+struct TsBreakTarget {
+    /// `None` for unlabeled `switch`/loop frames; `Some(name)` for `LabeledStatement`.
+    label: Option<String>,
+    /// True iff this frame collects break-site `(env, effect)` snapshots (`switch` or non-loop labeled block).
+    /// Loops push a barrier with `collect: false` so unlabeled/loop-labeled `break` does not leak outward.
+    collect: bool,
+    exits: Vec<(HashMap<String, NodeId>, NodeId)>,
+}
+
 struct TsLowerCtx<'a> {
     starts: &'a [usize],
     module_consts: &'a HashMap<String, ConstVal>,
@@ -745,11 +1002,25 @@ struct TsLowerCtx<'a> {
     is_ctor: bool,
     in_chain_expr: bool,
     hoisted_fn_mutations: HashMap<String, Vec<String>>,
+    nested_out: Vec<RvsdgFunction>,
+    file_path: &'a str,
+    language: &'a str,
+    owner_prefix: String,
+    break_targets: Vec<TsBreakTarget>,
+    depth: u16,
 }
+
+const MAX_LOWER_DEPTH: u16 = 64;
 
 impl TsLowerCtx<'_> {
     fn line_of(&self, span: oxc_span::Span) -> usize {
         offset_to_line(self.starts, span.start as usize)
+    }
+
+    fn end_line_of(&self, span: oxc_span::Span) -> usize {
+        let start = span.start as usize;
+        let end = (span.end as usize).saturating_sub(1).max(start);
+        offset_to_line(self.starts, end)
     }
 
     fn lower_stmts(&mut self, stmts: &[Statement<'_>], env: &mut HashMap<String, NodeId>) {
@@ -759,6 +1030,15 @@ impl TsLowerCtx<'_> {
     }
 
     fn lower_stmt(&mut self, stmt: &Statement<'_>, env: &mut HashMap<String, NodeId>) {
+        if self.depth >= MAX_LOWER_DEPTH {
+            return;
+        }
+        self.depth += 1;
+        self.lower_stmt_inner(stmt, env);
+        self.depth -= 1;
+    }
+
+    fn lower_stmt_inner(&mut self, stmt: &Statement<'_>, env: &mut HashMap<String, NodeId>) {
         match stmt {
             Statement::BlockStatement(b) => self.lower_stmts(&b.body, env),
             Statement::VariableDeclaration(vd) => {
@@ -767,7 +1047,7 @@ impl TsLowerCtx<'_> {
                     let val = match &d.init {
                         Some(e) => self.lower_expr(e, env),
                         None => self.func.push_node(
-                            RvsdgOp::Const(ConstVal::Null),
+                            RvsdgOp::Const(ConstVal::Undefined),
                             line,
                             &self.path_conds,
                         ),
@@ -782,10 +1062,11 @@ impl TsLowerCtx<'_> {
                 let line = self.line_of(r.span);
                 let val = match &r.argument {
                     Some(e) => self.lower_expr(e, env),
-                    None => {
-                        self.func
-                            .push_node(RvsdgOp::Const(ConstVal::Null), line, &self.path_conds)
-                    }
+                    None => self.func.push_node(
+                        RvsdgOp::Const(ConstVal::Undefined),
+                        line,
+                        &self.path_conds,
+                    ),
                 };
                 self.func
                     .return_nodes
@@ -843,17 +1124,11 @@ impl TsLowerCtx<'_> {
                 if then_term && !else_term {
                     *env = else_env;
                     self.effect = else_eff;
-                    self.path_conds.push(PathCond {
-                        cond,
-                        negated: true,
-                    });
+                    self.path_conds.extend(else_extra_pcs);
                 } else if else_term && !then_term {
                     *env = then_env;
                     self.effect = then_eff;
-                    self.path_conds.push(PathCond {
-                        cond,
-                        negated: false,
-                    });
+                    self.path_conds.extend(then_extra_pcs);
                 } else {
                     let keys: Vec<String> = then_env
                         .keys()
@@ -959,17 +1234,34 @@ impl TsLowerCtx<'_> {
                 let rhs = self.lower_expr(&f.right, env);
                 let eff_in = self.effect;
                 let before_env = env.clone();
+                self.widen_ts_loop_assigned_consts(std::slice::from_ref(&f.body), None, line, env);
                 let saved_pcs = self.path_conds.len();
+                let loop_cond = self.func.push_node(
+                    RvsdgOp::Unknown("loop_iter".into()),
+                    line,
+                    &self.path_conds,
+                );
+                self.path_conds.push(PathCond {
+                    cond: loop_cond,
+                    negated: false,
+                });
                 let item = self.func.push_node(
                     RvsdgOp::Unknown("loop_item".into()),
                     line,
                     &self.path_conds,
                 );
                 self.bind_for_left(&f.left, item, line, env);
+                self.break_targets.push(TsBreakTarget {
+                    label: None,
+                    collect: false,
+                    exits: Vec::new(),
+                });
                 self.lower_stmt(&f.body, env);
+                self.break_targets.pop();
                 self.path_conds.truncate(saved_pcs);
                 let eff_out = self.effect;
-                self.merge_loop_exit_env(&before_env, env, rhs, eff_in, eff_out, line);
+                let exit_line = self.end_line_of(f.span).max(line);
+                self.merge_loop_exit_env(&before_env, env, rhs, eff_in, eff_out, exit_line);
                 self.effect = self.func.push_node(
                     RvsdgOp::Theta {
                         cond: rhs,
@@ -987,17 +1279,34 @@ impl TsLowerCtx<'_> {
                 let rhs = self.lower_expr(&f.right, env);
                 let eff_in = self.effect;
                 let before_env = env.clone();
+                self.widen_ts_loop_assigned_consts(std::slice::from_ref(&f.body), None, line, env);
                 let saved_pcs = self.path_conds.len();
+                let loop_cond = self.func.push_node(
+                    RvsdgOp::Unknown("loop_iter".into()),
+                    line,
+                    &self.path_conds,
+                );
+                self.path_conds.push(PathCond {
+                    cond: loop_cond,
+                    negated: false,
+                });
                 let item = self.func.push_node(
                     RvsdgOp::Unknown("loop_key".into()),
                     line,
                     &self.path_conds,
                 );
                 self.bind_for_left(&f.left, item, line, env);
+                self.break_targets.push(TsBreakTarget {
+                    label: None,
+                    collect: false,
+                    exits: Vec::new(),
+                });
                 self.lower_stmt(&f.body, env);
+                self.break_targets.pop();
                 self.path_conds.truncate(saved_pcs);
                 let eff_out = self.effect;
-                self.merge_loop_exit_env(&before_env, env, rhs, eff_in, eff_out, line);
+                let exit_line = self.end_line_of(f.span).max(line);
+                self.merge_loop_exit_env(&before_env, env, rhs, eff_in, eff_out, exit_line);
                 self.effect = self.func.push_node(
                     RvsdgOp::Theta {
                         cond: rhs,
@@ -1021,7 +1330,7 @@ impl TsLowerCtx<'_> {
                                 let init_val = match &d.init {
                                     Some(e) => self.lower_expr(e, env),
                                     None => self.func.push_node(
-                                        RvsdgOp::Const(ConstVal::Null),
+                                        RvsdgOp::Const(ConstVal::Undefined),
                                         line,
                                         &self.path_conds,
                                     ),
@@ -1063,6 +1372,12 @@ impl TsLowerCtx<'_> {
                 };
                 let eff_in = self.effect;
                 let before_env = env.clone();
+                self.widen_ts_loop_assigned_consts(
+                    std::slice::from_ref(&f.body),
+                    f.update.as_ref(),
+                    line,
+                    env,
+                );
                 let saved_pcs = self.path_conds.len();
                 if f.test.is_some() {
                     self.path_conds.push(PathCond {
@@ -1070,10 +1385,20 @@ impl TsLowerCtx<'_> {
                         negated: false,
                     });
                 }
+                self.break_targets.push(TsBreakTarget {
+                    label: None,
+                    collect: false,
+                    exits: Vec::new(),
+                });
                 self.lower_stmt(&f.body, env);
+                self.break_targets.pop();
+                if let Some(upd) = &f.update {
+                    let _ = self.lower_expr(upd, env);
+                }
                 self.path_conds.truncate(saved_pcs);
                 let eff_out = self.effect;
-                self.merge_loop_exit_env(&before_env, env, cond, eff_in, eff_out, line);
+                let exit_line = self.end_line_of(f.span).max(line);
+                self.merge_loop_exit_env(&before_env, env, cond, eff_in, eff_out, exit_line);
                 self.effect = self.func.push_node(
                     RvsdgOp::Theta {
                         cond,
@@ -1095,15 +1420,23 @@ impl TsLowerCtx<'_> {
                 );
                 let eff_in = self.effect;
                 let before_env = env.clone();
+                self.widen_ts_loop_assigned_consts(std::slice::from_ref(&w.body), None, line, env);
                 let saved_pcs = self.path_conds.len();
                 self.path_conds.push(PathCond {
                     cond,
                     negated: false,
                 });
+                self.break_targets.push(TsBreakTarget {
+                    label: None,
+                    collect: false,
+                    exits: Vec::new(),
+                });
                 self.lower_stmt(&w.body, env);
+                self.break_targets.pop();
                 self.path_conds.truncate(saved_pcs);
                 let eff_out = self.effect;
-                self.merge_loop_exit_env(&before_env, env, cond, eff_in, eff_out, line);
+                let exit_line = self.end_line_of(w.span).max(line);
+                self.merge_loop_exit_env(&before_env, env, cond, eff_in, eff_out, exit_line);
                 if is_while_true && let Some(break_guard) = find_single_ts_break_guard(&w.body) {
                     let exit_cond = self.lower_expr(break_guard, env);
                     self.path_conds.push(PathCond {
@@ -1123,6 +1456,94 @@ impl TsLowerCtx<'_> {
                     &self.path_conds,
                 );
             }
+            Statement::DoWhileStatement(dw) => {
+                let line = self.line_of(dw.span);
+                let eff_in = self.effect;
+                let before_env = env.clone();
+                self.widen_ts_loop_assigned_consts(std::slice::from_ref(&dw.body), None, line, env);
+                self.break_targets.push(TsBreakTarget {
+                    label: None,
+                    collect: false,
+                    exits: Vec::new(),
+                });
+                self.lower_stmt(&dw.body, env);
+                self.break_targets.pop();
+                let cond = self.lower_expr(&dw.test, env);
+                let eff_out = self.effect;
+                let exit_line = self.end_line_of(dw.span).max(line);
+                self.merge_loop_exit_env(&before_env, env, cond, eff_in, eff_out, exit_line);
+                self.effect = self.func.push_node(
+                    RvsdgOp::Theta {
+                        cond,
+                        init_val: cond,
+                        body_val: cond,
+                        effect_in: eff_in,
+                        effect_out: eff_out,
+                    },
+                    line,
+                    &self.path_conds,
+                );
+            }
+            Statement::BreakStatement(b) => {
+                let lbl = b.label.as_ref().map(|l| l.name.as_str());
+                if let Some(target) = self.break_targets.iter_mut().rev().find(|t| match lbl {
+                    Some(name) => t.label.as_deref() == Some(name),
+                    None => t.label.is_none(),
+                }) && target.collect
+                {
+                    target.exits.push((env.clone(), self.effect));
+                }
+            }
+            Statement::LabeledStatement(ls) => {
+                let line = self.line_of(ls.span);
+                let is_loop = matches!(
+                    &ls.body,
+                    Statement::WhileStatement(_)
+                        | Statement::DoWhileStatement(_)
+                        | Statement::ForStatement(_)
+                        | Statement::ForInStatement(_)
+                        | Statement::ForOfStatement(_)
+                );
+                if is_loop {
+                    // Labeled loops manage their own `loop_exit_gammas`; only push a barrier frame.
+                    self.break_targets.push(TsBreakTarget {
+                        label: Some(ls.label.name.to_string()),
+                        collect: false,
+                        exits: Vec::new(),
+                    });
+                    self.lower_stmt(&ls.body, env);
+                    self.break_targets.pop();
+                } else {
+                    let saved_pcs = self.path_conds.len();
+                    self.break_targets.push(TsBreakTarget {
+                        label: Some(ls.label.name.to_string()),
+                        collect: true,
+                        exits: Vec::new(),
+                    });
+                    let mut post_env = env.clone();
+                    self.lower_stmt(&ls.body, &mut post_env);
+                    let post_eff = self.effect;
+                    let frame = self.break_targets.pop();
+                    let exits = frame.map(|f| f.exits).unwrap_or_default();
+                    if !exits.is_empty() {
+                        // Truncate path conditions accumulated inside the labeled block so
+                        // `if (x === null) break done;` does not leak `!(x === null)` past `done:`.
+                        self.path_conds.truncate(saved_pcs);
+                        let mut surviving = exits;
+                        if !ts_stmt_terminates(&ls.body) {
+                            surviving.push((post_env, post_eff));
+                        }
+                        let brk_cond = self.func.push_node(
+                            RvsdgOp::Unknown("label_break".into()),
+                            line,
+                            &self.path_conds,
+                        );
+                        self.merge_branch_envs(surviving, brk_cond, line, env);
+                    } else {
+                        *env = post_env;
+                    }
+                }
+            }
             Statement::SwitchStatement(sw) => {
                 let disc = self.lower_expr(&sw.discriminant, env);
                 self.lower_switch_merge(sw, disc, env);
@@ -1133,11 +1554,14 @@ impl TsLowerCtx<'_> {
                 let pre_env = env.clone();
                 let pre_eff = self.effect;
 
-                let try_guard = self.func.push_node(
-                    RvsdgOp::Unknown("try_body".into()),
-                    line,
-                    &self.path_conds,
-                );
+                let try_tag = if t.handler.is_some() {
+                    "try_body"
+                } else {
+                    "try_finally_body"
+                };
+                let try_guard =
+                    self.func
+                        .push_node(RvsdgOp::Unknown(try_tag.into()), line, &self.path_conds);
                 self.path_conds.push(PathCond {
                     cond: try_guard,
                     negated: false,
@@ -1169,18 +1593,26 @@ impl TsLowerCtx<'_> {
                         negated: false,
                     });
                     let mut h_env = pre_env.clone();
-                    for (k, &tv) in &try_env {
-                        if pre_env.get(k) != Some(&tv) {
-                            let pv = pre_env.get(k).copied().unwrap_or_else(|| {
+                    let partial_cond = self.func.push_node(
+                        RvsdgOp::Unknown(format!("try_partial_{}", self.func.nodes.len())),
+                        hline,
+                        &self.path_conds,
+                    );
+                    let mut try_keys: Vec<String> = try_env.keys().cloned().collect();
+                    try_keys.sort();
+                    for k in try_keys {
+                        let tv = try_env[&k];
+                        if pre_env.get(&k) != Some(&tv) {
+                            let pv = pre_env.get(&k).copied().unwrap_or_else(|| {
                                 self.func.push_node(
-                                    RvsdgOp::Const(ConstVal::Null),
+                                    RvsdgOp::Unknown(k.clone()),
                                     hline,
                                     &self.path_conds,
                                 )
                             });
                             let g = self.func.push_node(
                                 RvsdgOp::Gamma {
-                                    cond: try_guard,
+                                    cond: partial_cond,
                                     then_val: tv,
                                     else_val: pv,
                                     then_effect: try_eff,
@@ -1189,10 +1621,18 @@ impl TsLowerCtx<'_> {
                                 hline,
                                 &self.path_conds,
                             );
-                            h_env.insert(k.clone(), g);
+                            h_env.insert(k, g);
                         }
                     }
                     self.effect = pre_eff;
+                    if let Some(param) = &h.param {
+                        let err_node = self.func.push_node(
+                            RvsdgOp::Unknown("catch_err".into()),
+                            hline,
+                            &self.path_conds,
+                        );
+                        self.bind_pattern(&param.pattern.kind, err_node, hline, &mut h_env);
+                    }
                     self.lower_stmts(&h.body.body, &mut h_env);
                     let h_eff = self.effect;
                     self.path_conds.truncate(saved_pcs);
@@ -1256,11 +1696,12 @@ impl TsLowerCtx<'_> {
                         }
                     }
                     if let Some(id) = &f.id {
-                        let fields: Vec<(String, NodeId)> = env
+                        let mut fields: Vec<(String, NodeId)> = env
                             .iter()
                             .filter(|(k, _)| read.contains(k.as_str()) && !own_params.contains(*k))
                             .map(|(k, &v)| (k.clone(), v))
                             .collect();
+                        fields.sort_by(|a, b| a.0.cmp(&b.0));
                         if !fields.is_empty() {
                             let closure = self.func.push_node(
                                 RvsdgOp::ObjPack { fields },
@@ -1269,6 +1710,24 @@ impl TsLowerCtx<'_> {
                             );
                             env.insert(id.name.to_string(), closure);
                         }
+                        let mut sub = Vec::new();
+                        lower_ts_function_with_depth(
+                            self.file_path,
+                            self.language,
+                            self.starts,
+                            self.module_consts,
+                            Some(&self.owner_prefix),
+                            id.name.as_str(),
+                            &f.params,
+                            body,
+                            false,
+                            f.span,
+                            false,
+                            f.r#async,
+                            self.depth,
+                            &mut sub,
+                        );
+                        self.nested_out.extend(sub);
                     }
                     let mut mutated = std::collections::BTreeSet::new();
                     collect_ts_assigned_idents(&body.statements, &mut mutated);
@@ -1331,6 +1790,21 @@ impl TsLowerCtx<'_> {
         line: usize,
         env: &mut HashMap<String, NodeId>,
     ) {
+        if self.depth >= MAX_LOWER_DEPTH {
+            return;
+        }
+        self.depth += 1;
+        self.bind_pattern_inner(kind, val, line, env);
+        self.depth -= 1;
+    }
+
+    fn bind_pattern_inner(
+        &mut self,
+        kind: &BindingPatternKind<'_>,
+        val: NodeId,
+        line: usize,
+        env: &mut HashMap<String, NodeId>,
+    ) {
         match kind {
             BindingPatternKind::BindingIdentifier(id) => {
                 env.insert(id.name.to_string(), val);
@@ -1380,6 +1854,25 @@ impl TsLowerCtx<'_> {
     }
 
     fn lower_expr(&mut self, expr: &Expression<'_>, env: &mut HashMap<String, NodeId>) -> NodeId {
+        if self.depth >= MAX_LOWER_DEPTH {
+            let line = self.line_of(expr.span());
+            return self.func.push_node(
+                RvsdgOp::Unknown("depth_limit".into()),
+                line,
+                &self.path_conds,
+            );
+        }
+        self.depth += 1;
+        let res = self.lower_expr_inner(expr, env);
+        self.depth -= 1;
+        res
+    }
+
+    fn lower_expr_inner(
+        &mut self,
+        expr: &Expression<'_>,
+        env: &mut HashMap<String, NodeId>,
+    ) -> NodeId {
         if let Expression::ParenthesizedExpression(p) = expr {
             // Parentheses break ECMAScript optional-chain short-circuiting: `(a?.b).c` throws!
             let prev_chain = self.in_chain_expr;
@@ -1401,7 +1894,7 @@ impl TsLowerCtx<'_> {
             Expression::Identifier(id) => {
                 if id.name.as_str() == "undefined" {
                     return self.func.push_node(
-                        RvsdgOp::Const(ConstVal::Null),
+                        RvsdgOp::Const(ConstVal::Undefined),
                         line,
                         &self.path_conds,
                     );
@@ -1544,6 +2037,19 @@ impl TsLowerCtx<'_> {
                 }
             }
             Expression::UnaryExpression(u) => {
+                if u.operator == UnaryOperator::Delete
+                    && let Expression::StaticMemberExpression(sm) =
+                        u.argument.without_parenthesized()
+                    && matches!(sm.object, Expression::ThisExpression(_))
+                {
+                    let fname = sm.property.name.to_string();
+                    if self.is_ctor {
+                        self.func.guaranteed_nonnull_fields.retain(|f| f != &fname);
+                    }
+                    if !self.func.nulled_self_fields.contains(&fname) {
+                        self.func.nulled_self_fields.push(fname);
+                    }
+                }
                 let arg = self.lower_expr(&u.argument, env);
                 let op = match u.operator {
                     UnaryOperator::LogicalNot => UnOp::Not,
@@ -1558,7 +2064,33 @@ impl TsLowerCtx<'_> {
                         }
                         UnOp::Neg
                     }
-                    _ => UnOp::Truthy,
+                    UnaryOperator::Typeof => UnOp::TypeOf,
+                    UnaryOperator::Void => {
+                        // `void asyncCall()` is the standard TS/ESLint fire-and-forget suppression.
+                        self.func.awaited_nodes.push(arg);
+                        return self.func.push_node(
+                            RvsdgOp::Const(ConstVal::Undefined),
+                            line,
+                            &self.path_conds,
+                        );
+                    }
+                    UnaryOperator::Delete => {
+                        self.effect = self.func.push_node(
+                            RvsdgOp::Effect {
+                                kind: EffectKind::MutateObj,
+                                args: vec![arg],
+                                effect_in: self.effect,
+                            },
+                            line,
+                            &self.path_conds,
+                        );
+                        return self.func.push_node(
+                            RvsdgOp::Unknown("delete_result".into()),
+                            line,
+                            &self.path_conds,
+                        );
+                    }
+                    UnaryOperator::UnaryPlus => UnOp::UnaryPlus,
                 };
                 self.func
                     .push_node(RvsdgOp::Unary { op, arg }, line, &self.path_conds)
@@ -1566,14 +2098,25 @@ impl TsLowerCtx<'_> {
             Expression::BinaryExpression(b) => {
                 let lhs = self.lower_expr(&b.left, env);
                 let rhs = self.lower_expr(&b.right, env);
+                let lhs_null = ts_expr_is_null_literal(&b.left);
+                let rhs_null = ts_expr_is_null_literal(&b.right);
+                let lhs_undef = ts_expr_is_undefined_ident(&b.left);
+                let rhs_undef = ts_expr_is_undefined_ident(&b.right);
                 let op = match b.operator {
                     BinaryOperator::Addition => BinOp::Add,
                     BinaryOperator::Subtraction => BinOp::Sub,
                     BinaryOperator::Multiplication => BinOp::Mul,
                     BinaryOperator::Division => BinOp::Div,
                     BinaryOperator::Remainder => BinOp::Mod,
-                    BinaryOperator::Equality | BinaryOperator::StrictEquality => {
-                        if matches!(eval_simple_ts_const(&b.right), ConstVal::Null) {
+                    BinaryOperator::BitwiseAnd => BinOp::BitAnd,
+                    BinaryOperator::BitwiseOR => BinOp::BitOr,
+                    BinaryOperator::BitwiseXOR => BinOp::BitXor,
+                    BinaryOperator::ShiftLeft => BinOp::Shl,
+                    BinaryOperator::ShiftRight => BinOp::Shr,
+                    BinaryOperator::ShiftRightZeroFill => BinOp::UShr,
+                    BinaryOperator::Exponential => BinOp::Pow,
+                    BinaryOperator::Equality => {
+                        if rhs_null || rhs_undef {
                             return self.func.push_node(
                                 RvsdgOp::Unary {
                                     op: UnOp::IsNull,
@@ -1583,14 +2126,120 @@ impl TsLowerCtx<'_> {
                                 &self.path_conds,
                             );
                         }
+                        if lhs_null || lhs_undef {
+                            return self.func.push_node(
+                                RvsdgOp::Unary {
+                                    op: UnOp::IsNull,
+                                    arg: rhs,
+                                },
+                                line,
+                                &self.path_conds,
+                            );
+                        }
                         BinOp::Eq
                     }
-                    BinaryOperator::Inequality | BinaryOperator::StrictInequality => {
-                        if matches!(eval_simple_ts_const(&b.right), ConstVal::Null) {
+                    BinaryOperator::StrictEquality => {
+                        if rhs_null {
+                            return self.func.push_node(
+                                RvsdgOp::Unary {
+                                    op: UnOp::IsStrictNull,
+                                    arg: lhs,
+                                },
+                                line,
+                                &self.path_conds,
+                            );
+                        }
+                        if lhs_null {
+                            return self.func.push_node(
+                                RvsdgOp::Unary {
+                                    op: UnOp::IsStrictNull,
+                                    arg: rhs,
+                                },
+                                line,
+                                &self.path_conds,
+                            );
+                        }
+                        if rhs_undef {
+                            return self.func.push_node(
+                                RvsdgOp::Unary {
+                                    op: UnOp::IsUndefined,
+                                    arg: lhs,
+                                },
+                                line,
+                                &self.path_conds,
+                            );
+                        }
+                        if lhs_undef {
+                            return self.func.push_node(
+                                RvsdgOp::Unary {
+                                    op: UnOp::IsUndefined,
+                                    arg: rhs,
+                                },
+                                line,
+                                &self.path_conds,
+                            );
+                        }
+                        BinOp::Eq
+                    }
+                    BinaryOperator::Inequality => {
+                        if rhs_null || rhs_undef {
                             return self.func.push_node(
                                 RvsdgOp::Unary {
                                     op: UnOp::IsNotNull,
                                     arg: lhs,
+                                },
+                                line,
+                                &self.path_conds,
+                            );
+                        }
+                        if lhs_null || lhs_undef {
+                            return self.func.push_node(
+                                RvsdgOp::Unary {
+                                    op: UnOp::IsNotNull,
+                                    arg: rhs,
+                                },
+                                line,
+                                &self.path_conds,
+                            );
+                        }
+                        BinOp::Ne
+                    }
+                    BinaryOperator::StrictInequality => {
+                        if rhs_null {
+                            return self.func.push_node(
+                                RvsdgOp::Unary {
+                                    op: UnOp::IsNotStrictNull,
+                                    arg: lhs,
+                                },
+                                line,
+                                &self.path_conds,
+                            );
+                        }
+                        if lhs_null {
+                            return self.func.push_node(
+                                RvsdgOp::Unary {
+                                    op: UnOp::IsNotStrictNull,
+                                    arg: rhs,
+                                },
+                                line,
+                                &self.path_conds,
+                            );
+                        }
+                        if rhs_undef {
+                            return self.func.push_node(
+                                RvsdgOp::Unary {
+                                    op: UnOp::IsNotUndefined,
+                                    arg: lhs,
+                                },
+                                line,
+                                &self.path_conds,
+                            );
+                        }
+                        if lhs_undef {
+                            return self.func.push_node(
+                                RvsdgOp::Unary {
+                                    op: UnOp::IsNotUndefined,
+                                    arg: rhs,
                                 },
                                 line,
                                 &self.path_conds,
@@ -1616,7 +2265,6 @@ impl TsLowerCtx<'_> {
                             &self.path_conds,
                         );
                     }
-                    _ => BinOp::Add,
                 };
                 // Note: JS/TS division by zero evaluates to ±Infinity/NaN (used intentionally in
                 // IEEE-754 polyfills like Vue's `1 / x !== 1 / y`), so do not emit a crash sink.
@@ -1630,41 +2278,172 @@ impl TsLowerCtx<'_> {
                     LogicalOperator::Or => BinOp::Or,
                     LogicalOperator::Coalesce => BinOp::NullCoalesce,
                 };
-                // Short-circuit path conditioning on `&&`, `||`, `??`.
-                self.path_conds.push(PathCond {
-                    cond: lhs,
-                    negated: op != BinOp::And,
-                });
-                let rhs = self.lower_expr(&l.right, env);
+                // Short-circuit path conditioning on `&&`, `||`, `??` with Gamma-merged env/effect.
+                let saved_eff = self.effect;
+                let mut rhs_env = env.clone();
+                let (branch_cond, rhs_is_then) = match op {
+                    BinOp::And => {
+                        self.path_conds.push(PathCond {
+                            cond: lhs,
+                            negated: false,
+                        });
+                        (lhs, true)
+                    }
+                    BinOp::Or => {
+                        self.path_conds.push(PathCond {
+                            cond: lhs,
+                            negated: true,
+                        });
+                        (lhs, false)
+                    }
+                    BinOp::NullCoalesce => {
+                        let is_null = self.func.push_node(
+                            RvsdgOp::Unary {
+                                op: UnOp::IsNull,
+                                arg: lhs,
+                            },
+                            line,
+                            &self.path_conds,
+                        );
+                        self.path_conds.push(PathCond {
+                            cond: is_null,
+                            negated: false,
+                        });
+                        (is_null, true)
+                    }
+                    _ => unreachable!(),
+                };
+                let rhs = self.lower_expr(&l.right, &mut rhs_env);
+                let rhs_eff = self.effect;
                 self.path_conds.pop();
+                let rhs_keys: Vec<String> = rhs_env
+                    .keys()
+                    .cloned()
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .into_iter()
+                    .collect();
+                for k in rhs_keys {
+                    let rv = rhs_env[&k];
+                    if env.get(&k).copied() != Some(rv) {
+                        let orig = env.get(&k).copied().unwrap_or_else(|| {
+                            self.func
+                                .push_node(RvsdgOp::Unknown(k.clone()), line, &self.path_conds)
+                        });
+                        let (then_val, else_val, then_effect, else_effect) = if rhs_is_then {
+                            (rv, orig, rhs_eff, saved_eff)
+                        } else {
+                            (orig, rv, saved_eff, rhs_eff)
+                        };
+                        let g = self.func.push_node(
+                            RvsdgOp::Gamma {
+                                cond: branch_cond,
+                                then_val,
+                                else_val,
+                                then_effect,
+                                else_effect,
+                            },
+                            line,
+                            &self.path_conds,
+                        );
+                        env.insert(k, g);
+                    }
+                }
+                if rhs_eff != saved_eff {
+                    let unit =
+                        self.func
+                            .push_node(RvsdgOp::Const(ConstVal::Null), line, &self.path_conds);
+                    self.effect = self.func.push_node(
+                        RvsdgOp::Gamma {
+                            cond: branch_cond,
+                            then_val: unit,
+                            else_val: unit,
+                            then_effect: if rhs_is_then { rhs_eff } else { saved_eff },
+                            else_effect: if rhs_is_then { saved_eff } else { rhs_eff },
+                        },
+                        line,
+                        &self.path_conds,
+                    );
+                } else {
+                    self.effect = saved_eff;
+                }
                 self.func
                     .push_node(RvsdgOp::Binary { op, lhs, rhs }, line, &self.path_conds)
             }
             Expression::ConditionalExpression(c) => {
                 let cond = self.lower_expr(&c.test, env);
+                let saved_eff = self.effect;
+                let mut then_env = env.clone();
                 self.path_conds.push(PathCond {
                     cond,
                     negated: false,
                 });
-                let then_val = self.lower_expr(&c.consequent, env);
+                let then_val = self.lower_expr(&c.consequent, &mut then_env);
+                let then_eff = self.effect;
                 self.path_conds.pop();
+                let mut else_env = env.clone();
+                self.effect = saved_eff;
                 self.path_conds.push(PathCond {
                     cond,
                     negated: true,
                 });
-                let else_val = self.lower_expr(&c.alternate, env);
+                let else_val = self.lower_expr(&c.alternate, &mut else_env);
+                let else_eff = self.effect;
                 self.path_conds.pop();
-                self.func.push_node(
+                let g = self.func.push_node(
                     RvsdgOp::Gamma {
                         cond,
                         then_val,
                         else_val,
-                        then_effect: self.effect,
-                        else_effect: self.effect,
+                        then_effect: then_eff,
+                        else_effect: else_eff,
                     },
                     line,
                     &self.path_conds,
-                )
+                );
+                let branch_keys: Vec<String> = then_env
+                    .keys()
+                    .chain(else_env.keys())
+                    .cloned()
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .into_iter()
+                    .collect();
+                for k in branch_keys {
+                    let tv = then_env.get(&k).copied();
+                    let ev = else_env.get(&k).copied();
+                    if tv == ev && env.get(&k).copied() == tv {
+                        continue;
+                    }
+                    let t_node = tv.unwrap_or_else(|| {
+                        self.func
+                            .push_node(RvsdgOp::Unknown(k.clone()), line, &self.path_conds)
+                    });
+                    let e_node = ev.unwrap_or_else(|| {
+                        self.func
+                            .push_node(RvsdgOp::Unknown(k.clone()), line, &self.path_conds)
+                    });
+                    let merged = if t_node == e_node {
+                        t_node
+                    } else {
+                        self.func.push_node(
+                            RvsdgOp::Gamma {
+                                cond,
+                                then_val: t_node,
+                                else_val: e_node,
+                                then_effect: then_eff,
+                                else_effect: else_eff,
+                            },
+                            line,
+                            &self.path_conds,
+                        )
+                    };
+                    env.insert(k, merged);
+                }
+                self.effect = if then_eff != saved_eff || else_eff != saved_eff {
+                    g
+                } else {
+                    saved_eff
+                };
+                g
             }
             Expression::AssignmentExpression(a) => {
                 let rhs_raw = self.lower_expr(&a.right, env);
@@ -1677,12 +2456,21 @@ impl TsLowerCtx<'_> {
                             oxc_syntax::operator::AssignmentOperator::Multiplication => BinOp::Mul,
                             oxc_syntax::operator::AssignmentOperator::Division => BinOp::Div,
                             oxc_syntax::operator::AssignmentOperator::Remainder => BinOp::Mod,
+                            oxc_syntax::operator::AssignmentOperator::BitwiseAnd => BinOp::BitAnd,
+                            oxc_syntax::operator::AssignmentOperator::BitwiseOR => BinOp::BitOr,
+                            oxc_syntax::operator::AssignmentOperator::BitwiseXOR => BinOp::BitXor,
+                            oxc_syntax::operator::AssignmentOperator::ShiftLeft => BinOp::Shl,
+                            oxc_syntax::operator::AssignmentOperator::ShiftRight => BinOp::Shr,
+                            oxc_syntax::operator::AssignmentOperator::ShiftRightZeroFill => {
+                                BinOp::UShr
+                            }
+                            oxc_syntax::operator::AssignmentOperator::Exponential => BinOp::Pow,
                             oxc_syntax::operator::AssignmentOperator::LogicalOr => BinOp::Or,
                             oxc_syntax::operator::AssignmentOperator::LogicalAnd => BinOp::And,
                             oxc_syntax::operator::AssignmentOperator::LogicalNullish => {
                                 BinOp::NullCoalesce
                             }
-                            _ => BinOp::Add,
+                            _ => BinOp::Other,
                         };
                         if let AssignmentTarget::AssignmentTargetIdentifier(id) = &a.left
                             && let Some(&prev) = env.get(id.name.as_str())
@@ -1693,6 +2481,13 @@ impl TsLowerCtx<'_> {
                                     lhs: prev,
                                     rhs: rhs_raw,
                                 },
+                                line,
+                                &self.path_conds,
+                            )
+                        } else if op == oxc_syntax::operator::AssignmentOperator::LogicalAnd {
+                            // `this.x &&= "ok"` leaves `this.x` undefined/null if it was falsy.
+                            self.func.push_node(
+                                RvsdgOp::Unknown("logical_and_assign".into()),
                                 line,
                                 &self.path_conds,
                             )
@@ -1804,20 +2599,28 @@ impl TsLowerCtx<'_> {
                     ),
                     _ => ("<new>".to_string(), None),
                 };
-                let args: Vec<NodeId> = ne
-                    .arguments
-                    .iter()
-                    .filter_map(|a| match a {
-                        Argument::SpreadElement(sp) => Some(self.lower_expr(&sp.argument, env)),
-                        other => other.as_expression().map(|e| self.lower_expr(e, env)),
-                    })
-                    .collect();
+                let mut args: Vec<NodeId> = Vec::with_capacity(ne.arguments.len());
+                let mut kwargs: Vec<(String, NodeId)> = Vec::new();
+                for a in &ne.arguments {
+                    match a {
+                        Argument::SpreadElement(sp) => {
+                            let sid = self.lower_expr(&sp.argument, env);
+                            args.push(sid);
+                            kwargs.push(("_spread".to_string(), sid));
+                        }
+                        other => {
+                            if let Some(e) = other.as_expression() {
+                                args.push(self.lower_expr(e, env));
+                            }
+                        }
+                    }
+                }
                 let cid = self.func.push_node(
                     RvsdgOp::Call {
                         callee,
                         receiver,
                         args,
-                        kwargs: Vec::new(),
+                        kwargs,
                         effect_in: self.effect,
                     },
                     line,
@@ -1836,13 +2639,26 @@ impl TsLowerCtx<'_> {
             Expression::TSSatisfiesExpression(a) => self.lower_expr(&a.expression, env),
             Expression::ArrowFunctionExpression(arrow) => {
                 // Synchronous callbacks (e.g. `nodeLess.render(..., (err, out) => { result = out })`)
-                // can assign outer `let` bindings.
+                // can assign outer `let` bindings or mutate `this.<field>` (e.g. `this.token = null`).
                 self.widen_closure_mutations(&arrow.body.statements, line, env);
+                let mut mutated_this = std::collections::HashSet::new();
+                collect_ts_this_assigned_fields_in_stmts(&arrow.body.statements, &mut mutated_this);
+                for fname in mutated_this {
+                    if self.is_ctor {
+                        self.func.guaranteed_nonnull_fields.retain(|f| f != &fname);
+                    }
+                    if !self.func.nulled_self_fields.contains(&fname) {
+                        self.func.nulled_self_fields.push(fname);
+                    }
+                }
                 let mut local = env.clone();
                 // Deferred arrow callbacks may execute after outer uninitialized `let` bindings
                 // are assigned (e.g. `let bootstrap; const cb = () => bootstrap.cfg; bootstrap = init();`).
                 for (k, v) in local.iter_mut() {
-                    if matches!(self.func.node(*v).op, RvsdgOp::Const(ConstVal::Null)) {
+                    if matches!(
+                        self.func.node(*v).op,
+                        RvsdgOp::Const(ConstVal::Null | ConstVal::Undefined)
+                    ) {
                         *v = self.func.push_node(
                             RvsdgOp::Unknown(format!("captured:{k}")),
                             line,
@@ -1861,12 +2677,51 @@ impl TsLowerCtx<'_> {
                 if arrow.expression
                     && let Some(Statement::ExpressionStatement(es)) = arrow.body.statements.first()
                 {
-                    self.lower_expr(&es.expression, &mut local)
+                    let saved_rets = self.func.return_nodes.len();
+                    let saved_throws = self.func.throw_nodes.len();
+                    let saved_pcs = self.path_conds.len();
+                    let saved_eff = self.effect;
+                    let cb_guard = self.func.push_node(
+                        RvsdgOp::Unknown("closure_body".into()),
+                        line,
+                        &self.path_conds,
+                    );
+                    self.path_conds.push(PathCond {
+                        cond: cb_guard,
+                        negated: false,
+                    });
+                    let res = self.lower_expr(&es.expression, &mut local);
+                    self.path_conds.truncate(saved_pcs);
+                    self.func.return_nodes.truncate(saved_rets);
+                    self.func.throw_nodes.truncate(saved_throws);
+                    self.effect = saved_eff;
+                    res
                 } else {
-                    let mut fields = Vec::new();
-                    for (k, &v) in env.iter() {
-                        fields.push((k.clone(), v));
-                    }
+                    // Lower block-bodied arrow statements under a synthetic closure guard while
+                    // isolating inner `return`/`throw`/`effect` from the enclosing function.
+                    let saved_rets = self.func.return_nodes.len();
+                    let saved_throws = self.func.throw_nodes.len();
+                    let saved_pcs = self.path_conds.len();
+                    let saved_eff = self.effect;
+                    let saved_breaks = std::mem::take(&mut self.break_targets);
+                    let cb_guard = self.func.push_node(
+                        RvsdgOp::Unknown("closure_body".into()),
+                        line,
+                        &self.path_conds,
+                    );
+                    self.path_conds.push(PathCond {
+                        cond: cb_guard,
+                        negated: false,
+                    });
+                    self.lower_stmts(&arrow.body.statements, &mut local);
+                    self.break_targets = saved_breaks;
+                    self.path_conds.truncate(saved_pcs);
+                    self.func.return_nodes.truncate(saved_rets);
+                    self.func.throw_nodes.truncate(saved_throws);
+                    self.effect = saved_eff;
+                    let mut fields: Vec<(String, NodeId)> =
+                        env.iter().map(|(k, &v)| (k.clone(), v)).collect();
+                    fields.sort_by(|a, b| a.0.cmp(&b.0));
                     self.func
                         .push_node(RvsdgOp::ObjPack { fields }, line, &self.path_conds)
                 }
@@ -1874,11 +2729,61 @@ impl TsLowerCtx<'_> {
             Expression::FunctionExpression(fn_expr) => {
                 if let Some(body) = &fn_expr.body {
                     self.widen_closure_mutations(&body.statements, line, env);
+                    let mut mutated_this = std::collections::HashSet::new();
+                    collect_ts_this_assigned_fields_in_stmts(&body.statements, &mut mutated_this);
+                    for fname in mutated_this {
+                        if self.is_ctor {
+                            self.func.guaranteed_nonnull_fields.retain(|f| f != &fname);
+                        }
+                        if !self.func.nulled_self_fields.contains(&fname) {
+                            self.func.nulled_self_fields.push(fname);
+                        }
+                    }
+                    let mut local = env.clone();
+                    for (k, v) in local.iter_mut() {
+                        if matches!(
+                            self.func.node(*v).op,
+                            RvsdgOp::Const(ConstVal::Null | ConstVal::Undefined)
+                        ) {
+                            *v = self.func.push_node(
+                                RvsdgOp::Unknown(format!("captured:{k}")),
+                                line,
+                                &self.path_conds,
+                            );
+                        }
+                    }
+                    for (i, p) in fn_expr.params.items.iter().enumerate() {
+                        let n = self.func.push_node(
+                            RvsdgOp::Unknown(format!("cb_arg_{i}")),
+                            line,
+                            &self.path_conds,
+                        );
+                        self.bind_pattern(&p.pattern.kind, n, line, &mut local);
+                    }
+                    let saved_rets = self.func.return_nodes.len();
+                    let saved_throws = self.func.throw_nodes.len();
+                    let saved_pcs = self.path_conds.len();
+                    let saved_eff = self.effect;
+                    let saved_breaks = std::mem::take(&mut self.break_targets);
+                    let cb_guard = self.func.push_node(
+                        RvsdgOp::Unknown("closure_body".into()),
+                        line,
+                        &self.path_conds,
+                    );
+                    self.path_conds.push(PathCond {
+                        cond: cb_guard,
+                        negated: false,
+                    });
+                    self.lower_stmts(&body.statements, &mut local);
+                    self.break_targets = saved_breaks;
+                    self.path_conds.truncate(saved_pcs);
+                    self.func.return_nodes.truncate(saved_rets);
+                    self.func.throw_nodes.truncate(saved_throws);
+                    self.effect = saved_eff;
                 }
-                let mut fields = Vec::new();
-                for (k, &v) in env.iter() {
-                    fields.push((k.clone(), v));
-                }
+                let mut fields: Vec<(String, NodeId)> =
+                    env.iter().map(|(k, &v)| (k.clone(), v)).collect();
+                fields.sort_by(|a, b| a.0.cmp(&b.0));
                 self.func
                     .push_node(RvsdgOp::ObjPack { fields }, line, &self.path_conds)
             }
@@ -1957,19 +2862,42 @@ impl TsLowerCtx<'_> {
         line: usize,
         env: &mut HashMap<String, NodeId>,
     ) {
+        if self.depth >= MAX_LOWER_DEPTH {
+            return;
+        }
+        self.depth += 1;
+        self.bind_assign_target_inner(target, rhs, line, env);
+        self.depth -= 1;
+    }
+
+    fn bind_assign_target_inner(
+        &mut self,
+        target: &AssignmentTarget<'_>,
+        rhs: NodeId,
+        line: usize,
+        env: &mut HashMap<String, NodeId>,
+    ) {
         match target {
             AssignmentTarget::AssignmentTargetIdentifier(id) => {
                 env.insert(id.name.to_string(), rhs);
             }
             AssignmentTarget::StaticMemberExpression(sm) => {
-                if self.is_ctor
-                    && matches!(sm.object, Expression::ThisExpression(_))
-                    && self.path_conds.is_empty()
-                    && !matches!(self.func.node(rhs).op, RvsdgOp::Const(ConstVal::Null))
-                {
+                if matches!(sm.object, Expression::ThisExpression(_)) {
                     let fname = sm.property.name.to_string();
-                    if !self.func.guaranteed_nonnull_fields.contains(&fname) {
-                        self.func.guaranteed_nonnull_fields.push(fname);
+                    if self.func.is_provably_nonnull_node(rhs, 0) {
+                        if self.is_ctor
+                            && self.path_conds.is_empty()
+                            && !self.func.guaranteed_nonnull_fields.contains(&fname)
+                        {
+                            self.func.guaranteed_nonnull_fields.push(fname);
+                        }
+                    } else {
+                        if self.is_ctor {
+                            self.func.guaranteed_nonnull_fields.retain(|f| f != &fname);
+                        }
+                        if !self.func.nulled_self_fields.contains(&fname) {
+                            self.func.nulled_self_fields.push(fname);
+                        }
                     }
                 }
                 let obj = self.lower_expr(&sm.object, env);
@@ -2174,8 +3102,9 @@ impl TsLowerCtx<'_> {
                     Expression::TSNonNullExpression(_)
                 );
                 let short_circuited = self.in_chain_expr && ts_chain_has_optional_prefix(&s.object);
-                let safe = optional_chain || s.optional || explicit_nonnull || short_circuited;
-                if !safe && !matches!(s.object, Expression::ThisExpression(_)) {
+                let optional_access = optional_chain || s.optional || short_circuited;
+                let suppress_deref = optional_access || explicit_nonnull;
+                if !suppress_deref && !matches!(s.object, Expression::ThisExpression(_)) {
                     self.func.safety_checks.push(SafetyCheck {
                         sink: SinkKind::DerefNonNull,
                         target: base,
@@ -2185,7 +3114,7 @@ impl TsLowerCtx<'_> {
                     });
                 }
                 if s.property.name.as_str() == "length" {
-                    return self.func.push_node(
+                    let len_node = self.func.push_node(
                         RvsdgOp::Unary {
                             op: UnOp::Len,
                             arg: base,
@@ -2193,12 +3122,39 @@ impl TsLowerCtx<'_> {
                         line,
                         &self.path_conds,
                     );
+                    if optional_access {
+                        let cond = self.func.push_node(
+                            RvsdgOp::Unary {
+                                op: UnOp::IsNotNull,
+                                arg: base,
+                            },
+                            line,
+                            &self.path_conds,
+                        );
+                        let null_val = self.func.push_node(
+                            RvsdgOp::Const(ConstVal::Undefined),
+                            line,
+                            &self.path_conds,
+                        );
+                        return self.func.push_node(
+                            RvsdgOp::Gamma {
+                                cond,
+                                then_val: len_node,
+                                else_val: null_val,
+                                then_effect: self.effect,
+                                else_effect: self.effect,
+                            },
+                            line,
+                            &self.path_conds,
+                        );
+                    }
+                    return len_node;
                 }
                 self.func.push_node(
                     RvsdgOp::ObjGet {
                         base,
                         field: s.property.name.to_string(),
-                        safe_default: safe,
+                        safe_default: optional_access,
                     },
                     line,
                     &self.path_conds,
@@ -2276,14 +3232,22 @@ impl TsLowerCtx<'_> {
         };
         let prev_chain = self.in_chain_expr;
         self.in_chain_expr = false;
-        let args: Vec<NodeId> = c
-            .arguments
-            .iter()
-            .filter_map(|a| match a {
-                Argument::SpreadElement(sp) => Some(self.lower_expr(&sp.argument, env)),
-                other => other.as_expression().map(|e| self.lower_expr(e, env)),
-            })
-            .collect();
+        let mut args: Vec<NodeId> = Vec::with_capacity(c.arguments.len());
+        let mut call_kwargs: Vec<(String, NodeId)> = Vec::new();
+        for a in &c.arguments {
+            match a {
+                Argument::SpreadElement(sp) => {
+                    let sid = self.lower_expr(&sp.argument, env);
+                    args.push(sid);
+                    call_kwargs.push(("_spread".to_string(), sid));
+                }
+                other => {
+                    if let Some(e) = other.as_expression() {
+                        args.push(self.lower_expr(e, env));
+                    }
+                }
+            }
+        }
         self.in_chain_expr = prev_chain;
         // Note: JS/TS `String.prototype.substring(start, end)` clamps negative indices to `0`
         // (ECMAScript §22.1.3.25) and never slices from the end like `slice(0, -1)`.
@@ -2322,7 +3286,7 @@ impl TsLowerCtx<'_> {
                 callee: callee.clone(),
                 receiver,
                 args: args.clone(),
-                kwargs: Vec::new(),
+                kwargs: call_kwargs,
                 effect_in: self.effect,
             },
             line,
@@ -2357,7 +3321,10 @@ impl TsLowerCtx<'_> {
                         line,
                         &self.path_conds,
                     );
-                    if matches!(self.func.node(prev).op, RvsdgOp::Const(ConstVal::Null)) {
+                    if matches!(
+                        self.func.node(prev).op,
+                        RvsdgOp::Const(ConstVal::Null | ConstVal::Undefined)
+                    ) {
                         env.insert(mname, dyn_val);
                     } else {
                         let cond = self.func.push_node(
@@ -2435,7 +3402,7 @@ impl TsLowerCtx<'_> {
             );
             let null_val =
                 self.func
-                    .push_node(RvsdgOp::Const(ConstVal::Null), line, &self.path_conds);
+                    .push_node(RvsdgOp::Const(ConstVal::Undefined), line, &self.path_conds);
             return self.func.push_node(
                 RvsdgOp::Gamma {
                     cond,
@@ -2449,6 +3416,32 @@ impl TsLowerCtx<'_> {
             );
         }
         call_id
+    }
+
+    fn widen_ts_loop_assigned_consts(
+        &mut self,
+        stmts: &[Statement<'_>],
+        update: Option<&Expression<'_>>,
+        line: usize,
+        env: &mut HashMap<String, NodeId>,
+    ) {
+        let mut assigned = std::collections::BTreeSet::new();
+        collect_ts_assigned_idents(stmts, &mut assigned);
+        if let Some(upd) = update {
+            collect_ts_assigned_idents_in_expr(upd, &mut assigned);
+        }
+        for name in assigned {
+            if let Some(&prev) = env.get(&name)
+                && matches!(self.func.node(prev).op, RvsdgOp::Const(_))
+            {
+                let widened = self.func.push_node(
+                    RvsdgOp::Unknown(format!("loop_var:{name}")),
+                    line,
+                    &self.path_conds,
+                );
+                env.insert(name, widened);
+            }
+        }
     }
 
     fn widen_closure_mutations(
@@ -2498,19 +3491,21 @@ impl TsLowerCtx<'_> {
         let Some((mut acc_env, mut acc_eff)) = iter.next() else {
             return;
         };
-        for (branch_idx, (b_env, b_eff)) in iter.enumerate() {
-            // Give each merged switch/try branch its own distinct branch predicate so CSC's
-            // dominating-guard rule never collapses distinct switch cases into case 0!
-            let idx_const = self.func.push_node(
-                RvsdgOp::Const(ConstVal::Int(branch_idx as i64)),
+        for (b_env, b_eff) in iter {
+            // Give each merge step a globally unique opaque predicate tied to `base_cond` (for
+            // control-dependence / S2 `param_interferes`) via `BinOp::Other` so neither outer
+            // guards on `disc` (e.g. `if (k > 5)`) nor nested switches/labels can collapse or
+            // erase surviving branches under `resolve_fact_under_path` / `same_pure_cond`!
+            let tag = self.func.push_node(
+                RvsdgOp::Unknown(format!("branch_merge_{}", self.func.nodes.len())),
                 line,
                 &self.path_conds,
             );
             let cond = self.func.push_node(
                 RvsdgOp::Binary {
-                    op: BinOp::Eq,
+                    op: BinOp::Other,
                     lhs: base_cond,
-                    rhs: idx_const,
+                    rhs: tag,
                 },
                 line,
                 &self.path_conds,
@@ -2577,53 +3572,112 @@ impl TsLowerCtx<'_> {
         let saved_pcs = self.path_conds.len();
         let mut has_default = false;
         let mut surviving: Vec<(HashMap<String, NodeId>, NodeId)> = Vec::new();
-        let mut fallthrough_env: Option<HashMap<String, NodeId>> = None;
+        let mut fallthrough_env: Option<(HashMap<String, NodeId>, NodeId)> = None;
+        let mut prior_case_guards: Vec<NodeId> = Vec::new();
+        let total_cases = sw.cases.len();
 
-        for (idx, case) in sw.cases.iter().enumerate() {
+        for (case_idx, case) in sw.cases.iter().enumerate() {
             let cline = self.line_of(case.span);
-            let rhs_node = if let Some(test) = &case.test {
-                self.lower_expr(test, env)
+            let is_fallthrough = fallthrough_env.is_some();
+            let (guard, is_concrete_case) = if let Some(test) = &case.test {
+                let rhs_node = self.lower_expr(test, env);
+                let g = if ts_expr_is_null_literal(test) {
+                    self.func.push_node(
+                        RvsdgOp::Unary {
+                            op: UnOp::IsStrictNull,
+                            arg: disc,
+                        },
+                        cline,
+                        &self.path_conds,
+                    )
+                } else if ts_expr_is_undefined_ident(test) {
+                    self.func.push_node(
+                        RvsdgOp::Unary {
+                            op: UnOp::IsUndefined,
+                            arg: disc,
+                        },
+                        cline,
+                        &self.path_conds,
+                    )
+                } else {
+                    self.func.push_node(
+                        RvsdgOp::Binary {
+                            op: BinOp::Eq,
+                            lhs: disc,
+                            rhs: rhs_node,
+                        },
+                        cline,
+                        &self.path_conds,
+                    )
+                };
+                (g, true)
             } else {
                 has_default = true;
-                self.func.push_node(
-                    RvsdgOp::Const(ConstVal::Int(idx as i64)),
-                    cline,
-                    &self.path_conds,
+                (
+                    self.func.push_node(
+                        RvsdgOp::Unknown("switch_default".into()),
+                        cline,
+                        &self.path_conds,
+                    ),
+                    false,
                 )
             };
-            let guard = self.func.push_node(
-                RvsdgOp::Binary {
-                    op: BinOp::Eq,
-                    lhs: disc,
-                    rhs: rhs_node,
-                },
-                cline,
-                &self.path_conds,
-            );
-            self.path_conds.push(PathCond {
-                cond: guard,
-                negated: false,
-            });
-            let mut case_env = fallthrough_env.take().unwrap_or_else(|| pre_env.clone());
+            if !is_fallthrough {
+                for &pg in &prior_case_guards {
+                    self.path_conds.push(PathCond {
+                        cond: pg,
+                        negated: true,
+                    });
+                }
+                self.path_conds.push(PathCond {
+                    cond: guard,
+                    negated: false,
+                });
+            }
+            let mut case_env = if let Some((ft_env, ft_eff)) = fallthrough_env.take() {
+                if ft_env == pre_env {
+                    ft_env
+                } else {
+                    let mut merged = pre_env.clone();
+                    self.merge_branch_envs(
+                        vec![(pre_env.clone(), pre_eff), (ft_env, ft_eff)],
+                        guard,
+                        cline,
+                        &mut merged,
+                    );
+                    merged
+                }
+            } else {
+                pre_env.clone()
+            };
             self.effect = pre_eff;
+            // Push an unlabeled switch break frame so every `break;` (whether top-level, inside
+            // `{ ... break; }`, or inside `if (cond) { x = v; break; }`) records its exact env!
+            self.break_targets.push(TsBreakTarget {
+                label: None,
+                collect: true,
+                exits: Vec::new(),
+            });
             self.lower_stmts(&case.consequent, &mut case_env);
+            let case_exits = self
+                .break_targets
+                .pop()
+                .map(|f| f.exits)
+                .unwrap_or_default();
             let case_eff = self.effect;
             self.path_conds.truncate(saved_pcs);
 
-            let exits_fn = case.consequent.last().is_some_and(ts_stmt_exits_function);
-            let breaks = case
-                .consequent
-                .last()
-                .is_some_and(|s| matches!(s, Statement::BreakStatement(_)));
-            if exits_fn {
-                // Return/throw case does not flow past switch.
-            } else if case.consequent.is_empty() {
-                fallthrough_env = Some(case_env);
-            } else if breaks {
-                surviving.push((case_env, case_eff));
-            } else {
-                surviving.push((case_env.clone(), case_eff));
-                fallthrough_env = Some(case_env);
+            surviving.extend(case_exits);
+            let terminates = case.consequent.iter().any(ts_stmt_terminates);
+            if !terminates {
+                if case_idx + 1 == total_cases {
+                    surviving.push((case_env, case_eff));
+                } else {
+                    fallthrough_env = Some((case_env, case_eff));
+                }
+            }
+            if is_concrete_case {
+                prior_case_guards.push(guard);
             }
         }
         if !has_default {
@@ -2750,16 +3804,117 @@ fn collect_ts_read_idents(stmts: &[Statement<'_>], out: &mut std::collections::B
     use oxc_ast::Visit;
     struct ReadFinder<'a> {
         out: &'a mut std::collections::BTreeSet<String>,
+        depth: u16,
     }
     impl<'a> Visit<'a> for ReadFinder<'_> {
+        fn visit_statement(&mut self, stmt: &Statement<'a>) {
+            if self.depth >= MAX_LOWER_DEPTH {
+                return;
+            }
+            self.depth += 1;
+            walk::walk_statement(self, stmt);
+            self.depth -= 1;
+        }
+        fn visit_expression(&mut self, expr: &Expression<'a>) {
+            if self.depth >= MAX_LOWER_DEPTH {
+                return;
+            }
+            self.depth += 1;
+            walk::walk_expression(self, expr);
+            self.depth -= 1;
+        }
+        fn visit_assignment_target(&mut self, target: &AssignmentTarget<'a>) {
+            if self.depth >= MAX_LOWER_DEPTH {
+                return;
+            }
+            self.depth += 1;
+            walk::walk_assignment_target(self, target);
+            self.depth -= 1;
+        }
+        fn visit_binding_pattern(&mut self, pat: &oxc_ast::ast::BindingPattern<'a>) {
+            if self.depth >= MAX_LOWER_DEPTH {
+                return;
+            }
+            self.depth += 1;
+            walk::walk_binding_pattern(self, pat);
+            self.depth -= 1;
+        }
+        fn visit_ts_type(&mut self, ty: &TSType<'a>) {
+            if self.depth >= MAX_LOWER_DEPTH {
+                return;
+            }
+            self.depth += 1;
+            walk::walk_ts_type(self, ty);
+            self.depth -= 1;
+        }
         fn visit_identifier_reference(&mut self, id: &oxc_ast::ast::IdentifierReference<'a>) {
             self.out.insert(id.name.to_string());
         }
     }
-    let mut finder = ReadFinder { out };
+    let mut finder = ReadFinder { out, depth: 0 };
     for s in stmts {
         finder.visit_statement(s);
     }
+}
+
+fn collect_ts_assigned_idents_in_expr(
+    expr: &Expression<'_>,
+    out: &mut std::collections::BTreeSet<String>,
+) {
+    use oxc_ast::Visit;
+    struct AssignExprFinder<'a> {
+        out: &'a mut std::collections::BTreeSet<String>,
+        depth: u16,
+    }
+    impl<'a> Visit<'a> for AssignExprFinder<'_> {
+        fn visit_statement(&mut self, stmt: &Statement<'a>) {
+            if self.depth >= MAX_LOWER_DEPTH {
+                return;
+            }
+            self.depth += 1;
+            walk::walk_statement(self, stmt);
+            self.depth -= 1;
+        }
+        fn visit_expression(&mut self, expr: &Expression<'a>) {
+            if self.depth >= MAX_LOWER_DEPTH {
+                return;
+            }
+            self.depth += 1;
+            walk::walk_expression(self, expr);
+            self.depth -= 1;
+        }
+        fn visit_assignment_target(&mut self, target: &AssignmentTarget<'a>) {
+            if self.depth >= MAX_LOWER_DEPTH {
+                return;
+            }
+            self.depth += 1;
+            if let AssignmentTarget::AssignmentTargetIdentifier(id) = target {
+                self.out.insert(id.name.to_string());
+            }
+            oxc_ast::visit::walk::walk_assignment_target(self, target);
+            self.depth -= 1;
+        }
+        fn visit_binding_pattern(&mut self, pat: &oxc_ast::ast::BindingPattern<'a>) {
+            if self.depth >= MAX_LOWER_DEPTH {
+                return;
+            }
+            self.depth += 1;
+            walk::walk_binding_pattern(self, pat);
+            self.depth -= 1;
+        }
+        fn visit_ts_type(&mut self, _ty: &TSType<'a>) {}
+        fn visit_simple_assignment_target(
+            &mut self,
+            target: &oxc_ast::ast::SimpleAssignmentTarget<'a>,
+        ) {
+            if let oxc_ast::ast::SimpleAssignmentTarget::AssignmentTargetIdentifier(id) = target {
+                self.out.insert(id.name.to_string());
+            }
+            oxc_ast::visit::walk::walk_simple_assignment_target(self, target);
+        }
+    }
+    let mut finder = AssignExprFinder { out, depth: 0 };
+    finder.visit_expression(expr);
 }
 
 fn collect_ts_assigned_idents(
@@ -2769,16 +3924,56 @@ fn collect_ts_assigned_idents(
     use oxc_ast::Visit;
     struct AssignFinder<'a> {
         out: &'a mut std::collections::BTreeSet<String>,
+        depth: u16,
     }
     impl<'a> Visit<'a> for AssignFinder<'_> {
+        fn visit_statement(&mut self, stmt: &Statement<'a>) {
+            if self.depth >= MAX_LOWER_DEPTH {
+                return;
+            }
+            self.depth += 1;
+            walk::walk_statement(self, stmt);
+            self.depth -= 1;
+        }
+        fn visit_expression(&mut self, expr: &Expression<'a>) {
+            if self.depth >= MAX_LOWER_DEPTH {
+                return;
+            }
+            self.depth += 1;
+            walk::walk_expression(self, expr);
+            self.depth -= 1;
+        }
         fn visit_assignment_target(&mut self, target: &AssignmentTarget<'a>) {
+            if self.depth >= MAX_LOWER_DEPTH {
+                return;
+            }
+            self.depth += 1;
             if let AssignmentTarget::AssignmentTargetIdentifier(id) = target {
                 self.out.insert(id.name.to_string());
             }
             oxc_ast::visit::walk::walk_assignment_target(self, target);
+            self.depth -= 1;
+        }
+        fn visit_binding_pattern(&mut self, pat: &oxc_ast::ast::BindingPattern<'a>) {
+            if self.depth >= MAX_LOWER_DEPTH {
+                return;
+            }
+            self.depth += 1;
+            walk::walk_binding_pattern(self, pat);
+            self.depth -= 1;
+        }
+        fn visit_ts_type(&mut self, _ty: &TSType<'a>) {}
+        fn visit_simple_assignment_target(
+            &mut self,
+            target: &oxc_ast::ast::SimpleAssignmentTarget<'a>,
+        ) {
+            if let oxc_ast::ast::SimpleAssignmentTarget::AssignmentTargetIdentifier(id) = target {
+                self.out.insert(id.name.to_string());
+            }
+            oxc_ast::visit::walk::walk_simple_assignment_target(self, target);
         }
     }
-    let mut finder = AssignFinder { out };
+    let mut finder = AssignFinder { out, depth: 0 };
     for s in stmts {
         finder.visit_statement(s);
     }
@@ -2818,23 +4013,171 @@ fn ts_is_process_exit_call(stmt: &Statement<'_>) -> bool {
         )
 }
 
-fn ts_stmt_exits_function(stmt: &Statement<'_>) -> bool {
+fn ts_stmt_may_break_label(stmt: &Statement<'_>, label: &str, depth: u8) -> bool {
+    if depth > 24 {
+        return true;
+    }
+    match stmt {
+        Statement::BreakStatement(b) => b.label.as_ref().is_some_and(|l| l.name.as_str() == label),
+        Statement::BlockStatement(b) => b
+            .body
+            .iter()
+            .any(|s| ts_stmt_may_break_label(s, label, depth + 1)),
+        Statement::IfStatement(i) => {
+            ts_stmt_may_break_label(&i.consequent, label, depth + 1)
+                || i.alternate
+                    .as_ref()
+                    .is_some_and(|a| ts_stmt_may_break_label(a, label, depth + 1))
+        }
+        Statement::LabeledStatement(ls) => ts_stmt_may_break_label(&ls.body, label, depth + 1),
+        Statement::WhileStatement(w) => ts_stmt_may_break_label(&w.body, label, depth + 1),
+        Statement::DoWhileStatement(dw) => ts_stmt_may_break_label(&dw.body, label, depth + 1),
+        Statement::ForStatement(f) => ts_stmt_may_break_label(&f.body, label, depth + 1),
+        Statement::ForInStatement(f) => ts_stmt_may_break_label(&f.body, label, depth + 1),
+        Statement::ForOfStatement(f) => ts_stmt_may_break_label(&f.body, label, depth + 1),
+        Statement::WithStatement(w) => ts_stmt_may_break_label(&w.body, label, depth + 1),
+        Statement::SwitchStatement(sw) => sw.cases.iter().any(|c| {
+            c.consequent
+                .iter()
+                .any(|s| ts_stmt_may_break_label(s, label, depth + 1))
+        }),
+        Statement::TryStatement(t) => {
+            t.block
+                .body
+                .iter()
+                .any(|s| ts_stmt_may_break_label(s, label, depth + 1))
+                || t.handler.as_ref().is_some_and(|h| {
+                    h.body
+                        .body
+                        .iter()
+                        .any(|s| ts_stmt_may_break_label(s, label, depth + 1))
+                })
+                || t.finalizer.as_ref().is_some_and(|fin| {
+                    fin.body
+                        .iter()
+                        .any(|s| ts_stmt_may_break_label(s, label, depth + 1))
+                })
+        }
+        _ => false,
+    }
+}
+
+/// True iff `stmt` contains an unlabeled `break;` targeting an enclosing `switch`/loop
+/// (does not descend into inner loops or inner `switch` statements that capture unlabeled `break`).
+fn ts_stmt_may_break_unlabeled(stmt: &Statement<'_>, depth: u8) -> bool {
+    if depth > 24 {
+        return true;
+    }
+    match stmt {
+        Statement::BreakStatement(b) => b.label.is_none(),
+        Statement::BlockStatement(b) => b
+            .body
+            .iter()
+            .any(|s| ts_stmt_may_break_unlabeled(s, depth + 1)),
+        Statement::IfStatement(i) => {
+            ts_stmt_may_break_unlabeled(&i.consequent, depth + 1)
+                || i.alternate
+                    .as_ref()
+                    .is_some_and(|a| ts_stmt_may_break_unlabeled(a, depth + 1))
+        }
+        Statement::LabeledStatement(ls) => ts_stmt_may_break_unlabeled(&ls.body, depth + 1),
+        Statement::WithStatement(w) => ts_stmt_may_break_unlabeled(&w.body, depth + 1),
+        Statement::TryStatement(t) => {
+            t.block
+                .body
+                .iter()
+                .any(|s| ts_stmt_may_break_unlabeled(s, depth + 1))
+                || t.handler.as_ref().is_some_and(|h| {
+                    h.body
+                        .body
+                        .iter()
+                        .any(|s| ts_stmt_may_break_unlabeled(s, depth + 1))
+                })
+                || t.finalizer.as_ref().is_some_and(|fin| {
+                    fin.body
+                        .iter()
+                        .any(|s| ts_stmt_may_break_unlabeled(s, depth + 1))
+                })
+        }
+        _ => false,
+    }
+}
+
+fn ts_stmts_exit_function(stmts: &[Statement<'_>], depth: u8) -> bool {
+    for s in stmts {
+        if ts_stmt_exits_function_rec(s, depth + 1) {
+            return true;
+        }
+        if ts_stmt_may_break_unlabeled(s, 0) {
+            return false;
+        }
+    }
+    false
+}
+
+fn ts_stmt_exits_function_rec(stmt: &Statement<'_>, depth: u8) -> bool {
+    if depth > 16 {
+        return false;
+    }
     match stmt {
         Statement::ReturnStatement(_) | Statement::ThrowStatement(_) => true,
-        Statement::BlockStatement(b) => b.body.last().is_some_and(ts_stmt_exits_function),
+        Statement::BlockStatement(b) => ts_stmts_exit_function(&b.body, depth),
+        Statement::IfStatement(i) => i.alternate.as_ref().is_some_and(|alt| {
+            ts_stmt_exits_function_rec(&i.consequent, depth + 1)
+                && ts_stmt_exits_function_rec(alt, depth + 1)
+        }),
+        Statement::LabeledStatement(ls) => {
+            !ts_stmt_may_break_label(&ls.body, ls.label.name.as_str(), 0)
+                && ts_stmt_exits_function_rec(&ls.body, depth + 1)
+        }
+        Statement::TryStatement(t) => {
+            t.finalizer
+                .as_ref()
+                .is_some_and(|fin| ts_stmts_exit_function(&fin.body, depth))
+                || (ts_stmts_exit_function(&t.block.body, depth)
+                    && t.handler
+                        .as_ref()
+                        .is_none_or(|h| ts_stmts_exit_function(&h.body.body, depth)))
+        }
         _ => ts_is_process_exit_call(stmt),
     }
 }
 
+fn ts_stmt_exits_function(stmt: &Statement<'_>) -> bool {
+    ts_stmt_exits_function_rec(stmt, 0)
+}
+
 fn ts_stmt_terminates(stmt: &Statement<'_>) -> bool {
-    match stmt {
-        Statement::ReturnStatement(_)
-        | Statement::ThrowStatement(_)
-        | Statement::ContinueStatement(_)
-        | Statement::BreakStatement(_) => true,
-        Statement::BlockStatement(b) => b.body.last().is_some_and(ts_stmt_terminates),
-        _ => ts_is_process_exit_call(stmt),
+    fn rec(stmt: &Statement<'_>, depth: u8, allow_break: bool) -> bool {
+        if depth > 16 {
+            return false;
+        }
+        match stmt {
+            Statement::ReturnStatement(_) | Statement::ThrowStatement(_) => true,
+            Statement::ContinueStatement(_) | Statement::BreakStatement(_) => allow_break,
+            Statement::BlockStatement(b) => b.body.iter().any(|s| rec(s, depth + 1, allow_break)),
+            Statement::IfStatement(i) => i.alternate.as_ref().is_some_and(|alt| {
+                rec(&i.consequent, depth + 1, allow_break) && rec(alt, depth + 1, allow_break)
+            }),
+            // A `break label;` inside a labeled block exits only the labeled block, not the
+            // enclosing `if` statement — even when followed by a later `return`!
+            Statement::LabeledStatement(ls) => {
+                !ts_stmt_may_break_label(&ls.body, ls.label.name.as_str(), 0)
+                    && rec(&ls.body, depth + 1, false)
+            }
+            Statement::TryStatement(t) => {
+                t.finalizer
+                    .as_ref()
+                    .is_some_and(|fin| fin.body.iter().any(|s| rec(s, depth + 1, allow_break)))
+                    || (t.block.body.iter().any(|s| rec(s, depth + 1, allow_break))
+                        && t.handler.as_ref().is_none_or(|h| {
+                            h.body.body.iter().any(|s| rec(s, depth + 1, allow_break))
+                        }))
+            }
+            _ => ts_is_process_exit_call(stmt),
+        }
     }
+    rec(stmt, 0, true)
 }
 
 fn ts_catch_is_broad_and_silent(stmts: &[Statement<'_>]) -> bool {
@@ -2851,6 +4194,7 @@ fn ts_catch_is_broad_and_silent(stmts: &[Statement<'_>]) -> bool {
                 matches!(
                     eval_simple_ts_const(e),
                     ConstVal::Null
+                        | ConstVal::Undefined
                         | ConstVal::Bool(false)
                         | ConstVal::EmptyList
                         | ConstVal::EmptyObj
@@ -2899,4 +4243,82 @@ fn is_pure_ts_builtin(name: &str) -> bool {
             | "floor"
             | "ceil"
     )
+}
+
+struct ThisFieldMutFinder<'a> {
+    out: &'a mut std::collections::HashSet<String>,
+    depth: u16,
+}
+
+impl<'a> Visit<'a> for ThisFieldMutFinder<'_> {
+    fn visit_statement(&mut self, stmt: &Statement<'a>) {
+        if self.depth >= MAX_LOWER_DEPTH {
+            return;
+        }
+        self.depth += 1;
+        walk::walk_statement(self, stmt);
+        self.depth -= 1;
+    }
+
+    fn visit_expression(&mut self, expr: &Expression<'a>) {
+        if self.depth >= MAX_LOWER_DEPTH {
+            return;
+        }
+        self.depth += 1;
+        walk::walk_expression(self, expr);
+        self.depth -= 1;
+    }
+
+    fn visit_assignment_target(&mut self, target: &AssignmentTarget<'a>) {
+        if self.depth >= MAX_LOWER_DEPTH {
+            return;
+        }
+        self.depth += 1;
+        if let AssignmentTarget::StaticMemberExpression(sm) = target
+            && matches!(sm.object, Expression::ThisExpression(_))
+        {
+            self.out.insert(sm.property.name.to_string());
+        }
+        walk::walk_assignment_target(self, target);
+        self.depth -= 1;
+    }
+
+    fn visit_binding_pattern(&mut self, pat: &oxc_ast::ast::BindingPattern<'a>) {
+        if self.depth >= MAX_LOWER_DEPTH {
+            return;
+        }
+        self.depth += 1;
+        walk::walk_binding_pattern(self, pat);
+        self.depth -= 1;
+    }
+
+    fn visit_ts_type(&mut self, _ty: &TSType<'a>) {}
+
+    fn visit_unary_expression(&mut self, expr: &oxc_ast::ast::UnaryExpression<'a>) {
+        if expr.operator == UnaryOperator::Delete
+            && let Expression::StaticMemberExpression(sm) = expr.argument.without_parenthesized()
+            && matches!(sm.object, Expression::ThisExpression(_))
+        {
+            self.out.insert(sm.property.name.to_string());
+        }
+        walk::walk_unary_expression(self, expr);
+    }
+}
+
+fn collect_ts_this_assigned_fields_in_stmts(
+    stmts: &[Statement<'_>],
+    out: &mut std::collections::HashSet<String>,
+) {
+    let mut finder = ThisFieldMutFinder { out, depth: 0 };
+    for s in stmts {
+        finder.visit_statement(s);
+    }
+}
+
+fn collect_ts_this_assigned_fields_in_expr(
+    expr: &Expression<'_>,
+    out: &mut std::collections::HashSet<String>,
+) {
+    let mut finder = ThisFieldMutFinder { out, depth: 0 };
+    finder.visit_expression(expr);
 }

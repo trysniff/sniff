@@ -7,11 +7,12 @@ The archive contains the executable, manifest, dependency inventory, install
 instructions, and license notices. Candidate names contain the source commit
 so an unreleased build cannot be confused with the published crate version.
 
-Pull requests that change the workflow or packaging tools build unsigned
-previews. A manual run on `main` additionally creates GitHub attestations for
-the six archives and manifest sidecars after every native build and extracted
-binary smoke test succeeds. The workflow does not create a release or publish
-a crate. Final release qualification is a separate step.
+The workflow runs via manual `workflow_dispatch`. A manual run on `main`
+additionally creates GitHub attestations for the six archives and manifest
+sidecars after every native build and extracted binary smoke test succeeds.
+Manual runs on other branches build unsigned previews. The workflow does not
+create a release or publish a crate. Final release qualification is a separate
+step.
 
 Download the artifact for your architecture from its Actions run. Verify its
 GitHub attestation, then verify and extract it using the source commit's tool:
@@ -42,7 +43,8 @@ checksums from `Cargo.lock`. It includes an executable file checksum. It is a
 source dependency inventory, not a complete inventory of libraries linked into
 the binary. `manifest.json` also records the lockfile hash and `rustc -vV`.
 
-Offline smoke checks execute `--version`, `--help`, `--estimate`, and `status`
-from the extracted archive in a temporary fixture outside the source checkout.
-They remove Sniff/provider environment configuration and disable dotenv loading
-for the estimate. They do not contact a model or run a review.
+Offline smoke checks execute `--version`, `--help`, `--skip-dotenv doctor`,
+and `--skip-dotenv --offline` from the extracted archive in a temporary fixture
+outside the source checkout. They remove Sniff/provider environment
+configuration and disable dotenv loading. They do not contact a model or run an
+online review.

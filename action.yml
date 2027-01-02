@@ -35,11 +35,15 @@ inputs:
     required: false
     default: ""
   endpoint:
-    description: Optional OpenAI-compatible chat completions base URL
+    description: >-
+      Optional OpenAI-compatible chat completions base URL (requires setting
+      model explicitly for non-default endpoints)
     required: false
     default: ""
   model:
-    description: Optional model name override for online verification
+    description: >-
+      Optional model name override for online verification (required whenever a
+      custom endpoint is configured)
     required: false
     default: ""
   max_queries:
@@ -71,7 +75,7 @@ inputs:
 
 outputs:
   findings_count:
-    description: Number of verified new/grown findings reported
+    description: Number of new/grown findings reported (unverified in offline mode)
     value: ${{ steps.sweep.outputs.findings_count }}
   since_rev:
     description: Resolved baseline git SHA used for --since
@@ -80,7 +84,7 @@ outputs:
     description: Path to the JSON report produced by sniff
     value: ${{ steps.sweep.outputs.report_path }}
   status:
-    description: "Sweep outcome: clean, findings, or skipped"
+    description: "Sweep outcome: clean, findings, incomplete, or skipped"
     value: ${{ steps.sweep.outputs.status }}
 
 runs:
@@ -90,8 +94,13 @@ runs:
       shell: bash
       env:
         SNIFF_ACTION_SINCE: ${{ inputs.since }}
+        SNIFF_ACTION_BINARY_INPUT: ${{ inputs.binary_path }}
       run: |
         set -euo pipefail
+        if [ -n "${SNIFF_ACTION_BINARY_INPUT}" ] && [ -z "${SNIFF_ACTION_BINARY_INPUT//[[:space:]]/}" ]; then
+          echo "::error::binary_path must not be whitespace-only."
+          exit 1
+        fi
         if [ -z "${SNIFF_ACTION_SINCE// /}" ] \
           && [ "${GITHUB_EVENT_NAME:-}" != "pull_request" ] \
           && [ "${GITHUB_EVENT_NAME:-}" != "pull_request_target" ] \
@@ -104,15 +113,22 @@ runs:
       id: prebuilt
       if: inputs.binary_path == ''
       shell: bash
+      working-directory: ${{ github.action_path }}
       env:
         ACTION_REF: ${{ github.action_ref }}
         ACTION_REPO: ${{ github.action_repository }}
+        GH_TOKEN: ${{ inputs.github_token }}
       run: |
         set -euo pipefail
+        if command -v python3 >/dev/null 2>&1 && python3 --version >/dev/null 2>&1; then
+          PYTHON=python3
+        else
+          PYTHON=python
+        fi
         dest_dir="${RUNNER_TEMP}/sniff-prebuilt"
         repo="${ACTION_REPO:-trysniff/sniff}"
         set +e
-        bin_path="$(python3 "${GITHUB_ACTION_PATH}/tools/action/download_binary.py" \
+        bin_path="$("$PYTHON" -I "${GITHUB_ACTION_PATH}/tools/action/download_binary.py" \
           --tag "${ACTION_REF:-}" \
           --runner-os "${RUNNER_OS}" \
           --runner-arch "${RUNNER_ARCH}" \
@@ -134,15 +150,34 @@ runs:
       id: bin-cache-key
       if: inputs.binary_path == '' && steps.prebuilt.outputs.downloaded != 'true'
       shell: bash
+      working-directory: ${{ github.action_path }}
       run: |
         set -euo pipefail
-        lock_hash="$(python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest()[:12])' "${GITHUB_ACTION_PATH}/Cargo.lock")"
-        src_hash="$(git -C "${GITHUB_ACTION_PATH}" rev-parse --short HEAD 2>/dev/null || echo "local")"
+        if command -v python3 >/dev/null 2>&1 && python3 --version >/dev/null 2>&1; then
+          PYTHON=python3
+        else
+          PYTHON=python
+        fi
+        rustc_ver="$(rustc -vV 2>/dev/null || true)"
+        src_hash="$("$PYTHON" -I -c '
+        import hashlib, pathlib, platform, sys
+        root = pathlib.Path(sys.argv[1])
+        h = hashlib.sha256()
+        h.update(f"libc={platform.libc_ver()}\0img={sys.argv[2]}\0rustc={sys.argv[3]}\0".encode("utf-8"))
+        files = [root / "Cargo.toml", root / "Cargo.lock"] + sorted((root / "src").rglob("*.rs"))
+        for p in files:
+            if p.is_file():
+                h.update(p.relative_to(root).as_posix().encode("utf-8"))
+                h.update(b"\0")
+                h.update(p.read_bytes())
+                h.update(b"\0")
+        print(h.hexdigest()[:16])
+        ' "${GITHUB_ACTION_PATH}" "${ImageOS:-}" "${rustc_ver}")"
         exe="sniff"
         if [ "${RUNNER_OS}" = "Windows" ]; then
           exe="sniff.exe"
         fi
-        echo "key=sniff-bin-${RUNNER_OS}-${RUNNER_ARCH}-${src_hash}-${lock_hash}" >> "$GITHUB_OUTPUT"
+        echo "key=sniff-bin-${RUNNER_OS}-${RUNNER_ARCH}-${src_hash}" >> "$GITHUB_OUTPUT"
         echo "bin_dir=${RUNNER_TEMP}/sniff-bin" >> "$GITHUB_OUTPUT"
         echo "bin_path=${RUNNER_TEMP}/sniff-bin/${exe}" >> "$GITHUB_OUTPUT"
 
@@ -157,19 +192,48 @@ runs:
     - name: Build Sniff binary on cache miss (source fallback)
       if: inputs.binary_path == '' && steps.prebuilt.outputs.downloaded != 'true' && steps.restore-bin.outputs.cache-hit != 'true'
       shell: bash
+      working-directory: ${{ github.action_path }}
+      env:
+        SNIFF_BIN_DIR: ${{ steps.bin-cache-key.outputs.bin_dir }}
+        SNIFF_BIN_PATH: ${{ steps.bin-cache-key.outputs.bin_path }}
       run: |
         set -euo pipefail
         if ! command -v cargo >/dev/null 2>&1; then
           echo "::error::cargo is not installed. Pin a release tag (e.g. uses: trysniff/sniff@v0.5.3) to use prebuilt binaries, or install Rust with dtolnay/rust-toolchain."
           exit 1
         fi
-        mkdir -p "${{ steps.bin-cache-key.outputs.bin_dir }}"
-        cargo build --release --locked --manifest-path "${GITHUB_ACTION_PATH}/Cargo.toml" --bin sniff
+        unset RUSTFLAGS CARGO_ENCODED_RUSTFLAGS CARGO_BUILD_RUSTC_WRAPPER CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER CARGO_BUILD_RUSTC CARGO_BUILD_TARGET RUSTC_WRAPPER RUSTC RUSTC_WORKSPACE_WRAPPER CARGO_BUILD_RUSTFLAGS
+        if [ -n "${CARGO_HOME:-}" ] && [ -n "${GITHUB_WORKSPACE:-}" ]; then
+          ch_norm="$(printf '%s' "${CARGO_HOME}" | tr '\\' '/')"
+          ws_norm="$(printf '%s' "${GITHUB_WORKSPACE}" | tr '\\' '/')"
+          if [ "${RUNNER_OS:-}" = "Windows" ]; then
+            ch_norm="$(printf '%s' "${ch_norm}" | tr '[:upper:]' '[:lower:]')"
+            ws_norm="$(printf '%s' "${ws_norm}" | tr '[:upper:]' '[:lower:]')"
+          fi
+          while [ "${ws_norm}" != "/" ] && [ "${ws_norm%/}" != "${ws_norm}" ]; do
+            ws_norm="${ws_norm%/}"
+          done
+          case "${ch_norm}" in
+            "${ws_norm}"|"${ws_norm}/"*) unset CARGO_HOME ;;
+            /*|[A-Za-z]:/*) ;;
+            *) unset CARGO_HOME ;;
+          esac
+        fi
+        for var in $(compgen -e); do
+          case "$var" in
+            CARGO_TARGET_*_LINKER|CARGO_TARGET_*_RUNNER|CARGO_TARGET_*_RUSTFLAGS)
+              unset "$var"
+              ;;
+          esac
+        done
+        mkdir -p "${SNIFF_BIN_DIR}"
+        target_dir="${RUNNER_TEMP}/sniff-target"
+        cargo build --release --locked --manifest-path "${GITHUB_ACTION_PATH}/Cargo.toml" --target-dir "${target_dir}" --bin sniff
         exe="sniff"
         if [ "${RUNNER_OS}" = "Windows" ]; then
           exe="sniff.exe"
         fi
-        cp "${GITHUB_ACTION_PATH}/target/release/${exe}" "${{ steps.bin-cache-key.outputs.bin_path }}"
+        cp "${target_dir}/release/${exe}" "${SNIFF_BIN_PATH}"
 
     - name: Run Sniff --since sweep and publish digest
       id: sweep
@@ -190,4 +254,9 @@ runs:
         GITHUB_TOKEN: ${{ inputs.github_token }}
       run: |
         set -euo pipefail
-        python3 "${GITHUB_ACTION_PATH}/tools/action/run_digest.py"
+        if command -v python3 >/dev/null 2>&1 && python3 --version >/dev/null 2>&1; then
+          PYTHON=python3
+        else
+          PYTHON=python
+        fi
+        "$PYTHON" -I "${GITHUB_ACTION_PATH}/tools/action/run_digest.py"

@@ -9,7 +9,7 @@ labels: false-positive
 
 - Report path:
 - Method or file:
-- Tier: `Slop` or `Kinda Slop`
+- Tier: `CRITICAL`, `HIGH`, `MEDIUM`, `LOW`, or `UNVERIFIED`
 - Sniff version or commit:
 
 ## Why it is a false positive

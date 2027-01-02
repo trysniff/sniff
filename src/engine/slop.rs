@@ -31,6 +31,7 @@ pub(crate) enum SlopKind {
     WheelReinvention,
     DuplicatedKnowledge,
     ScatteredHelper,
+    RepeatedInlineBlock,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -58,6 +59,12 @@ impl StructuralSlopCandidate {
     /// newly introduced findings and grown clusters from pre-existing ones.
     pub(crate) fn canonical_delta_key(&self) -> String {
         if let Some(key) = &self.cluster_key {
+            if matches!(
+                self.kind,
+                SlopKind::ConstantPlumbedParam | SlopKind::DeadDefensiveBranch
+            ) {
+                return format!("{}::{}::{key}", self.primary_file, self.primary_function);
+            }
             return key.clone();
         }
         match self.kind {
@@ -143,30 +150,33 @@ pub(crate) fn analyze_cross_file_slop_with_sources(
     cone: &LocalConeIndex,
     sources: Option<&HashMap<String, String>>,
 ) -> Vec<StructuralSlopCandidate> {
-    // 1. Index every function by short name to distinguish uniquely-resolvable internal functions
-    //    from polymorphic method names shared across multiple classes (e.g. `parse`, `run`, `get`).
-    let mut funcs_by_name: HashMap<&str, Vec<(&str, &RvsdgFunction)>> = HashMap::new();
+    // 1. Index every function by (lang_family, short_name) to distinguish uniquely-resolvable
+    //    internal functions from polymorphic method names and prevent polyglot collisions.
+    let mut funcs_by_name: HashMap<(&'static str, &str), Vec<(&str, &RvsdgFunction)>> =
+        HashMap::new();
     let mut all_funcs: Vec<(&str, &RvsdgFunction)> = Vec::new();
     for (rel, ir) in &cone.files {
+        let lf = lang_family(&ir.language);
         for f in &ir.functions {
             funcs_by_name
-                .entry(f.name.as_str())
+                .entry((lf, f.name.as_str()))
                 .or_default()
                 .push((rel.as_str(), f));
             all_funcs.push((rel.as_str(), f));
         }
     }
 
-    // 2. Collect every call site & first-class value reference (callbacks!) across the whole cone.
-    let mut calls_by_callee: HashMap<&str, Vec<CallSiteInfo<'_>>> = HashMap::new();
-    let mut referenced_as_value: HashSet<&str> = HashSet::new();
+    // 2. Collect every call site & first-class value reference (callbacks!) scoped by language family.
+    let mut calls_by_callee: HashMap<(&'static str, &str), Vec<CallSiteInfo<'_>>> = HashMap::new();
+    let mut referenced_as_value: HashSet<(&'static str, &str)> = HashSet::new();
 
     for (rel, ir) in &cone.files {
+        let lf = lang_family(&ir.language);
         for func in &ir.functions {
             for node in &func.nodes {
                 match &node.op {
                     RvsdgOp::Unknown(name) => {
-                        referenced_as_value.insert(name.as_str());
+                        referenced_as_value.insert((lf, name.as_str()));
                     }
                     RvsdgOp::Call {
                         callee,
@@ -187,7 +197,7 @@ pub(crate) fn analyze_cross_file_slop_with_sources(
                         }
                         let mut kwarg_consts = HashMap::new();
                         for (k, kid) in kwargs {
-                            if k == "**" || k == "_spread" {
+                            if k == "**" || k == "*" || k == "_spread" {
                                 has_spread_or_star = true;
                                 continue;
                             }
@@ -200,7 +210,7 @@ pub(crate) fn analyze_cross_file_slop_with_sources(
                             kwarg_consts.insert(k.clone(), cv);
                         }
                         calls_by_callee
-                            .entry(callee.as_str())
+                            .entry((lf, callee.as_str()))
                             .or_default()
                             .push(CallSiteInfo {
                                 caller_file: rel.as_str(),
@@ -246,17 +256,18 @@ pub(crate) fn analyze_cross_file_slop_with_sources(
 /// S1: Single-caller or chained pass-through indirection (`A -> B -> C`) where `B` performs
 /// zero branching, zero looping, zero throws, and forwards its arguments directly to `C`.
 fn detect_s1_pass_through_wrappers(
-    funcs_by_name: &HashMap<&str, Vec<(&str, &RvsdgFunction)>>,
-    calls_by_callee: &HashMap<&str, Vec<CallSiteInfo<'_>>>,
-    referenced_as_value: &HashSet<&str>,
+    funcs_by_name: &HashMap<(&'static str, &str), Vec<(&str, &RvsdgFunction)>>,
+    calls_by_callee: &HashMap<(&'static str, &str), Vec<CallSiteInfo<'_>>>,
+    referenced_as_value: &HashSet<(&'static str, &str)>,
 ) -> Vec<StructuralSlopCandidate> {
     let mut results = Vec::new();
-    // Pre-identify every trivial pass-through or field-repacking delegate `B -> C`.
-    let mut pass_through_target: HashMap<&str, (&str, &RvsdgFunction, String, usize, usize)> =
+    // Pre-identify every trivial pass-through or field-repacking delegate `B -> C` per language.
+    type PassThroughEntry<'a> = (&'a str, &'a RvsdgFunction, String, usize, usize);
+    let mut pass_through_target: HashMap<(&'static str, &str), PassThroughEntry<'_>> =
         HashMap::new();
 
-    for (&name, defs) in funcs_by_name {
-        if defs.len() != 1 || referenced_as_value.contains(name) {
+    for (&(lf, name), defs) in funcs_by_name {
+        if defs.len() != 1 || referenced_as_value.contains(&(lf, name)) {
             continue;
         }
         let (file, func) = defs[0];
@@ -267,16 +278,16 @@ fn detect_s1_pass_through_wrappers(
             extract_pass_through_target(func)
         {
             pass_through_target.insert(
-                name,
+                (lf, name),
                 (file, func, target_callee, forwarded_params, repacked_ops),
             );
         }
     }
 
-    for (&b_name, &(b_file, b_func, ref c_name, forwarded_params, repacked_ops)) in
+    for (&(lf, b_name), &(b_file, b_func, ref c_name, forwarded_params, repacked_ops)) in
         &pass_through_target
     {
-        let Some(callers) = calls_by_callee.get(b_name) else {
+        let Some(callers) = calls_by_callee.get(&(lf, b_name)) else {
             continue;
         };
         if callers.is_empty() {
@@ -290,7 +301,7 @@ fn detect_s1_pass_through_wrappers(
         // Case 1a: Multi-hop chain `B -> C -> D` where BOTH `B` and `C` are trivial pass-throughs
         // or pure field-repacking delegates (catches cross-file `service -> adapter -> repo` chains).
         // Skip multi-caller config builders (`distinct_callers > 2` with repacked config fields).
-        let is_chain = pass_through_target.contains_key(c_name.as_str())
+        let is_chain = pass_through_target.contains_key(&(lf, c_name.as_str()))
             && (repacked_ops == 0 || distinct_callers.len() <= 2);
         // Case 1b: Single-caller internal pass-through forwarding >= 3 parameters (or repacking >= 2 fields).
         let is_single_caller_internal = !b_func.is_exported
@@ -304,7 +315,8 @@ fn detect_s1_pass_through_wrappers(
 
         let first_caller = &callers[0];
         let (sec_file, sec_fn, sec_line, sec_end) = if is_chain
-            && let Some(&(c_file, c_func, _, _, _)) = pass_through_target.get(c_name.as_str())
+            && let Some(&(c_file, c_func, _, _, _)) =
+                pass_through_target.get(&(lf, c_name.as_str()))
         {
             (
                 Some(c_file.to_string()),
@@ -322,7 +334,7 @@ fn detect_s1_pass_through_wrappers(
         };
 
         let (proof_fact, binary_question, score) = if is_chain {
-            let d_name = &pass_through_target[c_name.as_str()].2;
+            let d_name = &pass_through_target[&(lf, c_name.as_str())].2;
             let repack_note = if repacked_ops > 0 {
                 format!(" (repacking {repacked_ops} field op(s))")
             } else {
@@ -406,9 +418,14 @@ fn extract_pass_through_target(func: &RvsdgFunction) -> Option<(String, usize, u
     let mut calls = Vec::new();
     let mut repacked_ops = 0usize;
     let mut injected_const_fields = 0usize;
+    let mut injected_const_args = 0usize;
     for n in &func.nodes {
         match &n.op {
-            RvsdgOp::Gamma { .. } | RvsdgOp::Theta { .. } | RvsdgOp::Effect { .. } => {
+            RvsdgOp::Gamma { .. }
+            | RvsdgOp::Theta { .. }
+            | RvsdgOp::Effect { .. }
+            | RvsdgOp::IndexGet { .. }
+            | RvsdgOp::Slice { .. } => {
                 return None;
             }
             RvsdgOp::Binary { .. } | RvsdgOp::Unary { .. } => return None,
@@ -429,14 +446,25 @@ fn extract_pass_through_target(func: &RvsdgFunction) -> Option<(String, usize, u
                 kwargs,
                 ..
             } => {
+                for &a in args {
+                    if matches!(func.node(a).op, RvsdgOp::Const(_)) {
+                        injected_const_args += 1;
+                    }
+                }
+                for (_, a) in kwargs {
+                    if matches!(func.node(*a).op, RvsdgOp::Const(_)) {
+                        injected_const_args += 1;
+                    }
+                }
                 calls.push((n.id, callee.clone(), args.len() + kwargs.len()));
             }
             _ => {}
         }
     }
-    // Helpers that inject >= 2 new literal configuration constants into packed objects are
-    // meaningful preset/config builders, not zero-transformation pass-through wrappers.
-    if injected_const_fields >= 2 {
+    // Helpers that inject literal constants directly into call arguments (`fetch(url, "GET")`)
+    // or >= 2 new literal configuration constants into packed objects are meaningful preset/config
+    // builders, not zero-transformation pass-through wrappers.
+    if injected_const_args >= 1 || injected_const_fields >= 2 {
         return None;
     }
     if calls.len() != 1 {
@@ -491,14 +519,16 @@ fn is_ignored_wrapper_name(name: &str) -> bool {
 fn detect_s2_constant_plumbed_params(
     cone: &LocalConeIndex,
     sources: Option<&HashMap<String, String>>,
-    funcs_by_name: &HashMap<&str, Vec<(&str, &RvsdgFunction)>>,
-    calls_by_callee: &HashMap<&str, Vec<CallSiteInfo<'_>>>,
-    referenced_as_value: &HashSet<&str>,
+    funcs_by_name: &HashMap<(&'static str, &str), Vec<(&str, &RvsdgFunction)>>,
+    calls_by_callee: &HashMap<(&'static str, &str), Vec<CallSiteInfo<'_>>>,
+    referenced_as_value: &HashSet<(&'static str, &str)>,
 ) -> Vec<StructuralSlopCandidate> {
     let mut results = Vec::new();
+    let mut const_candidates: Vec<S2ConstCheck<'_>> = Vec::new();
+    let mut syntactic_call_index: Option<SyntacticCallIndex<'_>> = None;
 
-    for (&name, defs) in funcs_by_name {
-        if defs.len() != 1 || referenced_as_value.contains(name) {
+    for (&(lf, name), defs) in funcs_by_name {
+        if defs.len() != 1 || referenced_as_value.contains(&(lf, name)) {
             continue;
         }
         let (file, func) = defs[0];
@@ -506,7 +536,7 @@ fn detect_s2_constant_plumbed_params(
         if func.is_exported || is_ignored_wrapper_name(&func.name) {
             continue;
         }
-        let Some(all_callers) = calls_by_callee.get(name) else {
+        let Some(all_callers) = calls_by_callee.get(&(lf, name)) else {
             continue;
         };
         let has_self = func.params.first().is_some_and(|&pid| {
@@ -542,6 +572,7 @@ fn detect_s2_constant_plumbed_params(
                 name: pname,
                 has_default,
                 default_val,
+                is_kwonly,
                 ..
             } = &func.node(pid).op
             else {
@@ -557,6 +588,8 @@ fn detect_s2_constant_plumbed_params(
             };
 
             // Check if EVERY call site passes the exact same constant (or omits a defaulted param)!
+            // Python keyword-only parameters (`def f(a, *args, flag=False)`) NEVER receive positional
+            // arguments — only match them via `kwarg_consts` or their default value.
             let mut observed_vals: Vec<ConstVal> = Vec::with_capacity(callers.len());
             let mut all_const = true;
             let mut all_omitted = true;
@@ -569,7 +602,7 @@ fn detect_s2_constant_plumbed_params(
                         all_const = false;
                         break;
                     }
-                } else if let Some(pos_val) = cs.arg_consts.get(pos_idx) {
+                } else if !*is_kwonly && let Some(pos_val) = cs.arg_consts.get(pos_idx) {
                     all_omitted = false;
                     if let Some(cv) = pos_val {
                         observed_vals.push(cv.clone());
@@ -606,7 +639,7 @@ fn detect_s2_constant_plumbed_params(
                     secondary_line: Some(sample_caller.line),
                     secondary_end_line: Some(sample_caller.line + 4),
                     related_files: Vec::new(),
-                    cluster_key: None,
+                    cluster_key: Some(format!("s2:param:{pname}")),
                     proof_fact: format!(
                         "Parameter `{pname}` of internal `{}` ({} call sites) has zero semantic path to any return, throw, or side effect",
                         func.qual_name,
@@ -632,11 +665,14 @@ fn detect_s2_constant_plumbed_params(
                     // were lowered into `calls_by_callee` (e.g. calls inside block-body arrow
                     // callbacks like `setTimeout(() => { this.foo(true); })`), do not claim every
                     // caller passes the same constant.
-                    if let Some(srcs) = sources
-                        && count_syntactic_call_sites(srcs, file, func.start_line, name)
+                    if let Some(srcs) = sources {
+                        let idx = syntactic_call_index
+                            .get_or_insert_with(|| SyntacticCallIndex::build(srcs));
+                        if idx.count_excluding_def(lf, file, func.start_line, name)
                             > all_callers.len()
-                    {
-                        continue;
+                        {
+                            continue;
+                        }
                     }
                     // Extra high-signal filter: parameter actually controls a branch (`Gamma`) or
                     // is a bool/null/str option plumbed across >= 3 sites!
@@ -665,44 +701,3210 @@ fn detect_s2_constant_plumbed_params(
                     let distinct_files: BTreeSet<&str> =
                         callers.iter().map(|c| c.caller_file).collect();
                     let sample_caller = &callers[0];
-                    results.push(StructuralSlopCandidate {
-                        kind: SlopKind::ConstantPlumbedParam,
-                        primary_file: file.to_string(),
-                        primary_function: func.qual_name.clone(),
-                        primary_line: func.start_line,
-                        primary_end_line: func.end_line,
-                        secondary_file: Some(sample_caller.caller_file.to_string()),
-                        secondary_function: Some(sample_caller.caller_qual.to_string()),
-                        secondary_line: Some(sample_caller.line),
-                        secondary_end_line: Some(sample_caller.line + 4),
-                        related_files: Vec::new(),
-                        cluster_key: None,
-                        proof_fact: format!(
-                            "Internal `{}` is called at {} site(s) across {} file(s), and parameter `{pname}` is {val_desc} at 100% of call sites{}",
-                            func.qual_name,
-                            callers.len(),
-                            distinct_files.len(),
-                            if controls_branch {
-                                " (controls conditional branch -> dead branch plumbing)"
-                            } else {
-                                ""
-                            }
-                        ),
-                        binary_question: format!(
-                            "Internal function `{}` ({file}:{}) is called {} times in the repo and parameter `{pname}` is {val_desc} at every call site. Is `{pname}` kept for an external/test hook or is it dead/half-migrated flag plumbing?",
-                            func.qual_name,
-                            func.start_line,
-                            callers.len()
-                        ),
-                        score: 0.78
-                            + if controls_branch { 0.12 } else { 0.0 }
-                            + (callers.len() as f64 * 0.01).min(0.08),
+                    const_candidates.push(S2ConstCheck {
+                        func_name: name,
+                        lang_family: lf,
+                        pname: pname.clone(),
+                        pos_idx,
+                        is_kwonly: *is_kwonly,
+                        has_self,
+                        is_nested_or_method,
+                        has_default: *has_default,
+                        default_val: default_val.clone(),
+                        expected_val: first.clone(),
+                        candidate: StructuralSlopCandidate {
+                            kind: SlopKind::ConstantPlumbedParam,
+                            primary_file: file.to_string(),
+                            primary_function: func.qual_name.clone(),
+                            primary_line: func.start_line,
+                            primary_end_line: func.end_line,
+                            secondary_file: Some(sample_caller.caller_file.to_string()),
+                            secondary_function: Some(sample_caller.caller_qual.to_string()),
+                            secondary_line: Some(sample_caller.line),
+                            secondary_end_line: Some(sample_caller.line + 4),
+                            related_files: Vec::new(),
+                            cluster_key: Some(format!("s2:param:{pname}")),
+                            proof_fact: format!(
+                                "Internal `{}` is called at {} site(s) across {} file(s), and parameter `{pname}` is {val_desc} at 100% of call sites{}",
+                                func.qual_name,
+                                callers.len(),
+                                distinct_files.len(),
+                                if controls_branch {
+                                    " (controls conditional branch -> dead branch plumbing)"
+                                } else {
+                                    ""
+                                }
+                            ),
+                            binary_question: format!(
+                                "Internal function `{}` ({file}:{}) is called {} times in the repo and parameter `{pname}` is {val_desc} at every call site. Is `{pname}` kept for an external/test hook or is it dead/half-migrated flag plumbing?",
+                                func.qual_name,
+                                func.start_line,
+                                callers.len()
+                            ),
+                            score: 0.78
+                                + if controls_branch { 0.12 } else { 0.0 }
+                                + (callers.len() as f64 * 0.01).min(0.08),
+                        },
                     });
                 }
             }
         }
     }
+
+    if !const_candidates.is_empty() {
+        let refuted = if let Some(srcs) = sources {
+            s2_const_candidates_refuted_by_non_indexed_files(
+                &cone.repo_root,
+                srcs,
+                &const_candidates,
+            )
+        } else {
+            HashSet::new()
+        };
+        for (idx, item) in const_candidates.into_iter().enumerate() {
+            if !refuted.contains(&idx) {
+                results.push(item.candidate);
+            }
+        }
+    }
+
     results
+}
+
+struct S2ConstCheck<'a> {
+    func_name: &'a str,
+    lang_family: &'static str,
+    pname: String,
+    pos_idx: usize,
+    is_kwonly: bool,
+    has_self: bool,
+    is_nested_or_method: bool,
+    has_default: bool,
+    default_val: Option<ConstVal>,
+    expected_val: ConstVal,
+    candidate: StructuralSlopCandidate,
+}
+
+fn s2_call_refutes_check(
+    check: &S2ConstCheck<'_>,
+    has_receiver: bool,
+    has_spread_or_star: bool,
+    arg_consts: &[Option<ConstVal>],
+    kwarg_consts: &HashMap<String, Option<ConstVal>>,
+) -> bool {
+    if (check.has_self || check.is_nested_or_method) && !has_receiver {
+        return false;
+    }
+    if has_spread_or_star {
+        return true;
+    }
+    if let Some(kw_val) = kwarg_consts.get(&check.pname) {
+        return kw_val.as_ref() != Some(&check.expected_val);
+    }
+    if !check.is_kwonly
+        && let Some(pos_val) = arg_consts.get(check.pos_idx)
+    {
+        return pos_val.as_ref() != Some(&check.expected_val);
+    }
+    if check.has_default {
+        let def = check.default_val.as_ref().unwrap_or(&ConstVal::Null);
+        return def != &check.expected_val;
+    }
+    true
+}
+
+fn s2_ext_lang_family(ext: &str) -> Option<&'static str> {
+    match ext.to_ascii_lowercase().as_str() {
+        "py" | "pyi" => Some("py"),
+        "ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs" => Some("js"),
+        "rs" => Some("rs"),
+        _ => None,
+    }
+}
+
+fn s2_is_immutable_scalar(cv: &ConstVal) -> bool {
+    matches!(
+        cv,
+        ConstVal::Null
+            | ConstVal::Undefined
+            | ConstVal::Bool(_)
+            | ConstVal::Int(_)
+            | ConstVal::Str(_)
+    )
+}
+
+fn s2_lookup_scope<'a>(
+    scopes: &'a [HashMap<String, Option<ConstVal>>],
+    name: &str,
+) -> Option<&'a Option<ConstVal>> {
+    for scope in scopes.iter().rev() {
+        if let Some(v) = scope.get(name) {
+            return Some(v);
+        }
+    }
+    None
+}
+
+struct S2NonIndexedCall<'a> {
+    lang_family: &'a str,
+    callee: &'a str,
+    has_receiver: bool,
+    has_spread_or_star: bool,
+    arg_consts: &'a [Option<ConstVal>],
+    kwarg_consts: &'a HashMap<String, Option<ConstVal>>,
+}
+
+fn s2_refute_matching_call(
+    checks: &[S2ConstCheck<'_>],
+    by_name: &HashMap<&str, Vec<usize>>,
+    refuted: &mut HashSet<usize>,
+    call: &S2NonIndexedCall<'_>,
+) {
+    if let Some(idxs) = by_name.get(call.callee) {
+        for &ci in idxs {
+            if !refuted.contains(&ci)
+                && checks[ci].lang_family == call.lang_family
+                && s2_call_refutes_check(
+                    &checks[ci],
+                    call.has_receiver,
+                    call.has_spread_or_star,
+                    call.arg_consts,
+                    call.kwarg_consts,
+                )
+            {
+                refuted.insert(ci);
+            }
+        }
+    }
+}
+
+fn s2_refute_value_ref(
+    checks: &[S2ConstCheck<'_>],
+    by_name: &HashMap<&str, Vec<usize>>,
+    refuted: &mut HashSet<usize>,
+    lang_family: &str,
+    name: &str,
+    has_receiver: bool,
+) {
+    if let Some(idxs) = by_name.get(name) {
+        for &ci in idxs {
+            if !refuted.contains(&ci)
+                && checks[ci].lang_family == lang_family
+                && (has_receiver || (!checks[ci].has_self && !checks[ci].is_nested_or_method))
+            {
+                refuted.insert(ci);
+            }
+        }
+    }
+}
+
+// ---------- Python AST non-indexed caller inspector ----------
+
+const MAX_S2_AST_DEPTH: u16 = 128;
+
+fn py_collect_target_names(target: &rustpython_ast::Expr, out: &mut Vec<String>) {
+    py_collect_target_names_depth(target, out, 0);
+}
+
+fn py_collect_target_names_depth(target: &rustpython_ast::Expr, out: &mut Vec<String>, depth: u16) {
+    if depth >= MAX_S2_AST_DEPTH {
+        return;
+    }
+    use rustpython_ast::Expr;
+    match target {
+        Expr::Name(n) => out.push(n.id.to_string()),
+        Expr::Tuple(t) => {
+            for e in &t.elts {
+                py_collect_target_names_depth(e, out, depth + 1);
+            }
+        }
+        Expr::List(l) => {
+            for e in &l.elts {
+                py_collect_target_names_depth(e, out, depth + 1);
+            }
+        }
+        Expr::Starred(s) => py_collect_target_names_depth(&s.value, out, depth + 1),
+        _ => {}
+    }
+}
+
+fn py_collect_pattern_names(pat: &rustpython_ast::Pattern, out: &mut HashSet<String>) {
+    py_collect_pattern_names_depth(pat, out, 0);
+}
+
+fn py_collect_pattern_names_depth(
+    pat: &rustpython_ast::Pattern,
+    out: &mut HashSet<String>,
+    depth: u16,
+) {
+    if depth >= MAX_S2_AST_DEPTH {
+        return;
+    }
+    use rustpython_ast::Pattern;
+    match pat {
+        Pattern::MatchAs(m) => {
+            if let Some(n) = &m.name {
+                out.insert(n.to_string());
+            }
+            if let Some(p) = &m.pattern {
+                py_collect_pattern_names_depth(p, out, depth + 1);
+            }
+        }
+        Pattern::MatchStar(m) => {
+            if let Some(n) = &m.name {
+                out.insert(n.to_string());
+            }
+        }
+        Pattern::MatchMapping(m) => {
+            if let Some(r) = &m.rest {
+                out.insert(r.to_string());
+            }
+            for p in &m.patterns {
+                py_collect_pattern_names_depth(p, out, depth + 1);
+            }
+        }
+        Pattern::MatchSequence(m) => {
+            for p in &m.patterns {
+                py_collect_pattern_names_depth(p, out, depth + 1);
+            }
+        }
+        Pattern::MatchClass(m) => {
+            for p in &m.patterns {
+                py_collect_pattern_names_depth(p, out, depth + 1);
+            }
+            for p in &m.kwd_patterns {
+                py_collect_pattern_names_depth(p, out, depth + 1);
+            }
+        }
+        Pattern::MatchOr(m) => {
+            for p in &m.patterns {
+                py_collect_pattern_names_depth(p, out, depth + 1);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn py_collect_named_exprs_in_expr(expr: &rustpython_ast::Expr, out: &mut HashSet<String>) {
+    py_collect_named_exprs_in_expr_depth(expr, out, 0);
+}
+
+fn py_collect_named_exprs_in_expr_depth(
+    expr: &rustpython_ast::Expr,
+    out: &mut HashSet<String>,
+    depth: u16,
+) {
+    if depth >= MAX_S2_AST_DEPTH {
+        return;
+    }
+    let next = depth + 1;
+    use rustpython_ast::Expr;
+    match expr {
+        Expr::NamedExpr(ne) => {
+            if let Expr::Name(n) = ne.target.as_ref() {
+                out.insert(n.id.to_string());
+            }
+            py_collect_named_exprs_in_expr_depth(&ne.value, out, next);
+        }
+        Expr::BoolOp(b) => b
+            .values
+            .iter()
+            .for_each(|e| py_collect_named_exprs_in_expr_depth(e, out, next)),
+        Expr::BinOp(b) => {
+            py_collect_named_exprs_in_expr_depth(&b.left, out, next);
+            py_collect_named_exprs_in_expr_depth(&b.right, out, next);
+        }
+        Expr::UnaryOp(u) => py_collect_named_exprs_in_expr_depth(&u.operand, out, next),
+        Expr::IfExp(i) => {
+            py_collect_named_exprs_in_expr_depth(&i.test, out, next);
+            py_collect_named_exprs_in_expr_depth(&i.body, out, next);
+            py_collect_named_exprs_in_expr_depth(&i.orelse, out, next);
+        }
+        Expr::Call(c) => {
+            py_collect_named_exprs_in_expr_depth(&c.func, out, next);
+            c.args
+                .iter()
+                .for_each(|e| py_collect_named_exprs_in_expr_depth(e, out, next));
+            c.keywords
+                .iter()
+                .for_each(|k| py_collect_named_exprs_in_expr_depth(&k.value, out, next));
+        }
+        Expr::Compare(c) => {
+            py_collect_named_exprs_in_expr_depth(&c.left, out, next);
+            c.comparators
+                .iter()
+                .for_each(|e| py_collect_named_exprs_in_expr_depth(e, out, next));
+        }
+        Expr::List(l) => l
+            .elts
+            .iter()
+            .for_each(|e| py_collect_named_exprs_in_expr_depth(e, out, next)),
+        Expr::Tuple(t) => t
+            .elts
+            .iter()
+            .for_each(|e| py_collect_named_exprs_in_expr_depth(e, out, next)),
+        Expr::Set(s) => s
+            .elts
+            .iter()
+            .for_each(|e| py_collect_named_exprs_in_expr_depth(e, out, next)),
+        Expr::Dict(d) => {
+            for k in d.keys.iter().flatten() {
+                py_collect_named_exprs_in_expr_depth(k, out, next);
+            }
+            d.values
+                .iter()
+                .for_each(|e| py_collect_named_exprs_in_expr_depth(e, out, next));
+        }
+        Expr::Attribute(a) => py_collect_named_exprs_in_expr_depth(&a.value, out, next),
+        Expr::Subscript(s) => {
+            py_collect_named_exprs_in_expr_depth(&s.value, out, next);
+            py_collect_named_exprs_in_expr_depth(&s.slice, out, next);
+        }
+        Expr::Await(a) => py_collect_named_exprs_in_expr_depth(&a.value, out, next),
+        Expr::Starred(s) => py_collect_named_exprs_in_expr_depth(&s.value, out, next),
+        Expr::JoinedStr(j) => j
+            .values
+            .iter()
+            .for_each(|e| py_collect_named_exprs_in_expr_depth(e, out, next)),
+        Expr::FormattedValue(f) => {
+            py_collect_named_exprs_in_expr_depth(&f.value, out, next);
+            if let Some(spec) = &f.format_spec {
+                py_collect_named_exprs_in_expr_depth(spec, out, next);
+            }
+        }
+        Expr::ListComp(c) => {
+            for g in &c.generators {
+                py_collect_named_exprs_in_expr_depth(&g.iter, out, next);
+                for cond in &g.ifs {
+                    py_collect_named_exprs_in_expr_depth(cond, out, next);
+                }
+            }
+            py_collect_named_exprs_in_expr_depth(&c.elt, out, next);
+        }
+        Expr::SetComp(c) => {
+            for g in &c.generators {
+                py_collect_named_exprs_in_expr_depth(&g.iter, out, next);
+                for cond in &g.ifs {
+                    py_collect_named_exprs_in_expr_depth(cond, out, next);
+                }
+            }
+            py_collect_named_exprs_in_expr_depth(&c.elt, out, next);
+        }
+        Expr::GeneratorExp(c) => {
+            for g in &c.generators {
+                py_collect_named_exprs_in_expr_depth(&g.iter, out, next);
+                for cond in &g.ifs {
+                    py_collect_named_exprs_in_expr_depth(cond, out, next);
+                }
+            }
+            py_collect_named_exprs_in_expr_depth(&c.elt, out, next);
+        }
+        Expr::DictComp(c) => {
+            for g in &c.generators {
+                py_collect_named_exprs_in_expr_depth(&g.iter, out, next);
+                for cond in &g.ifs {
+                    py_collect_named_exprs_in_expr_depth(cond, out, next);
+                }
+            }
+            py_collect_named_exprs_in_expr_depth(&c.key, out, next);
+            py_collect_named_exprs_in_expr_depth(&c.value, out, next);
+        }
+        Expr::Yield(y) => {
+            if let Some(v) = &y.value {
+                py_collect_named_exprs_in_expr_depth(v, out, next);
+            }
+        }
+        Expr::YieldFrom(y) => py_collect_named_exprs_in_expr_depth(&y.value, out, next),
+        Expr::Slice(s) => {
+            if let Some(l) = &s.lower {
+                py_collect_named_exprs_in_expr_depth(l, out, next);
+            }
+            if let Some(u) = &s.upper {
+                py_collect_named_exprs_in_expr_depth(u, out, next);
+            }
+            if let Some(st) = &s.step {
+                py_collect_named_exprs_in_expr_depth(st, out, next);
+            }
+        }
+        Expr::Lambda(lam) => {
+            // Lambda defaults evaluate in the enclosing scope; body is its own scope.
+            for a in lam
+                .args
+                .posonlyargs
+                .iter()
+                .chain(lam.args.args.iter())
+                .chain(lam.args.kwonlyargs.iter())
+            {
+                if let Some(def) = &a.default {
+                    py_collect_named_exprs_in_expr_depth(def, out, next);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn py_collect_nested_globals_and_nonlocals(
+    stmts: &[rustpython_ast::Stmt],
+    globals: &mut HashSet<String>,
+    nonlocals: &mut HashSet<String>,
+) {
+    py_collect_nested_globals_and_nonlocals_depth(stmts, globals, nonlocals, 0);
+}
+
+fn py_collect_nested_globals_and_nonlocals_depth(
+    stmts: &[rustpython_ast::Stmt],
+    globals: &mut HashSet<String>,
+    nonlocals: &mut HashSet<String>,
+    depth: u16,
+) {
+    if depth >= MAX_S2_AST_DEPTH {
+        return;
+    }
+    let next = depth + 1;
+    use rustpython_ast::Stmt;
+    for s in stmts {
+        match s {
+            Stmt::Global(g) => {
+                for n in &g.names {
+                    globals.insert(n.to_string());
+                }
+            }
+            Stmt::Nonlocal(nl) => {
+                for n in &nl.names {
+                    nonlocals.insert(n.to_string());
+                }
+            }
+            Stmt::FunctionDef(f) => {
+                py_collect_nested_globals_and_nonlocals_depth(&f.body, globals, nonlocals, next)
+            }
+            Stmt::AsyncFunctionDef(f) => {
+                py_collect_nested_globals_and_nonlocals_depth(&f.body, globals, nonlocals, next)
+            }
+            Stmt::ClassDef(c) => {
+                py_collect_nested_globals_and_nonlocals_depth(&c.body, globals, nonlocals, next)
+            }
+            Stmt::If(i) => {
+                py_collect_nested_globals_and_nonlocals_depth(&i.body, globals, nonlocals, next);
+                py_collect_nested_globals_and_nonlocals_depth(&i.orelse, globals, nonlocals, next);
+            }
+            Stmt::For(f) => {
+                py_collect_nested_globals_and_nonlocals_depth(&f.body, globals, nonlocals, next);
+                py_collect_nested_globals_and_nonlocals_depth(&f.orelse, globals, nonlocals, next);
+            }
+            Stmt::AsyncFor(f) => {
+                py_collect_nested_globals_and_nonlocals_depth(&f.body, globals, nonlocals, next);
+                py_collect_nested_globals_and_nonlocals_depth(&f.orelse, globals, nonlocals, next);
+            }
+            Stmt::While(w) => {
+                py_collect_nested_globals_and_nonlocals_depth(&w.body, globals, nonlocals, next);
+                py_collect_nested_globals_and_nonlocals_depth(&w.orelse, globals, nonlocals, next);
+            }
+            Stmt::With(w) => {
+                py_collect_nested_globals_and_nonlocals_depth(&w.body, globals, nonlocals, next)
+            }
+            Stmt::AsyncWith(w) => {
+                py_collect_nested_globals_and_nonlocals_depth(&w.body, globals, nonlocals, next)
+            }
+            Stmt::Try(t) => {
+                py_collect_nested_globals_and_nonlocals_depth(&t.body, globals, nonlocals, next);
+                for h in &t.handlers {
+                    let rustpython_ast::ExceptHandler::ExceptHandler(eh) = h;
+                    py_collect_nested_globals_and_nonlocals_depth(
+                        &eh.body, globals, nonlocals, next,
+                    );
+                }
+                py_collect_nested_globals_and_nonlocals_depth(&t.orelse, globals, nonlocals, next);
+                py_collect_nested_globals_and_nonlocals_depth(
+                    &t.finalbody,
+                    globals,
+                    nonlocals,
+                    next,
+                );
+            }
+            Stmt::TryStar(t) => {
+                py_collect_nested_globals_and_nonlocals_depth(&t.body, globals, nonlocals, next);
+                for h in &t.handlers {
+                    let rustpython_ast::ExceptHandler::ExceptHandler(eh) = h;
+                    py_collect_nested_globals_and_nonlocals_depth(
+                        &eh.body, globals, nonlocals, next,
+                    );
+                }
+                py_collect_nested_globals_and_nonlocals_depth(&t.orelse, globals, nonlocals, next);
+                py_collect_nested_globals_and_nonlocals_depth(
+                    &t.finalbody,
+                    globals,
+                    nonlocals,
+                    next,
+                );
+            }
+            Stmt::Match(m) => {
+                for c in &m.cases {
+                    py_collect_nested_globals_and_nonlocals_depth(
+                        &c.body, globals, nonlocals, next,
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn py_collect_scope_writes(
+    stmts: &[rustpython_ast::Stmt],
+    counts: &mut HashMap<String, usize>,
+    unsafe_names: &mut HashSet<String>,
+    in_branch: bool,
+) {
+    py_collect_scope_writes_depth(stmts, counts, unsafe_names, in_branch, 0);
+}
+
+fn py_collect_scope_writes_depth(
+    stmts: &[rustpython_ast::Stmt],
+    counts: &mut HashMap<String, usize>,
+    unsafe_names: &mut HashSet<String>,
+    in_branch: bool,
+    depth: u16,
+) {
+    if depth >= MAX_S2_AST_DEPTH {
+        return;
+    }
+    let next = depth + 1;
+    use rustpython_ast::{Expr, Stmt};
+    for s in stmts {
+        match s {
+            Stmt::Assign(a) => {
+                py_collect_named_exprs_in_expr(&a.value, unsafe_names);
+                let mut names = Vec::new();
+                for t in &a.targets {
+                    py_collect_named_exprs_in_expr(t, unsafe_names);
+                    py_collect_target_names(t, &mut names);
+                }
+                let is_simple_single =
+                    !in_branch && a.targets.len() == 1 && matches!(&a.targets[0], Expr::Name(_));
+                for n in names {
+                    *counts.entry(n.clone()).or_insert(0) += 1;
+                    if !is_simple_single {
+                        unsafe_names.insert(n);
+                    }
+                }
+            }
+            Stmt::AnnAssign(a) => {
+                py_collect_named_exprs_in_expr(&a.annotation, unsafe_names);
+                py_collect_named_exprs_in_expr(&a.target, unsafe_names);
+                if let Some(v) = &a.value {
+                    py_collect_named_exprs_in_expr(v, unsafe_names);
+                }
+                let mut names = Vec::new();
+                py_collect_target_names(&a.target, &mut names);
+                let is_simple_single =
+                    !in_branch && a.value.is_some() && matches!(a.target.as_ref(), Expr::Name(_));
+                for n in names {
+                    *counts.entry(n.clone()).or_insert(0) += 1;
+                    if !is_simple_single {
+                        unsafe_names.insert(n);
+                    }
+                }
+            }
+            Stmt::AugAssign(a) => {
+                py_collect_named_exprs_in_expr(&a.target, unsafe_names);
+                py_collect_named_exprs_in_expr(&a.value, unsafe_names);
+                let mut names = Vec::new();
+                py_collect_target_names(&a.target, &mut names);
+                for n in names {
+                    unsafe_names.insert(n);
+                }
+            }
+            Stmt::Delete(d) => {
+                let mut names = Vec::new();
+                for t in &d.targets {
+                    py_collect_named_exprs_in_expr(t, unsafe_names);
+                    py_collect_target_names(t, &mut names);
+                }
+                for n in names {
+                    unsafe_names.insert(n);
+                }
+            }
+            Stmt::Global(g) => {
+                for n in &g.names {
+                    unsafe_names.insert(n.to_string());
+                }
+            }
+            Stmt::Nonlocal(nl) => {
+                for n in &nl.names {
+                    unsafe_names.insert(n.to_string());
+                }
+            }
+            Stmt::Import(imp) => {
+                for alias in &imp.names {
+                    let local = alias
+                        .asname
+                        .as_ref()
+                        .map(|a| a.to_string())
+                        .unwrap_or_else(|| {
+                            alias
+                                .name
+                                .split('.')
+                                .next()
+                                .unwrap_or(alias.name.as_str())
+                                .to_string()
+                        });
+                    unsafe_names.insert(local);
+                }
+            }
+            Stmt::ImportFrom(imp) => {
+                for alias in &imp.names {
+                    let local = alias
+                        .asname
+                        .as_ref()
+                        .map(|a| a.to_string())
+                        .unwrap_or_else(|| alias.name.to_string());
+                    unsafe_names.insert(local);
+                }
+            }
+            Stmt::FunctionDef(f) => {
+                for d in &f.decorator_list {
+                    py_collect_named_exprs_in_expr(d, unsafe_names);
+                }
+                for a in f
+                    .args
+                    .posonlyargs
+                    .iter()
+                    .chain(f.args.args.iter())
+                    .chain(f.args.kwonlyargs.iter())
+                {
+                    if let Some(def) = &a.default {
+                        py_collect_named_exprs_in_expr(def, unsafe_names);
+                    }
+                    if let Some(ann) = &a.def.annotation {
+                        py_collect_named_exprs_in_expr(ann, unsafe_names);
+                    }
+                }
+                if let Some(ret) = &f.returns {
+                    py_collect_named_exprs_in_expr(ret, unsafe_names);
+                }
+                unsafe_names.insert(f.name.to_string());
+                let mut nested_globals = HashSet::new();
+                py_collect_nested_globals_and_nonlocals(&f.body, &mut nested_globals, unsafe_names);
+            }
+            Stmt::AsyncFunctionDef(f) => {
+                for d in &f.decorator_list {
+                    py_collect_named_exprs_in_expr(d, unsafe_names);
+                }
+                for a in f
+                    .args
+                    .posonlyargs
+                    .iter()
+                    .chain(f.args.args.iter())
+                    .chain(f.args.kwonlyargs.iter())
+                {
+                    if let Some(def) = &a.default {
+                        py_collect_named_exprs_in_expr(def, unsafe_names);
+                    }
+                    if let Some(ann) = &a.def.annotation {
+                        py_collect_named_exprs_in_expr(ann, unsafe_names);
+                    }
+                }
+                if let Some(ret) = &f.returns {
+                    py_collect_named_exprs_in_expr(ret, unsafe_names);
+                }
+                unsafe_names.insert(f.name.to_string());
+                let mut nested_globals = HashSet::new();
+                py_collect_nested_globals_and_nonlocals(&f.body, &mut nested_globals, unsafe_names);
+            }
+            Stmt::ClassDef(c) => {
+                for d in &c.decorator_list {
+                    py_collect_named_exprs_in_expr(d, unsafe_names);
+                }
+                for b in &c.bases {
+                    py_collect_named_exprs_in_expr(b, unsafe_names);
+                }
+                for kw in &c.keywords {
+                    py_collect_named_exprs_in_expr(&kw.value, unsafe_names);
+                }
+                unsafe_names.insert(c.name.to_string());
+                let mut nested_globals = HashSet::new();
+                py_collect_nested_globals_and_nonlocals(&c.body, &mut nested_globals, unsafe_names);
+            }
+            Stmt::If(i) => {
+                py_collect_named_exprs_in_expr(&i.test, unsafe_names);
+                py_collect_scope_writes_depth(&i.body, counts, unsafe_names, true, next);
+                py_collect_scope_writes_depth(&i.orelse, counts, unsafe_names, true, next);
+            }
+            Stmt::For(f) => {
+                py_collect_named_exprs_in_expr(&f.iter, unsafe_names);
+                let mut names = Vec::new();
+                py_collect_target_names(&f.target, &mut names);
+                for n in names {
+                    unsafe_names.insert(n);
+                }
+                py_collect_scope_writes_depth(&f.body, counts, unsafe_names, true, next);
+                py_collect_scope_writes_depth(&f.orelse, counts, unsafe_names, true, next);
+            }
+            Stmt::AsyncFor(f) => {
+                py_collect_named_exprs_in_expr(&f.iter, unsafe_names);
+                let mut names = Vec::new();
+                py_collect_target_names(&f.target, &mut names);
+                for n in names {
+                    unsafe_names.insert(n);
+                }
+                py_collect_scope_writes_depth(&f.body, counts, unsafe_names, true, next);
+                py_collect_scope_writes_depth(&f.orelse, counts, unsafe_names, true, next);
+            }
+            Stmt::While(w) => {
+                py_collect_named_exprs_in_expr(&w.test, unsafe_names);
+                py_collect_scope_writes_depth(&w.body, counts, unsafe_names, true, next);
+                py_collect_scope_writes_depth(&w.orelse, counts, unsafe_names, true, next);
+            }
+            Stmt::With(w) => {
+                for item in &w.items {
+                    py_collect_named_exprs_in_expr(&item.context_expr, unsafe_names);
+                    if let Some(opt) = &item.optional_vars {
+                        let mut names = Vec::new();
+                        py_collect_target_names(opt, &mut names);
+                        for n in names {
+                            unsafe_names.insert(n);
+                        }
+                    }
+                }
+                py_collect_scope_writes_depth(&w.body, counts, unsafe_names, true, next);
+            }
+            Stmt::AsyncWith(w) => {
+                for item in &w.items {
+                    py_collect_named_exprs_in_expr(&item.context_expr, unsafe_names);
+                    if let Some(opt) = &item.optional_vars {
+                        let mut names = Vec::new();
+                        py_collect_target_names(opt, &mut names);
+                        for n in names {
+                            unsafe_names.insert(n);
+                        }
+                    }
+                }
+                py_collect_scope_writes_depth(&w.body, counts, unsafe_names, true, next);
+            }
+            Stmt::Try(t) => {
+                py_collect_scope_writes_depth(&t.body, counts, unsafe_names, true, next);
+                for h in &t.handlers {
+                    let rustpython_ast::ExceptHandler::ExceptHandler(eh) = h;
+                    if let Some(ty) = &eh.type_ {
+                        py_collect_named_exprs_in_expr(ty, unsafe_names);
+                    }
+                    if let Some(n) = &eh.name {
+                        unsafe_names.insert(n.to_string());
+                    }
+                    py_collect_scope_writes_depth(&eh.body, counts, unsafe_names, true, next);
+                }
+                py_collect_scope_writes_depth(&t.orelse, counts, unsafe_names, true, next);
+                py_collect_scope_writes_depth(&t.finalbody, counts, unsafe_names, true, next);
+            }
+            Stmt::TryStar(t) => {
+                py_collect_scope_writes_depth(&t.body, counts, unsafe_names, true, next);
+                for h in &t.handlers {
+                    let rustpython_ast::ExceptHandler::ExceptHandler(eh) = h;
+                    if let Some(ty) = &eh.type_ {
+                        py_collect_named_exprs_in_expr(ty, unsafe_names);
+                    }
+                    if let Some(n) = &eh.name {
+                        unsafe_names.insert(n.to_string());
+                    }
+                    py_collect_scope_writes_depth(&eh.body, counts, unsafe_names, true, next);
+                }
+                py_collect_scope_writes_depth(&t.orelse, counts, unsafe_names, true, next);
+                py_collect_scope_writes_depth(&t.finalbody, counts, unsafe_names, true, next);
+            }
+            Stmt::Raise(r) => {
+                if let Some(e) = &r.exc {
+                    py_collect_named_exprs_in_expr(e, unsafe_names);
+                }
+                if let Some(c) = &r.cause {
+                    py_collect_named_exprs_in_expr(c, unsafe_names);
+                }
+            }
+            Stmt::Match(m) => {
+                py_collect_named_exprs_in_expr(&m.subject, unsafe_names);
+                for c in &m.cases {
+                    py_collect_pattern_names(&c.pattern, unsafe_names);
+                    if let Some(g) = &c.guard {
+                        py_collect_named_exprs_in_expr(g, unsafe_names);
+                    }
+                    py_collect_scope_writes_depth(&c.body, counts, unsafe_names, true, next);
+                }
+            }
+            Stmt::Expr(e) => py_collect_named_exprs_in_expr(&e.value, unsafe_names),
+            Stmt::Return(r) => {
+                if let Some(v) = &r.value {
+                    py_collect_named_exprs_in_expr(v, unsafe_names);
+                }
+            }
+            Stmt::Assert(a) => {
+                py_collect_named_exprs_in_expr(&a.test, unsafe_names);
+                if let Some(m) = &a.msg {
+                    py_collect_named_exprs_in_expr(m, unsafe_names);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+struct PyScope {
+    vars: HashMap<String, Option<ConstVal>>,
+    is_class: bool,
+    opaque_star: bool,
+}
+
+fn s2_lookup_py_scope<'a>(scopes: &'a [PyScope], name: &str) -> Option<&'a Option<ConstVal>> {
+    let last_idx = scopes.len().checked_sub(1)?;
+    for (idx, scope) in scopes.iter().enumerate().rev() {
+        // Per Python LEGB, nested functions/lambdas/comprehensions skip enclosing class scopes,
+        // while statements directly inside the class body see class-body bindings.
+        if scope.is_class && idx != last_idx {
+            continue;
+        }
+        if let Some(v) = scope.vars.get(name) {
+            return Some(v);
+        }
+        if scope.opaque_star {
+            return Some(&None);
+        }
+    }
+    None
+}
+
+fn eval_py_s2_const(expr: &rustpython_ast::Expr, scopes: &[PyScope]) -> Option<ConstVal> {
+    use rustpython_ast::{Constant, Expr, UnaryOp};
+    match expr {
+        Expr::Constant(c) => match &c.value {
+            Constant::None => Some(ConstVal::Null),
+            Constant::Bool(b) => Some(ConstVal::Bool(*b)),
+            Constant::Int(bi) => bi.to_string().parse::<i64>().ok().map(ConstVal::Int),
+            Constant::Str(s) => Some(ConstVal::Str(s.clone())),
+            _ => None,
+        },
+        Expr::UnaryOp(u) => match u.op {
+            UnaryOp::USub => {
+                if let Expr::Constant(c) = u.operand.as_ref()
+                    && let Constant::Int(bi) = &c.value
+                {
+                    format!("-{bi}").parse::<i64>().ok().map(ConstVal::Int)
+                } else {
+                    None
+                }
+            }
+            UnaryOp::UAdd => {
+                if let Expr::Constant(c) = u.operand.as_ref()
+                    && let Constant::Int(bi) = &c.value
+                {
+                    bi.to_string().parse::<i64>().ok().map(ConstVal::Int)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        },
+        Expr::List(l) if l.elts.is_empty() => Some(ConstVal::EmptyList),
+        Expr::Tuple(t) if t.elts.is_empty() => Some(ConstVal::EmptyList),
+        Expr::Dict(d) if d.keys.is_empty() => Some(ConstVal::EmptyObj),
+        Expr::Name(n) => s2_lookup_py_scope(scopes, n.id.as_str()).and_then(|v| v.clone()),
+        _ => None,
+    }
+}
+
+struct PyS2CallInspector<'a> {
+    checks: &'a [S2ConstCheck<'a>],
+    by_name: &'a HashMap<&'a str, Vec<usize>>,
+    refuted: &'a mut HashSet<usize>,
+    scopes: Vec<PyScope>,
+    safe_single_assigns: Vec<HashSet<String>>,
+    depth: u16,
+}
+
+impl PyS2CallInspector<'_> {
+    fn check_py_alias_value(&mut self, value: &rustpython_ast::Expr) {
+        use rustpython_ast::Expr;
+        match value {
+            Expr::Name(n) => s2_refute_value_ref(
+                self.checks,
+                self.by_name,
+                self.refuted,
+                "py",
+                n.id.as_str(),
+                false,
+            ),
+            Expr::Attribute(at) => s2_refute_value_ref(
+                self.checks,
+                self.by_name,
+                self.refuted,
+                "py",
+                at.attr.as_str(),
+                true,
+            ),
+            _ => {}
+        }
+    }
+
+    fn visit_block_stmts(&mut self, stmts: &[rustpython_ast::Stmt], is_scope_top: bool) {
+        if self.depth >= MAX_S2_AST_DEPTH {
+            return;
+        }
+        self.depth += 1;
+        self.visit_block_stmts_inner(stmts, is_scope_top);
+        self.depth -= 1;
+    }
+
+    fn visit_block_stmts_inner(&mut self, stmts: &[rustpython_ast::Stmt], is_scope_top: bool) {
+        use rustpython_ast::{Expr, Stmt};
+        for s in stmts {
+            match s {
+                Stmt::Assign(a) => {
+                    self.visit_expr(&a.value);
+                    self.check_py_alias_value(&a.value);
+                    for t in &a.targets {
+                        self.visit_expr(t);
+                    }
+                    if is_scope_top
+                        && a.targets.len() == 1
+                        && let Expr::Name(n) = &a.targets[0]
+                        && self
+                            .safe_single_assigns
+                            .last()
+                            .is_some_and(|set| set.contains(n.id.as_str()))
+                    {
+                        let cv =
+                            eval_py_s2_const(&a.value, &self.scopes).filter(s2_is_immutable_scalar);
+                        if let Some(top) = self.scopes.last_mut() {
+                            top.vars.insert(n.id.to_string(), cv);
+                        }
+                    }
+                }
+                Stmt::AnnAssign(a) => {
+                    if let Some(v) = &a.value {
+                        self.visit_expr(v);
+                        self.check_py_alias_value(v);
+                    }
+                    self.visit_expr(&a.target);
+                    if is_scope_top
+                        && let Some(v) = &a.value
+                        && let Expr::Name(n) = a.target.as_ref()
+                        && self
+                            .safe_single_assigns
+                            .last()
+                            .is_some_and(|set| set.contains(n.id.as_str()))
+                    {
+                        let cv = eval_py_s2_const(v, &self.scopes).filter(s2_is_immutable_scalar);
+                        if let Some(top) = self.scopes.last_mut() {
+                            top.vars.insert(n.id.to_string(), cv);
+                        }
+                    }
+                }
+                Stmt::FunctionDef(f) => {
+                    self.visit_py_func(&f.decorator_list, &f.args, &f.body);
+                }
+                Stmt::AsyncFunctionDef(f) => {
+                    self.visit_py_func(&f.decorator_list, &f.args, &f.body);
+                }
+                Stmt::ClassDef(c) => {
+                    for d in &c.decorator_list {
+                        self.visit_expr(d);
+                    }
+                    for b in &c.bases {
+                        self.visit_expr(b);
+                    }
+                    for kw in &c.keywords {
+                        self.visit_expr(&kw.value);
+                    }
+                    // Direct class-body statements and method decorators/defaults see class-body
+                    // bindings (shadowing outer constants), whereas nested `def` bodies skip class
+                    // scopes per Python LEGB.
+                    let mut counts = HashMap::new();
+                    let mut unsafe_names = HashSet::new();
+                    py_collect_scope_writes(&c.body, &mut counts, &mut unsafe_names, false);
+                    let mut cls_vars = HashMap::new();
+                    for n in counts.into_keys().chain(unsafe_names) {
+                        cls_vars.insert(n, None);
+                    }
+                    self.scopes.push(PyScope {
+                        vars: cls_vars,
+                        is_class: true,
+                        opaque_star: false,
+                    });
+                    self.visit_block_stmts(&c.body, false);
+                    self.scopes.pop();
+                }
+                Stmt::AugAssign(a) => {
+                    self.visit_expr(&a.target);
+                    self.visit_expr(&a.value);
+                }
+                Stmt::Return(r) => {
+                    if let Some(v) = &r.value {
+                        self.visit_expr(v);
+                    }
+                }
+                Stmt::Delete(d) => {
+                    for t in &d.targets {
+                        self.visit_expr(t);
+                    }
+                }
+                Stmt::For(f) => {
+                    self.visit_expr(&f.iter);
+                    self.visit_expr(&f.target);
+                    self.visit_block_stmts(&f.body, false);
+                    self.visit_block_stmts(&f.orelse, false);
+                }
+                Stmt::AsyncFor(f) => {
+                    self.visit_expr(&f.iter);
+                    self.visit_expr(&f.target);
+                    self.visit_block_stmts(&f.body, false);
+                    self.visit_block_stmts(&f.orelse, false);
+                }
+                Stmt::While(w) => {
+                    self.visit_expr(&w.test);
+                    self.visit_block_stmts(&w.body, false);
+                    self.visit_block_stmts(&w.orelse, false);
+                }
+                Stmt::If(i) => {
+                    self.visit_expr(&i.test);
+                    self.visit_block_stmts(&i.body, false);
+                    self.visit_block_stmts(&i.orelse, false);
+                }
+                Stmt::With(w) => {
+                    for item in &w.items {
+                        self.visit_expr(&item.context_expr);
+                        if let Some(v) = &item.optional_vars {
+                            self.visit_expr(v);
+                        }
+                    }
+                    self.visit_block_stmts(&w.body, false);
+                }
+                Stmt::AsyncWith(w) => {
+                    for item in &w.items {
+                        self.visit_expr(&item.context_expr);
+                        if let Some(v) = &item.optional_vars {
+                            self.visit_expr(v);
+                        }
+                    }
+                    self.visit_block_stmts(&w.body, false);
+                }
+                Stmt::Match(m) => {
+                    self.visit_expr(&m.subject);
+                    for case in &m.cases {
+                        if let Some(g) = &case.guard {
+                            self.visit_expr(g);
+                        }
+                        self.visit_block_stmts(&case.body, false);
+                    }
+                }
+                Stmt::Raise(r) => {
+                    if let Some(e) = &r.exc {
+                        self.visit_expr(e);
+                    }
+                    if let Some(c) = &r.cause {
+                        self.visit_expr(c);
+                    }
+                }
+                Stmt::Try(t) => {
+                    self.visit_block_stmts(&t.body, false);
+                    for h in &t.handlers {
+                        let rustpython_ast::ExceptHandler::ExceptHandler(eh) = h;
+                        if let Some(ty) = &eh.type_ {
+                            self.visit_expr(ty);
+                        }
+                        self.visit_block_stmts(&eh.body, false);
+                    }
+                    self.visit_block_stmts(&t.orelse, false);
+                    self.visit_block_stmts(&t.finalbody, false);
+                }
+                Stmt::TryStar(t) => {
+                    self.visit_block_stmts(&t.body, false);
+                    for h in &t.handlers {
+                        let rustpython_ast::ExceptHandler::ExceptHandler(eh) = h;
+                        if let Some(ty) = &eh.type_ {
+                            self.visit_expr(ty);
+                        }
+                        self.visit_block_stmts(&eh.body, false);
+                    }
+                    self.visit_block_stmts(&t.orelse, false);
+                    self.visit_block_stmts(&t.finalbody, false);
+                }
+                Stmt::Assert(a) => {
+                    self.visit_expr(&a.test);
+                    if let Some(m) = &a.msg {
+                        self.visit_expr(m);
+                    }
+                }
+                Stmt::Expr(e) => self.visit_expr(&e.value),
+                _ => {}
+            }
+        }
+    }
+
+    fn visit_py_func(
+        &mut self,
+        decorators: &[rustpython_ast::Expr],
+        args: &rustpython_ast::Arguments,
+        body: &[rustpython_ast::Stmt],
+    ) {
+        // Decorators and parameter defaults evaluate in the enclosing scope.
+        for d in decorators {
+            self.visit_expr(d);
+        }
+        for a in args
+            .posonlyargs
+            .iter()
+            .chain(args.args.iter())
+            .chain(args.kwonlyargs.iter())
+        {
+            if let Some(def) = &a.default {
+                self.visit_expr(def);
+            }
+        }
+
+        let mut scope: HashMap<String, Option<ConstVal>> = HashMap::new();
+        let mut param_names: HashSet<String> = HashSet::new();
+        for a in args
+            .posonlyargs
+            .iter()
+            .chain(args.args.iter())
+            .chain(args.kwonlyargs.iter())
+        {
+            param_names.insert(a.def.arg.to_string());
+            scope.insert(a.def.arg.to_string(), None);
+        }
+        if let Some(va) = &args.vararg {
+            param_names.insert(va.arg.to_string());
+            scope.insert(va.arg.to_string(), None);
+        }
+        if let Some(ka) = &args.kwarg {
+            param_names.insert(ka.arg.to_string());
+            scope.insert(ka.arg.to_string(), None);
+        }
+
+        let mut counts = HashMap::new();
+        let mut unsafe_names = HashSet::new();
+        py_collect_scope_writes(body, &mut counts, &mut unsafe_names, false);
+        let mut safe_set = HashSet::new();
+        for (n, cnt) in &counts {
+            scope.insert(n.clone(), None);
+            if *cnt == 1 && !unsafe_names.contains(n) && !param_names.contains(n) {
+                safe_set.insert(n.clone());
+            }
+        }
+        for n in &unsafe_names {
+            scope.insert(n.clone(), None);
+        }
+
+        self.scopes.push(PyScope {
+            vars: scope,
+            is_class: false,
+            opaque_star: false,
+        });
+        self.safe_single_assigns.push(safe_set);
+        self.visit_block_stmts(body, true);
+        self.safe_single_assigns.pop();
+        self.scopes.pop();
+    }
+
+    fn visit_py_comp(
+        &mut self,
+        generators: &[rustpython_ast::Comprehension],
+        body_exprs: &[&rustpython_ast::Expr],
+    ) {
+        let mut scope: HashMap<String, Option<ConstVal>> = HashMap::new();
+        for (gi, comp_gen) in generators.iter().enumerate() {
+            if gi == 0 {
+                // First comprehension iterable evaluates in the outer scope.
+                self.visit_expr(&comp_gen.iter);
+                self.scopes.push(PyScope {
+                    vars: std::mem::take(&mut scope),
+                    is_class: false,
+                    opaque_star: false,
+                });
+            } else {
+                self.visit_expr(&comp_gen.iter);
+            }
+            let mut names = Vec::new();
+            py_collect_target_names(&comp_gen.target, &mut names);
+            if let Some(top) = self.scopes.last_mut() {
+                for n in names {
+                    top.vars.insert(n, None);
+                }
+            }
+            for cond in &comp_gen.ifs {
+                self.visit_expr(cond);
+            }
+        }
+        if generators.is_empty() {
+            self.scopes.push(PyScope {
+                vars: scope,
+                is_class: false,
+                opaque_star: false,
+            });
+        }
+        for e in body_exprs {
+            self.visit_expr(e);
+        }
+        self.scopes.pop();
+    }
+
+    fn visit_expr(&mut self, expr: &rustpython_ast::Expr) {
+        if self.depth >= MAX_S2_AST_DEPTH {
+            return;
+        }
+        self.depth += 1;
+        self.visit_expr_inner(expr);
+        self.depth -= 1;
+    }
+
+    fn visit_expr_inner(&mut self, expr: &rustpython_ast::Expr) {
+        use rustpython_ast::Expr;
+        match expr {
+            Expr::Call(call) => {
+                let (callee, has_receiver) = match call.func.as_ref() {
+                    Expr::Name(n) => (Some(n.id.as_str()), false),
+                    Expr::Attribute(a) => (Some(a.attr.as_str()), true),
+                    _ => (None, false),
+                };
+                if let Some(cname) = callee {
+                    let has_spread = call.args.iter().any(|a| matches!(a, Expr::Starred(_)))
+                        || call.keywords.iter().any(|k| k.arg.is_none());
+                    let mut arg_consts = Vec::with_capacity(call.args.len());
+                    for a in &call.args {
+                        if !matches!(a, Expr::Starred(_)) {
+                            arg_consts.push(eval_py_s2_const(a, &self.scopes));
+                        }
+                    }
+                    let mut kw_consts = HashMap::new();
+                    for kw in &call.keywords {
+                        if let Some(arg_name) = &kw.arg {
+                            kw_consts.insert(
+                                arg_name.to_string(),
+                                eval_py_s2_const(&kw.value, &self.scopes),
+                            );
+                        }
+                    }
+                    s2_refute_matching_call(
+                        self.checks,
+                        self.by_name,
+                        self.refuted,
+                        &S2NonIndexedCall {
+                            lang_family: "py",
+                            callee: cname,
+                            has_receiver,
+                            has_spread_or_star: has_spread,
+                            arg_consts: &arg_consts,
+                            kwarg_consts: &kw_consts,
+                        },
+                    );
+                }
+                // Check first-class function references passed as call arguments
+                // (e.g. `functools.partial(_helper, prefix="x")`).
+                for a in call
+                    .args
+                    .iter()
+                    .chain(call.keywords.iter().map(|k| &k.value))
+                {
+                    match a {
+                        Expr::Name(n) => s2_refute_value_ref(
+                            self.checks,
+                            self.by_name,
+                            self.refuted,
+                            "py",
+                            n.id.as_str(),
+                            false,
+                        ),
+                        Expr::Attribute(at) => s2_refute_value_ref(
+                            self.checks,
+                            self.by_name,
+                            self.refuted,
+                            "py",
+                            at.attr.as_str(),
+                            true,
+                        ),
+                        _ => {}
+                    }
+                }
+                self.visit_expr(&call.func);
+                for a in &call.args {
+                    self.visit_expr(a);
+                }
+                for kw in &call.keywords {
+                    self.visit_expr(&kw.value);
+                }
+            }
+            Expr::BoolOp(b) => b.values.iter().for_each(|e| self.visit_expr(e)),
+            Expr::NamedExpr(n) => {
+                self.visit_expr(&n.value);
+                self.visit_expr(&n.target);
+            }
+            Expr::BinOp(b) => {
+                self.visit_expr(&b.left);
+                self.visit_expr(&b.right);
+            }
+            Expr::UnaryOp(u) => self.visit_expr(&u.operand),
+            Expr::Lambda(lam) => {
+                for a in lam
+                    .args
+                    .posonlyargs
+                    .iter()
+                    .chain(lam.args.args.iter())
+                    .chain(lam.args.kwonlyargs.iter())
+                {
+                    if let Some(def) = &a.default {
+                        self.visit_expr(def);
+                    }
+                }
+                let mut scope = HashMap::new();
+                for a in lam
+                    .args
+                    .posonlyargs
+                    .iter()
+                    .chain(lam.args.args.iter())
+                    .chain(lam.args.kwonlyargs.iter())
+                {
+                    scope.insert(a.def.arg.to_string(), None);
+                }
+                if let Some(va) = &lam.args.vararg {
+                    scope.insert(va.arg.to_string(), None);
+                }
+                if let Some(ka) = &lam.args.kwarg {
+                    scope.insert(ka.arg.to_string(), None);
+                }
+                // Walrus `:=` targets inside a lambda body bind in the lambda's scope.
+                let mut walrus_names = HashSet::new();
+                py_collect_named_exprs_in_expr(&lam.body, &mut walrus_names);
+                for n in walrus_names {
+                    scope.insert(n, None);
+                }
+                self.scopes.push(PyScope {
+                    vars: scope,
+                    is_class: false,
+                    opaque_star: false,
+                });
+                self.visit_expr(&lam.body);
+                self.scopes.pop();
+            }
+            Expr::IfExp(i) => {
+                self.visit_expr(&i.test);
+                self.visit_expr(&i.body);
+                self.visit_expr(&i.orelse);
+            }
+            Expr::Dict(d) => {
+                for k in d.keys.iter().flatten() {
+                    self.visit_expr(k);
+                }
+                for v in &d.values {
+                    self.visit_expr(v);
+                }
+            }
+            Expr::Set(s) => s.elts.iter().for_each(|e| self.visit_expr(e)),
+            Expr::ListComp(c) => self.visit_py_comp(&c.generators, &[&c.elt]),
+            Expr::SetComp(c) => self.visit_py_comp(&c.generators, &[&c.elt]),
+            Expr::DictComp(c) => self.visit_py_comp(&c.generators, &[&c.key, &c.value]),
+            Expr::GeneratorExp(c) => self.visit_py_comp(&c.generators, &[&c.elt]),
+            Expr::Await(a) => self.visit_expr(&a.value),
+            Expr::Yield(y) => {
+                if let Some(v) = &y.value {
+                    self.visit_expr(v);
+                }
+            }
+            Expr::YieldFrom(y) => self.visit_expr(&y.value),
+            Expr::Compare(c) => {
+                self.visit_expr(&c.left);
+                c.comparators.iter().for_each(|e| self.visit_expr(e));
+            }
+            Expr::FormattedValue(f) => {
+                self.visit_expr(&f.value);
+                if let Some(spec) = &f.format_spec {
+                    self.visit_expr(spec);
+                }
+            }
+            Expr::JoinedStr(j) => j.values.iter().for_each(|e| self.visit_expr(e)),
+            Expr::Attribute(a) => self.visit_expr(&a.value),
+            Expr::Subscript(s) => {
+                self.visit_expr(&s.value);
+                self.visit_expr(&s.slice);
+            }
+            Expr::Starred(s) => self.visit_expr(&s.value),
+            Expr::List(l) => l.elts.iter().for_each(|e| self.visit_expr(e)),
+            Expr::Tuple(t) => t.elts.iter().for_each(|e| self.visit_expr(e)),
+            Expr::Slice(s) => {
+                if let Some(l) = &s.lower {
+                    self.visit_expr(l);
+                }
+                if let Some(u) = &s.upper {
+                    self.visit_expr(u);
+                }
+                if let Some(st) = &s.step {
+                    self.visit_expr(st);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn inspect_py_non_indexed_calls(
+    rel: &str,
+    src: &str,
+    checks: &[S2ConstCheck<'_>],
+    by_name: &HashMap<&str, Vec<usize>>,
+    refuted: &mut HashSet<usize>,
+) {
+    let Ok(rustpython_ast::Mod::Module(module)) =
+        rustpython_parser::parse(src, rustpython_parser::Mode::Module, rel)
+    else {
+        return;
+    };
+    let mut global_mutated = HashSet::new();
+    let mut dummy_nonlocals = HashSet::new();
+    py_collect_nested_globals_and_nonlocals(
+        &module.body,
+        &mut global_mutated,
+        &mut dummy_nonlocals,
+    );
+
+    let mut counts = HashMap::new();
+    let mut unsafe_names = HashSet::new();
+    py_collect_scope_writes(&module.body, &mut counts, &mut unsafe_names, false);
+    unsafe_names.extend(global_mutated);
+
+    let has_star_import = unsafe_names.contains("*");
+    let mut safe_set = HashSet::new();
+    let mut mod_scope: HashMap<String, Option<ConstVal>> = HashMap::new();
+    for (n, cnt) in &counts {
+        mod_scope.insert(n.clone(), None);
+        if !has_star_import && *cnt == 1 && !unsafe_names.contains(n) {
+            safe_set.insert(n.clone());
+        }
+    }
+    for n in &unsafe_names {
+        mod_scope.insert(n.clone(), None);
+    }
+
+    // Pre-populate single-assigned module-level immutable scalar constants so functions defined
+    // earlier in the file can still resolve module constants defined later.
+    let mut mod_frame = PyScope {
+        vars: mod_scope,
+        is_class: false,
+        opaque_star: has_star_import,
+    };
+    for s in &module.body {
+        match s {
+            rustpython_ast::Stmt::Assign(a)
+                if a.targets.len() == 1
+                    && matches!(&a.targets[0], rustpython_ast::Expr::Name(_)) =>
+            {
+                if let rustpython_ast::Expr::Name(n) = &a.targets[0]
+                    && safe_set.contains(n.id.as_str())
+                {
+                    let cv = eval_py_s2_const(&a.value, std::slice::from_ref(&mod_frame))
+                        .filter(s2_is_immutable_scalar);
+                    mod_frame.vars.insert(n.id.to_string(), cv);
+                }
+            }
+            rustpython_ast::Stmt::AnnAssign(a)
+                if a.value.is_some()
+                    && matches!(a.target.as_ref(), rustpython_ast::Expr::Name(_)) =>
+            {
+                if let (rustpython_ast::Expr::Name(n), Some(v)) = (a.target.as_ref(), &a.value)
+                    && safe_set.contains(n.id.as_str())
+                {
+                    let cv = eval_py_s2_const(v, std::slice::from_ref(&mod_frame))
+                        .filter(s2_is_immutable_scalar);
+                    mod_frame.vars.insert(n.id.to_string(), cv);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut inspector = PyS2CallInspector {
+        checks,
+        by_name,
+        refuted,
+        scopes: vec![mod_frame],
+        safe_single_assigns: vec![safe_set],
+        depth: 0,
+    };
+    inspector.visit_block_stmts(&module.body, true);
+}
+
+// ---------- JS/TS/JSX/TSX AST non-indexed caller inspector ----------
+
+fn unwrap_ts_s2_expr<'a>(
+    mut expr: &'a oxc_ast::ast::Expression<'a>,
+) -> &'a oxc_ast::ast::Expression<'a> {
+    use oxc_ast::ast::Expression;
+    loop {
+        match expr {
+            Expression::ParenthesizedExpression(p) => expr = &p.expression,
+            Expression::TSAsExpression(t) => expr = &t.expression,
+            Expression::TSSatisfiesExpression(t) => expr = &t.expression,
+            Expression::TSNonNullExpression(t) => expr = &t.expression,
+            Expression::TSTypeAssertion(t) => expr = &t.expression,
+            _ => return expr,
+        }
+    }
+}
+
+fn ts_extract_callee<'a>(expr: &'a oxc_ast::ast::Expression<'a>) -> (Option<&'a str>, bool) {
+    use oxc_ast::ast::{ChainElement, Expression};
+    match unwrap_ts_s2_expr(expr) {
+        Expression::Identifier(id) => (Some(id.name.as_str()), false),
+        Expression::StaticMemberExpression(m) => (Some(m.property.name.as_str()), true),
+        Expression::PrivateFieldExpression(p) => (Some(p.field.name.as_str()), true),
+        Expression::ComputedMemberExpression(c) => {
+            if let Expression::StringLiteral(s) = unwrap_ts_s2_expr(&c.expression) {
+                (Some(s.value.as_str()), true)
+            } else {
+                (None, true)
+            }
+        }
+        Expression::ChainExpression(ch) => match &ch.expression {
+            ChainElement::StaticMemberExpression(m) => (Some(m.property.name.as_str()), true),
+            ChainElement::PrivateFieldExpression(p) => (Some(p.field.name.as_str()), true),
+            ChainElement::ComputedMemberExpression(c) => {
+                if let Expression::StringLiteral(s) = unwrap_ts_s2_expr(&c.expression) {
+                    (Some(s.value.as_str()), true)
+                } else {
+                    (None, true)
+                }
+            }
+            _ => (None, false),
+        },
+        Expression::SequenceExpression(seq) => seq
+            .expressions
+            .last()
+            .map(|last| ts_extract_callee(last))
+            .unwrap_or((None, false)),
+        _ => (None, false),
+    }
+}
+
+fn ts_bind_pattern_unknown(
+    pat: &oxc_ast::ast::BindingPattern<'_>,
+    scope: &mut HashMap<String, Option<ConstVal>>,
+) {
+    ts_bind_pattern_unknown_depth(pat, scope, 0);
+}
+
+fn ts_bind_pattern_unknown_depth(
+    pat: &oxc_ast::ast::BindingPattern<'_>,
+    scope: &mut HashMap<String, Option<ConstVal>>,
+    depth: u16,
+) {
+    if depth >= MAX_S2_AST_DEPTH {
+        return;
+    }
+    let next = depth + 1;
+    use oxc_ast::ast::BindingPatternKind;
+    match &pat.kind {
+        BindingPatternKind::BindingIdentifier(id) => {
+            scope.insert(id.name.to_string(), None);
+        }
+        BindingPatternKind::ObjectPattern(obj) => {
+            for prop in &obj.properties {
+                ts_bind_pattern_unknown_depth(&prop.value, scope, next);
+            }
+            if let Some(rest) = &obj.rest {
+                ts_bind_pattern_unknown_depth(&rest.argument, scope, next);
+            }
+        }
+        BindingPatternKind::ArrayPattern(arr) => {
+            for el in arr.elements.iter().flatten() {
+                ts_bind_pattern_unknown_depth(el, scope, next);
+            }
+            if let Some(rest) = &arr.rest {
+                ts_bind_pattern_unknown_depth(&rest.argument, scope, next);
+            }
+        }
+        BindingPatternKind::AssignmentPattern(ap) => {
+            ts_bind_pattern_unknown_depth(&ap.left, scope, next);
+        }
+    }
+}
+
+fn ts_bind_params_unknown(
+    params: &oxc_ast::ast::FormalParameters<'_>,
+    scope: &mut HashMap<String, Option<ConstVal>>,
+) {
+    for p in &params.items {
+        ts_bind_pattern_unknown(&p.pattern, scope);
+    }
+    if let Some(rest) = &params.rest {
+        ts_bind_pattern_unknown(&rest.argument, scope);
+    }
+}
+
+fn ts_prebind_lexical_decls_in_stmts(
+    stmts: &[oxc_ast::ast::Statement<'_>],
+    scope: &mut HashMap<String, Option<ConstVal>>,
+) {
+    use oxc_ast::ast::{
+        Declaration, ExportDefaultDeclarationKind, ImportDeclarationSpecifier, Statement,
+        TSModuleDeclarationName,
+    };
+    let bind_decl =
+        |decl: &Declaration<'_>, scope: &mut HashMap<String, Option<ConstVal>>| match decl {
+            Declaration::VariableDeclaration(vd) => {
+                for d in &vd.declarations {
+                    ts_bind_pattern_unknown(&d.id, scope);
+                }
+            }
+            Declaration::FunctionDeclaration(f) => {
+                if let Some(id) = &f.id {
+                    scope.insert(id.name.to_string(), None);
+                }
+            }
+            Declaration::ClassDeclaration(c) => {
+                if let Some(id) = &c.id {
+                    scope.insert(id.name.to_string(), None);
+                }
+            }
+            Declaration::TSEnumDeclaration(e) => {
+                scope.insert(e.id.name.to_string(), None);
+            }
+            Declaration::TSModuleDeclaration(m) => {
+                if let TSModuleDeclarationName::Identifier(id) = &m.id {
+                    scope.insert(id.name.to_string(), None);
+                }
+            }
+            _ => {}
+        };
+    for s in stmts {
+        match s {
+            Statement::VariableDeclaration(vd) => {
+                for d in &vd.declarations {
+                    ts_bind_pattern_unknown(&d.id, scope);
+                }
+            }
+            Statement::FunctionDeclaration(f) => {
+                if let Some(id) = &f.id {
+                    scope.insert(id.name.to_string(), None);
+                }
+            }
+            Statement::ClassDeclaration(c) => {
+                if let Some(id) = &c.id {
+                    scope.insert(id.name.to_string(), None);
+                }
+            }
+            Statement::TSEnumDeclaration(e) => {
+                scope.insert(e.id.name.to_string(), None);
+            }
+            Statement::TSModuleDeclaration(m) => {
+                if let TSModuleDeclarationName::Identifier(id) = &m.id {
+                    scope.insert(id.name.to_string(), None);
+                }
+            }
+            Statement::ImportDeclaration(imp) => {
+                if let Some(specs) = &imp.specifiers {
+                    for sp in specs {
+                        match sp {
+                            ImportDeclarationSpecifier::ImportSpecifier(s) => {
+                                scope.insert(s.local.name.to_string(), None);
+                            }
+                            ImportDeclarationSpecifier::ImportDefaultSpecifier(s) => {
+                                scope.insert(s.local.name.to_string(), None);
+                            }
+                            ImportDeclarationSpecifier::ImportNamespaceSpecifier(s) => {
+                                scope.insert(s.local.name.to_string(), None);
+                            }
+                        }
+                    }
+                }
+            }
+            Statement::ExportNamedDeclaration(exp) => {
+                if let Some(decl) = &exp.declaration {
+                    bind_decl(decl, scope);
+                }
+            }
+            Statement::ExportDefaultDeclaration(exp) => match &exp.declaration {
+                ExportDefaultDeclarationKind::FunctionDeclaration(f) => {
+                    if let Some(id) = &f.id {
+                        scope.insert(id.name.to_string(), None);
+                    }
+                }
+                ExportDefaultDeclarationKind::ClassDeclaration(c) => {
+                    if let Some(id) = &c.id {
+                        scope.insert(id.name.to_string(), None);
+                    }
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+}
+
+fn ts_collect_hoisted_vars_in_stmts(
+    stmts: &[oxc_ast::ast::Statement<'_>],
+    scope: &mut HashMap<String, Option<ConstVal>>,
+) {
+    ts_collect_hoisted_vars_in_stmts_depth(stmts, scope, 0);
+}
+
+fn ts_collect_hoisted_vars_in_stmts_depth(
+    stmts: &[oxc_ast::ast::Statement<'_>],
+    scope: &mut HashMap<String, Option<ConstVal>>,
+    depth: u16,
+) {
+    if depth >= MAX_S2_AST_DEPTH {
+        return;
+    }
+    let next = depth + 1;
+    use oxc_ast::ast::{
+        Declaration, ExportDefaultDeclarationKind, Statement, VariableDeclarationKind,
+    };
+    for s in stmts {
+        match s {
+            Statement::VariableDeclaration(vd) if vd.kind == VariableDeclarationKind::Var => {
+                for d in &vd.declarations {
+                    ts_bind_pattern_unknown(&d.id, scope);
+                }
+            }
+            Statement::FunctionDeclaration(f) => {
+                if let Some(id) = &f.id {
+                    scope.insert(id.name.to_string(), None);
+                }
+            }
+            Statement::ExportNamedDeclaration(exp) => match &exp.declaration {
+                Some(Declaration::VariableDeclaration(vd))
+                    if vd.kind == VariableDeclarationKind::Var =>
+                {
+                    for d in &vd.declarations {
+                        ts_bind_pattern_unknown(&d.id, scope);
+                    }
+                }
+                Some(Declaration::FunctionDeclaration(f)) => {
+                    if let Some(id) = &f.id {
+                        scope.insert(id.name.to_string(), None);
+                    }
+                }
+                _ => {}
+            },
+            Statement::ExportDefaultDeclaration(exp) => {
+                if let ExportDefaultDeclarationKind::FunctionDeclaration(f) = &exp.declaration
+                    && let Some(id) = &f.id
+                {
+                    scope.insert(id.name.to_string(), None);
+                }
+            }
+            Statement::BlockStatement(b) => {
+                ts_collect_hoisted_vars_in_stmts_depth(&b.body, scope, next)
+            }
+            Statement::IfStatement(i) => {
+                ts_collect_hoisted_vars_in_stmts_depth(
+                    std::slice::from_ref(&i.consequent),
+                    scope,
+                    next,
+                );
+                if let Some(alt) = &i.alternate {
+                    ts_collect_hoisted_vars_in_stmts_depth(std::slice::from_ref(alt), scope, next);
+                }
+            }
+            Statement::ForStatement(f) => {
+                if let Some(oxc_ast::ast::ForStatementInit::VariableDeclaration(vd)) = &f.init
+                    && vd.kind == VariableDeclarationKind::Var
+                {
+                    for d in &vd.declarations {
+                        ts_bind_pattern_unknown(&d.id, scope);
+                    }
+                }
+                ts_collect_hoisted_vars_in_stmts_depth(std::slice::from_ref(&f.body), scope, next);
+            }
+            Statement::ForInStatement(f) => {
+                if let oxc_ast::ast::ForStatementLeft::VariableDeclaration(vd) = &f.left
+                    && vd.kind == VariableDeclarationKind::Var
+                {
+                    for d in &vd.declarations {
+                        ts_bind_pattern_unknown(&d.id, scope);
+                    }
+                }
+                ts_collect_hoisted_vars_in_stmts_depth(std::slice::from_ref(&f.body), scope, next);
+            }
+            Statement::ForOfStatement(f) => {
+                if let oxc_ast::ast::ForStatementLeft::VariableDeclaration(vd) = &f.left
+                    && vd.kind == VariableDeclarationKind::Var
+                {
+                    for d in &vd.declarations {
+                        ts_bind_pattern_unknown(&d.id, scope);
+                    }
+                }
+                ts_collect_hoisted_vars_in_stmts_depth(std::slice::from_ref(&f.body), scope, next);
+            }
+            Statement::WhileStatement(w) => {
+                ts_collect_hoisted_vars_in_stmts_depth(std::slice::from_ref(&w.body), scope, next)
+            }
+            Statement::DoWhileStatement(w) => {
+                ts_collect_hoisted_vars_in_stmts_depth(std::slice::from_ref(&w.body), scope, next)
+            }
+            Statement::WithStatement(w) => {
+                ts_collect_hoisted_vars_in_stmts_depth(std::slice::from_ref(&w.body), scope, next)
+            }
+            Statement::TryStatement(t) => {
+                ts_collect_hoisted_vars_in_stmts_depth(&t.block.body, scope, next);
+                if let Some(h) = &t.handler {
+                    ts_collect_hoisted_vars_in_stmts_depth(&h.body.body, scope, next);
+                }
+                if let Some(f) = &t.finalizer {
+                    ts_collect_hoisted_vars_in_stmts_depth(&f.body, scope, next);
+                }
+            }
+            Statement::SwitchStatement(sw) => {
+                for c in &sw.cases {
+                    ts_collect_hoisted_vars_in_stmts_depth(&c.consequent, scope, next);
+                }
+            }
+            Statement::LabeledStatement(l) => {
+                ts_collect_hoisted_vars_in_stmts_depth(std::slice::from_ref(&l.body), scope, next)
+            }
+            _ => {}
+        }
+    }
+}
+
+fn eval_ts_s2_const(
+    expr: &oxc_ast::ast::Expression<'_>,
+    scopes: &[HashMap<String, Option<ConstVal>>],
+) -> Option<ConstVal> {
+    use oxc_ast::ast::Expression;
+    use oxc_syntax::operator::UnaryOperator;
+    let eval_num = |v: f64| -> Option<ConstVal> {
+        if v.is_finite()
+            && v.fract() == 0.0
+            && v >= i64::MIN as f64
+            && v < i64::MAX as f64
+            && ((v as i64) as f64) == v
+        {
+            Some(ConstVal::Int(v as i64))
+        } else {
+            None
+        }
+    };
+    match unwrap_ts_s2_expr(expr) {
+        Expression::NullLiteral(_) => Some(ConstVal::Null),
+        Expression::BooleanLiteral(b) => Some(ConstVal::Bool(b.value)),
+        Expression::NumericLiteral(n) => eval_num(n.value),
+        Expression::UnaryExpression(u) => match u.operator {
+            UnaryOperator::UnaryNegation => {
+                if let Expression::NumericLiteral(n) = unwrap_ts_s2_expr(&u.argument) {
+                    eval_num(-n.value)
+                } else {
+                    None
+                }
+            }
+            UnaryOperator::UnaryPlus => {
+                // Unary `+` performs ToNumber coercion (`+false === 0`, `+"42" === 42`),
+                // so only fold numeric literals without preserving non-numeric types.
+                if let Expression::NumericLiteral(n) = unwrap_ts_s2_expr(&u.argument) {
+                    eval_num(n.value)
+                } else {
+                    None
+                }
+            }
+            UnaryOperator::Void => Some(ConstVal::Null),
+            _ => None,
+        },
+        Expression::StringLiteral(s) => Some(ConstVal::Str(s.value.to_string())),
+        Expression::TemplateLiteral(t) if t.expressions.is_empty() && t.quasis.len() == 1 => t
+            .quasis[0]
+            .value
+            .cooked
+            .as_ref()
+            .map(|c| ConstVal::Str(c.to_string())),
+        Expression::ArrayExpression(a) if a.elements.is_empty() => Some(ConstVal::EmptyList),
+        Expression::ObjectExpression(o) if o.properties.is_empty() => Some(ConstVal::EmptyObj),
+        Expression::Identifier(id) => {
+            if let Some(slot) = s2_lookup_scope(scopes, id.name.as_str()) {
+                slot.clone()
+            } else if id.name.as_str() == "undefined" {
+                Some(ConstVal::Null)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+struct JsS2CallInspector<'a> {
+    checks: &'a [S2ConstCheck<'a>],
+    by_name: &'a HashMap<&'a str, Vec<usize>>,
+    refuted: &'a mut HashSet<usize>,
+    scopes: Vec<HashMap<String, Option<ConstVal>>>,
+    in_const_decl: bool,
+    depth: u16,
+}
+
+impl JsS2CallInspector<'_> {
+    fn check_js_alias_value(&mut self, expr: &oxc_ast::ast::Expression<'_>) {
+        use oxc_ast::ast::Expression;
+        match unwrap_ts_s2_expr(expr) {
+            Expression::Identifier(id) => s2_refute_value_ref(
+                self.checks,
+                self.by_name,
+                self.refuted,
+                "js",
+                id.name.as_str(),
+                false,
+            ),
+            Expression::StaticMemberExpression(m) => s2_refute_value_ref(
+                self.checks,
+                self.by_name,
+                self.refuted,
+                "js",
+                m.property.name.as_str(),
+                true,
+            ),
+            _ => {}
+        }
+    }
+}
+
+impl<'ast> oxc_ast::Visit<'ast> for JsS2CallInspector<'_> {
+    fn visit_statement(&mut self, it: &oxc_ast::ast::Statement<'ast>) {
+        if self.depth >= MAX_S2_AST_DEPTH {
+            return;
+        }
+        self.depth += 1;
+        oxc_ast::visit::walk::walk_statement(self, it);
+        self.depth -= 1;
+    }
+
+    fn visit_expression(&mut self, it: &oxc_ast::ast::Expression<'ast>) {
+        if self.depth >= MAX_S2_AST_DEPTH {
+            return;
+        }
+        self.depth += 1;
+        oxc_ast::visit::walk::walk_expression(self, it);
+        self.depth -= 1;
+    }
+
+    fn visit_assignment_target(&mut self, it: &oxc_ast::ast::AssignmentTarget<'ast>) {
+        if self.depth >= MAX_S2_AST_DEPTH {
+            return;
+        }
+        self.depth += 1;
+        oxc_ast::visit::walk::walk_assignment_target(self, it);
+        self.depth -= 1;
+    }
+
+    fn visit_binding_pattern(&mut self, it: &oxc_ast::ast::BindingPattern<'ast>) {
+        if self.depth >= MAX_S2_AST_DEPTH {
+            return;
+        }
+        self.depth += 1;
+        oxc_ast::visit::walk::walk_binding_pattern(self, it);
+        self.depth -= 1;
+    }
+
+    fn visit_ts_type(&mut self, it: &oxc_ast::ast::TSType<'ast>) {
+        if self.depth >= MAX_S2_AST_DEPTH {
+            return;
+        }
+        self.depth += 1;
+        oxc_ast::visit::walk::walk_ts_type(self, it);
+        self.depth -= 1;
+    }
+
+    fn visit_program(&mut self, it: &oxc_ast::ast::Program<'ast>) {
+        use oxc_ast::ast::{BindingPatternKind, Declaration, Statement, VariableDeclarationKind};
+        let mut mod_scope = HashMap::new();
+        ts_prebind_lexical_decls_in_stmts(&it.body, &mut mod_scope);
+        ts_collect_hoisted_vars_in_stmts(&it.body, &mut mod_scope);
+
+        // Pre-populate unambiguous top-level immutable scalar `const` bindings so functions
+        // declared earlier can resolve them without allowing non-const/duplicate shadowing.
+        let mut const_counts: HashMap<&str, usize> = HashMap::new();
+        let mut hoisted_or_other: HashMap<String, Option<ConstVal>> = HashMap::new();
+        ts_collect_hoisted_vars_in_stmts(&it.body, &mut hoisted_or_other);
+        for stmt in &it.body {
+            let decl_opt = match stmt {
+                Statement::ExportNamedDeclaration(exp) => exp.declaration.as_ref(),
+                other => other.as_declaration(),
+            };
+            if let Some(Declaration::VariableDeclaration(vd)) = decl_opt
+                && vd.kind == VariableDeclarationKind::Const
+            {
+                for d in &vd.declarations {
+                    if let BindingPatternKind::BindingIdentifier(id) = &d.id.kind {
+                        *const_counts.entry(id.name.as_str()).or_insert(0) += 1;
+                    }
+                }
+            }
+        }
+        for stmt in &it.body {
+            let decl_opt = match stmt {
+                Statement::ExportNamedDeclaration(exp) => exp.declaration.as_ref(),
+                other => other.as_declaration(),
+            };
+            if let Some(Declaration::VariableDeclaration(vd)) = decl_opt
+                && vd.kind == VariableDeclarationKind::Const
+            {
+                for d in &vd.declarations {
+                    if let BindingPatternKind::BindingIdentifier(id) = &d.id.kind
+                        && const_counts.get(id.name.as_str()) == Some(&1)
+                        && !hoisted_or_other.contains_key(id.name.as_str())
+                        && let Some(init) = &d.init
+                    {
+                        let cv = eval_ts_s2_const(init, std::slice::from_ref(&mod_scope))
+                            .filter(s2_is_immutable_scalar);
+                        mod_scope.insert(id.name.to_string(), cv);
+                    }
+                }
+            }
+        }
+        self.scopes.push(mod_scope);
+        oxc_ast::visit::walk::walk_program(self, it);
+        self.scopes.pop();
+    }
+
+    fn visit_block_statement(&mut self, it: &oxc_ast::ast::BlockStatement<'ast>) {
+        let mut scope = HashMap::new();
+        ts_prebind_lexical_decls_in_stmts(&it.body, &mut scope);
+        self.scopes.push(scope);
+        oxc_ast::visit::walk::walk_block_statement(self, it);
+        self.scopes.pop();
+    }
+
+    fn visit_function(
+        &mut self,
+        it: &oxc_ast::ast::Function<'ast>,
+        flags: Option<oxc_syntax::scope::ScopeFlags>,
+    ) {
+        let mut scope = HashMap::new();
+        if let Some(id) = &it.id {
+            scope.insert(id.name.to_string(), None);
+        }
+        ts_bind_params_unknown(&it.params, &mut scope);
+        if let Some(body) = &it.body {
+            ts_prebind_lexical_decls_in_stmts(&body.statements, &mut scope);
+            ts_collect_hoisted_vars_in_stmts(&body.statements, &mut scope);
+        }
+        self.scopes.push(scope);
+        oxc_ast::visit::walk::walk_function(self, it, flags);
+        self.scopes.pop();
+    }
+
+    fn visit_arrow_expression(&mut self, it: &oxc_ast::ast::ArrowFunctionExpression<'ast>) {
+        let mut scope = HashMap::new();
+        ts_bind_params_unknown(&it.params, &mut scope);
+        ts_prebind_lexical_decls_in_stmts(&it.body.statements, &mut scope);
+        ts_collect_hoisted_vars_in_stmts(&it.body.statements, &mut scope);
+        self.scopes.push(scope);
+        oxc_ast::visit::walk::walk_arrow_expression(self, it);
+        self.scopes.pop();
+    }
+
+    fn visit_class(&mut self, it: &oxc_ast::ast::Class<'ast>) {
+        let mut scope = HashMap::new();
+        if let Some(id) = &it.id {
+            scope.insert(id.name.to_string(), None);
+        }
+        self.scopes.push(scope);
+        oxc_ast::visit::walk::walk_class(self, it);
+        self.scopes.pop();
+    }
+
+    fn visit_static_block(&mut self, it: &oxc_ast::ast::StaticBlock<'ast>) {
+        let mut scope = HashMap::new();
+        ts_prebind_lexical_decls_in_stmts(&it.body, &mut scope);
+        ts_collect_hoisted_vars_in_stmts(&it.body, &mut scope);
+        self.scopes.push(scope);
+        oxc_ast::visit::walk::walk_static_block(self, it);
+        self.scopes.pop();
+    }
+
+    fn visit_ts_module_block(&mut self, it: &oxc_ast::ast::TSModuleBlock<'ast>) {
+        let mut scope = HashMap::new();
+        ts_prebind_lexical_decls_in_stmts(&it.body, &mut scope);
+        ts_collect_hoisted_vars_in_stmts(&it.body, &mut scope);
+        self.scopes.push(scope);
+        oxc_ast::visit::walk::walk_ts_module_block(self, it);
+        self.scopes.pop();
+    }
+
+    fn visit_for_statement(&mut self, it: &oxc_ast::ast::ForStatement<'ast>) {
+        let mut scope = HashMap::new();
+        if let Some(oxc_ast::ast::ForStatementInit::VariableDeclaration(vd)) = &it.init {
+            for d in &vd.declarations {
+                ts_bind_pattern_unknown(&d.id, &mut scope);
+            }
+        }
+        self.scopes.push(scope);
+        oxc_ast::visit::walk::walk_for_statement(self, it);
+        self.scopes.pop();
+    }
+
+    fn visit_for_in_statement(&mut self, it: &oxc_ast::ast::ForInStatement<'ast>) {
+        let mut scope = HashMap::new();
+        if let oxc_ast::ast::ForStatementLeft::VariableDeclaration(vd) = &it.left {
+            for d in &vd.declarations {
+                ts_bind_pattern_unknown(&d.id, &mut scope);
+            }
+        }
+        self.scopes.push(scope);
+        oxc_ast::visit::walk::walk_for_in_statement(self, it);
+        self.scopes.pop();
+    }
+
+    fn visit_for_of_statement(&mut self, it: &oxc_ast::ast::ForOfStatement<'ast>) {
+        let mut scope = HashMap::new();
+        if let oxc_ast::ast::ForStatementLeft::VariableDeclaration(vd) = &it.left {
+            for d in &vd.declarations {
+                ts_bind_pattern_unknown(&d.id, &mut scope);
+            }
+        }
+        self.scopes.push(scope);
+        oxc_ast::visit::walk::walk_for_of_statement(self, it);
+        self.scopes.pop();
+    }
+
+    fn visit_catch_clause(&mut self, it: &oxc_ast::ast::CatchClause<'ast>) {
+        let mut scope = HashMap::new();
+        if let Some(p) = &it.param {
+            ts_bind_pattern_unknown(&p.pattern, &mut scope);
+        }
+        self.scopes.push(scope);
+        oxc_ast::visit::walk::walk_catch_clause(self, it);
+        self.scopes.pop();
+    }
+
+    fn visit_switch_statement(&mut self, it: &oxc_ast::ast::SwitchStatement<'ast>) {
+        let mut scope = HashMap::new();
+        for c in &it.cases {
+            ts_prebind_lexical_decls_in_stmts(&c.consequent, &mut scope);
+        }
+        self.scopes.push(scope);
+        oxc_ast::visit::walk::walk_switch_statement(self, it);
+        self.scopes.pop();
+    }
+
+    fn visit_variable_declaration(&mut self, it: &oxc_ast::ast::VariableDeclaration<'ast>) {
+        let prev = self.in_const_decl;
+        self.in_const_decl = it.kind == oxc_ast::ast::VariableDeclarationKind::Const;
+        oxc_ast::visit::walk::walk_variable_declaration(self, it);
+        self.in_const_decl = prev;
+    }
+
+    fn visit_variable_declarator(&mut self, it: &oxc_ast::ast::VariableDeclarator<'ast>) {
+        use oxc_ast::ast::BindingPatternKind;
+        // Visit initializer BEFORE updating the LHS binding in scope.
+        if let Some(init) = &it.init {
+            self.visit_expression(init);
+            self.check_js_alias_value(init);
+        }
+        self.visit_binding_pattern(&it.id);
+        let const_val = if self.in_const_decl
+            && matches!(&it.id.kind, BindingPatternKind::BindingIdentifier(_))
+            && let Some(init) = &it.init
+        {
+            Some(eval_ts_s2_const(init, &self.scopes).filter(s2_is_immutable_scalar))
+        } else {
+            None
+        };
+        if let Some(top) = self.scopes.last_mut() {
+            if let (BindingPatternKind::BindingIdentifier(id), Some(cv)) = (&it.id.kind, const_val)
+            {
+                top.insert(id.name.to_string(), cv);
+            } else {
+                ts_bind_pattern_unknown(&it.id, top);
+            }
+        }
+    }
+
+    fn visit_assignment_expression(&mut self, it: &oxc_ast::ast::AssignmentExpression<'ast>) {
+        self.check_js_alias_value(&it.right);
+        oxc_ast::visit::walk::walk_assignment_expression(self, it);
+    }
+
+    fn visit_call_expression(&mut self, it: &oxc_ast::ast::CallExpression<'ast>) {
+        use oxc_ast::ast::{Argument, ChainElement, Expression};
+        let (callee, has_receiver) = ts_extract_callee(&it.callee);
+        if let Some(cname) = callee {
+            // Handle `helper.call(...)`, `helper?.call(...)`, `helper["apply"](...)`, etc.
+            if has_receiver && matches!(cname, "call" | "apply" | "bind") {
+                match unwrap_ts_s2_expr(&it.callee) {
+                    Expression::StaticMemberExpression(m) => self.check_js_alias_value(&m.object),
+                    Expression::ComputedMemberExpression(c) => self.check_js_alias_value(&c.object),
+                    Expression::ChainExpression(ch) => match &ch.expression {
+                        ChainElement::StaticMemberExpression(m) => {
+                            self.check_js_alias_value(&m.object)
+                        }
+                        ChainElement::ComputedMemberExpression(c) => {
+                            self.check_js_alias_value(&c.object)
+                        }
+                        _ => {}
+                    },
+                    _ => {}
+                }
+            }
+            let has_spread = it
+                .arguments
+                .iter()
+                .any(|a| matches!(a, Argument::SpreadElement(_)));
+            let mut arg_consts = Vec::with_capacity(it.arguments.len());
+            for a in &it.arguments {
+                if let Some(e) = a.as_expression() {
+                    arg_consts.push(eval_ts_s2_const(e, &self.scopes));
+                }
+            }
+            let empty_kw = HashMap::new();
+            s2_refute_matching_call(
+                self.checks,
+                self.by_name,
+                self.refuted,
+                &S2NonIndexedCall {
+                    lang_family: "js",
+                    callee: cname,
+                    has_receiver,
+                    has_spread_or_star: has_spread,
+                    arg_consts: &arg_consts,
+                    kwarg_consts: &empty_kw,
+                },
+            );
+        }
+        for a in &it.arguments {
+            if let Some(e) = a.as_expression() {
+                self.check_js_alias_value(e);
+            }
+        }
+        oxc_ast::visit::walk::walk_call_expression(self, it);
+    }
+}
+
+fn inspect_js_non_indexed_calls(
+    rel: &str,
+    src: &str,
+    checks: &[S2ConstCheck<'_>],
+    by_name: &HashMap<&str, Vec<usize>>,
+    refuted: &mut HashSet<usize>,
+) {
+    let mut source_type = oxc_span::SourceType::from_path(std::path::Path::new(rel))
+        .unwrap_or_else(|_| oxc_span::SourceType::default().with_typescript(true));
+    if !source_type.is_typescript() {
+        // Plain `.js`/`.mjs`/`.cjs` test files frequently contain JSX syntax.
+        source_type = source_type.with_jsx(true);
+    }
+    let allocator = oxc_allocator::Allocator::default();
+    let parsed = oxc_parser::Parser::new(&allocator, src, source_type).parse();
+    let mut inspector = JsS2CallInspector {
+        checks,
+        by_name,
+        refuted,
+        scopes: Vec::new(),
+        in_const_decl: false,
+        depth: 0,
+    };
+    oxc_ast::Visit::visit_program(&mut inspector, &parsed.program);
+}
+
+// ---------- Rust AST (`syn` + macro `TokenStream`) non-indexed caller inspector ----------
+
+const MAX_RS_MACRO_SCAN_DEPTH: usize = 32;
+
+fn unwrap_rs_s2_expr(mut expr: &syn::Expr) -> &syn::Expr {
+    loop {
+        match expr {
+            syn::Expr::Paren(p) => expr = &p.expr,
+            syn::Expr::Group(g) => expr = &g.expr,
+            _ => return expr,
+        }
+    }
+}
+
+fn rs_bind_pat_unknown(pat: &syn::Pat, scope: &mut HashMap<String, Option<ConstVal>>) {
+    rs_bind_pat_unknown_depth(pat, scope, 0);
+}
+
+fn rs_bind_pat_unknown_depth(
+    pat: &syn::Pat,
+    scope: &mut HashMap<String, Option<ConstVal>>,
+    depth: u16,
+) {
+    if depth >= MAX_S2_AST_DEPTH {
+        return;
+    }
+    let next = depth + 1;
+    match pat {
+        syn::Pat::Ident(pi) => {
+            scope.insert(pi.ident.to_string(), None);
+            if let Some((_, sub)) = &pi.subpat {
+                rs_bind_pat_unknown_depth(sub, scope, next);
+            }
+        }
+        syn::Pat::Type(pt) => rs_bind_pat_unknown_depth(&pt.pat, scope, next),
+        syn::Pat::Reference(pr) => rs_bind_pat_unknown_depth(&pr.pat, scope, next),
+        syn::Pat::Paren(pp) => rs_bind_pat_unknown_depth(&pp.pat, scope, next),
+        syn::Pat::Tuple(pt) => pt
+            .elems
+            .iter()
+            .for_each(|p| rs_bind_pat_unknown_depth(p, scope, next)),
+        syn::Pat::Slice(ps) => ps
+            .elems
+            .iter()
+            .for_each(|p| rs_bind_pat_unknown_depth(p, scope, next)),
+        syn::Pat::TupleStruct(pt) => pt
+            .elems
+            .iter()
+            .for_each(|p| rs_bind_pat_unknown_depth(p, scope, next)),
+        syn::Pat::Struct(ps) => ps
+            .fields
+            .iter()
+            .for_each(|f| rs_bind_pat_unknown_depth(&f.pat, scope, next)),
+        syn::Pat::Or(po) => po
+            .cases
+            .iter()
+            .for_each(|p| rs_bind_pat_unknown_depth(p, scope, next)),
+        _ => {}
+    }
+}
+
+#[derive(Default)]
+struct RsScope {
+    locals: HashMap<String, Option<ConstVal>>,
+    items: HashMap<String, Option<ConstVal>>,
+    opaque_glob: bool,
+}
+
+fn rs_bind_generics_unknown(
+    generics: &syn::Generics,
+    items: &mut HashMap<String, Option<ConstVal>>,
+) {
+    for param in &generics.params {
+        if let syn::GenericParam::Const(cp) = param {
+            items.insert(cp.ident.to_string(), None);
+        }
+    }
+}
+
+fn rs_collect_use_tree(tree: &syn::UseTree, scope: &mut RsScope, shadowed: &mut HashSet<String>) {
+    rs_collect_use_tree_depth(tree, scope, shadowed, 0);
+}
+
+fn rs_collect_use_tree_depth(
+    tree: &syn::UseTree,
+    scope: &mut RsScope,
+    shadowed: &mut HashSet<String>,
+    depth: u16,
+) {
+    if depth >= MAX_S2_AST_DEPTH {
+        return;
+    }
+    let next = depth + 1;
+    match tree {
+        syn::UseTree::Path(p) => rs_collect_use_tree_depth(&p.tree, scope, shadowed, next),
+        syn::UseTree::Name(n) => {
+            let name = n.ident.to_string();
+            scope.items.insert(name.clone(), None);
+            shadowed.insert(name);
+        }
+        syn::UseTree::Rename(r) => {
+            let name = r.rename.to_string();
+            scope.items.insert(name.clone(), None);
+            shadowed.insert(name);
+        }
+        syn::UseTree::Glob(_) => {
+            scope.opaque_glob = true;
+        }
+        syn::UseTree::Group(g) => {
+            for item in &g.items {
+                rs_collect_use_tree_depth(item, scope, shadowed, next);
+            }
+        }
+    }
+}
+
+fn rs_lookup_scope<'a>(
+    scopes: &'a [RsScope],
+    fn_barrier: usize,
+    name: &str,
+) -> Option<&'a Option<ConstVal>> {
+    for (idx, scope) in scopes.iter().enumerate().rev() {
+        if idx >= fn_barrier
+            && let Some(v) = scope.locals.get(name)
+        {
+            return Some(v);
+        }
+        if let Some(v) = scope.items.get(name) {
+            return Some(v);
+        }
+        if scope.opaque_glob {
+            return Some(&None);
+        }
+    }
+    None
+}
+
+fn eval_rs_s2_const(expr: &syn::Expr, scopes: &[RsScope], fn_barrier: usize) -> Option<ConstVal> {
+    match unwrap_rs_s2_expr(expr) {
+        syn::Expr::Lit(el) => match &el.lit {
+            syn::Lit::Bool(b) => Some(ConstVal::Bool(b.value)),
+            syn::Lit::Int(i) => i.base10_parse::<i64>().ok().map(ConstVal::Int),
+            syn::Lit::Str(s) => Some(ConstVal::Str(s.value())),
+            _ => None,
+        },
+        syn::Expr::Unary(u) => {
+            if matches!(u.op, syn::UnOp::Neg(_))
+                && let syn::Expr::Lit(el) = unwrap_rs_s2_expr(&u.expr)
+                && let syn::Lit::Int(i) = &el.lit
+            {
+                format!("-{}", i.base10_digits())
+                    .parse::<i64>()
+                    .ok()
+                    .map(ConstVal::Int)
+            } else {
+                None
+            }
+        }
+        syn::Expr::Path(ep) if ep.qself.is_none() => {
+            let id = ep.path.get_ident()?;
+            let name = id.to_string();
+            if let Some(slot) = rs_lookup_scope(scopes, fn_barrier, &name) {
+                slot.clone()
+            } else if name == "None" {
+                Some(ConstVal::Null)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn rs_refute_path_call(
+    checks: &[S2ConstCheck<'_>],
+    by_name: &HashMap<&str, Vec<usize>>,
+    refuted: &mut HashSet<usize>,
+    callee: &str,
+    is_path_qualified: bool,
+    arg_consts: &[Option<ConstVal>],
+) {
+    let empty_kw = HashMap::new();
+    let Some(idxs) = by_name.get(callee) else {
+        return;
+    };
+    for &ci in idxs {
+        if refuted.contains(&ci) || checks[ci].lang_family != "rs" {
+            continue;
+        }
+        let check = &checks[ci];
+        let hits = if check.has_self {
+            // UFCS method call `Type::method(&self_arg, ...)` shifts positional indices by 1.
+            is_path_qualified
+                && !arg_consts.is_empty()
+                && s2_call_refutes_check(check, true, false, &arg_consts[1..], &empty_kw)
+        } else {
+            // Associated functions (`Service::helper`) & inline-module functions (`sub::helper`)
+            // have `is_nested_or_method = true` and are invoked with path qualification `::`.
+            s2_call_refutes_check(check, is_path_qualified, false, arg_consts, &empty_kw)
+        };
+        if hits {
+            refuted.insert(ci);
+        }
+    }
+}
+
+struct RsS2CallInspector<'a> {
+    checks: &'a [S2ConstCheck<'a>],
+    by_name: &'a HashMap<&'a str, Vec<usize>>,
+    refuted: &'a mut HashSet<usize>,
+    scopes: Vec<RsScope>,
+    fn_barrier: usize,
+    depth: u16,
+}
+
+impl RsS2CallInspector<'_> {
+    fn precollect_items(&mut self, items: &[syn::Item]) {
+        // First register shadowing items (`static`, `fn`, `use`, `const`) as `None` so
+        // cyclic or ambiguous declarations never fold to an outer scope's constant.
+        let mut const_counts: HashMap<String, usize> = HashMap::new();
+        let mut shadowed: HashSet<String> = HashSet::new();
+        let mut has_glob = false;
+        if let Some(top) = self.scopes.last_mut() {
+            for item in items {
+                match item {
+                    syn::Item::Static(st) => {
+                        let name = st.ident.to_string();
+                        top.items.insert(name.clone(), None);
+                        shadowed.insert(name);
+                    }
+                    syn::Item::Fn(f) => {
+                        let name = f.sig.ident.to_string();
+                        top.items.insert(name.clone(), None);
+                        shadowed.insert(name);
+                    }
+                    syn::Item::Use(u) => {
+                        rs_collect_use_tree(&u.tree, top, &mut shadowed);
+                    }
+                    syn::Item::Const(ic) => {
+                        let name = ic.ident.to_string();
+                        top.items.insert(name.clone(), None);
+                        *const_counts.entry(name).or_insert(0) += 1;
+                    }
+                    _ => {}
+                }
+            }
+            has_glob = top.opaque_glob;
+        }
+        if has_glob {
+            return;
+        }
+        // Rust `const` items cannot capture enclosing `let` locals, so evaluate with
+        // `fn_barrier = self.scopes.len()`.
+        let item_barrier = self.scopes.len();
+        for item in items {
+            if let syn::Item::Const(ic) = item {
+                let name = ic.ident.to_string();
+                if const_counts.get(&name) == Some(&1) && !shadowed.contains(&name) {
+                    let cv = eval_rs_s2_const(&ic.expr, &self.scopes, item_barrier)
+                        .filter(s2_is_immutable_scalar);
+                    if let Some(top) = self.scopes.last_mut() {
+                        top.items.insert(name, cv);
+                    }
+                }
+            }
+        }
+    }
+
+    fn visit_rs_cond_expr(&mut self, expr: &syn::Expr) {
+        if self.depth >= MAX_S2_AST_DEPTH {
+            return;
+        }
+        self.depth += 1;
+        use syn::visit::Visit;
+        match unwrap_rs_s2_expr(expr) {
+            syn::Expr::Binary(b) if matches!(b.op, syn::BinOp::And(_)) => {
+                self.visit_rs_cond_expr(&b.left);
+                self.visit_rs_cond_expr(&b.right);
+            }
+            syn::Expr::Let(el) => {
+                self.visit_expr(&el.expr);
+                if let Some(top) = self.scopes.last_mut() {
+                    rs_bind_pat_unknown(&el.pat, &mut top.locals);
+                }
+            }
+            other => self.visit_expr(other),
+        }
+        self.depth -= 1;
+    }
+
+    fn scan_macro_tokens(&mut self, stream: proc_macro2::TokenStream, depth: usize) {
+        use proc_macro2::{Delimiter, TokenTree};
+        if depth >= MAX_RS_MACRO_SCAN_DEPTH {
+            return;
+        }
+        let trees: Vec<TokenTree> = stream.into_iter().collect();
+        let mut i = 0usize;
+        while i < trees.len() {
+            match &trees[i] {
+                TokenTree::Ident(id) => {
+                    let name = id.to_string();
+                    // Skip `fn target(...)` declarations inside macro/fragment bodies.
+                    let is_fn_decl =
+                        i > 0 && matches!(&trees[i - 1], TokenTree::Ident(prev) if prev == "fn");
+                    if is_fn_decl {
+                        i += 1;
+                        continue;
+                    }
+                    let has_dot_receiver =
+                        i > 0 && matches!(&trees[i - 1], TokenTree::Punct(p) if p.as_char() == '.');
+                    let is_path_qualified = i >= 2
+                        && matches!(&trees[i - 1], TokenTree::Punct(p) if p.as_char() == ':')
+                        && matches!(&trees[i - 2], TokenTree::Punct(p) if p.as_char() == ':');
+                    let mut j = i + 1;
+                    // Optional Rust turbofish `::<...>` before `(`.
+                    if j + 2 < trees.len()
+                        && matches!(&trees[j], TokenTree::Punct(p) if p.as_char() == ':')
+                        && matches!(&trees[j + 1], TokenTree::Punct(p) if p.as_char() == ':')
+                        && matches!(&trees[j + 2], TokenTree::Punct(p) if p.as_char() == '<')
+                    {
+                        let mut ang = 0usize;
+                        let mut k = j + 2;
+                        while k < trees.len() {
+                            if let TokenTree::Punct(p) = &trees[k] {
+                                if p.as_char() == '<' {
+                                    ang += 1;
+                                } else if p.as_char() == '>' {
+                                    let is_arrow = k > j + 2
+                                        && matches!(&trees[k - 1], TokenTree::Punct(prev) if prev.as_char() == '-');
+                                    if !is_arrow {
+                                        ang = ang.saturating_sub(1);
+                                        if ang == 0 {
+                                            k += 1;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            k += 1;
+                        }
+                        if ang == 0 {
+                            j = k;
+                        }
+                    }
+                    if j < trees.len()
+                        && let TokenTree::Group(g) = &trees[j]
+                        && g.delimiter() == Delimiter::Parenthesis
+                    {
+                        if self.by_name.contains_key(name.as_str()) {
+                            // Parse the argument list as real Rust expressions so `<`, `<=`, `<<`,
+                            // and `HashMap::<A, B>::new()` never mis-split commas. Evaluate with
+                            // empty scopes `&[]` so unparsed macro bindings never fold to outer vars.
+                            if let Ok(exprs) = syn::parse::Parser::parse2(
+                                syn::punctuated::Punctuated::<syn::Expr, syn::Token![,]>::parse_terminated,
+                                g.stream(),
+                            ) {
+                                let arg_consts: Vec<Option<ConstVal>> = exprs
+                                    .iter()
+                                    .map(|e| eval_rs_s2_const(e, &[], 0))
+                                    .collect();
+                                if has_dot_receiver {
+                                    let empty_kw = HashMap::new();
+                                    s2_refute_matching_call(
+                                        self.checks,
+                                        self.by_name,
+                                        self.refuted,
+                                        &S2NonIndexedCall {
+                                            lang_family: "rs",
+                                            callee: &name,
+                                            has_receiver: true,
+                                            has_spread_or_star: false,
+                                            arg_consts: &arg_consts,
+                                            kwarg_consts: &empty_kw,
+                                        },
+                                    );
+                                } else {
+                                    rs_refute_path_call(
+                                        self.checks,
+                                        self.by_name,
+                                        self.refuted,
+                                        &name,
+                                        is_path_qualified,
+                                        &arg_consts,
+                                    );
+                                }
+                            } else {
+                                // Unparseable custom-DSL arg list: conservatively refute matching
+                                // candidates (respecting receiver/method scoping).
+                                let empty_kw = HashMap::new();
+                                s2_refute_matching_call(
+                                    self.checks,
+                                    self.by_name,
+                                    self.refuted,
+                                    &S2NonIndexedCall {
+                                        lang_family: "rs",
+                                        callee: &name,
+                                        has_receiver: has_dot_receiver || is_path_qualified,
+                                        has_spread_or_star: true,
+                                        arg_consts: &[],
+                                        kwarg_consts: &empty_kw,
+                                    },
+                                );
+                            }
+                        }
+                        self.scan_macro_tokens(g.stream(), depth + 1);
+                        i = j + 1;
+                        continue;
+                    }
+                }
+                TokenTree::Group(g) => {
+                    self.scan_macro_tokens(g.stream(), depth + 1);
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+    }
+}
+
+impl<'ast> syn::visit::Visit<'ast> for RsS2CallInspector<'_> {
+    fn visit_file(&mut self, node: &'ast syn::File) {
+        self.scopes.push(RsScope::default());
+        self.precollect_items(&node.items);
+        syn::visit::visit_file(self, node);
+        self.scopes.pop();
+    }
+
+    fn visit_item_mod(&mut self, node: &'ast syn::ItemMod) {
+        if self.depth >= MAX_S2_AST_DEPTH {
+            return;
+        }
+        self.depth += 1;
+        // Inline `mod sub { ... }` starts a fresh Rust namespace and does not inherit parent items.
+        let saved_scopes = std::mem::take(&mut self.scopes);
+        let saved_barrier = self.fn_barrier;
+        self.fn_barrier = 0;
+        self.scopes.push(RsScope::default());
+        if let Some((_, items)) = &node.content {
+            self.precollect_items(items);
+        }
+        syn::visit::visit_item_mod(self, node);
+        self.scopes = saved_scopes;
+        self.fn_barrier = saved_barrier;
+        self.depth -= 1;
+    }
+
+    fn visit_expr(&mut self, node: &'ast syn::Expr) {
+        if self.depth >= MAX_S2_AST_DEPTH {
+            return;
+        }
+        self.depth += 1;
+        syn::visit::visit_expr(self, node);
+        self.depth -= 1;
+    }
+
+    fn visit_pat(&mut self, node: &'ast syn::Pat) {
+        if self.depth >= MAX_S2_AST_DEPTH {
+            return;
+        }
+        self.depth += 1;
+        syn::visit::visit_pat(self, node);
+        self.depth -= 1;
+    }
+
+    fn visit_type(&mut self, node: &'ast syn::Type) {
+        if self.depth >= MAX_S2_AST_DEPTH {
+            return;
+        }
+        self.depth += 1;
+        syn::visit::visit_type(self, node);
+        self.depth -= 1;
+    }
+
+    fn visit_block(&mut self, node: &'ast syn::Block) {
+        if self.depth >= MAX_S2_AST_DEPTH {
+            return;
+        }
+        self.depth += 1;
+        self.scopes.push(RsScope::default());
+        let block_items: Vec<syn::Item> = node
+            .stmts
+            .iter()
+            .filter_map(|s| match s {
+                syn::Stmt::Item(item) => Some(item.clone()),
+                _ => None,
+            })
+            .collect();
+        if !block_items.is_empty() {
+            self.precollect_items(&block_items);
+        }
+        syn::visit::visit_block(self, node);
+        self.scopes.pop();
+        self.depth -= 1;
+    }
+
+    fn visit_item_const(&mut self, node: &'ast syn::ItemConst) {
+        let prev_barrier = self.fn_barrier;
+        self.fn_barrier = self.scopes.len();
+        syn::visit::visit_item_const(self, node);
+        self.fn_barrier = prev_barrier;
+    }
+
+    fn visit_item_static(&mut self, node: &'ast syn::ItemStatic) {
+        let prev_barrier = self.fn_barrier;
+        self.fn_barrier = self.scopes.len();
+        syn::visit::visit_item_static(self, node);
+        self.fn_barrier = prev_barrier;
+    }
+
+    fn visit_impl_item_const(&mut self, node: &'ast syn::ImplItemConst) {
+        let prev_barrier = self.fn_barrier;
+        self.fn_barrier = self.scopes.len();
+        syn::visit::visit_impl_item_const(self, node);
+        self.fn_barrier = prev_barrier;
+    }
+
+    fn visit_trait_item_const(&mut self, node: &'ast syn::TraitItemConst) {
+        let prev_barrier = self.fn_barrier;
+        self.fn_barrier = self.scopes.len();
+        syn::visit::visit_trait_item_const(self, node);
+        self.fn_barrier = prev_barrier;
+    }
+
+    fn visit_item_impl(&mut self, node: &'ast syn::ItemImpl) {
+        let mut scope = RsScope::default();
+        rs_bind_generics_unknown(&node.generics, &mut scope.items);
+        self.scopes.push(scope);
+        syn::visit::visit_item_impl(self, node);
+        self.scopes.pop();
+    }
+
+    fn visit_item_trait(&mut self, node: &'ast syn::ItemTrait) {
+        let mut scope = RsScope::default();
+        rs_bind_generics_unknown(&node.generics, &mut scope.items);
+        self.scopes.push(scope);
+        syn::visit::visit_item_trait(self, node);
+        self.scopes.pop();
+    }
+
+    fn visit_item_fn(&mut self, node: &'ast syn::ItemFn) {
+        // Rust `fn` items cannot capture enclosing `let` locals.
+        let prev_barrier = self.fn_barrier;
+        self.fn_barrier = self.scopes.len();
+        let mut scope = RsScope::default();
+        rs_bind_generics_unknown(&node.sig.generics, &mut scope.items);
+        for inp in &node.sig.inputs {
+            if let syn::FnArg::Typed(pt) = inp {
+                rs_bind_pat_unknown(&pt.pat, &mut scope.locals);
+            }
+        }
+        self.scopes.push(scope);
+        syn::visit::visit_item_fn(self, node);
+        self.scopes.pop();
+        self.fn_barrier = prev_barrier;
+    }
+
+    fn visit_impl_item_fn(&mut self, node: &'ast syn::ImplItemFn) {
+        let prev_barrier = self.fn_barrier;
+        self.fn_barrier = self.scopes.len();
+        let mut scope = RsScope::default();
+        rs_bind_generics_unknown(&node.sig.generics, &mut scope.items);
+        for inp in &node.sig.inputs {
+            if let syn::FnArg::Typed(pt) = inp {
+                rs_bind_pat_unknown(&pt.pat, &mut scope.locals);
+            }
+        }
+        self.scopes.push(scope);
+        syn::visit::visit_impl_item_fn(self, node);
+        self.scopes.pop();
+        self.fn_barrier = prev_barrier;
+    }
+
+    fn visit_trait_item_fn(&mut self, node: &'ast syn::TraitItemFn) {
+        let prev_barrier = self.fn_barrier;
+        self.fn_barrier = self.scopes.len();
+        let mut scope = RsScope::default();
+        rs_bind_generics_unknown(&node.sig.generics, &mut scope.items);
+        for inp in &node.sig.inputs {
+            if let syn::FnArg::Typed(pt) = inp {
+                rs_bind_pat_unknown(&pt.pat, &mut scope.locals);
+            }
+        }
+        self.scopes.push(scope);
+        syn::visit::visit_trait_item_fn(self, node);
+        self.scopes.pop();
+        self.fn_barrier = prev_barrier;
+    }
+
+    fn visit_expr_closure(&mut self, node: &'ast syn::ExprClosure) {
+        let mut scope = RsScope::default();
+        for p in &node.inputs {
+            rs_bind_pat_unknown(p, &mut scope.locals);
+        }
+        self.scopes.push(scope);
+        syn::visit::visit_expr_closure(self, node);
+        self.scopes.pop();
+    }
+
+    fn visit_arm(&mut self, node: &'ast syn::Arm) {
+        let mut scope = RsScope::default();
+        rs_bind_pat_unknown(&node.pat, &mut scope.locals);
+        self.scopes.push(scope);
+        syn::visit::visit_arm(self, node);
+        self.scopes.pop();
+    }
+
+    fn visit_expr_for_loop(&mut self, node: &'ast syn::ExprForLoop) {
+        self.visit_expr(&node.expr);
+        let mut scope = RsScope::default();
+        rs_bind_pat_unknown(&node.pat, &mut scope.locals);
+        self.scopes.push(scope);
+        self.visit_block(&node.body);
+        self.scopes.pop();
+    }
+
+    fn visit_expr_if(&mut self, node: &'ast syn::ExprIf) {
+        self.scopes.push(RsScope::default());
+        self.visit_rs_cond_expr(&node.cond);
+        self.visit_block(&node.then_branch);
+        self.scopes.pop();
+        if let Some((_, else_expr)) = &node.else_branch {
+            self.visit_expr(else_expr);
+        }
+    }
+
+    fn visit_expr_while(&mut self, node: &'ast syn::ExprWhile) {
+        self.scopes.push(RsScope::default());
+        self.visit_rs_cond_expr(&node.cond);
+        self.visit_block(&node.body);
+        self.scopes.pop();
+    }
+
+    fn visit_local(&mut self, node: &'ast syn::Local) {
+        if let Some(init) = &node.init {
+            self.visit_expr(&init.expr);
+            if let syn::Expr::Path(ep) = unwrap_rs_s2_expr(&init.expr)
+                && let Some(last) = ep.path.segments.last()
+            {
+                let name = last.ident.to_string();
+                s2_refute_value_ref(
+                    self.checks,
+                    self.by_name,
+                    self.refuted,
+                    "rs",
+                    &name,
+                    ep.qself.is_some() || ep.path.segments.len() > 1,
+                );
+            }
+            if let Some((_, div)) = &init.diverge {
+                self.visit_expr(div);
+            }
+        }
+        let inner_pat = match &node.pat {
+            syn::Pat::Type(pt) => pt.pat.as_ref(),
+            other => other,
+        };
+        let simple_immut = if let syn::Pat::Ident(pi) = inner_pat
+            && pi.mutability.is_none()
+            && pi.by_ref.is_none()
+            && pi.subpat.is_none()
+            && let Some(init) = &node.init
+            && init.diverge.is_none()
+        {
+            Some((
+                pi.ident.to_string(),
+                eval_rs_s2_const(&init.expr, &self.scopes, self.fn_barrier)
+                    .filter(s2_is_immutable_scalar),
+            ))
+        } else {
+            None
+        };
+        if let Some(top) = self.scopes.last_mut() {
+            if let Some((name, cv)) = simple_immut {
+                top.locals.insert(name, cv);
+            } else {
+                rs_bind_pat_unknown(&node.pat, &mut top.locals);
+            }
+        }
+    }
+
+    fn visit_expr_call(&mut self, node: &'ast syn::ExprCall) {
+        if let syn::Expr::Path(ep) = unwrap_rs_s2_expr(&node.func)
+            && let Some(last) = ep.path.segments.last()
+        {
+            let cname = last.ident.to_string();
+            let is_path_qualified = ep.qself.is_some() || ep.path.segments.len() > 1;
+            let arg_consts: Vec<Option<ConstVal>> = node
+                .args
+                .iter()
+                .map(|a| eval_rs_s2_const(a, &self.scopes, self.fn_barrier))
+                .collect();
+            rs_refute_path_call(
+                self.checks,
+                self.by_name,
+                self.refuted,
+                &cname,
+                is_path_qualified,
+                &arg_consts,
+            );
+        }
+        for a in &node.args {
+            if let syn::Expr::Path(ep) = unwrap_rs_s2_expr(a)
+                && let Some(last) = ep.path.segments.last()
+            {
+                let name = last.ident.to_string();
+                s2_refute_value_ref(
+                    self.checks,
+                    self.by_name,
+                    self.refuted,
+                    "rs",
+                    &name,
+                    ep.qself.is_some() || ep.path.segments.len() > 1,
+                );
+            }
+        }
+        syn::visit::visit_expr_call(self, node);
+    }
+
+    fn visit_expr_method_call(&mut self, node: &'ast syn::ExprMethodCall) {
+        let cname = node.method.to_string();
+        let arg_consts: Vec<Option<ConstVal>> = node
+            .args
+            .iter()
+            .map(|a| eval_rs_s2_const(a, &self.scopes, self.fn_barrier))
+            .collect();
+        let empty_kw = HashMap::new();
+        s2_refute_matching_call(
+            self.checks,
+            self.by_name,
+            self.refuted,
+            &S2NonIndexedCall {
+                lang_family: "rs",
+                callee: &cname,
+                has_receiver: true,
+                has_spread_or_star: false,
+                arg_consts: &arg_consts,
+                kwarg_consts: &empty_kw,
+            },
+        );
+        for a in &node.args {
+            if let syn::Expr::Path(ep) = unwrap_rs_s2_expr(a)
+                && let Some(last) = ep.path.segments.last()
+            {
+                let name = last.ident.to_string();
+                s2_refute_value_ref(
+                    self.checks,
+                    self.by_name,
+                    self.refuted,
+                    "rs",
+                    &name,
+                    ep.qself.is_some() || ep.path.segments.len() > 1,
+                );
+            }
+        }
+        syn::visit::visit_expr_method_call(self, node);
+    }
+
+    fn visit_macro(&mut self, node: &'ast syn::Macro) {
+        if let Ok(exprs) = syn::parse::Parser::parse2(
+            syn::punctuated::Punctuated::<syn::Expr, syn::Token![,]>::parse_terminated,
+            node.tokens.clone(),
+        ) {
+            for expr in &exprs {
+                self.visit_expr(expr);
+            }
+        } else if let Ok(stmts) =
+            syn::parse::Parser::parse2(syn::Block::parse_within, node.tokens.clone())
+        {
+            self.scopes.push(RsScope::default());
+            let block_items: Vec<syn::Item> = stmts
+                .iter()
+                .filter_map(|s| match s {
+                    syn::Stmt::Item(item) => Some(item.clone()),
+                    _ => None,
+                })
+                .collect();
+            if !block_items.is_empty() {
+                self.precollect_items(&block_items);
+            }
+            for stmt in &stmts {
+                self.visit_stmt(stmt);
+            }
+            self.scopes.pop();
+        } else {
+            self.scan_macro_tokens(node.tokens.clone(), 0);
+        }
+    }
+}
+
+fn inspect_rs_non_indexed_calls(
+    src: &str,
+    checks: &[S2ConstCheck<'_>],
+    by_name: &HashMap<&str, Vec<usize>>,
+    refuted: &mut HashSet<usize>,
+) {
+    let mut inspector = RsS2CallInspector {
+        checks,
+        by_name,
+        refuted,
+        scopes: Vec::new(),
+        fn_barrier: 0,
+        depth: 0,
+    };
+    if let Ok(file) = syn::parse_file(src) {
+        syn::visit::Visit::visit_file(&mut inspector, &file);
+    } else if let Ok(ts) = syn::parse_str::<proc_macro2::TokenStream>(src) {
+        inspector.scan_macro_tokens(ts, 0);
+    }
+}
+
+/// Inspect non-indexed repository files (such as `tests/`) for calls to surviving `S2` constant-
+/// plumbed parameter candidates using language-accurate AST visitors (`rustpython-parser`,
+/// `oxc_parser`, `syn`). Refutes a candidate iff a non-indexed caller passes a different or
+/// non-constant value (or spread/star args) for that parameter, while preserving genuine dead
+/// parameter findings whose test callers also omit or pass the same constant.
+fn s2_const_candidates_refuted_by_non_indexed_files(
+    repo_root: &std::path::Path,
+    indexed_sources: &HashMap<String, String>,
+    checks: &[S2ConstCheck<'_>],
+) -> HashSet<usize> {
+    let mut refuted = HashSet::new();
+    if checks.is_empty() || !repo_root.is_dir() {
+        return refuted;
+    }
+
+    let mut by_name: HashMap<&str, Vec<usize>> = HashMap::new();
+    let mut has_raw_rust_ident = false;
+    for (idx, c) in checks.iter().enumerate() {
+        by_name.entry(c.func_name).or_default().push(idx);
+        if c.func_name.starts_with("r#") {
+            has_raw_rust_ident = true;
+        }
+    }
+
+    let walker = ignore::WalkBuilder::new(repo_root)
+        .hidden(true)
+        .git_ignore(true)
+        .filter_entry(|e| !is_skipped_aux_dir(e))
+        .build();
+
+    for entry in walker.flatten() {
+        if refuted.len() == checks.len() {
+            break;
+        }
+        if !entry.file_type().is_some_and(|ft| ft.is_file()) {
+            continue;
+        }
+        if entry.metadata().is_ok_and(|m| m.len() > 524_288) {
+            continue;
+        }
+        let p = entry.path();
+        let Some(ext) = p.extension().and_then(|e| e.to_str()) else {
+            continue;
+        };
+        let Some(file_lf) = s2_ext_lang_family(ext) else {
+            continue;
+        };
+        let Ok(rel_os) = p.strip_prefix(repo_root) else {
+            continue;
+        };
+        let rel = rel_os.to_string_lossy().replace('\\', "/");
+        if indexed_sources.contains_key(&rel) {
+            continue;
+        }
+        let Ok(src) = std::fs::read_to_string(p) else {
+            continue;
+        };
+
+        // Fast token pre-filter: only parse files mentioning an active candidate name.
+        let mut has_match = false;
+        for tok in extract_ident_tokens(&src) {
+            if let Some(idxs) = by_name.get(tok)
+                && idxs
+                    .iter()
+                    .any(|&ci| !refuted.contains(&ci) && checks[ci].lang_family == file_lf)
+            {
+                has_match = true;
+                break;
+            }
+        }
+        if !has_match && has_raw_rust_ident && file_lf == "rs" {
+            for (&fname, idxs) in &by_name {
+                if fname.starts_with("r#")
+                    && idxs
+                        .iter()
+                        .any(|&ci| !refuted.contains(&ci) && checks[ci].lang_family == "rs")
+                    && contains_exact_ident_token(&src, fname)
+                {
+                    has_match = true;
+                    break;
+                }
+            }
+        }
+        if !has_match {
+            continue;
+        }
+
+        match file_lf {
+            "py" => inspect_py_non_indexed_calls(&rel, &src, checks, &by_name, &mut refuted),
+            "js" => inspect_js_non_indexed_calls(&rel, &src, checks, &by_name, &mut refuted),
+            "rs" => inspect_rs_non_indexed_calls(&src, checks, &by_name, &mut refuted),
+            _ => {}
+        }
+    }
+
+    refuted
 }
 
 fn func_uses_ident_in_nested(
@@ -758,6 +3960,8 @@ struct CloneFingerprint<'a> {
     func: &'a RvsdgFunction,
     loc: usize,
     op_count: usize,
+    has_try: bool,
+    gamma_count: usize,
     bag: BTreeMap<String, usize>,
     total_weight: usize,
     bucket_keys: Vec<String>,
@@ -768,6 +3972,27 @@ fn build_clone_fingerprints<'a>(
     min_loc: usize,
     min_ops: usize,
 ) -> Vec<CloneFingerprint<'a>> {
+    // Pre-pass: compute repo-wide callee document frequency so bucketing prioritizes the
+    // RAREST domain callees (IDF) rather than the first 4 alphabetically (which often hit
+    // ubiquitous builtins like `Array`, `Error`, `Object` and overflow the 45-entry bucket cap).
+    let mut callee_df: HashMap<&str, usize> = HashMap::new();
+    for &(_, func) in all_funcs {
+        let loc = func.end_line.saturating_sub(func.start_line) + 1;
+        if loc < min_loc || is_ignored_wrapper_name(&func.name) {
+            continue;
+        }
+        let mut seen_in_func: HashSet<&str> = HashSet::new();
+        for n in &func.nodes {
+            if let RvsdgOp::Call { callee, .. } = &n.op
+                && callee.len() >= 4
+                && !is_trivial_shared_callee(callee)
+                && seen_in_func.insert(callee.as_str())
+            {
+                *callee_df.entry(callee.as_str()).or_insert(0) += 1;
+            }
+        }
+    }
+
     let mut fps = Vec::new();
     for &(file, func) in all_funcs {
         let loc = func.end_line.saturating_sub(func.start_line) + 1;
@@ -776,9 +4001,18 @@ fn build_clone_fingerprints<'a>(
         }
         let mut bag = BTreeMap::<String, usize>::new();
         let mut op_count = 0usize;
+        let mut has_try = false;
+        let mut gamma_count = 0usize;
         let mut callees = BTreeSet::<String>::new();
 
         for n in &func.nodes {
+            if !has_try
+                && n.path_conds.iter().any(
+                    |pc| matches!(&func.node(pc.cond).op, RvsdgOp::Unknown(s) if s == "try_body"),
+                )
+            {
+                has_try = true;
+            }
             let tag = op_kind_tag(&n.op);
             if tag.is_empty() {
                 continue;
@@ -806,6 +4040,7 @@ fn build_clone_fingerprints<'a>(
                     else_val,
                     ..
                 } => {
+                    gamma_count += 1;
                     let ct = op_kind_tag(&func.node(*cond).op);
                     let tt = op_kind_tag(&func.node(*then_val).op);
                     let et = op_kind_tag(&func.node(*else_val).op);
@@ -824,11 +4059,27 @@ fn build_clone_fingerprints<'a>(
             continue;
         }
         let total_weight: usize = bag.values().sum();
-        let mut bucket_keys: Vec<String> = callees
-            .into_iter()
-            .filter(|c| c.len() >= 5)
-            .take(4)
+        // Pick up to 8 rarest non-trivial callees (IDF-ordered, df in [2..=45]) with fallback
+        // to any non-trivial callee >= 5 chars so small synthetic test fixtures still bucket.
+        let mut ranked_callees: Vec<(usize, String)> = callees
+            .iter()
+            .filter(|c| c.len() >= 4 && !is_trivial_shared_callee(c))
+            .map(|c| {
+                let df = callee_df.get(c.as_str()).copied().unwrap_or(usize::MAX);
+                (df, c.clone())
+            })
+            .filter(|&(df, _)| (2..=45).contains(&df))
             .collect();
+        ranked_callees.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let mut bucket_keys: Vec<String> =
+            ranked_callees.into_iter().take(8).map(|(_, c)| c).collect();
+        if bucket_keys.is_empty() {
+            bucket_keys = callees
+                .into_iter()
+                .filter(|c| c.len() >= 5)
+                .take(4)
+                .collect();
+        }
         if bucket_keys.is_empty() {
             continue;
         }
@@ -838,6 +4089,8 @@ fn build_clone_fingerprints<'a>(
             func,
             loc,
             op_count,
+            has_try,
+            gamma_count,
             bag,
             total_weight,
             bucket_keys,
@@ -865,6 +4118,7 @@ pub(crate) fn detect_drifted_clone_guards(cone: &LocalConeIndex) -> Vec<DriftedC
 
     let mut checked_pairs = HashSet::<(usize, usize)>::new();
     let mut seen_target = HashSet::<(String, String, String)>::new();
+    let mut try_caller_cache = HashMap::<(String, String, usize), bool>::new();
     let mut out = Vec::new();
 
     for indices in buckets.values() {
@@ -902,7 +4156,17 @@ pub(crate) fn detect_drifted_clone_guards(cone: &LocalConeIndex) -> Vec<DriftedC
                 }
 
                 if let Some(cand) =
-                    compare_twin_guards(fa, fb, sim).or_else(|| compare_twin_guards(fb, fa, sim))
+                    compare_twin_guards(cone, fa, fb, sim, &seen_target, &mut try_caller_cache)
+                        .or_else(|| {
+                            compare_twin_guards(
+                                cone,
+                                fb,
+                                fa,
+                                sim,
+                                &seen_target,
+                                &mut try_caller_cache,
+                            )
+                        })
                     && seen_target.insert((
                         cand.unguarded_file.clone(),
                         cand.unguarded_function.clone(),
@@ -990,10 +4254,274 @@ fn is_trivial_shared_callee(name: &str) -> bool {
     )
 }
 
+fn node_always_non_null(func: &RvsdgFunction, nid: super::NodeId, depth: usize) -> bool {
+    if depth > 6 {
+        return false;
+    }
+    match &func.node(nid).op {
+        RvsdgOp::ObjPack { .. } => true,
+        RvsdgOp::Const(c) => !matches!(
+            c,
+            super::ConstVal::Null | super::ConstVal::Undefined | super::ConstVal::Unknown
+        ),
+        RvsdgOp::Gamma {
+            then_val, else_val, ..
+        } => {
+            node_always_non_null(func, *then_val, depth + 1)
+                && node_always_non_null(func, *else_val, depth + 1)
+        }
+        _ => false,
+    }
+}
+
+/// Returns true iff `callee` is defined in `file` (matching either the caller's enclosing class
+/// `Class.callee` or a top-level function `callee`) and every explicit return path produces a
+/// provably non-null value (e.g. an object literal `{ ... }` or non-null constant).
+fn same_file_callee_always_non_null(
+    cone: &LocalConeIndex,
+    file: &str,
+    caller_qual: &str,
+    callee: &str,
+) -> bool {
+    let Some(ir) = cone.files.get(file) else {
+        return false;
+    };
+    let same_class_qual = caller_qual
+        .split_once('.')
+        .map(|(cls, _)| format!("{cls}.{callee}"));
+    let target = same_class_qual
+        .as_deref()
+        .and_then(|q| ir.functions.iter().find(|f| f.qual_name == q))
+        .or_else(|| ir.functions.iter().find(|f| f.qual_name == callee));
+    let Some(func) = target else {
+        return false;
+    };
+    !func.return_nodes.is_empty()
+        && func
+            .return_nodes
+            .iter()
+            .all(|&(ret_id, _, _)| node_always_non_null(func, ret_id, 0))
+}
+
+fn target_module_stem(target_file: &str) -> String {
+    let norm = target_file.replace('\\', "/");
+    let no_ext = norm
+        .rsplit_once('.')
+        .map(|(stem, _)| stem)
+        .unwrap_or(norm.as_str());
+    match no_ext.rsplit_once('/') {
+        Some((parent, "__init__" | "index" | "mod")) => {
+            parent.rsplit('/').next().unwrap_or(parent).to_string()
+        }
+        Some((_, base)) => base.to_string(),
+        None => no_ext.to_string(),
+    }
+}
+
+fn module_spec_leaf_stem(spec: &str) -> &str {
+    let mut s = spec.trim();
+    for ext in [
+        ".tsx", ".jsx", ".mts", ".cts", ".mjs", ".cjs", ".pyi", ".ts", ".js", ".py", ".rs",
+    ] {
+        if let Some(stripped) = s.strip_suffix(ext) {
+            s = stripped;
+            break;
+        }
+    }
+    for tail in ["/__init__", "/index", "/mod", ".__init__"] {
+        if let Some(stripped) = s.strip_suffix(tail) {
+            s = stripped;
+            break;
+        }
+    }
+    s.split(['/', '.', ':'])
+        .rfind(|seg| !seg.is_empty())
+        .unwrap_or("")
+}
+
+fn dotted_receiver_path(func: &RvsdgFunction, mut nid: super::NodeId) -> Option<String> {
+    let mut parts = Vec::new();
+    for _ in 0..8 {
+        match &func.node(nid).op {
+            RvsdgOp::Unknown(name) => {
+                parts.push(name.as_str());
+                parts.reverse();
+                return Some(parts.join("."));
+            }
+            RvsdgOp::ObjGet { base, field, .. } => {
+                parts.push(field.as_str());
+                nid = *base;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn file_imports_target_module(ir: &super::FileIr, target_mod: &str, symbol: &str) -> bool {
+    if target_mod.is_empty() {
+        return false;
+    }
+    ir.imports.iter().any(|imp| {
+        imp.imported_name == target_mod
+            || module_spec_leaf_stem(&imp.module_spec) == target_mod
+            || ((imp.imported_name == symbol || imp.local_name == symbol)
+                && imp
+                    .module_spec
+                    .split(['/', '.', ':'])
+                    .any(|seg| seg == target_mod))
+    })
+}
+
+/// Returns true iff `target_func` has at least one verified in-repo call site and EVERY
+/// matching in-repo call site already invokes it inside a `try/catch` (`try_body`).
+/// Avoids false positives when a class method (e.g. `ZttpProtocol.handle_events`) intentionally
+/// delegates exception handling to its callers instead of catching inside the callee, without
+/// letting unrelated cross-file calls suppress real D1 bugs.
+fn all_in_repo_callers_wrap_in_try(
+    cone: &LocalConeIndex,
+    target_file: &str,
+    target_func: &RvsdgFunction,
+) -> bool {
+    let target_mod = target_module_stem(target_file);
+    let target_cls = target_func
+        .qual_name
+        .split_once('.')
+        .and_then(|(cls, rest)| {
+            if rest.contains('.') {
+                return None;
+            }
+            let has_self = target_func
+                .nodes
+                .iter()
+                .take(4)
+                .any(|n| super::aar::is_self_or_this_op(&n.op))
+                || target_func
+                    .params
+                    .first()
+                    .is_some_and(|&pid| super::aar::is_self_or_this_op(&target_func.node(pid).op));
+            if has_self || cls.chars().next().is_some_and(|c| c.is_ascii_uppercase()) {
+                Some(cls)
+            } else {
+                None
+            }
+        });
+    let mut verified_callers = 0usize;
+    for (rel, ir) in &cone.files {
+        let is_same_file = rel == target_file;
+        let imports_target = if is_same_file {
+            true
+        } else {
+            let sym = target_cls.unwrap_or(target_func.name.as_str());
+            file_imports_target_module(ir, &target_mod, sym)
+        };
+        let imports_free_symbol_from_target = !is_same_file
+            && !target_mod.is_empty()
+            && ir.imports.iter().any(|imp| {
+                let binds_symbol = (imp.local_name == target_func.name
+                    && imp.imported_name == target_func.name)
+                    || (imp.local_name == "*" && imp.imported_name == "*");
+                binds_symbol && module_spec_leaf_stem(&imp.module_spec) == target_mod
+            });
+        for caller_fn in &ir.functions {
+            if is_same_file
+                && caller_fn.qual_name == target_func.qual_name
+                && caller_fn.start_line == target_func.start_line
+            {
+                continue;
+            }
+            let caller_cls = caller_fn.qual_name.split_once('.').map(|(c, _)| c);
+            for node in &caller_fn.nodes {
+                let RvsdgOp::Call {
+                    callee, receiver, ..
+                } = &node.op
+                else {
+                    continue;
+                };
+                if callee != &target_func.name {
+                    continue;
+                }
+                let in_try = node.path_conds.iter().any(|pc| {
+                    matches!(&caller_fn.node(pc.cond).op, RvsdgOp::Unknown(s) if s == "try_body")
+                });
+                if let Some(tcls) = target_cls {
+                    let Some(recv) = receiver else {
+                        continue;
+                    };
+                    let recv_op = &caller_fn.node(*recv).op;
+                    if super::aar::is_self_or_this_op(recv_op) {
+                        if !is_same_file || caller_cls != Some(tcls) {
+                            continue;
+                        }
+                        if !in_try {
+                            return false;
+                        }
+                        verified_callers += 1;
+                    } else if is_same_file {
+                        if !in_try {
+                            return false;
+                        }
+                        // Only count same-file non-self `try` calls as verified callers when
+                        // the receiver is explicitly tied to `tcls` (e.g. `Tcls.method()` or
+                        // `Tcls(...).method()`), never an unrelated attribute `self.conn.method()`.
+                        let recv_is_target_cls = matches!(recv_op, RvsdgOp::Unknown(r) if r == tcls)
+                            || matches!(recv_op, RvsdgOp::Call { callee: c, .. } if c == tcls);
+                        if recv_is_target_cls {
+                            verified_callers += 1;
+                        }
+                    } else if imports_target && !in_try {
+                        // A cross-file caller that imports the target class/module calls this
+                        // method unguarded — never suppress D1. (Cross-file non-self `try` calls
+                        // alone do NOT increment `verified_callers` to avoid unrelated collisions.)
+                        return false;
+                    }
+                } else {
+                    if !target_func.is_exported && !is_same_file {
+                        continue;
+                    }
+                    // For free functions:
+                    // - With a receiver (`mod.fn()` or `pkg.mod.fn()`), match ONLY when the
+                    //   dotted receiver path corresponds to an import whose leaf module is `target_mod`.
+                    // - Without a receiver (`fn()`), match same-file calls OR cross-file calls
+                    //   where `ir` explicitly imports `target_func.name` from `target_mod`.
+                    if let Some(recv) = receiver {
+                        let is_mod_recv = if target_mod.is_empty() {
+                            false
+                        } else if let Some(rpath) = dotted_receiver_path(caller_fn, *recv) {
+                            ir.imports.iter().any(|imp| {
+                                imp.local_name == rpath
+                                    && (imp.imported_name == target_mod
+                                        || (matches!(imp.imported_name.as_str(), "*" | "default")
+                                            && module_spec_leaf_stem(&imp.module_spec)
+                                                == target_mod))
+                            })
+                        } else {
+                            false
+                        };
+                        if !is_mod_recv {
+                            continue;
+                        }
+                    } else if !is_same_file && !imports_free_symbol_from_target {
+                        continue;
+                    }
+                    if !in_try {
+                        return false;
+                    }
+                    verified_callers += 1;
+                }
+            }
+        }
+    }
+    verified_callers > 0
+}
+
 fn compare_twin_guards(
+    cone: &LocalConeIndex,
     guarded: &CloneFingerprint<'_>,
     unguarded: &CloneFingerprint<'_>,
     sim: f64,
+    seen_target: &HashSet<(String, String, String)>,
+    try_caller_cache: &mut HashMap<(String, String, usize), bool>,
 ) -> Option<DriftedCloneCandidate> {
     // 1. Asymmetric `try/catch` guard on a shared non-trivial callee
     let mut g_tried = BTreeSet::<&str>::new();
@@ -1030,8 +4558,32 @@ fn compare_twin_guards(
             }
         }
     }
-    for (&callee, &sink_line) in &u_untried {
-        if g_tried.contains(callee) && !g_untried.contains(callee) && !u_tried.contains(callee) {
+    let drifted_try_target: Option<(&str, usize)> =
+        u_untried.iter().find_map(|(&callee, &line)| {
+            if g_tried.contains(callee)
+                && !g_untried.contains(callee)
+                && !u_tried.contains(callee)
+                && !seen_target.contains(&(
+                    unguarded.file.to_string(),
+                    unguarded.func.qual_name.clone(),
+                    format!("drifted_try:{callee}"),
+                ))
+            {
+                Some((callee, line))
+            } else {
+                None
+            }
+        });
+    if let Some((callee, sink_line)) = drifted_try_target {
+        let cache_key = (
+            unguarded.file.to_string(),
+            unguarded.func.qual_name.clone(),
+            unguarded.func.start_line,
+        );
+        let callers_wrap = *try_caller_cache.entry(cache_key).or_insert_with(|| {
+            all_in_repo_callers_wrap_in_try(cone, unguarded.file, unguarded.func)
+        });
+        if !callers_wrap {
             return Some(DriftedCloneCandidate {
                 unguarded_file: unguarded.file.to_string(),
                 unguarded_function: unguarded.func.qual_name.clone(),
@@ -1056,42 +4608,63 @@ fn compare_twin_guards(
         }
     }
 
-    // 2. Asymmetric null/result check on a shared non-trivial callee
-    let node_is_null_checked = |func: &RvsdgFunction, cid: super::NodeId| -> bool {
-        func.nodes.iter().any(|other| match &other.op {
-            RvsdgOp::Unary {
-                op:
-                    super::UnOp::IsNull
-                    | super::UnOp::IsNotNull
-                    | super::UnOp::Not
-                    | super::UnOp::Truthy,
-                arg,
-            } => *arg == cid,
-            RvsdgOp::Gamma { cond, .. } => *cond == cid,
-            RvsdgOp::Binary {
-                op: super::BinOp::And | super::BinOp::Or,
-                lhs,
-                rhs,
-            } => *lhs == cid || *rhs == cid,
-            _ => false,
-        })
+    // 2. Asymmetric null/result check on a shared non-trivial callee (precomputed in O(V + S))
+    let collect_null_checked = |func: &RvsdgFunction| -> HashSet<super::NodeId> {
+        let mut checked = HashSet::new();
+        for other in &func.nodes {
+            match &other.op {
+                RvsdgOp::Unary {
+                    op:
+                        super::UnOp::IsNull
+                        | super::UnOp::IsNotNull
+                        | super::UnOp::IsStrictNull
+                        | super::UnOp::IsNotStrictNull
+                        | super::UnOp::IsUndefined
+                        | super::UnOp::IsNotUndefined
+                        | super::UnOp::Not
+                        | super::UnOp::Truthy
+                        | super::UnOp::TypeOf,
+                    arg,
+                } => {
+                    checked.insert(*arg);
+                }
+                RvsdgOp::Gamma { cond, .. } => {
+                    checked.insert(*cond);
+                }
+                RvsdgOp::Binary {
+                    op: super::BinOp::And | super::BinOp::Or,
+                    lhs,
+                    rhs,
+                } => {
+                    checked.insert(*lhs);
+                    checked.insert(*rhs);
+                }
+                _ => {}
+            }
+        }
+        checked
     };
-    let find_unguarded_deref_line = |func: &RvsdgFunction, cid: super::NodeId| -> Option<usize> {
-        func.safety_checks
-            .iter()
-            .find(|sc| {
-                sc.sink == super::SinkKind::DerefNonNull
-                    && sc.target == cid
-                    && !sc.path_conds.iter().any(|pc| {
-                        matches!(
-                            &func.node(pc.cond).op,
-                            RvsdgOp::Unary { arg, .. } if *arg == cid
-                        ) || pc.cond == cid
-                    })
-            })
-            .map(|sc| sc.line)
+    let collect_unguarded_derefs = |func: &RvsdgFunction| -> HashMap<super::NodeId, usize> {
+        let mut out = HashMap::new();
+        for sc in &func.safety_checks {
+            if sc.sink != super::SinkKind::DerefNonNull || out.contains_key(&sc.target) {
+                continue;
+            }
+            let guarded_by_cond = sc.path_conds.iter().any(|pc| {
+                matches!(
+                    &func.node(pc.cond).op,
+                    RvsdgOp::Unary { arg, .. } if *arg == sc.target
+                ) || pc.cond == sc.target
+            });
+            if !guarded_by_cond {
+                out.insert(sc.target, sc.line);
+            }
+        }
+        out
     };
 
+    let g_null_checked = collect_null_checked(guarded.func);
+    let g_unguarded_derefs = collect_unguarded_derefs(guarded.func);
     let mut g_checked = BTreeSet::<&str>::new();
     let mut g_unguarded = BTreeSet::<&str>::new();
     for n in &guarded.func.nodes {
@@ -1099,19 +4672,21 @@ fn compare_twin_guards(
             && callee.len() >= 4
             && !is_trivial_shared_callee(callee)
         {
-            if node_is_null_checked(guarded.func, n.id) {
+            if g_null_checked.contains(&n.id) {
                 g_checked.insert(callee.as_str());
-            } else if find_unguarded_deref_line(guarded.func, n.id).is_some() {
+            } else if g_unguarded_derefs.contains_key(&n.id) {
                 g_unguarded.insert(callee.as_str());
             }
         }
     }
+    let u_null_checked = collect_null_checked(unguarded.func);
+    let u_unguarded_derefs = collect_unguarded_derefs(unguarded.func);
     let mut u_checked = BTreeSet::<&str>::new();
     for n in &unguarded.func.nodes {
         if let RvsdgOp::Call { callee, .. } = &n.op
             && callee.len() >= 4
             && !is_trivial_shared_callee(callee)
-            && node_is_null_checked(unguarded.func, n.id)
+            && u_null_checked.contains(&n.id)
         {
             u_checked.insert(callee.as_str());
         }
@@ -1121,7 +4696,13 @@ fn compare_twin_guards(
             && g_checked.contains(callee.as_str())
             && !g_unguarded.contains(callee.as_str())
             && !u_checked.contains(callee.as_str())
-            && let Some(sink_line) = find_unguarded_deref_line(unguarded.func, n.id)
+            && !same_file_callee_always_non_null(
+                cone,
+                unguarded.file,
+                &unguarded.func.qual_name,
+                callee,
+            )
+            && let Some(&sink_line) = u_unguarded_derefs.get(&n.id)
         {
             return Some(DriftedCloneCandidate {
                 unguarded_file: unguarded.file.to_string(),
@@ -1195,7 +4776,7 @@ fn detect_s3_semantic_clone_pairs(
     }
 
     let mut checked_pairs = HashSet::<(usize, usize)>::new();
-    let mut scored_pairs: Vec<(f64, usize, usize)> = Vec::new();
+    let mut scored_pairs: Vec<(f64, f64, bool, usize, usize)> = Vec::new();
 
     for indices in buckets.values() {
         if indices.len() < 2 || indices.len() > 45 {
@@ -1222,26 +4803,43 @@ fn detect_s3_semantic_clone_pairs(
                 ) {
                     continue;
                 }
-                // Quick size ratio filter.
+                // Quick size ratio filter: relax slightly for drifted twins in the same package/file
+                // so a missing guard block (`try/catch`, validation branch) does not hide the pair.
                 let min_ops = fa.op_count.min(fb.op_count);
                 let max_ops = fa.op_count.max(fb.op_count);
-                if min_ops * 5 < max_ops * 4 {
-                    continue;
-                }
+                let same_pkg = same_monorepo_package(fa.file, fb.file);
+                let asym_try = fa.has_try != fb.has_try;
+                let asym_throw = fa.func.throw_nodes.is_empty() != fb.func.throw_nodes.is_empty();
+                let asym_gamma = fa.gamma_count.abs_diff(fb.gamma_count) >= 2;
+                let has_structural_drift = asym_try || asym_throw || asym_gamma;
                 let sim = weighted_jaccard(&fa.bag, fa.total_weight, &fb.bag, fb.total_weight);
-                if sim < 0.85 {
+                let qualifies_verbatim = min_ops * 5 >= max_ops * 4 && sim >= 0.85;
+                let qualifies_drifted_twin = same_pkg
+                    && has_structural_drift
+                    && min_ops * 10 >= max_ops * 6
+                    && (0.72..0.97).contains(&sim);
+                if !qualifies_verbatim && !qualifies_drifted_twin {
                     continue;
                 }
-                scored_pairs.push((sim, a, b));
+                let rank_score = sim
+                    + if has_structural_drift && sim < 0.98 {
+                        0.20
+                    } else {
+                        0.0
+                    };
+                scored_pairs.push((rank_score, sim, has_structural_drift, a, b));
             }
         }
     }
 
     // Sort candidate pairs deterministically BEFORE greedy clique deduplication so `--since`
     // base and head scans always pair multi-copy clones identically (no HashMap-order refires).
-    scored_pairs.sort_by(|&(sim1, a1, b1), &(sim2, a2, b2)| {
-        sim2.partial_cmp(&sim1)
+    // Drift-First ranking prioritizes 72-97% drifted twins with asymmetric guards/branches above
+    // 100% identical boilerplate so real bug-drift is never starved by `select_balanced_slop`.
+    scored_pairs.sort_by(|&(r1, sim1, _, a1, b1), &(r2, sim2, _, a2, b2)| {
+        r2.partial_cmp(&r1)
             .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| sim2.partial_cmp(&sim1).unwrap_or(std::cmp::Ordering::Equal))
             .then_with(|| fps[a1].file.cmp(fps[a2].file))
             .then_with(|| fps[a1].func.qual_name.cmp(&fps[a2].func.qual_name))
             .then_with(|| fps[a1].func.start_line.cmp(&fps[a2].func.start_line))
@@ -1253,7 +4851,7 @@ fn detect_s3_semantic_clone_pairs(
     let mut results = Vec::new();
     let mut used_funcs = HashSet::<usize>::new();
 
-    for (sim, a, b) in scored_pairs {
+    for (rank_score, sim, has_structural_drift, a, b) in scored_pairs {
         // Deduplicate transitive clone cliques (only emit top pair per function).
         if used_funcs.contains(&a) || used_funcs.contains(&b) {
             continue;
@@ -1272,6 +4870,21 @@ fn detect_s3_semantic_clone_pairs(
             }
             _ => String::new(),
         };
+        let mut drift_tags: Vec<&str> = Vec::new();
+        if fa.has_try != fb.has_try {
+            drift_tags.push("asymmetric try/catch");
+        }
+        if fa.func.throw_nodes.is_empty() != fb.func.throw_nodes.is_empty() {
+            drift_tags.push("asymmetric throw/raise");
+        }
+        if fa.gamma_count.abs_diff(fb.gamma_count) >= 2 {
+            drift_tags.push("divergent guard branches");
+        }
+        let drift_note = if !drift_tags.is_empty() {
+            format!(" [drift: {}]", drift_tags.join(", "))
+        } else {
+            String::new()
+        };
         results.push(StructuralSlopCandidate {
             kind: SlopKind::SemanticClonePair,
             primary_file: fa.file.to_string(),
@@ -1285,7 +4898,7 @@ fn detect_s3_semantic_clone_pairs(
             related_files: Vec::new(),
             cluster_key: None,
             proof_fact: format!(
-                "{} RVSDG semantic clone ({:.0}% structural/dataflow overlap): `{}` ({} LOC) vs `{}` ({} LOC){cross_package_note}",
+                "{} RVSDG semantic clone ({:.0}% structural/dataflow overlap): `{}` ({} LOC) vs `{}` ({} LOC){drift_note}{cross_package_note}",
                 if cross_file { "Cross-file" } else { "Same-file" },
                 sim * 100.0,
                 fa.func.qual_name,
@@ -1294,7 +4907,7 @@ fn detect_s3_semantic_clone_pairs(
                 fb.loc
             ),
             binary_question: format!(
-                "`{}` ({}:{}, {} LOC) and `{}` ({}:{}, {} LOC) share {:.0}% identical normalized RVSDG dataflow/control-flow structure{cross_package_note}. Should these be unified into a shared helper, or is there a concrete engineering reason to keep them separate?",
+                "`{}` ({}:{}, {} LOC) and `{}` ({}:{}, {} LOC) share {:.0}% identical normalized RVSDG dataflow/control-flow structure{drift_note}{cross_package_note}. Should these be unified into a shared helper (or their missing guard/branch drift reconciled), or is there a concrete engineering reason to keep them separate?",
                 fa.func.qual_name,
                 fa.file,
                 fa.func.start_line,
@@ -1305,9 +4918,8 @@ fn detect_s3_semantic_clone_pairs(
                 fb.loc,
                 sim * 100.0
             ),
-            score: sim
-                + if cross_file { 0.05 } else { 0.0 }
-                - if !cross_package_note.is_empty() {
+            score: rank_score
+                - if !cross_package_note.is_empty() && !has_structural_drift {
                     0.08
                 } else {
                     0.0
@@ -1360,10 +4972,10 @@ fn is_sync_async_mirror_pair(file_a: &str, qual_a: &str, file_b: &str, qual_b: &
         s.to_ascii_lowercase()
             .replace("async_", "")
             .replace("sync_", "")
-            .replace("async", "")
-            .replace("sync", "")
             .replace("_async", "")
             .replace("_sync", "")
+            .replace("async", "")
+            .replace("sync", "")
     };
     let na = norm(qual_a);
     let nb = norm(qual_b);
@@ -1400,21 +5012,11 @@ pub(crate) fn detect_s4_dead_internal_helpers(
     cone: &LocalConeIndex,
     sources: &HashMap<String, String>,
 ) -> Vec<StructuralSlopCandidate> {
-    // 1. Build a fast whole-word identifier -> set of files index across all production sources.
-    let mut ident_files: HashMap<String, Vec<&str>> = HashMap::new();
-    for (file, src) in sources {
-        let mut seen_in_file = HashSet::<&str>::new();
-        for tok in extract_ident_tokens(src) {
-            if tok.len() >= 5 && seen_in_file.insert(tok) {
-                ident_files
-                    .entry(tok.to_string())
-                    .or_default()
-                    .push(file.as_str());
-            }
-        }
-    }
-
-    let mut preliminary = Vec::new();
+    // 1. Collect eligible internal top-level helper candidates FIRST (checking same-file references),
+    //    so the cross-file source scan only tracks candidate identifiers instead of allocating
+    //    every >=5-char token across the entire repository.
+    let mut local_survivors: Vec<(&str, &RvsdgFunction, usize)> = Vec::new();
+    let mut candidate_names: HashSet<&str> = HashSet::new();
     for (file, ir) in &cone.files {
         if is_test_source_path(&file.to_ascii_lowercase()) {
             continue;
@@ -1436,20 +5038,7 @@ pub(crate) fn detect_s4_dead_internal_helpers(
             {
                 continue;
             }
-            // Check if referenced in ANY other production file (including Rust raw idents like `r#move`).
             let is_rust_raw_ident = func.name.starts_with("r#");
-            if is_rust_raw_ident {
-                if sources.iter().any(|(other_f, other_src)| {
-                    other_f != file && contains_exact_ident_token(other_src, &func.name)
-                }) {
-                    continue;
-                }
-            } else if let Some(files_with_tok) = ident_files.get(func.name.as_str())
-                && files_with_tok.iter().any(|&f| f != file.as_str())
-            {
-                continue;
-            }
-            // Check if referenced ANYWHERE in the same file outside `[start_line..=end_line]`.
             let referenced_outside_body = lines.iter().enumerate().any(|(idx, line_txt)| {
                 let lno = idx + 1;
                 if lno >= func.start_line && lno <= func.end_line {
@@ -1464,8 +5053,47 @@ pub(crate) fn detect_s4_dead_internal_helpers(
             if referenced_outside_body {
                 continue;
             }
-            preliminary.push((file.as_str(), func, loc));
+            if !is_rust_raw_ident {
+                candidate_names.insert(func.name.as_str());
+            }
+            local_survivors.push((file.as_str(), func, loc));
         }
+    }
+
+    if local_survivors.is_empty() {
+        return Vec::new();
+    }
+
+    // 2. Build a targeted identifier -> set of files index ONLY for `candidate_names`.
+    let mut ident_files: HashMap<&str, Vec<&str>> = HashMap::with_capacity(candidate_names.len());
+    if !candidate_names.is_empty() {
+        for (file, src) in sources {
+            let mut seen_in_file = HashSet::<&str>::new();
+            for tok in extract_ident_tokens(src) {
+                if let Some(&key) = candidate_names.get(tok)
+                    && seen_in_file.insert(key)
+                {
+                    ident_files.entry(key).or_default().push(file.as_str());
+                }
+            }
+        }
+    }
+
+    let mut preliminary = Vec::new();
+    for (file, func, loc) in local_survivors {
+        let is_rust_raw_ident = func.name.starts_with("r#");
+        if is_rust_raw_ident {
+            if sources.iter().any(|(other_f, other_src)| {
+                other_f.as_str() != file && contains_exact_ident_token(other_src, &func.name)
+            }) {
+                continue;
+            }
+        } else if let Some(files_with_tok) = ident_files.get(func.name.as_str())
+            && files_with_tok.iter().any(|&f| f != file)
+        {
+            continue;
+        }
+        preliminary.push((file, func, loc));
     }
 
     if preliminary.is_empty() {
@@ -1783,7 +5411,7 @@ pub(crate) fn detect_s5_ceremony_compression(
 }
 
 /// S7: Detect single-implementation behavioral abstractions (`interface`, `abstract class`,
-/// Python `ABC`/`Protocol`, or internal Rust `trait` with `>= 2` methods) that have literally
+/// Python `ABC`, or internal Rust `trait` with `>= 2` methods) that have literally
 /// ONE concrete implementation across the entire repository (including tests/mocks) and are not
 /// re-exported as public package SDK contracts.
 pub(crate) fn detect_s7_single_impl_abstractions(
@@ -1890,10 +5518,12 @@ pub(crate) fn detect_s7_single_impl_abstractions(
                 };
                 let name = name_raw.trim();
                 let bases = bases_raw.split(')').next().unwrap_or("");
+                // Skip PEP 544 `Protocol` (structural subtyping): conformers do not inherit from
+                // the Protocol class, so inheritance-based counting systematically undercounts them.
                 let is_abc = bases
                     .split(',')
                     .map(|b| b.trim().rsplit('.').next().unwrap_or(""))
-                    .any(|b| matches!(b, "ABC" | "Protocol"));
+                    .any(|b| b == "ABC");
                 if !is_abc || name.len() < 4 || barrel_exports.contains(name) {
                     continue;
                 }
@@ -1902,11 +5532,7 @@ pub(crate) fn detect_s7_single_impl_abstractions(
                     decls.push(AbsDecl {
                         file: file.clone(),
                         lang: "py",
-                        kind_label: if bases.contains("Protocol") {
-                            "Protocol"
-                        } else {
-                            "ABC"
-                        },
+                        kind_label: "ABC",
                         name: name.to_string(),
                         start_line: idx + 1,
                         end_line: end_idx + 1,
@@ -1916,14 +5542,15 @@ pub(crate) fn detect_s7_single_impl_abstractions(
             }
         } else if lower.ends_with(".rs") {
             let in_str = compute_multiline_string_mask(&lines, "rs");
+            let test_mod_line = find_rust_cfg_test_mod_line(&lines, &in_str);
             for (idx, line) in lines.iter().enumerate() {
+                if test_mod_line.is_some_and(|tml| idx >= tml) {
+                    break;
+                }
                 if in_str[idx] {
                     continue;
                 }
                 let t = line.trim();
-                if t.starts_with("#[cfg(test)]") {
-                    break;
-                }
                 // Only internal Rust traits (`trait Foo` or `pub(crate) trait Foo`); skip public `pub trait`.
                 let rest = if let Some(r) = t.strip_prefix("trait ") {
                     r
@@ -1986,24 +5613,32 @@ pub(crate) fn detect_s7_single_impl_abstractions(
         }
     }
 
-    // Build fast concrete-implementation index across all indexed production sources.
+    // Build fast concrete-implementation index keyed by (lang, name) across all indexed sources.
     let target_names: HashSet<&str> = decls.iter().map(|d| d.name.as_str()).collect();
-    let mut impls_by_name: HashMap<&str, Vec<(&str, String, usize)>> = HashMap::new();
+    type LangImplMap<'a> = HashMap<(&'a str, &'a str), Vec<(&'a str, String, usize)>>;
+    let mut impls_by_lang_name: LangImplMap<'_> = HashMap::new();
     for (file, src) in sources {
         let lower = file.to_ascii_lowercase();
-        let lang = if lower.ends_with(".py") {
+        let lang = if lower.ends_with(".py") || lower.ends_with(".pyi") {
             "py"
         } else if lower.ends_with(".rs") {
             "rs"
         } else {
             "ts"
         };
-        collect_concrete_impls(src, file.as_str(), lang, &target_names, &mut impls_by_name);
+        let mut local_map: HashMap<&str, Vec<(&str, String, usize)>> = HashMap::new();
+        collect_concrete_impls(src, file.as_str(), lang, &target_names, &mut local_map);
+        for (name, items) in local_map {
+            impls_by_lang_name
+                .entry((lang, name))
+                .or_default()
+                .extend(items);
+        }
     }
 
     let mut preliminary = Vec::new();
     for d in &decls {
-        let Some(impls) = impls_by_name.get(d.name.as_str()) else {
+        let Some(impls) = impls_by_lang_name.get(&(d.lang, d.name.as_str())) else {
             continue;
         };
         if impls.len() != 1 {
@@ -2048,11 +5683,18 @@ pub(crate) fn detect_s7_single_impl_abstractions(
             if !p.is_file() {
                 continue;
             }
-            let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("");
-            if !matches!(ext, "py" | "ts" | "tsx" | "js" | "jsx" | "rs") {
+            let ext = p
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if !matches!(
+                ext.as_str(),
+                "py" | "pyi" | "ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs" | "rs"
+            ) {
                 continue;
             }
-            if entry.metadata().is_ok_and(|m| m.len() > 262_144) {
+            if entry.metadata().is_ok_and(|m| m.len() > 524_288) {
                 continue;
             }
             let Ok(rel_p) = p.strip_prefix(&cone.repo_root) else {
@@ -2065,8 +5707,8 @@ pub(crate) fn detect_s7_single_impl_abstractions(
             let Ok(content) = std::fs::read_to_string(p) else {
                 continue;
             };
-            let lang = match ext {
-                "py" => "py",
+            let lang = match ext.as_str() {
+                "py" | "pyi" => "py",
                 "rs" => "rs",
                 _ => "ts",
             };
@@ -2128,39 +5770,51 @@ fn is_data_interface_name(name: &str) -> bool {
     suffixes.iter().any(|s| name.ends_with(s))
 }
 
-fn is_test_source_path(lower: &str) -> bool {
+pub(crate) fn is_test_source_path(lower: &str) -> bool {
     let norm = lower.replace('\\', "/");
-    norm == "tests.rs"
-        || norm.ends_with("/tests.rs")
-        || norm.ends_with("_test.rs")
-        || norm.ends_with("_tests.rs")
-        || norm.ends_with(".test.ts")
-        || norm.ends_with(".spec.ts")
-        || norm.ends_with(".test.tsx")
-        || norm.ends_with(".spec.tsx")
-        || norm.ends_with("_test.py")
-        || norm.ends_with("/conftest.py")
-        || norm == "conftest.py"
-        || norm.starts_with("test_")
-        || norm.contains("/test_")
-        || norm.contains("/tests/")
-        || norm.contains("/test/")
-        || norm.contains("/testing/")
-        || norm.contains("/__tests__/")
-        || norm.contains("/fixtures/")
-        || norm.contains("/mocks/")
+    let segs: Vec<&str> = norm.split('/').filter(|s| !s.is_empty()).collect();
+    if segs.iter().take(segs.len().saturating_sub(1)).any(|seg| {
+        matches!(
+            *seg,
+            "tests" | "test" | "testing" | "__tests__" | "fixtures" | "mocks"
+        )
+    }) {
+        return true;
+    }
+    let Some(file) = segs.last().copied() else {
+        return false;
+    };
+    file == "tests.rs"
+        || file == "conftest.py"
+        || file.starts_with("test_")
+        || file.ends_with("_test.rs")
+        || file.ends_with("_tests.rs")
+        || file.ends_with("_test.py")
+        || file.ends_with(".test.ts")
+        || file.ends_with(".spec.ts")
+        || file.ends_with(".test.tsx")
+        || file.ends_with(".spec.tsx")
+        || file.ends_with(".test.js")
+        || file.ends_with(".spec.js")
+        || file.ends_with(".test.jsx")
+        || file.ends_with(".spec.jsx")
+        || file.ends_with(".test.mjs")
+        || file.ends_with(".spec.mjs")
+        || file.ends_with(".test.cjs")
+        || file.ends_with(".spec.cjs")
 }
 
 /// Returns `mask[i] == true` when line `i` starts inside an open multiline string literal
 /// (Rust raw strings `r#"..."#`, Python `"""`/`'''`, TS/JS template literals / block comments).
-fn compute_multiline_string_mask(lines: &[&str], lang: &str) -> Vec<bool> {
+pub(crate) fn compute_multiline_string_mask(lines: &[&str], lang: &str) -> Vec<bool> {
     let mut mask = vec![false; lines.len()];
     match lang {
         "rs" => {
             let mut raw_hashes: Option<usize> = None;
+            let mut in_str = false;
             let mut block_comment_depth: usize = 0;
             for (idx, line) in lines.iter().enumerate() {
-                mask[idx] = raw_hashes.is_some() || block_comment_depth > 0;
+                mask[idx] = raw_hashes.is_some() || in_str || block_comment_depth > 0;
                 let b = line.as_bytes();
                 let mut i = 0;
                 while i < b.len() {
@@ -2177,6 +5831,15 @@ fn compute_multiline_string_mask(lines: &[&str], lang: &str) -> Vec<bool> {
                             }
                         }
                         i += 1;
+                    } else if in_str {
+                        if b[i] == b'\\' {
+                            i += 2;
+                        } else if b[i] == b'"' {
+                            in_str = false;
+                            i += 1;
+                        } else {
+                            i += 1;
+                        }
                     } else if block_comment_depth > 0 {
                         if i + 1 < b.len() && b[i] == b'/' && b[i + 1] == b'*' {
                             block_comment_depth += 1;
@@ -2195,7 +5858,7 @@ fn compute_multiline_string_mask(lines: &[&str], lang: &str) -> Vec<bool> {
                     } else if b[i] == b'r' {
                         let prev_ok = i == 0
                             || (!(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_'))
-                            || (b[i - 1] == b'b'
+                            || ((b[i - 1] == b'b' || b[i - 1] == b'c')
                                 && (i == 1
                                     || !(b[i - 2].is_ascii_alphanumeric() || b[i - 2] == b'_')));
                         if prev_ok {
@@ -2210,18 +5873,17 @@ fn compute_multiline_string_mask(lines: &[&str], lang: &str) -> Vec<bool> {
                             }
                         }
                         i += 1;
-                    } else if b[i] == b'"' {
-                        i += 1;
-                        while i < b.len() {
-                            if b[i] == b'\\' {
-                                i += 2;
-                            } else if b[i] == b'"' {
-                                i += 1;
-                                break;
-                            } else {
-                                i += 1;
-                            }
+                    } else if b[i] == b'\'' {
+                        // Skip Rust char literals (`'"'`, `'\''`, `'\n'`, `'\x7f'`, `'\u{1234}'`)
+                        // so `'"'` does not falsely open a double-quoted string literal!
+                        if let Some(clen) = super::semantic::rust_char_literal_len(line, i) {
+                            i += clen;
+                        } else {
+                            i += 1;
                         }
+                    } else if b[i] == b'"' {
+                        in_str = true;
+                        i += 1;
                     } else {
                         i += 1;
                     }
@@ -2274,6 +5936,7 @@ fn compute_multiline_string_mask(lines: &[&str], lang: &str) -> Vec<bool> {
         }
         _ => {
             let mut in_template = false;
+            let mut template_brace_stack: Vec<usize> = Vec::new();
             let mut in_block_comment = false;
             for (idx, line) in lines.iter().enumerate() {
                 mask[idx] = in_template || in_block_comment;
@@ -2290,6 +5953,10 @@ fn compute_multiline_string_mask(lines: &[&str], lang: &str) -> Vec<bool> {
                     } else if in_template {
                         if b[i] == b'\\' {
                             i += 2;
+                        } else if i + 1 < b.len() && b[i] == b'$' && b[i + 1] == b'{' {
+                            template_brace_stack.push(0);
+                            in_template = false;
+                            i += 2;
                         } else if b[i] == b'`' {
                             in_template = false;
                             i += 1;
@@ -2301,6 +5968,38 @@ fn compute_multiline_string_mask(lines: &[&str], lang: &str) -> Vec<bool> {
                     } else if i + 1 < b.len() && b[i] == b'/' && b[i + 1] == b'*' {
                         in_block_comment = true;
                         i += 2;
+                    } else if !template_brace_stack.is_empty() && b[i] == b'{' {
+                        *template_brace_stack.last_mut().unwrap() += 1;
+                        i += 1;
+                    } else if !template_brace_stack.is_empty() && b[i] == b'}' {
+                        if *template_brace_stack.last().unwrap() == 0 {
+                            template_brace_stack.pop();
+                            in_template = true;
+                        } else {
+                            *template_brace_stack.last_mut().unwrap() -= 1;
+                        }
+                        i += 1;
+                    } else if b[i] == b'/' && can_start_js_regex_literal(b, i) {
+                        // Skip JS/TS regex literal `/.../` (including `[...]` char classes) so
+                        // backticks inside regexes like `/\`/` never start a template literal.
+                        i += 1;
+                        let mut in_char_class = false;
+                        while i < b.len() {
+                            if b[i] == b'\\' {
+                                i += 2;
+                            } else if b[i] == b'[' {
+                                in_char_class = true;
+                                i += 1;
+                            } else if b[i] == b']' && in_char_class {
+                                in_char_class = false;
+                                i += 1;
+                            } else if b[i] == b'/' && !in_char_class {
+                                i += 1;
+                                break;
+                            } else {
+                                i += 1;
+                            }
+                        }
                     } else if b[i] == b'`' {
                         in_template = true;
                         i += 1;
@@ -2327,6 +6026,110 @@ fn compute_multiline_string_mask(lines: &[&str], lang: &str) -> Vec<bool> {
     mask
 }
 
+pub(crate) fn can_start_js_regex_literal(line: &[u8], slash_idx: usize) -> bool {
+    let mut k = slash_idx;
+    while k > 0 && line[k - 1].is_ascii_whitespace() {
+        k -= 1;
+    }
+    if k == 0 {
+        return true;
+    }
+    let prev = line[k - 1];
+    if matches!(
+        prev,
+        b'=' | b'('
+            | b'['
+            | b','
+            | b':'
+            | b';'
+            | b'!'
+            | b'&'
+            | b'|'
+            | b'?'
+            | b'{'
+            | b'}'
+            | b'+'
+            | b'-'
+            | b'*'
+            | b'%'
+            | b'^'
+            | b'~'
+            | b'>'
+    ) {
+        return true;
+    }
+    if prev.is_ascii_alphabetic() || prev == b'_' {
+        let mut s = k;
+        while s > 0 && (line[s - 1].is_ascii_alphanumeric() || line[s - 1] == b'_') {
+            s -= 1;
+        }
+        return matches!(
+            &line[s..k],
+            b"return"
+                | b"case"
+                | b"throw"
+                | b"typeof"
+                | b"void"
+                | b"delete"
+                | b"in"
+                | b"of"
+                | b"instanceof"
+                | b"new"
+                | b"yield"
+                | b"await"
+                | b"else"
+                | b"do"
+        );
+    }
+    false
+}
+
+/// Find the line index of a Rust `#[cfg(test)] mod ...` block (ignoring `#[cfg(test)]` inside
+/// multiline strings/comments and non-module `#[cfg(test)] fn ...` helpers).
+fn find_rust_cfg_test_mod_line(lines: &[&str], in_str: &[bool]) -> Option<usize> {
+    for (idx, line) in lines.iter().enumerate() {
+        if in_str.get(idx).copied().unwrap_or(false) {
+            continue;
+        }
+        let t = line.trim();
+        if !t.starts_with("#[cfg(test)]") {
+            continue;
+        }
+        let rest_same_line = t.strip_prefix("#[cfg(test)]").unwrap_or("").trim();
+        let is_mod_decl = |s: &str| {
+            s.starts_with("mod ")
+                || s.starts_with("pub mod ")
+                || s.starts_with("pub(crate) mod ")
+                || s.starts_with("pub(super) mod ")
+        };
+        if is_mod_decl(rest_same_line) {
+            return Some(idx);
+        }
+        if !rest_same_line.is_empty() && !rest_same_line.starts_with("//") {
+            continue;
+        }
+        for (next_idx, next_line) in lines.iter().enumerate().skip(idx + 1).take(12) {
+            if in_str.get(next_idx).copied().unwrap_or(false) {
+                break;
+            }
+            let nt = next_line.trim();
+            if nt.is_empty()
+                || nt.starts_with("//")
+                || nt.starts_with("#[")
+                || nt.starts_with("/*")
+                || nt.starts_with('*')
+            {
+                continue;
+            }
+            if is_mod_decl(nt) {
+                return Some(idx);
+            }
+            break;
+        }
+    }
+    None
+}
+
 fn scan_brace_block_methods(lines: &[&str], start_idx: usize, lang: &str) -> (usize, usize) {
     let mut depth: i32 = 0;
     let mut opened = false;
@@ -2334,6 +6137,7 @@ fn scan_brace_block_methods(lines: &[&str], start_idx: usize, lang: &str) -> (us
     let mut end_idx = start_idx;
     for (idx, line) in lines.iter().enumerate().skip(start_idx).take(140) {
         let t = line.trim();
+        let depth_before = depth;
         for ch in t.chars() {
             if ch == '{' {
                 depth += 1;
@@ -2342,7 +6146,12 @@ fn scan_brace_block_methods(lines: &[&str], start_idx: usize, lang: &str) -> (us
                 depth -= 1;
             }
         }
-        if idx > start_idx && depth == 1 && !t.starts_with("//") && !t.starts_with('*') {
+        if idx > start_idx
+            && depth_before == 1
+            && !t.starts_with('}')
+            && !t.starts_with("//")
+            && !t.starts_with('*')
+        {
             if lang == "rs" {
                 if t.starts_with("fn ") || t.starts_with("async fn ") {
                     methods += 1;
@@ -2387,6 +6196,88 @@ fn scan_py_class_methods(lines: &[&str], start_idx: usize, class_indent: usize) 
     (end_idx, methods)
 }
 
+fn strip_balanced_angle_brackets(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut depth = 0usize;
+    let mut prev: Option<char> = None;
+    for ch in s.chars() {
+        match ch {
+            '<' => depth += 1,
+            '>' if depth > 0 && !matches!(prev, Some('-') | Some('=')) => depth -= 1,
+            _ if depth == 0 => out.push(ch),
+            _ => {}
+        }
+        prev = Some(ch);
+    }
+    out
+}
+
+/// Checks whether a single comment-stripped TypeScript/JS line structurally implements or mocks
+/// `target` (e.g. `const m: Target = { ... }`, `{ ... } as Target`, `{ ... } satisfies Target`,
+/// `Mocked<Target>`), without false-matching ordinary function signatures (`fn(x: Target, opts = {})`)
+/// or unrelated casts (`return x as number`).
+fn ts_line_structurally_implements(line: &str, target: &str) -> bool {
+    // 1. Typed object-literal binding: `: Target = {` or `: Readonly<Target> = {` (no `,` or `)`
+    //    between `:` and `=`, which excludes parameter lists like `(store: Target, opts = {})`).
+    if let Some((lhs, rhs)) = line.split_once('=') {
+        let rhs_trim = rhs.trim_start();
+        if rhs_trim.starts_with('{')
+            && let Some((_, type_ann)) = lhs.rsplit_once(':')
+            && !type_ann.contains(',')
+            && !type_ann.contains(')')
+            && !type_ann.contains('(')
+            && extract_ident_tokens(type_ann)
+                .into_iter()
+                .any(|t| t == target)
+        {
+            return true;
+        }
+    }
+    // 2. Direct type assertion or `satisfies` targeting `target`: `as Target`, `satisfies Target`.
+    for kw in [" as ", " satisfies ", "satisfies "] {
+        let mut rest = line;
+        while let Some((_, after)) = rest.split_once(kw) {
+            let trimmed = after.trim_start();
+            let first = extract_leading_ident(trimmed);
+            if first == target {
+                return true;
+            }
+            // Handle `as Readonly<Target>` / `as Partial<Target>` / `as unknown as Target`
+            if matches!(first, "Readonly" | "Partial" | "Required" | "Mocked")
+                && let Some((_, inner)) = trimmed.split_once('<')
+            {
+                let inner_before = inner.split('>').next().unwrap_or("");
+                if extract_ident_tokens(inner_before)
+                    .into_iter()
+                    .any(|t| t == target)
+                {
+                    return true;
+                }
+            }
+            rest = after;
+        }
+    }
+    // 3. Explicit typed mock helpers: `Mocked<Target>`, `mock<Target>`, `createMock<Target>`, `mockDeep<Target>`.
+    for prefix in [
+        "Mocked<",
+        "mock<",
+        "createMock<",
+        "mockDeep<",
+        "jest.Mocked<",
+        "vi.Mocked<",
+    ] {
+        let mut rest = line;
+        while let Some((_, after)) = rest.split_once(prefix) {
+            let inner = after.split('>').next().unwrap_or("");
+            if extract_ident_tokens(inner).into_iter().any(|t| t == target) {
+                return true;
+            }
+            rest = after;
+        }
+    }
+    false
+}
+
 fn collect_concrete_impls<'a>(
     src: &str,
     file: &'a str,
@@ -2394,34 +6285,111 @@ fn collect_concrete_impls<'a>(
     target_names: &HashSet<&'a str>,
     out: &mut HashMap<&'a str, Vec<(&'a str, String, usize)>>,
 ) {
-    let lines: Vec<&str> = src.lines().collect();
+    // Strip comments first so commented-out `// class Fake implements I` or `/* impl T for S */`
+    // never produce phantom implementations (while preserving line numbers via `\n`).
+    let stripped = super::semantic::strip_comments_for_body_hash(lang, src);
+    let lines: Vec<&str> = stripped.lines().collect();
     let in_str = compute_multiline_string_mask(&lines, lang);
     for (idx, line) in lines.iter().enumerate() {
         if in_str[idx] {
             continue;
         }
         let t = line.trim();
+        if t.is_empty() {
+            continue;
+        }
         match lang {
             "ts" => {
-                if !t.contains("class ") || (!t.contains("implements ") && !t.contains("extends "))
-                {
+                // 1. Concrete class `extends` / `implements` (supporting Prettier-wrapped multi-line headers).
+                if let Some((before_class, after_class_first)) = t.split_once("class ") {
+                    let is_abstract = before_class.split_whitespace().any(|w| w == "abstract");
+                    if !is_abstract {
+                        let cls_name = extract_leading_ident(after_class_first);
+                        let mut header = after_class_first.to_string();
+                        if !header.contains('{') {
+                            for next_idx in (idx + 1)..(idx + 8).min(lines.len()) {
+                                if in_str[next_idx] {
+                                    break;
+                                }
+                                let nt = lines[next_idx].trim();
+                                header.push(' ');
+                                header.push_str(nt);
+                                if nt.contains('{') {
+                                    break;
+                                }
+                            }
+                        }
+                        let header_before_brace = header.split('{').next().unwrap_or(&header);
+                        if header_before_brace.contains("implements ")
+                            || header_before_brace.contains("extends ")
+                        {
+                            let mut clauses: Vec<&str> = Vec::new();
+                            if let Some((_, ext_rest)) = header_before_brace.split_once("extends ")
+                            {
+                                let ext_part = ext_rest
+                                    .split_once("implements ")
+                                    .map(|(e, _)| e)
+                                    .unwrap_or(ext_rest);
+                                clauses.push(ext_part);
+                            }
+                            if let Some((_, imp_rest)) =
+                                header_before_brace.split_once("implements ")
+                            {
+                                clauses.push(imp_rest);
+                            }
+                            let mut matched_in_decl = HashSet::<&str>::new();
+                            for clause in clauses {
+                                for tok in extract_ident_tokens(clause) {
+                                    if let Some(&key) = target_names.get(tok)
+                                        && matched_in_decl.insert(key)
+                                    {
+                                        out.entry(key).or_default().push((
+                                            file,
+                                            cls_name.to_string(),
+                                            idx + 1,
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    // Never fall through into structural-typing checks on a `class` declaration line
+                    // (prevents double-counting single-line `class C implements I { cache = {}; }`).
                     continue;
                 }
-                let cls_name = t
-                    .split_once("class ")
-                    .map(|(_, r)| extract_leading_ident(r))
-                    .unwrap_or("class");
-                let after = t
-                    .split_once("implements ")
-                    .map(|(_, r)| r)
-                    .or_else(|| t.split_once("extends ").map(|(_, r)| r))
-                    .unwrap_or("");
-                let header = after.split('{').next().unwrap_or(after);
-                for tok in extract_ident_tokens(header) {
-                    if let Some(&key) = target_names.get(tok) {
-                        out.entry(key)
-                            .or_default()
-                            .push((file, cls_name.to_string(), idx + 1));
+                // 2. Structural typing / object-literal implementations & test mocks:
+                //    `const m: Store = { ... }`, `{ ... } satisfies Store`, `{ ... } as Store`, `Mocked<Store>`.
+                let excluded_decl = t.starts_with("interface ")
+                    || t.starts_with("export interface ")
+                    || t.starts_with("type ")
+                    || t.starts_with("export type ")
+                    || t.starts_with("import ")
+                    || t.starts_with("declare ")
+                    || t.starts_with("function ")
+                    || t.starts_with("export function ")
+                    || t.starts_with("async function ")
+                    || t.starts_with("export async function ");
+                if !excluded_decl
+                    && (t.contains('=')
+                        || t.contains("satisfies ")
+                        || t.contains(" as ")
+                        || t.contains("Mocked<")
+                        || t.contains("mock<")
+                        || t.contains("createMock<")
+                        || t.contains("mockDeep<"))
+                {
+                    let mut matched_struct = HashSet::<&str>::new();
+                    for tok in extract_ident_tokens(t) {
+                        if let Some(&key) = target_names.get(tok)
+                            && matched_struct.insert(key)
+                            && ts_line_structurally_implements(t, key)
+                        {
+                            out.entry(key).or_default().push((
+                                file,
+                                format!("structural:{key}"),
+                                idx + 1,
+                            ));
+                        }
                     }
                 }
             }
@@ -2443,21 +6411,78 @@ fn collect_concrete_impls<'a>(
                 }
             }
             "rs" => {
-                if !t.starts_with("impl") || !t.contains(" for ") {
+                let mut header = t.to_string();
+                let t_no_unsafe = header
+                    .strip_prefix("unsafe ")
+                    .unwrap_or(&header)
+                    .trim_start();
+                if !t_no_unsafe.starts_with("impl") {
                     continue;
                 }
-                let Some((lhs, rhs)) = t.split_once(" for ") else {
+                if !t_no_unsafe.contains(" for ") && !t_no_unsafe.contains('{') {
+                    for next_idx in (idx + 1)..(idx + 5).min(lines.len()) {
+                        if in_str[next_idx] {
+                            break;
+                        }
+                        let nt = lines[next_idx].trim();
+                        header.push(' ');
+                        header.push_str(nt);
+                        if nt.contains(" for ") || nt.contains('{') {
+                            break;
+                        }
+                    }
+                }
+                let h = header
+                    .strip_prefix("unsafe ")
+                    .unwrap_or(&header)
+                    .trim_start();
+                let Some(after_impl) = h.strip_prefix("impl") else {
                     continue;
                 };
-                let target_type = extract_leading_ident(rhs);
-                for tok in extract_ident_tokens(lhs) {
-                    if let Some(&key) = target_names.get(tok) {
-                        out.entry(key).or_default().push((
-                            file,
-                            format!("impl {key} for {target_type}"),
-                            idx + 1,
-                        ));
+                if after_impl
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+                {
+                    continue;
+                }
+                // Strip generic parameter lists (`impl<T: MyTrait> OtherTrait for S`) so trait
+                // bounds in `<...>` are NEVER miscounted as implementations of `MyTrait`!
+                let no_generics = strip_balanced_angle_brackets(after_impl);
+                let Some((trait_part, rhs_raw)) = no_generics.split_once(" for ") else {
+                    continue;
+                };
+                // Extract the trait name (last path segment before ` for `, e.g. `crate::MyTrait`).
+                let trait_ident = trait_part
+                    .trim()
+                    .rsplit("::")
+                    .next()
+                    .map(extract_leading_ident)
+                    .unwrap_or("");
+                if trait_ident.is_empty() {
+                    continue;
+                }
+                // Unwrap reference prefixes (`impl Trait for &mut MyType`).
+                let mut target_rhs = rhs_raw.trim();
+                while let Some(r) = target_rhs.strip_prefix('&') {
+                    target_rhs = r.trim_start();
+                    if target_rhs.starts_with('\'') {
+                        target_rhs = target_rhs
+                            .split_once(char::is_whitespace)
+                            .map(|(_, rest)| rest.trim_start())
+                            .unwrap_or("");
                     }
+                    if let Some(r2) = target_rhs.strip_prefix("mut ") {
+                        target_rhs = r2.trim_start();
+                    }
+                }
+                let target_type = extract_leading_ident(target_rhs);
+                if let Some(&key) = target_names.get(trait_ident) {
+                    out.entry(key).or_default().push((
+                        file,
+                        format!("impl {key} for {target_type}"),
+                        idx + 1,
+                    ));
                 }
             }
             _ => {}
@@ -2481,7 +6506,7 @@ fn is_ident_byte(b: u8) -> bool {
 }
 
 /// Whole-token match supporting both regular identifiers and Rust raw identifiers (`r#move`).
-fn contains_exact_ident_token(text: &str, token: &str) -> bool {
+pub(crate) fn contains_exact_ident_token(text: &str, token: &str) -> bool {
     if token.is_empty() || !text.contains(token) {
         return false;
     }
@@ -2496,66 +6521,109 @@ fn contains_exact_ident_token(text: &str, token: &str) -> bool {
         if left_ok && right_ok {
             return true;
         }
-        offset = start + 1;
+        offset = start + text[start..].chars().next().map_or(1, char::len_utf8);
     }
     false
 }
 
-/// Count syntactic call sites `<name>(` across all indexed sources (excluding comments and
-/// the function's own signature line) to ensure `S2` never proves `all_const` when a call site
-/// lives inside an unlowered callback body (e.g. `setTimeout(() => { this.foo(true); })`).
-fn count_syntactic_call_sites(
-    sources: &HashMap<String, String>,
-    def_file: &str,
-    def_start_line: usize,
-    name: &str,
-) -> usize {
-    if name.is_empty() {
-        return 0;
-    }
-    let mut total = 0usize;
-    let nlen = name.len();
-    for (file, src) in sources {
-        if !src.contains(name) {
-            continue;
-        }
-        for (idx, raw_line) in src.lines().enumerate() {
-            let lno = idx + 1;
-            if file == def_file && lno == def_start_line {
-                continue;
-            }
-            let trimmed = raw_line.trim_start();
-            if trimmed.starts_with("//") || trimmed.starts_with('#') || trimmed.starts_with('*') {
-                continue;
-            }
-            // Strip trailing line comments outside quotes (cheap conservative pass).
-            let line = raw_line.split("//").next().unwrap_or(raw_line);
-            if !line.contains(name) {
-                continue;
-            }
-            let bytes = line.as_bytes();
-            let mut offset = 0usize;
-            while let Some(pos) = line[offset..].find(name) {
-                let start = offset + pos;
-                let end = start + nlen;
-                let left_ok = start == 0 || !is_ident_byte(bytes[start - 1]);
-                let right_ok = end == bytes.len() || !is_ident_byte(bytes[end]);
-                if left_ok && right_ok {
-                    // Check next non-whitespace byte is '(' (call expression) and skip definitions.
-                    let rest = line[end..].trim_start();
-                    let before = line[..start].trim_end();
-                    let is_def_kw = before.ends_with("function")
-                        || before.ends_with("def")
-                        || before.ends_with("fn");
-                    if rest.starts_with('(') && !is_def_kw {
-                        total += 1;
-                    }
+/// Single-pass index of syntactic `<name>(` call sites across all indexed sources (excluding
+/// comments and definition lines), so `S2` avoids rescanning the full repo per candidate while
+/// still catching calls inside unlowered callback bodies (e.g. `setTimeout(() => { this.foo(true); })`).
+struct SyntacticCallIndex<'a> {
+    total_by_lang_name: HashMap<(&'static str, String), usize>,
+    by_loc: HashMap<(&'static str, String, &'a str, usize), usize>,
+}
+
+impl<'a> SyntacticCallIndex<'a> {
+    fn build(sources: &'a HashMap<String, String>) -> Self {
+        let mut total_by_lang_name: HashMap<(&'static str, String), usize> = HashMap::new();
+        let mut by_loc: HashMap<(&'static str, String, &'a str, usize), usize> = HashMap::new();
+        for (file, src) in sources {
+            let file_str = file.as_str();
+            let lf = std::path::Path::new(file_str)
+                .extension()
+                .and_then(|e| e.to_str())
+                .and_then(s2_ext_lang_family)
+                .unwrap_or("js");
+            // Strip comments cleanly (preserving string literals like `"https://..."` and Python
+            // `a // b` floor division, as well as exact line numbers).
+            let stripped = super::semantic::strip_comments_for_body_hash(lf, src);
+            for (idx, line) in stripped.lines().enumerate() {
+                let lno = idx + 1;
+                if !line.contains('(') {
+                    continue;
                 }
-                offset = start + 1;
+                let bytes = line.as_bytes();
+                let mut i = 0usize;
+                while i < bytes.len() {
+                    if !is_ident_byte(bytes[i]) {
+                        i += 1;
+                        continue;
+                    }
+                    let start = i;
+                    while i < bytes.len() && is_ident_byte(bytes[i]) {
+                        i += 1;
+                    }
+                    let end = i;
+                    if bytes[start].is_ascii_digit() {
+                        continue;
+                    }
+                    let rest = line[end..].trim_start();
+                    if !rest.starts_with('(') {
+                        continue;
+                    }
+                    // Include Rust `r#` raw-identifier prefix when immediately preceding the token.
+                    let tok_start = if start >= 2
+                        && &bytes[start - 2..start] == b"r#"
+                        && (start == 2 || !is_ident_byte(bytes[start - 3]))
+                    {
+                        start - 2
+                    } else {
+                        start
+                    };
+                    let before = line[..tok_start].trim_end();
+                    let is_def_kw = before
+                        .split_whitespace()
+                        .last()
+                        .is_some_and(|w| matches!(w, "function" | "def" | "fn"));
+                    if is_def_kw {
+                        continue;
+                    }
+                    let ident = line[tok_start..end].to_string();
+                    *total_by_lang_name.entry((lf, ident.clone())).or_insert(0) += 1;
+                    *by_loc.entry((lf, ident, file_str, lno)).or_insert(0) += 1;
+                }
             }
         }
+        Self {
+            total_by_lang_name,
+            by_loc,
+        }
     }
-    total
+
+    fn count_excluding_def(
+        &self,
+        lf: &'static str,
+        def_file: &str,
+        def_start_line: usize,
+        name: &str,
+    ) -> usize {
+        if name.is_empty() {
+            return 0;
+        }
+        let key_name = name.to_string();
+        let total = self
+            .total_by_lang_name
+            .get(&(lf, key_name.clone()))
+            .copied()
+            .unwrap_or(0);
+        let on_def_line = self
+            .by_loc
+            .get(&(lf, key_name, def_file, def_start_line))
+            .copied()
+            .unwrap_or(0);
+        total.saturating_sub(on_def_line)
+    }
 }
 
 fn truncate_utf8_prefix(s: &str, max_bytes: usize) -> &str {
@@ -2659,7 +6727,7 @@ fn find_idents_in_non_indexed_files(
         if !entry.file_type().is_some_and(|ft| ft.is_file()) {
             continue;
         }
-        if entry.metadata().is_ok_and(|m| m.len() > 262_144) {
+        if entry.metadata().is_ok_and(|m| m.len() > 524_288) {
             continue;
         }
         let p = entry.path();
@@ -2672,6 +6740,7 @@ fn find_idents_in_non_indexed_files(
                 | "ts"
                 | "tsx"
                 | "mts"
+                | "cts"
                 | "js"
                 | "jsx"
                 | "mjs"
@@ -2691,17 +6760,22 @@ fn find_idents_in_non_indexed_files(
         if indexed_sources.contains_key(&rel) {
             continue;
         }
-        if let Ok(meta) = entry.metadata()
-            && meta.len() > 512_000
-        {
-            continue;
-        }
         let Ok(src) = std::fs::read_to_string(p) else {
             continue;
         };
         for tok in extract_ident_tokens(&src) {
             if targets.contains(tok) {
                 found.insert(tok.to_string());
+            }
+        }
+        // Also handle Rust raw identifiers (`r#move`, `r#type`) which `extract_ident_tokens`
+        // splits at `#`.
+        for &target in targets {
+            if target.starts_with("r#")
+                && !found.contains(target)
+                && contains_exact_ident_token(&src, target)
+            {
+                found.insert(target.to_string());
             }
         }
     }
@@ -3533,7 +7607,11 @@ fn func_returns_empty_or_false(func: &RvsdgFunction) -> bool {
         .iter()
         .any(|(nid, _, _)| match &func.node(*nid).op {
             RvsdgOp::Const(
-                ConstVal::Null | ConstVal::Bool(false) | ConstVal::EmptyList | ConstVal::EmptyObj,
+                ConstVal::Null
+                | ConstVal::Undefined
+                | ConstVal::Bool(false)
+                | ConstVal::EmptyList
+                | ConstVal::EmptyObj,
             ) => true,
             RvsdgOp::Const(ConstVal::Str(s)) => s.is_empty(),
             _ => false,
@@ -3544,6 +7622,237 @@ fn func_returns_empty_or_false(func: &RvsdgFunction) -> bool {
 /// language family, gated by RVSDG body similarity (preventing name-only collisions) and enriched
 /// with behavioral-divergence analysis and canonical-copy selection.
 pub(crate) fn detect_s9_scattered_helpers(cone: &LocalConeIndex) -> Vec<StructuralSlopCandidate> {
+    detect_s9_scattered_helpers_with_sources(cone, None)
+}
+
+fn is_example_or_cookbook_path(rel: &str) -> bool {
+    rel.split('/').any(|seg| {
+        let lower = seg.to_ascii_lowercase();
+        matches!(
+            lower.as_str(),
+            "examples"
+                | "example"
+                | "cookbook"
+                | "cookbooks"
+                | "demo"
+                | "demos"
+                | "vendor"
+                | "_vendor"
+                | "fixtures"
+                | "fixture"
+                | "benchmarks"
+                | "benchmark"
+                | "evals"
+                | "eval"
+                | "test-utils"
+                | "testing"
+                | "tests"
+                | "__mocks__"
+        ) || lower.ends_with("_tests")
+            || lower.ends_with("_test")
+    })
+}
+
+fn is_extra_generic_drift_helper_name(norm: &str) -> bool {
+    matches!(
+        norm,
+        "setup"
+            | "reset"
+            | "cleanup"
+            | "dispose"
+            | "destroy"
+            | "flush"
+            | "connect"
+            | "disconnect"
+            | "subscribe"
+            | "publish"
+            | "emit"
+            | "retry"
+            | "compare"
+            | "serialize"
+            | "deserialize"
+            | "tojson"
+            | "fromjson"
+            | "tostring"
+            | "fromstring"
+            | "tostruct"
+            | "default"
+            | "options"
+            | "client"
+            | "handle"
+            | "execute"
+            | "process"
+            | "convert"
+            | "transform"
+            | "normalize"
+            | "resolve"
+            | "validate"
+            | "create"
+            | "update"
+            | "delete"
+            | "remove"
+    )
+}
+
+fn extract_func_source_slice(
+    sources: Option<&HashMap<String, String>>,
+    rel: &str,
+    func: &RvsdgFunction,
+) -> Option<String> {
+    let src = sources?.get(rel)?;
+    let lines: Vec<&str> = src.lines().collect();
+    if lines.is_empty() || func.start_line == 0 {
+        return None;
+    }
+    let lo = func.start_line.saturating_sub(1).min(lines.len());
+    let hi = func.end_line.min(lines.len());
+    if lo >= hi {
+        return None;
+    }
+    Some(lines[lo..hi].join("\n"))
+}
+
+fn extract_ident_token_set(code: &str) -> HashSet<String> {
+    let mut out = HashSet::new();
+    let bytes = code.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            if i - start >= 3 {
+                out.insert(code[start..i].to_ascii_lowercase());
+            }
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+fn token_set_jaccard(a: &HashSet<String>, b: &HashSet<String>) -> f64 {
+    if a.is_empty() && b.is_empty() {
+        return 0.0;
+    }
+    let inter = a.intersection(b).count();
+    let union = a.len() + b.len() - inter;
+    if union == 0 {
+        0.0
+    } else {
+        inter as f64 / union as f64
+    }
+}
+
+/// Strip line/block comments (language-aware via `strip_comments_for_body_hash`), `use` imports,
+/// and leading visibility/export modifiers so comment-only or `export`/`pub`-only copies are not
+/// misreported by `S9-Drift` as diverged logic, while preserving Python `//`, `*count += 1`, and `"src/*"`.
+pub(crate) fn normalize_logic_for_drift_eq(lang: &str, src: &str) -> String {
+    let stripped = super::semantic::strip_comments_for_body_hash(lang, src);
+    let mut out = String::with_capacity(stripped.len());
+    for raw_line in stripped.lines() {
+        let mut s = raw_line.trim();
+        if s.is_empty() || s.starts_with("use ") {
+            continue;
+        }
+        // Strip leading export/pub visibility prefixes on function signatures
+        for prefix in [
+            "export default ",
+            "export ",
+            "pub(crate) ",
+            "pub(super) ",
+            "pub ",
+        ] {
+            if let Some(rest) = s.strip_prefix(prefix) {
+                s = rest.trim_start();
+            }
+        }
+        for tok in s.split_whitespace() {
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            out.push_str(tok);
+        }
+    }
+    out
+}
+
+/// Detect intentional platform/environment no-op stubs (e.g., edge/browser `detectSystemInfo`
+/// returning `{ os: null, ... }` with zero calls and zero control branches) so `S9-Drift` does
+/// not flag a deliberate stub alongside a real Node/OS implementation.
+fn is_intentional_null_stub(func: &RvsdgFunction, src: &str) -> bool {
+    let has_call_or_branch = func.nodes.iter().any(|n| {
+        matches!(
+            n.op,
+            RvsdgOp::Call { .. } | RvsdgOp::Gamma { .. } | RvsdgOp::Theta { .. }
+        )
+    });
+    if has_call_or_branch {
+        return false;
+    }
+    let lower = src.to_ascii_lowercase();
+    lower.contains("null") || lower.contains("none") || lower.contains("undefined")
+}
+
+/// Detect concrete defensive/guard constructs in comment-stripped source code so `S9-Drift` can
+/// spot when one copy of a duplicated helper has a fix/guard the other copy omits (without
+/// triggering on commented-out code).
+pub(crate) fn extract_source_drift_markers(lang: &str, raw_code: &str) -> BTreeSet<&'static str> {
+    let stripped = super::semantic::strip_comments_for_body_hash(lang, raw_code);
+    let code = stripped.as_str();
+    let mut m = BTreeSet::new();
+    if code.contains("try {") || code.contains("try{") || code.contains("try:") {
+        m.insert("try/catch");
+    }
+    if code.contains("finally {") || code.contains("finally{") || code.contains("finally:") {
+        m.insert("try/finally");
+    }
+    if code.contains("Array.isArray") || code.contains("isinstance(") {
+        m.insert("type/array-guard");
+    }
+    if code.contains("abortSignal")
+        || code.contains("AbortController")
+        || code.contains("signal?.aborted")
+    {
+        m.insert("abort-signal");
+    }
+    if code.contains("setTimeout(") {
+        m.insert("deferred-timeout");
+    }
+    if code.contains("flag: 'wx'") || code.contains("flag: \"wx\"") || code.contains("O_EXCL") {
+        m.insert("exclusive-wx-flag");
+    }
+    if code.contains(".filter(") {
+        m.insert("filter-guard");
+    }
+    if code.contains("throw new ") || code.contains("raise ") {
+        m.insert("throw/raise");
+    }
+    if code.contains("exit(") || code.contains("process.exit(") || code.contains("sys.exit(") {
+        m.insert("process-exit");
+    }
+    if code.contains(".cause") || code.contains("\"cause\" in") || code.contains("'cause' in") {
+        m.insert("error-cause-check");
+    }
+    if code.contains("isfinite(") || code.contains("Number.isFinite(") {
+        m.insert("finite-guard");
+    }
+    if code.contains("sanitize") {
+        m.insert("sanitization");
+    }
+    m
+}
+
+/// S9 + S9-Drift: Detect both (a) scattered helpers across `>= 3` files (3–35 LOC) and
+/// (b) diverged 2-copy same-name helpers (4–70 LOC) where one copy has a concrete guard/fix
+/// or structural divergence the other copy omits ("Find the copy you forgot to fix").
+pub(crate) fn detect_s9_scattered_helpers_with_sources(
+    cone: &LocalConeIndex,
+    sources: Option<&HashMap<String, String>>,
+) -> Vec<StructuralSlopCandidate> {
     // Count repo-wide call-site fan-in per short callee name to help rank the canonical copy.
     let mut caller_counts: HashMap<&str, usize> = HashMap::new();
     for ir in cone.files.values() {
@@ -3556,11 +7865,15 @@ pub(crate) fn detect_s9_scattered_helpers(cone: &LocalConeIndex) -> Vec<Structur
         }
     }
 
-    // Group candidate top-level helpers by (lang_family, normalized_name).
+    // Group candidate top-level helpers by (lang_family, normalized_name):
+    // - `groups`: 3-35 LOC for classic 3+ file S9 scattered clusters
+    // - `drift_groups`: 4-70 LOC for 2-copy (or 3-4 copy >35L) diverged helper detection
     let mut groups: BTreeMap<(&'static str, String), BTreeMap<&str, &RvsdgFunction>> =
         BTreeMap::new();
+    let mut drift_groups: BTreeMap<(&'static str, String), BTreeMap<&str, &RvsdgFunction>> =
+        BTreeMap::new();
     for (rel, ir) in &cone.files {
-        if is_version_snapshot_path(rel) {
+        if is_version_snapshot_path(rel) || is_example_or_cookbook_path(rel) {
             continue;
         }
         let lf = lang_family(&ir.language);
@@ -3583,28 +7896,41 @@ pub(crate) fn detect_s9_scattered_helpers(cone: &LocalConeIndex) -> Vec<Structur
                 continue;
             }
             let loc = func.loc();
-            if !(3..=35).contains(&loc) {
-                continue;
-            }
             let norm = normalize_helper_name(&func.name);
             if norm.len() < 5 || is_generic_scattered_helper_name(&norm) {
                 continue;
             }
-            groups
-                .entry((lf, norm))
-                .or_default()
-                .entry(rel.as_str())
-                .or_insert(func);
+            if (3..=35).contains(&loc) {
+                groups
+                    .entry((lf, norm.clone()))
+                    .or_default()
+                    .entry(rel.as_str())
+                    .or_insert(func);
+            }
+            if (4..=70).contains(&loc)
+                && norm.len() >= 7
+                && !is_extra_generic_drift_helper_name(&norm)
+            {
+                drift_groups
+                    .entry((lf, norm))
+                    .or_default()
+                    .entry(rel.as_str())
+                    .or_insert(func);
+            }
         }
     }
 
     let mut results = Vec::new();
+    let mut emitted_keys: HashSet<(&'static str, String)> = HashSet::new();
+    const MAX_S9_CLUSTER_BUCKET: usize = 80;
     for ((lf, norm), by_file) in groups {
         if by_file.len() < 3 {
             continue;
         }
+        // Deterministically cap oversized same-name helper buckets so pairwise BFS stays O(1).
         let entries: Vec<(&str, &RvsdgFunction, BTreeMap<String, usize>)> = by_file
             .into_iter()
+            .take(MAX_S9_CLUSTER_BUCKET)
             .map(|(f, func)| (f, func, build_short_helper_bag(func)))
             .collect();
 
@@ -3648,7 +7974,7 @@ pub(crate) fn detect_s9_scattered_helpers(cone: &LocalConeIndex) -> Vec<Structur
             .map(|&i| (entries[i].0, entries[i].1))
             .collect();
         let files: Vec<&str> = cluster.iter().map(|(f, _)| *f).collect();
-        if is_cross_sdk_mirror_cluster(&files) {
+        if is_sibling_api_version_cluster(&files) || is_cross_sdk_mirror_cluster(&files) {
             continue;
         }
 
@@ -3751,6 +8077,7 @@ pub(crate) fn detect_s9_scattered_helpers(cone: &LocalConeIndex) -> Vec<Structur
         };
         let other_files: Vec<&str> = files.iter().copied().filter(|f| *f != canon_file).collect();
 
+        emitted_keys.insert((lf, norm.clone()));
         results.push(StructuralSlopCandidate {
             kind: SlopKind::ScatteredHelper,
             primary_file: prim_file.to_string(),
@@ -3786,15 +8113,557 @@ pub(crate) fn detect_s9_scattered_helpers(cone: &LocalConeIndex) -> Vec<Structur
         });
     }
 
+    // S9-Drift: 2-copy (or 3-4 copy >35L) diverged same-name helpers that fell through the gap
+    // between S9 (`>= 3` files, `<= 35` LOC) and S3 (`>= 15` LOC, `>= 85%` similarity).
+    for ((lf, norm), by_file) in drift_groups {
+        if emitted_keys.contains(&(lf, norm.clone())) {
+            continue;
+        }
+        let entries: Vec<(&str, &RvsdgFunction)> = by_file.into_iter().collect();
+        let qualifies_count = entries.len() == 2
+            || ((3..=4).contains(&entries.len()) && entries.iter().any(|(_, f)| f.loc() > 35));
+        if !qualifies_count {
+            continue;
+        }
+        let files: Vec<&str> = entries.iter().map(|(f, _)| *f).collect();
+        if is_sibling_api_version_cluster(&files) || is_cross_sdk_mirror_cluster(&files) {
+            continue;
+        }
+
+        // Select the pair to compare (for 2 copies, the only pair; for 3-4 copies, shortest vs longest).
+        let (file_a, fn_a, file_b, fn_b) = if entries.len() == 2 {
+            (entries[0].0, entries[0].1, entries[1].0, entries[1].1)
+        } else {
+            let mut sorted = entries.clone();
+            sorted.sort_by(|a, b| a.1.loc().cmp(&b.1.loc()).then_with(|| a.0.cmp(b.0)));
+            let first = sorted[0];
+            let last = sorted[sorted.len() - 1];
+            (first.0, first.1, last.0, last.1)
+        };
+
+        if is_sync_async_mirror_pair(file_a, &fn_a.qual_name, file_b, &fn_b.qual_name) {
+            continue;
+        }
+
+        let src_a = extract_func_source_slice(sources, file_a, fn_a);
+        let src_b = extract_func_source_slice(sources, file_b, fn_b);
+
+        let throw_diff = fn_a.throw_nodes.is_empty() != fn_b.throw_nodes.is_empty();
+        let async_diff = fn_a.is_async != fn_b.is_async;
+        let arity_diff = fn_a.params.len() != fn_b.params.len();
+
+        let (sim, asym_markers): (f64, Vec<&'static str>) = match (&src_a, &src_b) {
+            (Some(sa), Some(sb)) => {
+                if is_intentional_null_stub(fn_a, sa) || is_intentional_null_stub(fn_b, sb) {
+                    continue;
+                }
+                let norm_a = normalize_logic_for_drift_eq(lf, sa);
+                let norm_b = normalize_logic_for_drift_eq(lf, sb);
+                if norm_a == norm_b {
+                    continue;
+                }
+                let tok_a = extract_ident_token_set(sa);
+                let tok_b = extract_ident_token_set(sb);
+                let jac = token_set_jaccard(&tok_a, &tok_b);
+                let ma = extract_source_drift_markers(lf, sa);
+                let mb = extract_source_drift_markers(lf, sb);
+                let asym: Vec<&'static str> = ma.symmetric_difference(&mb).copied().collect();
+                // Allow single-line missing-guard drift (up to `jac <= 1.0`, since `norm_a == norm_b`
+                // already filtered identical copies) when concrete asymmetric drift markers / throw /
+                // arity differences are present.
+                let max_jac = if !asym.is_empty() || throw_diff || arity_diff {
+                    1.0
+                } else {
+                    0.94
+                };
+                if !(0.35..=max_jac).contains(&jac) {
+                    continue;
+                }
+                (jac, asym)
+            }
+            _ => {
+                let bag_a = build_short_helper_bag(fn_a);
+                let bag_b = build_short_helper_bag(fn_b);
+                let jac = bag_weighted_jaccard(&bag_a, &bag_b);
+                if !(0.25..0.99).contains(&jac) {
+                    continue;
+                }
+                (jac, Vec::new())
+            }
+        };
+
+        let loc_diff = fn_a.loc().abs_diff(fn_b.loc());
+        // Skip intentional sync vs async twins (e.g. Rust `fn move_file` vs `async fn move_file`)
+        // when there are no asymmetric defensive guards or error-handling differences.
+        if async_diff && asym_markers.is_empty() && !throw_diff {
+            continue;
+        }
+        let has_concrete_drift = !asym_markers.is_empty() || throw_diff || arity_diff;
+        if !(has_concrete_drift || (loc_diff >= 2 && sim >= 0.45)) {
+            continue;
+        }
+
+        // Order so the shorter / less-guarded copy is `primary` (the likely copy missing the fix)
+        // and the longer / guarded copy is `secondary` (the reference copy).
+        let a_guard_score = usize::from(!fn_a.throw_nodes.is_empty()) * 2
+            + src_a
+                .as_deref()
+                .map(|s| extract_source_drift_markers(lf, s).len())
+                .unwrap_or(0);
+        let b_guard_score = usize::from(!fn_b.throw_nodes.is_empty()) * 2
+            + src_b
+                .as_deref()
+                .map(|s| extract_source_drift_markers(lf, s).len())
+                .unwrap_or(0);
+        let ((prim_file, prim_fn), (sec_file, sec_fn)) =
+            if (a_guard_score, fn_a.loc()) <= (b_guard_score, fn_b.loc()) {
+                ((file_a, fn_a), (file_b, fn_b))
+            } else {
+                ((file_b, fn_b), (file_a, fn_a))
+            };
+
+        let mut drift_notes: Vec<String> = Vec::new();
+        if !asym_markers.is_empty() {
+            drift_notes.push(format!("asymmetric guards: {}", asym_markers.join(", ")));
+        }
+        if throw_diff {
+            drift_notes
+                .push("error-handling drift: one throws/raises, the other does not".to_string());
+        }
+        if async_diff {
+            drift_notes.push("async vs sync drift".to_string());
+        }
+        if arity_diff {
+            drift_notes.push(format!(
+                "arity {} vs {}",
+                prim_fn.params.len(),
+                sec_fn.params.len()
+            ));
+        }
+        drift_notes.push(format!("LOC {} vs {}", prim_fn.loc(), sec_fn.loc()));
+
+        let same_pkg = same_monorepo_package(prim_file, sec_file);
+        let cross_pkg = if !same_pkg { " (cross-package)" } else { "" };
+
+        results.push(StructuralSlopCandidate {
+            kind: SlopKind::ScatteredHelper,
+            primary_file: prim_file.to_string(),
+            primary_function: prim_fn.qual_name.clone(),
+            primary_line: prim_fn.start_line,
+            primary_end_line: prim_fn.end_line,
+            secondary_file: Some(sec_file.to_string()),
+            secondary_function: Some(sec_fn.qual_name.clone()),
+            secondary_line: Some(sec_fn.start_line),
+            secondary_end_line: Some(sec_fn.end_line),
+            related_files: files.iter().map(|f| (*f).to_string()).collect(),
+            // Share the `s9:helper:{lf}:{norm}` key with 3+-copy S9 so shrinking a 3-copy helper
+            // down to 2 copies does not falsely fire `[New since]` under `--since`.
+            cluster_key: Some(format!("s9:helper:{lf}:{norm}")),
+            proof_fact: format!(
+                "Diverged {}-copy helper `{}` across {} files{cross_pkg} (behavioral drift: {}; {:.0}% overlap). Copy A: `{prim_file}:{}` ({}L) vs Copy B: `{sec_file}:{}` ({}L)",
+                entries.len(),
+                sec_fn.name,
+                entries.len(),
+                drift_notes.join("; "),
+                sim * 100.0,
+                prim_fn.start_line,
+                prim_fn.loc(),
+                sec_fn.start_line,
+                sec_fn.loc(),
+            ),
+            binary_question: format!(
+                "Helper `{}` is defined in {} files with concrete behavioral drift ({}). Compare `{prim_file}:{}` against `{sec_file}:{}`: is one copy missing a guard/fix/edge-case present in the other (or are these drifted copies of the same helper worth reconciling) (YES), or are they intentionally distinct helpers (NO)?",
+                sec_fn.name,
+                entries.len(),
+                drift_notes.join("; "),
+                prim_fn.start_line,
+                sec_fn.start_line,
+            ),
+            score: 0.94
+                + if !asym_markers.is_empty() { 0.05 } else { 0.0 }
+                + if same_pkg { 0.02 } else { 0.0 },
+        });
+    }
+
     results
+}
+
+fn is_s11_excluded_path(rel: &str) -> bool {
+    let lower = rel.to_ascii_lowercase();
+    if is_version_snapshot_path(rel) || is_example_or_cookbook_path(rel) {
+        return true;
+    }
+    if lower.contains(".config.")
+        || lower.ends_with(".d.ts")
+        || lower.ends_with("/types.ts")
+        || lower == "types.ts"
+        || lower.ends_with("/index.ts")
+        || lower == "index.ts"
+        || lower.ends_with("/__init__.py")
+        || lower == "__init__.py"
+        || lower.ends_with("/mod.rs")
+        || lower == "mod.rs"
+        || lower.ends_with("/lib.rs")
+        || lower == "lib.rs"
+        || lower.contains("generated")
+        || lower.contains("schema.")
+        || lower.contains("smoketest")
+    {
+        return true;
+    }
+    rel.split('/').any(|seg| {
+        let s = seg.to_ascii_lowercase();
+        s.ends_with("_tests") || s.ends_with("_test") || s == "tests" || s == "__mocks__"
+    })
+}
+
+fn s11_package_bucket(rel: &str) -> String {
+    if let Some(pkg) = monorepo_package_id(rel) {
+        let first = rel.split('/').next().unwrap_or("");
+        return format!("{first}/{pkg}");
+    }
+    let mut parts = rel.split('/');
+    let first = parts.next().unwrap_or(".");
+    if parts.next().is_some() {
+        first.to_string()
+    } else {
+        ".".to_string()
+    }
+}
+
+fn normalize_inline_line(line: &str) -> Option<String> {
+    let s = line.trim();
+    if s.is_empty()
+        || s.starts_with("//")
+        || s.starts_with('#')
+        || s.starts_with('*')
+        || s.starts_with("/*")
+        || s.starts_with("import ")
+        || s.starts_with("export type ")
+        || s.starts_with("from ")
+        || s.starts_with("use ")
+    {
+        return None;
+    }
+    if s.bytes().all(|b| {
+        matches!(
+            b,
+            b'{' | b'}' | b'[' | b']' | b'(' | b')' | b',' | b';' | b' '
+        )
+    }) {
+        return None;
+    }
+    let collapsed = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        None
+    } else {
+        Some(collapsed)
+    }
+}
+
+fn fnv1a_64(data: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in data {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+/// S11: Detect multi-line inline code blocks and anonymous callbacks (`>= 7` normalized non-trivial
+/// lines) repeated verbatim across `>= 3` files inside the SAME package (invisible to function-level
+/// clone detectors `S3`/`S9`/`S10`). Deduplicates overlapping windows within `+-20` lines.
+fn s11_effective_source<'a>(rel: &str, src: &'a str) -> &'a str {
+    if rel.ends_with(".rs") {
+        let lines: Vec<&str> = src.lines().collect();
+        let in_str = compute_multiline_string_mask(&lines, "rs");
+        find_rust_cfg_test_mod_line(&lines, &in_str)
+            .and_then(|line_idx| {
+                if line_idx == 0 {
+                    Some("")
+                } else {
+                    src.match_indices('\n')
+                        .nth(line_idx - 1)
+                        .map(|(byte_idx, _)| &src[..byte_idx])
+                }
+            })
+            .unwrap_or(src)
+    } else {
+        src
+    }
+}
+
+fn s11_window_hash_for_chunk(chunk: &[(usize, String)], is_jsx_file: bool) -> Option<u64> {
+    let mut joined = String::with_capacity(256);
+    for (k, (_, nl)) in chunk.iter().enumerate() {
+        if k > 0 {
+            joined.push('\n');
+        }
+        joined.push_str(nl);
+    }
+    if joined.len() < 180 || !joined.contains('(') {
+        return None;
+    }
+    if joined.contains("interface ") || joined.matches("type ").count() > 2 {
+        return None;
+    }
+    let first_line = chunk[0].1.as_str();
+    let jsx_tags = joined.matches("</").count() + joined.matches("/>").count();
+    if jsx_tags >= 2
+        || (is_jsx_file && jsx_tags >= 1)
+        || joined.contains("className=")
+        || first_line.starts_with('<')
+        || first_line.starts_with("/>")
+        || first_line == ">"
+        || first_line.starts_with("{show")
+    {
+        return None;
+    }
+    Some(fnv1a_64(joined.as_bytes()))
+}
+
+pub(crate) fn detect_s11_repeated_inline_blocks(
+    cone: &LocalConeIndex,
+    sources: &HashMap<String, String>,
+) -> Vec<StructuralSlopCandidate> {
+    detect_s11_repeated_inline_blocks_capped(cone, sources, Some(6))
+}
+
+pub(crate) fn detect_s11_repeated_inline_blocks_capped(
+    cone: &LocalConeIndex,
+    sources: &HashMap<String, String>,
+    max_results: Option<usize>,
+) -> Vec<StructuralSlopCandidate> {
+    const WINDOW: usize = 7;
+    const MIN_FILES: usize = 3;
+
+    // Compact indexing: store a zero-alloc `One(WindowHit)` for singleton windows (>95% of all
+    // windows) and only allocate a `Vec` when a second file hits the same `(pkg_id, hash)`.
+    let mut pkg_list: Vec<String> = Vec::new();
+    let mut pkg_ids: HashMap<String, usize> = HashMap::new();
+    let mut file_list: Vec<&str> = Vec::new();
+    type WindowHit = (usize, usize, usize);
+    enum WindowHits {
+        One(WindowHit),
+        Many(Vec<WindowHit>),
+    }
+    let mut buckets: HashMap<(usize, u64), WindowHits> = HashMap::new();
+
+    for rel in cone.files.keys() {
+        if is_s11_excluded_path(rel) {
+            continue;
+        }
+        let Some(src) = sources.get(rel) else {
+            continue;
+        };
+        if is_generated_source(src) {
+            continue;
+        }
+        let pkg = s11_package_bucket(rel);
+        let pkg_id = match pkg_ids.get(&pkg) {
+            Some(&id) => id,
+            None => {
+                let id = pkg_list.len();
+                pkg_list.push(pkg.clone());
+                pkg_ids.insert(pkg, id);
+                id
+            }
+        };
+        let file_idx = file_list.len();
+        file_list.push(rel.as_str());
+
+        let effective_src = s11_effective_source(rel, src);
+        let is_jsx_file = rel.ends_with(".tsx") || rel.ends_with(".jsx");
+        let raw_lines: Vec<&str> = effective_src.lines().collect();
+        let mut norm_items: Vec<(usize, String)> = Vec::new();
+        for (idx, line) in raw_lines.iter().enumerate() {
+            if let Some(nl) = normalize_inline_line(line) {
+                norm_items.push((idx + 1, nl));
+            }
+        }
+        if norm_items.len() < WINDOW {
+            continue;
+        }
+        for i in 0..=(norm_items.len() - WINDOW) {
+            let chunk = &norm_items[i..i + WINDOW];
+            let Some(h) = s11_window_hash_for_chunk(chunk, is_jsx_file) else {
+                continue;
+            };
+            let hit = (file_idx, chunk[0].0, chunk[WINDOW - 1].0);
+            match buckets.entry((pkg_id, h)) {
+                std::collections::hash_map::Entry::Vacant(v) => {
+                    v.insert(WindowHits::One(hit));
+                }
+                std::collections::hash_map::Entry::Occupied(mut o) => match o.get_mut() {
+                    WindowHits::One(first) => {
+                        if first.0 != file_idx {
+                            let f = *first;
+                            *o.get_mut() = WindowHits::Many(vec![f, hit]);
+                        }
+                    }
+                    WindowHits::Many(vec) => {
+                        if vec.last().is_none_or(|&(fidx, _, _)| fidx != file_idx) {
+                            vec.push(hit);
+                        }
+                    }
+                },
+            }
+        }
+    }
+
+    struct InlineCluster {
+        pkg: String,
+        hash: u64,
+        files: Vec<(String, usize, usize)>,
+        snippet: String,
+        score: usize,
+    }
+
+    // Collapse multiple windows that hit the exact same (pkg, file_set), keeping the richest snippet.
+    let mut by_fileset: BTreeMap<(String, Vec<String>), InlineCluster> = BTreeMap::new();
+    for ((pkg_id, hash), hits_entry) in buckets {
+        let WindowHits::Many(hits) = hits_entry else {
+            continue;
+        };
+        if hits.len() < MIN_FILES {
+            continue;
+        }
+        let pkg = pkg_list[pkg_id].clone();
+        let mut files: Vec<(String, usize, usize)> = hits
+            .into_iter()
+            .map(|(fidx, s, e)| (file_list[fidx].to_string(), s, e))
+            .collect();
+        files.sort_by(|a, b| a.0.cmp(&b.0));
+        let file_names: Vec<String> = files.iter().map(|(f, _, _)| f.clone()).collect();
+        let (ref first_file, start_l, end_l) = files[0];
+        let snippet = sources
+            .get(first_file)
+            .map(|src| {
+                let eff = s11_effective_source(first_file, src);
+                let lines: Vec<&str> = eff.lines().collect();
+                let lo = start_l.saturating_sub(1).min(lines.len());
+                let hi = (end_l + 1).min(lines.len());
+                let raw_snip = lines[lo..hi].join("\n");
+                truncate_utf8_prefix(&raw_snip, 700).to_string()
+            })
+            .unwrap_or_default();
+        let score = files.len() * snippet.len();
+        let fkey = (pkg.clone(), file_names);
+        let replace = by_fileset.get(&fkey).is_none_or(|prev| {
+            (
+                score,
+                std::cmp::Reverse(files[0].1),
+                std::cmp::Reverse(hash),
+            ) > (
+                prev.score,
+                std::cmp::Reverse(prev.files[0].1),
+                std::cmp::Reverse(prev.hash),
+            )
+        });
+        if replace {
+            by_fileset.insert(
+                fkey,
+                InlineCluster {
+                    pkg,
+                    hash,
+                    files,
+                    snippet,
+                    score,
+                },
+            );
+        }
+    }
+
+    let mut ranked: Vec<InlineCluster> = by_fileset.into_values().collect();
+    ranked.sort_by(|a, b| {
+        b.files
+            .len()
+            .cmp(&a.files.len())
+            .then_with(|| b.snippet.len().cmp(&a.snippet.len()))
+            .then_with(|| a.pkg.cmp(&b.pkg))
+            .then_with(|| a.files[0].0.cmp(&b.files[0].0))
+    });
+
+    // Deduplicate overlapping windows touching >= 50% of the same files within +-20 lines,
+    // caching each kept cluster's file->start_line map once to avoid repeated allocations.
+    let mut kept: Vec<(InlineCluster, HashMap<String, usize>)> = Vec::new();
+    for cand in ranked {
+        let c_map: HashMap<String, usize> =
+            cand.files.iter().map(|(f, s, _)| (f.clone(), *s)).collect();
+        let overlaps = kept.iter().any(|(k, k_map)| {
+            if k.pkg != cand.pkg {
+                return false;
+            }
+            let min_files = c_map.len().min(k_map.len());
+            let mut shared_cnt = 0usize;
+            let mut close_cnt = 0usize;
+            for (f, &c_line) in &c_map {
+                if let Some(&k_line) = k_map.get(f) {
+                    shared_cnt += 1;
+                    if c_line.abs_diff(k_line) <= 20 {
+                        close_cnt += 1;
+                    }
+                }
+            }
+            let need_shared = (min_files / 2).max(2);
+            shared_cnt >= need_shared && close_cnt >= (shared_cnt / 2).max(2)
+        });
+        if overlaps {
+            continue;
+        }
+        kept.push((cand, c_map));
+        if max_results.is_some_and(|cap| kept.len() >= cap) {
+            break;
+        }
+    }
+
+    kept.into_iter()
+        .map(|(c, _)| {
+            let (ref prim_file, prim_start, prim_end) = c.files[0];
+            let (ref sec_file, sec_start, sec_end) = c.files[1];
+            let file_strs: Vec<&str> = c.files.iter().map(|(f, _, _)| f.as_str()).collect();
+            let other_files: Vec<&str> = file_strs[1..].to_vec();
+            let head_line = c
+                .snippet
+                .lines()
+                .next()
+                .map(|l| truncate_utf8_prefix(l.trim(), 72))
+                .unwrap_or("inline block");
+            let count = c.files.len();
+            StructuralSlopCandidate {
+                kind: SlopKind::RepeatedInlineBlock,
+                primary_file: prim_file.clone(),
+                primary_function: format!("inline_block:L{prim_start}"),
+                primary_line: prim_start,
+                primary_end_line: prim_end.max(prim_start),
+                secondary_file: Some(sec_file.clone()),
+                secondary_function: Some(format!("inline_block:L{sec_start}")),
+                secondary_line: Some(sec_start),
+                secondary_end_line: Some(sec_end.max(sec_start)),
+                related_files: c.files.iter().map(|(f, _, _)| f.clone()).collect(),
+                cluster_key: Some(format!("s11:inline:{}:{:016x}", c.pkg, c.hash)),
+                proof_fact: format!(
+                    "Repeated multi-line inline block (`{head_line}`) copied verbatim across {count} files in `{}`: {}, {}",
+                    c.pkg,
+                    prim_file,
+                    format_file_preview(&other_files, 4)
+                ),
+                binary_question: format!(
+                    "This multi-line inline code block (`{head_line}`) is repeated verbatim across {count} files in package `{}` (e.g. `{prim_file}:{prim_start}` and `{sec_file}:{sec_start}`). Is extracting a shared helper/hook inside `{}` a genuine maintainability win (YES), or unavoidable framework/type/constructor boilerplate (NO)?",
+                    c.pkg, c.pkg
+                ),
+                score: 0.78 + (count.min(12) as f64 * 0.015),
+            }
+        })
+        .collect()
 }
 
 /// Detect explicit deprecation markers in leading comments/attributes (e.g. `@deprecated`,
 /// `#[deprecated]`, `// deprecated`) or in the opening body/docstring (e.g. Python `.. deprecated::`,
 /// `DeprecationWarning`) so intentionally retained compatibility shims are not flagged by `S4`.
 fn has_deprecation_marker(lines: &[&str], start_line: usize, end_line: usize) -> bool {
-    let before_lo = start_line.saturating_sub(5);
     let before_hi = start_line.saturating_sub(1).min(lines.len());
+    let before_lo = start_line.saturating_sub(5).min(before_hi);
     for line in &lines[before_lo..before_hi] {
         let lower = line.to_ascii_lowercase();
         if lower.contains("@deprecated")
@@ -3806,7 +8675,10 @@ fn has_deprecation_marker(lines: &[&str], start_line: usize, end_line: usize) ->
         }
     }
     let body_lo = start_line.saturating_sub(1).min(lines.len());
-    let body_hi = (start_line + 12).min(end_line).min(lines.len());
+    let body_hi = (start_line + 12)
+        .min(end_line)
+        .min(lines.len())
+        .max(body_lo);
     for line in &lines[body_lo..body_hi] {
         let lower = line.to_ascii_lowercase();
         if lower.contains(".. deprecated::")
@@ -3821,15 +8693,19 @@ fn has_deprecation_marker(lines: &[&str], start_line: usize, end_line: usize) ->
 }
 
 /// Look up the exact `(symbol, start_line, end_line)` for `target_file` inside a multi-file
-/// `S8` or `S9` cluster so `--since <rev>` can point `primary_*` directly at a newly added copy.
+/// `S8`, `S9`, or `S11` cluster so `--since <rev>` can point `primary_*` directly at a newly added copy.
 pub(crate) fn find_cluster_site_in_cone(
     cone: &LocalConeIndex,
+    sources: &HashMap<String, String>,
     cand: &StructuralSlopCandidate,
     target_file: &str,
 ) -> Option<(String, usize, usize)> {
     let ir = cone.files.get(target_file)?;
     let key = cand.cluster_key.as_deref()?;
-    if let Some(rest) = key.strip_prefix("s9:helper:") {
+    if let Some(rest) = key
+        .strip_prefix("s9:helper:")
+        .or_else(|| key.strip_prefix("s9:drift:"))
+    {
         let (_, norm) = rest.split_once(':')?;
         let f = ir
             .functions
@@ -3857,6 +8733,29 @@ pub(crate) fn find_cluster_site_in_cone(
             .iter()
             .find(|s| s.fields.join("|") == joined)?;
         return Some((sc.name.clone(), sc.line, sc.end_line));
+    }
+    if let Some(rest) = key.strip_prefix("s11:inline:") {
+        let (_, hash_hex) = rest.rsplit_once(':')?;
+        let target_hash = u64::from_str_radix(hash_hex, 16).ok()?;
+        let src = sources.get(target_file)?;
+        let eff = s11_effective_source(target_file, src);
+        let is_jsx_file = target_file.ends_with(".tsx") || target_file.ends_with(".jsx");
+        let norm_items: Vec<(usize, String)> = eff
+            .lines()
+            .enumerate()
+            .filter_map(|(idx, l)| normalize_inline_line(l).map(|nl| (idx + 1, nl)))
+            .collect();
+        const WINDOW: usize = 7;
+        if norm_items.len() >= WINDOW {
+            for i in 0..=(norm_items.len() - WINDOW) {
+                let chunk = &norm_items[i..i + WINDOW];
+                if s11_window_hash_for_chunk(chunk, is_jsx_file) == Some(target_hash) {
+                    let start_l = chunk[0].0;
+                    let end_l = chunk[WINDOW - 1].0;
+                    return Some((format!("inline_block:L{start_l}"), start_l, end_l));
+                }
+            }
+        }
     }
     None
 }

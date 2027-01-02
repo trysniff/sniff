@@ -16,6 +16,7 @@ Project maintainers may remove comments, close discussions, or restrict
 participation when behavior violates this standard. Serious or repeated
 violations may result in a temporary or permanent ban.
 
-Report conduct concerns privately to the project maintainers through the
-contact method listed in the repository security policy. Do not include
-security vulnerability details in a public issue.
+Report conduct concerns privately to the repository maintainers via GitHub's
+private reporting channels on `trysniff/sniff` (or see [SECURITY.md](SECURITY.md)
+for security vulnerability disclosures). Do not include private personal details
+or security vulnerabilities in a public issue.

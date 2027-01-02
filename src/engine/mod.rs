@@ -34,12 +34,19 @@ pub(crate) struct NodeId(pub(crate) usize);
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub(crate) enum ConstVal {
     Null,
+    Undefined,
     Bool(bool),
     Int(i64),
     Str(String),
     EmptyList,
     EmptyObj,
     Unknown,
+}
+
+impl ConstVal {
+    pub(crate) fn is_nullish(&self) -> bool {
+        matches!(self, Self::Null | Self::Undefined)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -49,7 +56,13 @@ pub(crate) enum UnOp {
     Len,
     IsNull,
     IsNotNull,
+    IsStrictNull,
+    IsNotStrictNull,
+    IsUndefined,
+    IsNotUndefined,
     Truthy,
+    TypeOf,
+    UnaryPlus,
     BitNot,
 }
 
@@ -60,6 +73,14 @@ pub(crate) enum BinOp {
     Mul,
     Div,
     Mod,
+    BitAnd,
+    BitOr,
+    BitXor,
+    Shl,
+    Shr,
+    UShr,
+    Pow,
+    Other,
     Eq,
     Ne,
     Lt,
@@ -117,6 +138,12 @@ pub(crate) enum RvsdgOp {
         has_default: bool,
         default_val: Option<ConstVal>,
         type_nullable: bool,
+        #[serde(default)]
+        type_can_be_null: bool,
+        #[serde(default)]
+        type_can_be_undefined: bool,
+        #[serde(default)]
+        is_kwonly: bool,
     },
     Const(ConstVal),
     Unknown(String),
@@ -201,6 +228,8 @@ pub(crate) struct RvsdgFunction {
     pub(crate) end_line: usize,
     pub(crate) is_exported: bool,
     pub(crate) is_async: bool,
+    #[serde(default)]
+    pub(crate) has_variadic_params: bool,
     pub(crate) params: Vec<NodeId>,
     pub(crate) entry_effect: NodeId,
     pub(crate) nodes: Vec<RvsdgNode>,
@@ -211,6 +240,9 @@ pub(crate) struct RvsdgFunction {
     pub(crate) final_effect: NodeId,
     /// For class constructors (`__init__` / `constructor`), maps `self.field` -> guaranteed non-null.
     pub(crate) guaranteed_nonnull_fields: Vec<String>,
+    /// Fields assigned a nullable value on `self`/`this` in this method (used to subtract fields
+    /// invalidated after construction, e.g. `close(self): self.conn = None`).
+    pub(crate) nulled_self_fields: Vec<String>,
     /// Extra branch-local exit guards active at the end of a `Gamma`'s `(then, else)` branches
     /// (e.g. `if (x) { const f = find(); if (f === null) throw; y = f; }`).
     pub(crate) gamma_branch_pcs: HashMap<NodeId, (Vec<PathCond>, Vec<PathCond>)>,
@@ -245,6 +277,7 @@ impl RvsdgFunction {
             end_line,
             is_exported,
             is_async: false,
+            has_variadic_params: false,
             params: Vec::new(),
             entry_effect,
             nodes: vec![entry_node],
@@ -254,6 +287,7 @@ impl RvsdgFunction {
             safety_checks: Vec::new(),
             final_effect: entry_effect,
             guaranteed_nonnull_fields: Vec::new(),
+            nulled_self_fields: Vec::new(),
             gamma_branch_pcs: HashMap::new(),
             loop_exit_gammas: HashSet::new(),
         }
@@ -277,6 +311,38 @@ impl RvsdgFunction {
 
     pub(crate) fn node(&self, id: NodeId) -> &RvsdgNode {
         &self.nodes[id.0]
+    }
+
+    /// Positive allowlist check: returns true ONLY when `nid` is syntactically guaranteed to
+    /// evaluate to a non-null value (non-null constant, freshly allocated `ObjPack`, unary op,
+    /// arithmetic/comparison binary op, or `Or`/`NullCoalesce`/`And` whose controlling operand(s)
+    /// are themselves provably non-null). Rejects unannotated `Param`, `Call`, `Gamma`, `ObjGet`,
+    /// `IndexGet`, `Unknown`, and `Const(Null | Unknown)`.
+    pub(crate) fn is_provably_nonnull_node(&self, nid: NodeId, depth: usize) -> bool {
+        if depth >= 6 || nid.0 >= self.nodes.len() {
+            return false;
+        }
+        match &self.nodes[nid.0].op {
+            RvsdgOp::Const(c) => {
+                !matches!(c, ConstVal::Null | ConstVal::Undefined | ConstVal::Unknown)
+            }
+            RvsdgOp::ObjPack { .. } | RvsdgOp::Unary { .. } => true,
+            RvsdgOp::Binary {
+                op: BinOp::Or | BinOp::NullCoalesce,
+                rhs,
+                ..
+            } => self.is_provably_nonnull_node(*rhs, depth + 1),
+            RvsdgOp::Binary {
+                op: BinOp::And,
+                lhs,
+                rhs,
+            } => {
+                self.is_provably_nonnull_node(*lhs, depth + 1)
+                    && self.is_provably_nonnull_node(*rhs, depth + 1)
+            }
+            RvsdgOp::Binary { .. } => true,
+            _ => false,
+        }
     }
 
     pub(crate) fn loc(&self) -> usize {

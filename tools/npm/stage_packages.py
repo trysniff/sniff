@@ -6,9 +6,9 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import re
 import shutil
 import stat
+import tomllib
 from pathlib import Path
 
 REPOSITORY = {
@@ -75,17 +75,10 @@ PLATFORMS = [
 
 
 def read_cargo_version(repo_root: Path) -> str:
-    cargo_toml = (repo_root / "Cargo.toml").read_text(encoding="utf-8")
-    in_package = False
-    for line in cargo_toml.splitlines():
-        stripped = line.strip()
-        if stripped.startswith("["):
-            in_package = stripped == "[package]"
-            continue
-        if in_package:
-            match = re.match(r'^version\s*=\s*"([^"]+)"', stripped)
-            if match:
-                return match.group(1)
+    data = tomllib.loads((repo_root / "Cargo.toml").read_text(encoding="utf-8"))
+    version = (data.get("package") or {}).get("version")
+    if isinstance(version, str) and version.strip():
+        return version.strip()
     raise ValueError("Could not find [package].version in Cargo.toml")
 
 
@@ -112,7 +105,7 @@ def stage_packages(
     wrapper package last).
     """
     cargo_version = read_cargo_version(repo_root)
-    resolved_version = version.lstrip("v") if version else cargo_version
+    resolved_version = version.removeprefix("v") if version else cargo_version
     if resolved_version != cargo_version:
         raise ValueError(
             f"Requested npm version {resolved_version!r} does not match Cargo.toml version {cargo_version!r}"
@@ -172,7 +165,8 @@ def stage_packages(
     main_bin_dir = main_dir / "bin"
     main_bin_dir.mkdir(parents=True)
     dst_launcher = main_bin_dir / "sniff.js"
-    shutil.copy2(launcher_src, dst_launcher)
+    # Normalize CRLF -> LF so Linux/macOS shebang (`#!/usr/bin/env node`) always works even if staged on Windows.
+    dst_launcher.write_bytes(launcher_src.read_bytes().replace(b"\r\n", b"\n"))
     _ensure_executable(dst_launcher)
     shutil.copy2(license_src, main_dir / "LICENSE")
     shutil.copy2(readme_src, main_dir / "README.md")

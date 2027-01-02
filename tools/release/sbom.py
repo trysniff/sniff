@@ -2,9 +2,29 @@
 
 import hashlib
 import json
+import re
 import tomllib
 from datetime import datetime, timezone
 from urllib.parse import quote
+
+CRATES_IO_INDEX = "registry+https://github.com/rust-lang/crates.io-index"
+
+
+def normalize_spdx_license(raw: str | None) -> str:
+    """Convert Cargo legacy slash-separated license expressions (e.g. `Apache-2.0/MIT`) to valid SPDX 2.3."""
+    if not raw or not raw.strip():
+        return "NOASSERTION"
+    return re.sub(r"\s*/\s*", " OR ", raw.strip())
+
+
+def package_download_location(package: dict) -> str:
+    """Return the crate archive download URL matching lockfile checksums for crates.io packages."""
+    source = package.get("source")
+    if source == CRATES_IO_INDEX:
+        name = quote(package["name"], safe="")
+        version = quote(package["version"], safe="")
+        return f"https://static.crates.io/crates/{name}/{name}-{version}.crate"
+    return source or "NOASSERTION"
 
 
 def source_sbom(metadata, lock_bytes, commit, target, epoch, binary_name, binary_sha):
@@ -30,10 +50,10 @@ def source_sbom(metadata, lock_bytes, commit, target, epoch, binary_name, binary
             "SPDXID": identities[node["id"]],
             "name": package["name"],
             "versionInfo": package["version"],
-            "downloadLocation": source or "NOASSERTION",
+            "downloadLocation": package_download_location(package),
             "filesAnalyzed": False,
             "licenseConcluded": "NOASSERTION",
-            "licenseDeclared": package.get("license") or "NOASSERTION",
+            "licenseDeclared": normalize_spdx_license(package.get("license")),
             "copyrightText": "NOASSERTION",
         }
         if source and source.startswith("registry+"):

@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to build/publish (e.g. v0.5.1)"
+        description: "Release tag to build/publish (e.g. v0.5.3)"
         required: true
         type: string
       publish_npm:
@@ -19,7 +19,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
   cancel-in-progress: false
 
 jobs:
@@ -29,10 +29,13 @@ jobs:
     outputs:
       tag: ${{ steps.meta.outputs.tag }}
       version: ${{ steps.meta.outputs.version }}
+      commit_sha: ${{ steps.meta.outputs.commit_sha }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
-          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
+          ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', inputs.tag) || github.ref }}
+          fetch-depth: 0
 
       - name: Verify tag matches Cargo.toml version
         id: meta
@@ -41,14 +44,33 @@ jobs:
           INPUT_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
         run: |
           set -euo pipefail
+          if ! git show-ref --verify --quiet "refs/tags/${INPUT_TAG}"; then
+            echo "::error::Ref refs/tags/${INPUT_TAG} does not exist as a git tag."
+            exit 1
+          fi
+          commit_sha="$(git rev-list -n 1 "refs/tags/${INPUT_TAG}")"
+          if [[ ! "$commit_sha" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Resolved commit SHA '${commit_sha}' for ${INPUT_TAG} is invalid."
+            exit 1
+          fi
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ] && { [ "${GITHUB_SHA}" != "${commit_sha}" ] || [ "${GITHUB_REF}" != "refs/tags/${INPUT_TAG}" ]; }; then
+            echo "::error::workflow_dispatch ref (${GITHUB_REF} @ ${GITHUB_SHA}) does not match tag ${INPUT_TAG} (${commit_sha}); dispatch the workflow from refs/tags/${INPUT_TAG} so SLSA and npm provenance bind to the exact tag commit."
+            exit 1
+          fi
           cargo_ver="$(PYTHONPATH=tools/npm python3 -c 'import stage_packages as s; from pathlib import Path; print(s.read_cargo_version(Path(".")))')"
           expected_tag="v${cargo_ver}"
           if [ "$INPUT_TAG" != "$expected_tag" ]; then
             echo "::error::Tag ${INPUT_TAG} does not match Cargo.toml version ${cargo_ver} (expected ${expected_tag})."
             exit 1
           fi
+          is_prerelease="false"
+          if [[ "${cargo_ver%%+*}" == *-* ]]; then
+            is_prerelease="true"
+          fi
           echo "tag=${expected_tag}" >> "$GITHUB_OUTPUT"
           echo "version=${cargo_ver}" >> "$GITHUB_OUTPUT"
+          echo "commit_sha=${commit_sha}" >> "$GITHUB_OUTPUT"
+          echo "is_prerelease=${is_prerelease}" >> "$GITHUB_OUTPUT"
 
   build:
     name: build-${{ matrix.target }}
@@ -58,11 +80,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: ubuntu-24.04
+          - runner: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
             exe: sniff
             ext: tar.gz
-          - runner: ubuntu-24.04-arm
+          - runner: ubuntu-22.04-arm
             target: aarch64-unknown-linux-gnu
             exe: sniff
             ext: tar.gz
@@ -91,7 +113,7 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
-          ref: ${{ needs.validate.outputs.tag }}
+          ref: ${{ needs.validate.outputs.commit_sha }}
 
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
@@ -119,6 +141,7 @@ jobs:
         shell: bash
         env:
           TAG: ${{ needs.validate.outputs.tag }}
+          VER: ${{ needs.validate.outputs.version }}
           TARGET: ${{ matrix.target }}
           EXE: ${{ matrix.exe }}
           EXT: ${{ matrix.ext }}
@@ -130,11 +153,29 @@ jobs:
           stage="$RUNNER_TEMP/archive-stage"
           mkdir -p "$stage"
           cp "target/$TARGET/release/$EXE" LICENSE README.md "$stage/"
+          archive="$RUNNER_TEMP/release-assets/sniff-${TAG}-${TARGET}.${EXT}"
           if [ "$EXT" = "tar.gz" ]; then
-            tar -czf "$RUNNER_TEMP/release-assets/sniff-${TAG}-${TARGET}.tar.gz" -C "$stage" "$EXE" LICENSE README.md
+            COPYFILE_DISABLE=1 tar -czf "$archive" -C "$stage" "$EXE" LICENSE README.md
           else
-            (cd "$stage" && python -m zipfile -c "$RUNNER_TEMP/release-assets/sniff-${TAG}-${TARGET}.zip" "$EXE" LICENSE README.md)
+            (cd "$stage" && python -m zipfile -c "$archive" "$EXE" LICENSE README.md)
           fi
+
+          # Post-archive smoke test: extract into a clean directory and verify the packaged binary runs
+          # both metadata commands and an actual offline scan on a clean temporary directory.
+          verify_dir="$RUNNER_TEMP/archive-verify"
+          rm -rf "$verify_dir"
+          mkdir -p "$verify_dir"
+          if [ "$EXT" = "tar.gz" ]; then
+            tar -xzf "$archive" -C "$verify_dir"
+          else
+            python -m zipfile -e "$archive" "$verify_dir"
+          fi
+          "$verify_dir/$EXE" --version | grep -F "sniff ${VER}"
+          smoke_repo="$RUNNER_TEMP/archive-smoke-repo"
+          rm -rf "$smoke_repo"
+          mkdir -p "$smoke_repo"
+          printf 'export function ping(): number { return 1; }\n' > "$smoke_repo/ping.ts"
+          "$verify_dir/$EXE" "$smoke_repo" --offline --check slop --format json --output "$RUNNER_TEMP/archive-smoke.json" >/dev/null
 
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         with:
@@ -173,22 +214,30 @@ jobs:
           sha256sum sniff-* > SHA256SUMS
           cat SHA256SUMS
 
-      - name: Attest release archives
+      - name: Attest release archives and checksums
         uses: actions/attest-build-provenance@43d14bc2b83dec42d39ecae14e916627a18bb661 # v3
         with:
-          subject-path: "${{ runner.temp }}/assets/sniff-*"
+          subject-path: |
+            ${{ runner.temp }}/assets/sniff-*
+            ${{ runner.temp }}/assets/SHA256SUMS
 
       - name: Upload assets to GitHub Release
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.validate.outputs.tag }}
+          COMMIT_SHA: ${{ needs.validate.outputs.commit_sha }}
+          IS_PRERELEASE: ${{ needs.validate.outputs.is_prerelease }}
         run: |
           set -euo pipefail
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$TAG" "$RUNNER_TEMP"/assets/* --repo "$GITHUB_REPOSITORY" --clobber
           else
-            gh release create "$TAG" "$RUNNER_TEMP"/assets/* --repo "$GITHUB_REPOSITORY" --title "Sniff ${TAG}" --generate-notes
+            extra_flags=()
+            if [ "$IS_PRERELEASE" = "true" ]; then
+              extra_flags+=(--prerelease)
+            fi
+            gh release create "$TAG" "$RUNNER_TEMP"/assets/* --repo "$GITHUB_REPOSITORY" --target "$COMMIT_SHA" --title "Sniff ${TAG}" --generate-notes "${extra_flags[@]}"
           fi
 
   publish-npm:
@@ -202,12 +251,11 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
-          ref: ${{ needs.validate.outputs.tag }}
+          ref: ${{ needs.validate.outputs.commit_sha }}
 
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
-          node-version: "22"
-          registry-url: "https://registry.npmjs.org"
+          node-version: "24"
 
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
         with:
@@ -218,6 +266,7 @@ jobs:
         shell: bash
         env:
           TAG: ${{ needs.validate.outputs.tag }}
+          VER: ${{ needs.validate.outputs.version }}
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/bins"
@@ -232,15 +281,39 @@ jobs:
             --output-dir "$RUNNER_TEMP/npm-packages" \
             --version "$TAG"
 
+          # Smoke-test the staged npm launcher against the staged linux-x64-gnu package before publishing.
+          smoke_root="$RUNNER_TEMP/npm-smoke"
+          rm -rf "$smoke_root"
+          mkdir -p "$smoke_root/node_modules/@trysniff"
+          cp -R "$RUNNER_TEMP/npm-packages/sniff" "$smoke_root/node_modules/@trysniff/sniff"
+          cp -R "$RUNNER_TEMP/npm-packages/sniff-linux-x64-gnu" "$smoke_root/node_modules/@trysniff/sniff-linux-x64-gnu"
+          chmod +x "$smoke_root/node_modules/@trysniff/sniff-linux-x64-gnu/bin/sniff"
+          node "$smoke_root/node_modules/@trysniff/sniff/bin/sniff.js" --version | grep -F "sniff ${VER}"
+
       - name: Publish packages to npm
         shell: bash
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
           VER: ${{ needs.validate.outputs.version }}
+          IS_PRERELEASE: ${{ needs.validate.outputs.is_prerelease }}
         run: |
           set -euo pipefail
+          npmrc_path="$RUNNER_TEMP/sniff-publish.npmrc"
+          rm -f "$npmrc_path"
           if [ -z "${NODE_AUTH_TOKEN:-}" ]; then
-            echo "::notice::NPM_TOKEN secret is not set; attempting npm OIDC Trusted Publishing."
+            unset NODE_AUTH_TOKEN
+            npm config delete //registry.npmjs.org/:_authToken >/dev/null 2>&1 || true
+            echo "::notice::NPM_TOKEN secret is not set; using npm OIDC Trusted Publishing."
+          else
+            (
+              umask 077
+              printf '//registry.npmjs.org/:_authToken=${NODE_AUTH_TOKEN}\n' > "$npmrc_path"
+            )
+            export NPM_CONFIG_USERCONFIG="$npmrc_path"
+          fi
+          publish_flags=(--access public --provenance)
+          if [ "$IS_PRERELEASE" = "true" ]; then
+            publish_flags+=(--tag next)
           fi
           for pkg in \
             sniff-linux-x64-gnu \
@@ -256,5 +329,12 @@ jobs:
               continue
             fi
             echo "Publishing ${pkg_name}@${VER}..."
-            (cd "$RUNNER_TEMP/npm-packages/$pkg" && npm publish --access public --provenance)
+            (cd "$RUNNER_TEMP/npm-packages/$pkg" && npm publish "${publish_flags[@]}")
           done
+
+      - name: Clean up npm credentials
+        if: always()
+        shell: bash
+        run: |
+          npm config delete //registry.npmjs.org/:_authToken >/dev/null 2>&1 || true
+          rm -f "$RUNNER_TEMP/sniff-publish.npmrc" "$HOME/.npmrc"

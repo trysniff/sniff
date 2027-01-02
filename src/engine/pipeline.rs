@@ -14,13 +14,13 @@ use super::report::{
     Finding, FindingCategory, FindingTier, ReportFormat, ScanReport, ScanStats, VerificationMode,
     is_minor_s8_proof, render_json, render_markdown, render_terminal,
 };
-use super::semantic::run_semantic_reinvention_pass;
+use super::semantic::{collect_base_semantic_hashes, run_semantic_reinvention_pass};
 use super::slop::{
     DriftedCloneCandidate, SlopKind, StructuralSlopCandidate, analyze_cross_file_slop_with_sources,
     detect_drifted_clone_guards, detect_s4_dead_internal_helpers, detect_s5_ceremony_compression,
     detect_s7_single_impl_abstractions, detect_s8_duplicated_knowledge,
-    detect_s9_scattered_helpers, find_cluster_site_in_cone, is_generated_source,
-    same_monorepo_package,
+    detect_s9_scattered_helpers_with_sources, detect_s11_repeated_inline_blocks_capped,
+    find_cluster_site_in_cone, is_generated_source, same_monorepo_package,
 };
 use super::summaries::{FunctionSummary, LocalConeIndex};
 use clap::ValueEnum;
@@ -76,18 +76,51 @@ impl Default for ScanOptions {
     }
 }
 
+const MAX_SOURCE_FILE_BYTES: usize = 512_000;
+
+type FuncSpanMap = HashMap<(String, String), Vec<(usize, usize)>>;
+
+fn lookup_func_span(
+    spans: &FuncSpanMap,
+    file: &str,
+    qual_name: &str,
+    near_line: usize,
+) -> Option<(usize, usize)> {
+    let list = spans.get(&(file.to_string(), qual_name.to_string()))?;
+    if list.len() == 1 {
+        return list.first().copied();
+    }
+    list.iter()
+        .copied()
+        .find(|&(s, e)| near_line >= s && near_line <= e)
+        .or_else(|| {
+            list.iter()
+                .copied()
+                .min_by_key(|&(s, _)| s.abs_diff(near_line))
+        })
+}
+
 struct RepoContext {
     cone: LocalConeIndex,
     sources: HashMap<String, String>,
-    func_spans: HashMap<(String, String), (usize, usize)>,
+    func_spans: FuncSpanMap,
     class_ctors: HashMap<(String, String), (usize, usize)>,
     callee_defs: HashMap<String, Vec<(String, usize, usize)>>,
+    method_defs: HashMap<String, Vec<(String, usize, usize)>>,
     functions_indexed: usize,
+    files_skipped_unreadable_or_large: usize,
+    files_failed_parse: usize,
 }
 
 /// Execute a full or scoped scan and return the structured `ScanReport`.
 pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
     let started = std::time::Instant::now();
+    if opts.budget_usd.is_some_and(|b| !b.is_finite() || b < 0.0) {
+        return Err("invalid --budget-usd: must be a finite non-negative number".to_string());
+    }
+    if !opts.offline && opts.max_queries == 0 {
+        return Err("invalid --max-queries: must be at least 1 in online mode".to_string());
+    }
     if !opts.target_path.exists() {
         return Err(format!(
             "target path does not exist: {}",
@@ -95,11 +128,32 @@ pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
         ));
     }
 
-    let (repo_root, implicit_only) = resolve_repo_root(&opts.target_path);
-    let mut only_list = opts.only.clone();
-    if let Some(single_file) = implicit_only {
-        only_list.push(single_file);
-    }
+    let (repo_root, target_scope) = resolve_repo_root(&opts.target_path);
+    let canonical_target = strip_windows_verbatim(
+        std::fs::canonicalize(&opts.target_path).unwrap_or_else(|_| opts.target_path.clone()),
+    );
+    let resolved_only: Vec<String> = opts
+        .only
+        .iter()
+        .map(|raw| {
+            let p = Path::new(raw);
+            if !p.is_absolute() && canonical_target.is_dir() && canonical_target.join(p).exists() {
+                normalize_rel(&repo_root, &canonical_target.join(p))
+            } else {
+                normalize_rel(&repo_root, p)
+            }
+        })
+        .filter(|s| !s.is_empty())
+        .collect();
+    let only_list: Vec<String> = if !resolved_only.is_empty() {
+        resolved_only.clone()
+    } else if let Some(ref scope_rel) = target_scope {
+        vec![scope_rel.clone()]
+    } else {
+        Vec::new()
+    };
+
+    let config = crate::config_loader::resolve_config(&repo_root)?;
 
     // Validate provider credentials upfront when running online so misconfigured runs fail fast.
     let oracle_cfg = if opts.offline {
@@ -108,12 +162,24 @@ pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
         Some(OracleConfig::resolve(&repo_root, opts.skip_dotenv)?)
     };
 
-    let config = crate::config_loader::resolve_config(&repo_root).unwrap_or_default();
-    let explicit_targets = collect_explicit_targets(&repo_root, &only_list);
+    // Only explicit `--only` flags or a single-file target un-skip default ignored directories
+    // (like `types/` or `tests/`); scanning a directory keeps standard directory skips intact.
+    let mut explicit_targets = collect_explicit_targets(&repo_root, &resolved_only);
+    if opts.target_path.is_file()
+        && let Some(ref single_file) = target_scope
+    {
+        explicit_targets.insert(single_file.clone());
+    }
     let ctx = index_repository(&repo_root, &config.ignore, &explicit_targets)?;
 
     let effective_diff = opts.diff.as_deref().or(opts.since.as_deref());
-    let scoped_files = resolve_scope(&repo_root, &ctx.cone, effective_diff, &only_list)?;
+    let scoped_files = resolve_scope(
+        &repo_root,
+        &ctx.cone,
+        effective_diff,
+        target_scope.as_deref(),
+        &resolved_only,
+    )?;
     let files_in_scope = match &scoped_files {
         Some(set) => set.len(),
         None => ctx.cone.files_indexed,
@@ -137,6 +203,8 @@ pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
                 functions_indexed: ctx.functions_indexed,
                 offline: opts.offline,
                 elapsed_ms: started.elapsed().as_millis(),
+                files_skipped_unreadable_or_large: ctx.files_skipped_unreadable_or_large,
+                files_failed_parse: ctx.files_failed_parse,
                 ..ScanStats::default()
             },
             findings: Vec::new(),
@@ -193,7 +261,7 @@ pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
                 .get(&dc.unguarded_file)
                 .map(String::as_str)
                 .unwrap_or("");
-            let twin_code = ctx
+            let mut twin_code = ctx
                 .sources
                 .get(&dc.guarded_file)
                 .map(|s| {
@@ -212,6 +280,46 @@ pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
                     )
                 })
                 .unwrap_or_default();
+            if let Some(callee) = dc
+                .boundary_symbol
+                .strip_prefix("drifted_null:")
+                .or_else(|| dc.boundary_symbol.strip_prefix("drifted_try:"))
+            {
+                let u_def = lookup_d1_callee_snippet(
+                    &ctx,
+                    &dc.unguarded_file,
+                    &dc.unguarded_function,
+                    callee,
+                );
+                if !u_def.is_empty() {
+                    twin_code.push('\n');
+                    twin_code.push_str(&u_def);
+                }
+                if dc.guarded_file != dc.unguarded_file {
+                    let g_def = lookup_d1_callee_snippet(
+                        &ctx,
+                        &dc.guarded_file,
+                        &dc.guarded_function,
+                        callee,
+                    );
+                    if !g_def.is_empty() && g_def != u_def {
+                        twin_code.push('\n');
+                        twin_code.push_str(&g_def);
+                    }
+                }
+            }
+            if let Some(cidx) = &caller_index
+                && let Some(u_ir) = ctx.cone.files.get(&dc.unguarded_file)
+                && let Some(u_func) = u_ir.functions.iter().find(|f| {
+                    f.qual_name == dc.unguarded_function && f.start_line == dc.unguarded_start_line
+                })
+            {
+                let caller_ctx = format_caller_context(cidx, &ctx.sources, u_func, None);
+                if !caller_ctx.is_empty() {
+                    twin_code.push('\n');
+                    twin_code.push_str(&caller_ctx);
+                }
+            }
             let ra = ResolvedAssumption {
                 file_path: dc.unguarded_file.clone(),
                 function: dc.unguarded_function.clone(),
@@ -256,11 +364,9 @@ pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
                     .get(&ua.file_path)
                     .map(String::as_str)
                     .unwrap_or("");
-                let (fs, fe) = ctx
-                    .func_spans
-                    .get(&(ua.file_path.clone(), ua.function.clone()))
-                    .copied()
-                    .unwrap_or((ua.line, ua.line + 10));
+                let (fs, fe) =
+                    lookup_func_span(&ctx.func_spans, &ua.file_path, &ua.function, ua.line)
+                        .unwrap_or((ua.line, ua.line + 10));
                 let extra =
                     lookup_extra_context(&ctx, &ua.file_path, &ua.function, boundary_symbol);
                 if let Some(q) = make_query(&repo_label, ua, src, fs, fe, extra) {
@@ -289,10 +395,7 @@ pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
                     .get(&a.file_path)
                     .map(String::as_str)
                     .unwrap_or("");
-                let (fs, fe) = ctx
-                    .func_spans
-                    .get(&(a.file_path.clone(), a.function.clone()))
-                    .copied()
+                let (fs, fe) = lookup_func_span(&ctx.func_spans, &a.file_path, &a.function, a.line)
                     .unwrap_or((a.line, a.line + 10));
                 let extra = lookup_extra_context(&ctx, &a.file_path, &a.function, boundary_symbol);
                 if let Some(q) = make_query(&repo_label, a, src, fs, fe, extra) {
@@ -312,53 +415,87 @@ pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
                     match &r.verdict {
                         ResolutionVerdict::ProvenImpossible => unsat_killed += 1,
                         ResolutionVerdict::ProvenViolated { witness } => {
-                            // Two-tier `-1` sentinel-to-slice resolution:
-                            // - `--offline`: emit deterministically as Critical SAT (full offline recall).
-                            // - Online mode: route through the binary oracle at top priority with
-                            //   in-repo caller snippets so format/type invariants (`DataURL`, prior
-                            //   regex checks) are distinguished from real slice-truncation bugs.
-                            if !opts.offline
-                                && r.predicate.contains("not -1 sentinel")
-                                && seen_bug.insert((
+                            // Two-tier SAT resolution:
+                            // - `--offline`: emit deterministically as Critical SAT (full $0 recall).
+                            // - Online mode: route ALL SAT witnesses through the binary oracle at
+                            //   top priority so coupled loop invariants, mutated module dicts, and
+                            //   format/type invariants never emit unverified `CRITICAL` FPs when an
+                            //   API key is active.
+                            if !opts.offline {
+                                let is_neg1_slice = r.predicate.contains("not -1 sentinel");
+                                let dedup_tag = if is_neg1_slice {
+                                    format!("sentinel_slice:{}", r.line)
+                                } else {
+                                    format!("sat_check:{}:{}", r.line, r.predicate)
+                                };
+                                if seen_bug.insert((
                                     r.file_path.clone(),
                                     r.function.clone(),
-                                    format!("sentinel_slice:{}", r.line),
-                                ))
-                            {
-                                let src = ctx
-                                    .sources
-                                    .get(&r.file_path)
-                                    .map(String::as_str)
-                                    .unwrap_or("");
-                                let mut extra = String::new();
-                                if let Some(cidx) = &caller_index {
-                                    extra.push_str(&format_caller_context(
-                                        cidx,
-                                        &ctx.sources,
-                                        func,
-                                        None,
-                                    ));
-                                }
-                                let premise = format!(
-                                    "{witness}. In JS/Python, slicing with `-1` as the end index silently drops the last element/character rather than raising an error. Can a realistic runtime input reach line {} without the searched delimiter/item (vs. being guaranteed present by an upstream check, regex, or type invariant)?",
-                                    r.line
-                                );
-                                let routed = ResolvedAssumption {
-                                    verdict: ResolutionVerdict::AbductivelyOpen {
-                                        minimal_premise: premise,
-                                        boundary_symbol: format!("sentinel_slice:{}", r.line),
-                                    },
-                                    ..r
-                                };
-                                if let Some(q) = make_query(
-                                    &repo_label,
-                                    routed,
-                                    src,
-                                    func.start_line,
-                                    func.end_line,
-                                    extra,
-                                ) {
-                                    sentinel_queries.push(q);
+                                    dedup_tag,
+                                )) {
+                                    let src = ctx
+                                        .sources
+                                        .get(&r.file_path)
+                                        .map(String::as_str)
+                                        .unwrap_or("");
+                                    let mut extra = if func.is_exported {
+                                        "Visibility: exported / public\n".to_string()
+                                    } else {
+                                        "Visibility: private (non-exported) helper\n".to_string()
+                                    };
+                                    if let Some(cidx) = &caller_index {
+                                        extra.push_str(&format_caller_context(
+                                            cidx,
+                                            &ctx.sources,
+                                            func,
+                                            None,
+                                        ));
+                                    }
+                                    if let Some((_, map_name)) = r.predicate.rsplit_once(" in ") {
+                                        extra.push_str(&format_map_context(
+                                            src,
+                                            map_name.trim(),
+                                            func.start_line,
+                                            func.end_line,
+                                        ));
+                                    }
+                                    let (premise, bsym) = if is_neg1_slice {
+                                        let p = if func.is_exported {
+                                            format!(
+                                                "{witness}. In JS/Python, slicing with `-1` as the end index silently drops the last element/character rather than raising an error. Can a realistic runtime input reach line {} without the searched delimiter/item (vs. being guaranteed present by an upstream check, regex, or type invariant)?",
+                                                r.line
+                                            )
+                                        } else {
+                                            format!(
+                                                "{witness}. In JS/Python, slicing with `-1` as the end index silently drops the last element/character rather than raising an error. This function is a private (non-exported) helper: set `can_violate: false` if its callers only pass internally constructed formatted identifiers (e.g. `<app>/<id>`, `<owner>/<repo>`, structured keys) expected to contain the delimiter by internal convention, and set `can_violate: true` ONLY if a caller can realistically pass user input, config strings, external API data, or an unvalidated string lacking the delimiter to line {}.",
+                                                r.line
+                                            )
+                                        };
+                                        (p, format!("sentinel_slice:{}", r.line))
+                                    } else {
+                                        let p = format!(
+                                            "{witness}. Inspect the full function (including loop invariants, earlier `if`/`elif` branches, and state transitions): can this violation actually occur at line {} on a realistic execution path?",
+                                            r.line
+                                        );
+                                        (p, format!("sat_contract:{}", r.line))
+                                    };
+                                    let routed = ResolvedAssumption {
+                                        verdict: ResolutionVerdict::AbductivelyOpen {
+                                            minimal_premise: premise,
+                                            boundary_symbol: bsym,
+                                        },
+                                        ..r
+                                    };
+                                    if let Some(q) = make_query(
+                                        &repo_label,
+                                        routed,
+                                        src,
+                                        func.start_line,
+                                        func.end_line,
+                                        extra,
+                                    ) {
+                                        sentinel_queries.push(q);
+                                    }
                                 }
                             } else {
                                 sat_findings.push(r);
@@ -370,11 +507,20 @@ pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
                             if boundary_symbol.starts_with("silent_catch:") {
                                 continue;
                             }
-                            if seen_bug.insert((
-                                r.file_path.clone(),
-                                r.function.clone(),
-                                boundary_symbol.clone(),
-                            )) {
+                            let dedup_key = if r.predicate.contains(" in ") {
+                                (
+                                    r.file_path.clone(),
+                                    String::new(),
+                                    format!("dict_key:{}", r.predicate),
+                                )
+                            } else {
+                                (
+                                    r.file_path.clone(),
+                                    r.function.clone(),
+                                    boundary_symbol.clone(),
+                                )
+                            };
+                            if seen_bug.insert(dedup_key) {
                                 let src = ctx
                                     .sources
                                     .get(&r.file_path)
@@ -387,6 +533,20 @@ pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
                                     boundary_symbol,
                                 );
                                 let is_leak = boundary_symbol.starts_with("resource:");
+                                if is_leak && is_packaging_or_build_script(&r.file_path) {
+                                    continue;
+                                }
+                                if is_leak {
+                                    extra.push_str(&format_class_cleanup_context(ir, src, func));
+                                }
+                                if let Some((_, map_name)) = r.predicate.rsplit_once(" in ") {
+                                    extra.push_str(&format_map_context(
+                                        src,
+                                        map_name.trim(),
+                                        func.start_line,
+                                        func.end_line,
+                                    ));
+                                }
                                 let is_mut_swallow =
                                     boundary_symbol.starts_with("mutation_swallow:");
                                 if !is_leak
@@ -429,10 +589,18 @@ pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
 
     // --- Half 2: Cross-File & Repo-Wide Structural Slop ---
     let mut slop_candidates: Vec<StructuralSlopCandidate> = Vec::new();
+    let s11_limit = if opts.since.is_some() { None } else { Some(6) };
     if matches!(opts.check, CheckMode::All | CheckMode::Slop) {
-        slop_candidates =
-            collect_slop_candidates_scoped(&ctx, &aar_cache, &is_in_scope, opts.include_open);
+        slop_candidates = collect_slop_candidates_scoped(
+            &ctx,
+            &aar_cache,
+            &is_in_scope,
+            opts.include_open,
+            s11_limit,
+        );
     }
+
+    let mut base_semantic_hashes: Option<HashSet<(String, String, String)>> = None;
 
     // --- True delta filtering for `--since <rev>` (NEW findings + GREW multi-file clusters) ---
     if let Some(since_rev) = opts.since.as_deref() {
@@ -443,6 +611,13 @@ pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
             &config.ignore,
             &explicit_targets,
         )?;
+        if opts.semantic && !opts.offline && opts.check != CheckMode::Contracts {
+            base_semantic_hashes = Some(collect_base_semantic_hashes(
+                &base_ctx.cone,
+                &base_ctx.sources,
+                &rename_map,
+            ));
+        }
         let base_aar_cache = RepoAarCache::build(&base_ctx.cone);
 
         if matches!(opts.check, CheckMode::All | CheckMode::Slop) && !slop_candidates.is_empty() {
@@ -451,6 +626,7 @@ pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
                 &base_aar_cache,
                 &|_| true,
                 opts.include_open,
+                None,
             );
             let mut base_slop_files: HashMap<String, HashSet<String>> = HashMap::new();
             // Track pre-existing `S3` pairs whose `(file, qual_name)` disappeared at HEAD (moved/renamed
@@ -526,7 +702,9 @@ pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
                     Some(base_files)
                         if matches!(
                             cand.kind,
-                            SlopKind::DuplicatedKnowledge | SlopKind::ScatteredHelper
+                            SlopKind::DuplicatedKnowledge
+                                | SlopKind::ScatteredHelper
+                                | SlopKind::RepeatedInlineBlock
                         ) && cand.related_files.len() > base_files.len() =>
                     {
                         let mut added: Vec<String> = cand
@@ -545,8 +723,12 @@ pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
                                 .iter()
                                 .find(|f| f.as_str() != sec_file.as_str())
                                 .or_else(|| added.first())
-                                && let Some((sym, lno, end_lno)) =
-                                    find_cluster_site_in_cone(&ctx.cone, &cand, new_prim)
+                                && let Some((sym, lno, end_lno)) = find_cluster_site_in_cone(
+                                    &ctx.cone,
+                                    &ctx.sources,
+                                    &cand,
+                                    new_prim,
+                                )
                             {
                                 cand.primary_file = new_prim.clone();
                                 cand.primary_function = sym;
@@ -593,7 +775,7 @@ pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
                                         None
                                     }
                                 }) && let Some((ssym, slno, send_lno)) =
-                                    find_cluster_site_in_cone(&ctx.cone, &cand, peer)
+                                    find_cluster_site_in_cone(&ctx.cone, &ctx.sources, &cand, peer)
                                 {
                                     cand.secondary_file = Some(peer.clone());
                                     cand.secondary_function = Some(ssym);
@@ -626,7 +808,27 @@ pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
                     }
                 }
             }
-            slop_candidates = delta_slop;
+            // Apply S11 result cap AFTER `--since` delta filtering so pre-existing top-6 clusters
+            // neither hide newly added clusters nor promote #7 into a false `[New since]` hit.
+            let mut s11_delta: Vec<StructuralSlopCandidate> = Vec::new();
+            let mut other_delta: Vec<StructuralSlopCandidate> = Vec::new();
+            for c in delta_slop {
+                if c.kind == SlopKind::RepeatedInlineBlock {
+                    s11_delta.push(c);
+                } else {
+                    other_delta.push(c);
+                }
+            }
+            s11_delta.sort_by(|a, b| {
+                b.score
+                    .partial_cmp(&a.score)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| a.primary_file.cmp(&b.primary_file))
+                    .then_with(|| a.primary_line.cmp(&b.primary_line))
+            });
+            s11_delta.truncate(6);
+            other_delta.extend(s11_delta);
+            slop_candidates = other_delta;
         }
 
         if matches!(opts.check, CheckMode::All | CheckMode::Contracts)
@@ -640,7 +842,7 @@ pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
                 || !open_queries.is_empty())
         {
             let base_contract_keys =
-                collect_base_contract_keys(&base_ctx, &base_aar_cache, &is_in_scope);
+                collect_base_contract_keys(&base_ctx, &base_aar_cache, &rename_map, &is_in_scope);
             sat_findings.retain(|a| {
                 !base_contract_keys.contains(&(
                     a.file_path.clone(),
@@ -682,11 +884,27 @@ pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
         let Some(src) = ctx.sources.get(file) else {
             return false;
         };
-        let fn_start = ctx
-            .func_spans
-            .get(&(file.to_string(), function.to_string()))
-            .map(|&(s, _)| s);
-        is_suppressed_inline(src, line, fn_start, kind)
+        let fn_start = lookup_func_span(&ctx.func_spans, file, function, line).map(|(s, _)| s);
+        is_suppressed_inline(src, line, fn_start, kind, CommentSyntax::from_file(file))
+    };
+    let is_suppressed_pair = |file: &str,
+                              line: usize,
+                              kind: &str,
+                              function: &str,
+                              sec_file: Option<&str>,
+                              sec_line: Option<usize>,
+                              sec_fn: Option<&str>|
+     -> bool {
+        if is_suppressed(file, line, kind, function) {
+            return true;
+        }
+        if let (Some(sf), Some(sl)) = (sec_file, sec_line) {
+            let sfn = sec_fn.unwrap_or("");
+            if is_suppressed(sf, sl, kind, sfn) {
+                return true;
+            }
+        }
+        false
     };
 
     // Filter inline-suppressed & baselined candidates before oracle adjudication to avoid wasting queries.
@@ -710,12 +928,15 @@ pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
     };
     sentinel_queries = filter_bug_vec(sentinel_queries, &mut suppressed_count);
     async_queries = filter_bug_vec(async_queries, &mut suppressed_count);
-    drifted_queries.retain(|(q, _)| {
-        if is_suppressed(
+    drifted_queries.retain(|(q, dc)| {
+        if is_suppressed_pair(
             &q.assumption.file_path,
             q.assumption.line,
             "d1-drifted-clone-missing-guard",
             &q.assumption.function,
+            Some(&dc.guarded_file),
+            Some(dc.guarded_start_line),
+            Some(&dc.guarded_function),
         ) {
             suppressed_count += 1;
             false
@@ -729,7 +950,15 @@ pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
     open_queries = filter_bug_vec(open_queries, &mut suppressed_count);
     slop_candidates.retain(|c| {
         let kind = slop_kind_label(c.kind.clone());
-        if is_suppressed(&c.primary_file, c.primary_line, kind, &c.primary_function) {
+        if is_suppressed_pair(
+            &c.primary_file,
+            c.primary_line,
+            kind,
+            &c.primary_function,
+            c.secondary_file.as_deref(),
+            c.secondary_line,
+            c.secondary_function.as_deref(),
+        ) {
             suppressed_count += 1;
             false
         } else {
@@ -803,6 +1032,8 @@ pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
         sat_proven,
         offline: opts.offline,
         suppressed: suppressed_count,
+        files_skipped_unreadable_or_large: ctx.files_skipped_unreadable_or_large,
+        files_failed_parse: ctx.files_failed_parse,
         ..ScanStats::default()
     };
 
@@ -962,10 +1193,18 @@ pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
         }
     } else if let Some(cfg) = oracle_cfg {
         // Online mode: allocate max_queries across Half 1 (bugs) and Half 2 (slop).
-        // Round-robin across contract buckets (`D2`, `D1`, `D3`, `A3`, `ResourceLeak`, `OPEN`)
-        // so one prolific category (e.g. `D1`) cannot starve other bug classes!
+        // Round-robin across self-contained contract buckets (`SAT-sentinel`, `D2`, `D1`, `D3`,
+        // `A3`, `ResourceLeak`). Speculative single-function `OPEN` boundary probes (whose safety
+        // depends on unseen callers or unwritten API contracts) are opt-in via `--include-open`,
+        // matching `--offline` mode.
+        let active_open_queries = if opts.include_open {
+            open_queries
+        } else {
+            stats.open_boundaries_skipped = open_queries.len();
+            Vec::new()
+        };
         let drifted_only: Vec<OracleQuery> = drifted_queries.into_iter().map(|(q, _)| q).collect();
-        let all_bug_q = select_balanced_bugs(
+        let (all_bug_q, unscheduled_sat_bugs) = select_balanced_bugs(
             [
                 sentinel_queries,
                 async_queries,
@@ -973,7 +1212,7 @@ pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
                 swallow_queries,
                 a3_queries,
                 leak_queries,
-                open_queries,
+                active_open_queries,
             ],
             opts.max_queries,
         );
@@ -1018,27 +1257,105 @@ pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
             all_bug_q.len(),
             all_slop_q.len(),
         );
-        let selected_bugs: Vec<OracleQuery> = all_bug_q.into_iter().take(bug_limit).collect();
+        let mut bug_q_iter = all_bug_q.into_iter();
+        let selected_bugs: Vec<OracleQuery> = bug_q_iter.by_ref().take(bug_limit).collect();
+        let overflow_bugs: Vec<OracleQuery> = bug_q_iter.collect();
         let selected_slop: Vec<SlopOracleQuery> = all_slop_q.into_iter().take(slop_limit).collect();
 
-        // Check zero/tiny budget upfront before hitting network
+        // Check zero/tiny budget upfront before hitting network.
         let budget_exhausted = |cost: f64| opts.budget_usd.is_some_and(|b| cost >= b);
-        if budget_exhausted(0.0) && (!selected_bugs.is_empty() || !selected_slop.is_empty()) {
+        let emit_sat_fallback = |q: OracleQuery,
+                                 reason: &str,
+                                 findings: &mut Vec<Finding>,
+                                 next_id: &mut usize,
+                                 sat_proven: &mut usize| {
+            if !q.boundary_symbol.starts_with("sat_contract:")
+                && !q.boundary_symbol.starts_with("sentinel_slice:")
+            {
+                return;
+            }
+            *sat_proven += 1;
+            findings.push(Finding {
+                id: format!("SNF-{:03}", *next_id),
+                tier: FindingTier::High,
+                category: FindingCategory::Contract,
+                kind: contract_kind(&q),
+                verification: VerificationMode::OfflineCandidate,
+                confidence: "unverified".to_string(),
+                file: q.assumption.file_path,
+                line: q.assumption.line,
+                end_line: q.assumption.line,
+                function: q.assumption.function,
+                secondary_file: None,
+                secondary_line: None,
+                secondary_function: None,
+                proof_fact: q.minimal_premise,
+                detail: format!(
+                    "Deterministic SAT witness preserved without online adjudication ({reason})."
+                ),
+                actionable_fix: "Verify manually or re-run when oracle verification completes."
+                    .to_string(),
+            });
+            *next_id += 1;
+        };
+
+        // Preserve any deterministic SAT witnesses that exceeded `--max-queries` rather than
+        // silently dropping them.
+        for overflow_q in overflow_bugs.into_iter().chain(unscheduled_sat_bugs) {
+            emit_sat_fallback(
+                overflow_q,
+                "max-queries limit reached",
+                &mut findings,
+                &mut next_id,
+                &mut stats.sat_proven,
+            );
+        }
+
+        let semantic_requested = opts.semantic
+            && matches!(opts.check, CheckMode::All | CheckMode::Slop)
+            && opts.max_queries > 0;
+        if budget_exhausted(0.0)
+            && (!selected_bugs.is_empty() || !selected_slop.is_empty() || semantic_requested)
+        {
             stats.budget_paused = true;
+            for q in selected_bugs {
+                emit_sat_fallback(
+                    q,
+                    "budget limit reached",
+                    &mut findings,
+                    &mut next_id,
+                    &mut stats.sat_proven,
+                );
+            }
         } else {
-            // Process in small batches of 8 so --budget-usd can pause cleanly mid-run.
-            for chunk in selected_bugs.chunks(8) {
+            // Process in small batches of 4 (matching max_workers) so --budget-usd pauses promptly.
+            let mut bug_iter = selected_bugs.into_iter().peekable();
+            while bug_iter.peek().is_some() {
                 if budget_exhausted(stats.estimated_cost_usd) {
                     stats.budget_paused = true;
+                    for rem in bug_iter {
+                        emit_sat_fallback(
+                            rem,
+                            "budget limit reached",
+                            &mut findings,
+                            &mut next_id,
+                            &mut stats.sat_proven,
+                        );
+                    }
                     break;
                 }
-                let outcomes = adjudicate_batch(&cfg, chunk.to_vec(), 4);
+                let chunk: Vec<OracleQuery> = bug_iter.by_ref().take(4).collect();
+                let outcomes = adjudicate_batch(&cfg, chunk, 4);
                 for o in outcomes {
                     stats.oracle_queries_sent += 1;
                     stats.prompt_tokens += o.prompt_tokens;
                     stats.completion_tokens += o.completion_tokens;
-                    stats.estimated_cost_usd =
-                        estimate_usd(stats.prompt_tokens, stats.completion_tokens);
+                    stats.estimated_cost_usd = estimate_usd_for_provider(
+                        &cfg.endpoint,
+                        &cfg.model,
+                        stats.prompt_tokens,
+                        stats.completion_tokens,
+                    );
                     match o.verdict {
                         Ok(v) if v.fact_verified && v.can_violate => {
                             let tier = if v.confidence.eq_ignore_ascii_case("high") {
@@ -1079,12 +1396,24 @@ pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
                             next_id += 1;
                         }
                         Ok(_) => stats.oracle_rejected += 1,
-                        Err(_) => stats.oracle_errors += 1,
+                        Err(e) => {
+                            stats.oracle_errors += 1;
+                            if stats.first_oracle_error.is_none() {
+                                stats.first_oracle_error = Some(e.clone());
+                            }
+                            emit_sat_fallback(
+                                o.query,
+                                "oracle error",
+                                &mut findings,
+                                &mut next_id,
+                                &mut stats.sat_proven,
+                            );
+                        }
                     }
                 }
             }
 
-            for chunk in selected_slop.chunks(8) {
+            for chunk in selected_slop.chunks(4) {
                 if budget_exhausted(stats.estimated_cost_usd) {
                     stats.budget_paused = true;
                     break;
@@ -1094,13 +1423,20 @@ pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
                     stats.oracle_queries_sent += 1;
                     stats.prompt_tokens += o.prompt_tokens;
                     stats.completion_tokens += o.completion_tokens;
-                    stats.estimated_cost_usd =
-                        estimate_usd(stats.prompt_tokens, stats.completion_tokens);
+                    stats.estimated_cost_usd = estimate_usd_for_provider(
+                        &cfg.endpoint,
+                        &cfg.model,
+                        stats.prompt_tokens,
+                        stats.completion_tokens,
+                    );
                     match o.verdict {
                         Ok(v) if v.fact_verified && v.is_slop => {
                             let is_cross_pkg =
                                 o.query.candidate.proof_fact.contains("cross-package");
-                            let tier = if v.confidence.eq_ignore_ascii_case("high") && !is_cross_pkg
+                            let has_drift = o.query.candidate.proof_fact.contains("drift")
+                                || o.query.candidate.proof_fact.contains("Diverged");
+                            let tier = if v.confidence.eq_ignore_ascii_case("high")
+                                && (!is_cross_pkg || has_drift)
                             {
                                 FindingTier::High
                             } else if v.confidence.eq_ignore_ascii_case("low") {
@@ -1130,7 +1466,12 @@ pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
                             next_id += 1;
                         }
                         Ok(_) => stats.oracle_rejected += 1,
-                        Err(_) => stats.oracle_errors += 1,
+                        Err(e) => {
+                            stats.oracle_errors += 1;
+                            if stats.first_oracle_error.is_none() {
+                                stats.first_oracle_error = Some(e);
+                            }
+                        }
                     }
                 }
             }
@@ -1139,92 +1480,123 @@ pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
             // Runs after static S1–S9 verification when `--semantic` is set, skipping pairs already
             // emitted by S3/S9, caching distilled Job Cards by body hash, and strictly honoring
             // `--budget-usd`.
-            if opts.semantic
-                && matches!(opts.check, CheckMode::All | CheckMode::Slop)
-                && !stats.budget_paused
-                && !budget_exhausted(stats.estimated_cost_usd)
-                && opts.max_queries > 0
-            {
-                let mut already_emitted_pairs: HashSet<(String, String, String, String)> =
-                    HashSet::new();
-                for q in &selected_slop {
-                    if let (Some(sf), Some(sfn)) =
-                        (&q.candidate.secondary_file, &q.candidate.secondary_function)
-                    {
-                        already_emitted_pairs.insert((
-                            q.candidate.primary_file.clone(),
-                            q.candidate.primary_function.clone(),
-                            sf.clone(),
-                            sfn.clone(),
-                        ));
-                    }
-                }
-                for f in &findings {
-                    if let (Some(sf), Some(sfn)) = (&f.secondary_file, &f.secondary_function) {
-                        already_emitted_pairs.insert((
-                            f.file.clone(),
-                            f.function.clone(),
-                            sf.clone(),
-                            sfn.clone(),
-                        ));
-                    }
-                }
-                let semantic_verify_cap = opts
-                    .max_queries
-                    .saturating_sub(stats.oracle_queries_sent)
-                    .max(if opts.max_queries >= 8 {
-                        8
-                    } else {
-                        opts.max_queries
-                    })
-                    .min(12);
-                let since_changed = if opts.since.is_some() {
-                    scoped_files.as_ref()
-                } else {
-                    None
-                };
-                let sem = run_semantic_reinvention_pass(
-                    &repo_root,
-                    &ctx.cone,
-                    &ctx.sources,
-                    &cfg,
-                    &is_in_scope,
-                    opts.since.as_deref(),
-                    since_changed,
-                    &already_emitted_pairs,
-                    semantic_verify_cap,
-                    stats.estimated_cost_usd,
-                    opts.budget_usd,
-                    &estimate_usd,
-                );
-                stats.oracle_queries_sent += sem.queries_sent;
-                stats.oracle_rejected += sem.rejected;
-                stats.oracle_errors += sem.errors;
-                stats.prompt_tokens += sem.prompt_tokens;
-                stats.completion_tokens += sem.completion_tokens;
-                stats.estimated_cost_usd =
-                    estimate_usd(stats.prompt_tokens, stats.completion_tokens);
-                if sem.budget_paused {
+            if semantic_requested {
+                if stats.budget_paused || budget_exhausted(stats.estimated_cost_usd) {
                     stats.budget_paused = true;
-                }
-                for mut f in sem.findings {
-                    if is_suppressed(&f.file, f.line, &f.kind, &f.function) {
-                        stats.suppressed += 1;
-                        continue;
+                } else {
+                    let mut already_emitted_pairs: HashSet<(String, String, String, String)> =
+                        HashSet::new();
+                    for q in &selected_slop {
+                        if let (Some(sf), Some(sfn)) =
+                            (&q.candidate.secondary_file, &q.candidate.secondary_function)
+                        {
+                            already_emitted_pairs.insert((
+                                q.candidate.primary_file.clone(),
+                                q.candidate.primary_function.clone(),
+                                sf.clone(),
+                                sfn.clone(),
+                            ));
+                        }
                     }
-                    f.id = format!("SNF-{next_id:03}");
-                    next_id += 1;
-                    findings.push(f);
+                    for f in &findings {
+                        if let (Some(sf), Some(sfn)) = (&f.secondary_file, &f.secondary_function) {
+                            already_emitted_pairs.insert((
+                                f.file.clone(),
+                                f.function.clone(),
+                                sf.clone(),
+                                sfn.clone(),
+                            ));
+                        }
+                    }
+                    let semantic_query_budget =
+                        opts.max_queries.saturating_sub(stats.oracle_queries_sent);
+                    if semantic_query_budget > 0 {
+                        let since_changed = if opts.since.is_some() {
+                            scoped_files.as_ref()
+                        } else {
+                            None
+                        };
+                        let cost_estimator = |pt: usize, ct: usize| {
+                            estimate_usd_for_provider(&cfg.endpoint, &cfg.model, pt, ct)
+                        };
+                        let sem = run_semantic_reinvention_pass(
+                            &repo_root,
+                            &ctx.cone,
+                            &ctx.sources,
+                            &cfg,
+                            &is_in_scope,
+                            opts.since.as_deref(),
+                            since_changed,
+                            base_semantic_hashes.as_ref(),
+                            &already_emitted_pairs,
+                            semantic_query_budget,
+                            stats.estimated_cost_usd,
+                            opts.budget_usd,
+                            &cost_estimator,
+                        );
+                        stats.oracle_queries_sent += sem.queries_sent;
+                        stats.oracle_rejected += sem.rejected;
+                        stats.oracle_errors += sem.errors;
+                        if stats.first_oracle_error.is_none() {
+                            stats.first_oracle_error = sem.first_error;
+                        }
+                        stats.prompt_tokens += sem.prompt_tokens;
+                        stats.completion_tokens += sem.completion_tokens;
+                        stats.estimated_cost_usd = estimate_usd_for_provider(
+                            &cfg.endpoint,
+                            &cfg.model,
+                            stats.prompt_tokens,
+                            stats.completion_tokens,
+                        );
+                        if sem.budget_paused {
+                            stats.budget_paused = true;
+                        }
+                        for mut f in sem.findings {
+                            if is_suppressed_pair(
+                                &f.file,
+                                f.line,
+                                &f.kind,
+                                &f.function,
+                                f.secondary_file.as_deref(),
+                                f.secondary_line,
+                                f.secondary_function.as_deref(),
+                            ) {
+                                stats.suppressed += 1;
+                                continue;
+                            }
+                            f.id = format!("SNF-{next_id:03}");
+                            next_id += 1;
+                            findings.push(f);
+                        }
+                    }
                 }
             }
         }
     }
 
-    // Drop 2-file S8 findings whose sites are strictly subsumed inside an emitted S3 clone pair.
+    // In `--since <rev>` mode, ensure newly introduced contract findings also carry the
+    // `[New since <rev>] ` prefix (matching slop findings and GitHub Action digest counts).
+    if let Some(since_rev) = opts.since.as_deref() {
+        for f in &mut findings {
+            if f.category == FindingCategory::Contract
+                && !f.proof_fact.starts_with("[New since ")
+                && !f.proof_fact.starts_with("[Grew ")
+            {
+                f.proof_fact = format!("[New since {since_rev}] {}", f.proof_fact);
+            }
+        }
+    }
+
+    // Drop 2-file S8 findings whose sites are strictly subsumed inside an emitted S3 clone pair,
+    // drop S3 pairs already emitted by S9-Drift for the exact same function pair, and drop S11
+    // inline-block findings whose primary+secondary sites already fall inside an emitted S9/S3
+    // function-level finding.
     suppress_s8_subsumed_by_s3(&mut findings, &s8_two_file_sites, &ctx.func_spans);
+    suppress_s3_duplicate_of_s9(&mut findings);
+    suppress_s11_subsumed_by_func_slop(&mut findings, &ctx.func_spans);
 
     // Deterministic sort: Critical -> High -> Medium -> Low, Contracts before Slop,
-    // high-signal duplication/drift kinds first, then file:line.
+    // high-signal duplication/drift kinds first, then file:line, function, kind, secondary site.
     findings.sort_by(|a, b| {
         a.tier
             .cmp(&b.tier)
@@ -1236,6 +1608,9 @@ pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
             .then_with(|| a.file.cmp(&b.file))
             .then_with(|| a.line.cmp(&b.line))
             .then_with(|| a.function.cmp(&b.function))
+            .then_with(|| a.kind.cmp(&b.kind))
+            .then_with(|| a.secondary_file.cmp(&b.secondary_file))
+            .then_with(|| a.secondary_line.cmp(&b.secondary_line))
     });
     for (idx, f) in findings.iter_mut().enumerate() {
         f.id = format!("SNF-{:03}", idx + 1);
@@ -1260,30 +1635,84 @@ pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
 pub fn run_doctor(
     target_path: &Path,
     skip_dotenv: bool,
+    format: ReportFormat,
 ) -> Result<i32, Box<dyn std::error::Error>> {
     if !target_path.exists() {
         return Err(format!("target path does not exist: {}", target_path.display()).into());
     }
     let (repo_root, _) = resolve_repo_root(target_path);
     let config = crate::config_loader::resolve_config(&repo_root).map_err(std::io::Error::other)?;
+    let ctx = index_repository(&repo_root, &config.ignore, &HashSet::new())
+        .map_err(std::io::Error::other)?;
+    let oracle_res = OracleConfig::resolve(&repo_root, skip_dotenv);
+    if let Err(ref err) = oracle_res
+        && !err.starts_with("missing API key:")
+    {
+        return Err(err.clone().into());
+    }
+
+    if format == ReportFormat::Json {
+        let oracle_json = match oracle_res {
+            Ok(cfg) => {
+                let safe_ep = super::oracle::redact_url_for_display(&cfg.endpoint);
+                serde_json::json!({
+                    "status": "ok",
+                    "configured": true,
+                    "model": cfg.model,
+                    "endpoint": safe_ep,
+                    "message": format!("configured (model=`{}`, endpoint=`{}`)", cfg.model, safe_ep),
+                })
+            }
+            Err(_) => serde_json::json!({
+                "status": "warn",
+                "configured": false,
+                "model": serde_json::Value::Null,
+                "endpoint": serde_json::Value::Null,
+                "message": "no API key configured (set SNIFF_API_KEY, or run with `--offline` for $0 deterministic scans)",
+            }),
+        };
+        let payload = serde_json::json!({
+            "schema_version": 1,
+            "tool_version": env!("CARGO_PKG_VERSION"),
+            "target": target_path.to_string_lossy().replace('\\', "/"),
+            "config": {
+                "status": "ok",
+                "ignore_entries": config.ignore.len(),
+            },
+            "discovery": {
+                "status": "ok",
+                "files_indexed": ctx.cone.files_indexed,
+                "functions_indexed": ctx.functions_indexed,
+                "files_failed_parse": ctx.files_failed_parse,
+                "files_skipped_unreadable_or_large": ctx.files_skipped_unreadable_or_large,
+                "elapsed_ms": ctx.cone.elapsed_ms,
+            },
+            "oracle": oracle_json,
+        });
+        println!("{}", serde_json::to_string_pretty(&payload)?);
+        return Ok(0);
+    }
+
     println!(
         "[ok] config: resolved ({} ignore entries)",
         config.ignore.len()
     );
-
-    let ctx = index_repository(&repo_root, &config.ignore, &HashSet::new())
-        .map_err(std::io::Error::other)?;
     println!(
         "[ok] discovery: {} supported files, {} functions indexed in {}ms",
         ctx.cone.files_indexed, ctx.functions_indexed, ctx.cone.elapsed_ms
     );
+    if ctx.files_failed_parse > 0 || ctx.files_skipped_unreadable_or_large > 0 {
+        println!(
+            "[info] skipped: {} parse error(s), {} unreadable/generated/oversized",
+            ctx.files_failed_parse, ctx.files_skipped_unreadable_or_large
+        );
+    }
 
-    match OracleConfig::resolve(&repo_root, skip_dotenv) {
+    match oracle_res {
         Ok(cfg) => {
-            println!(
-                "[ok] oracle: configured (model=`{}`, endpoint=`{}`)",
-                cfg.model, cfg.endpoint
-            );
+            let safe_ep = super::oracle::redact_url_for_display(&cfg.endpoint);
+            let safe_model = super::report::strip_terminal_controls(&cfg.model);
+            println!("[ok] oracle: configured (model=`{safe_model}`, endpoint=`{safe_ep}`)");
             Ok(0)
         }
         Err(_) => {
@@ -1295,20 +1724,321 @@ pub fn run_doctor(
     }
 }
 
+/// Write a file atomically via a unique sibling temp file + rename, refusing to follow or
+/// overwrite an existing symlink at `path` or traverse a symlinked ancestor directory.
+pub(crate) fn write_file_safely(
+    path: &Path,
+    boundary_root: Option<&Path>,
+    content: &[u8],
+) -> Result<(), String> {
+    write_file_safely_with_mode(path, boundary_root, content, false)
+}
+
+pub(crate) fn write_file_safely_with_mode(
+    path: &Path,
+    boundary_root: Option<&Path>,
+    content: &[u8],
+    private: bool,
+) -> Result<(), String> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    if let Ok(meta) = std::fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(format!(
+            "refusing to write through symlink `{}`",
+            path.display()
+        ));
+    }
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+
+    // Walk every component of `parent` BEFORE `create_dir_all` so we never follow a symlinked
+    // ancestor (including non-deepest ancestors like `symlink_dir/existing_sub/report.md`) or
+    // create directories outside `boundary_root` via `..` traversal.
+    // When `boundary_root` is provided, compare canonicalized existing prefixes against
+    // `canon_root` so OS-level aliases above the repo (e.g. macOS `/var -> /private/var`) or
+    // differing relative/verbatim spellings never cause false rejections, while rejecting any
+    // symlink or escape strictly below `boundary_root`. When `boundary_root` is `None`, check
+    // every relative component and every absolute component below Unix depth-1 OS aliases
+    // (`/tmp`, `/var`, `/etc`).
+    let check_parent_ancestors = |target_parent: &Path| -> Result<(), String> {
+        let canon_root = match boundary_root {
+            Some(root) => Some(std::fs::canonicalize(root).map_err(|e| {
+                format!("failed to resolve boundary root `{}`: {e}", root.display())
+            })?),
+            None => None,
+        };
+        let mut prefix = PathBuf::new();
+        let mut normal_depth = 0usize;
+        let is_abs = target_parent.is_absolute();
+        let has_prefix_or_root = target_parent.has_root()
+            || matches!(
+                target_parent.components().next(),
+                Some(std::path::Component::Prefix(_))
+            );
+        let mut reached_root = if let Some(c_root) = canon_root.as_ref() {
+            !has_prefix_or_root
+                && std::env::current_dir()
+                    .ok()
+                    .and_then(|d| std::fs::canonicalize(d).ok())
+                    .is_some_and(|c| c.starts_with(c_root))
+        } else {
+            false
+        };
+        for comp in target_parent.components() {
+            if boundary_root.is_some() && matches!(comp, std::path::Component::ParentDir) {
+                return Err(format!(
+                    "refusing to write output `{}`: parent traversal `..` is not allowed under confined root",
+                    path.display()
+                ));
+            }
+            prefix.push(comp.as_os_str());
+            let is_normal = matches!(comp, std::path::Component::Normal(_));
+            if is_normal {
+                normal_depth += 1;
+            }
+            if !is_normal {
+                if let Some(c_root) = canon_root.as_ref() {
+                    match comp {
+                        std::path::Component::Prefix(_) | std::path::Component::RootDir => {
+                            reached_root = std::fs::canonicalize(&prefix)
+                                .is_ok_and(|canon_prefix| canon_prefix.starts_with(c_root));
+                        }
+                        std::path::Component::CurDir
+                            if !reached_root
+                                && std::fs::canonicalize(&prefix)
+                                    .is_ok_and(|canon_prefix| canon_prefix.starts_with(c_root)) =>
+                        {
+                            reached_root = true;
+                        }
+                        _ => {}
+                    }
+                }
+                continue;
+            }
+            if let (Some(root), Some(c_root)) = (boundary_root, canon_root.as_ref()) {
+                match std::fs::symlink_metadata(&prefix) {
+                    Ok(meta) => {
+                        let canon_anc = std::fs::canonicalize(&prefix).map_err(|e| {
+                            format!(
+                                "failed to resolve output directory `{}`: {e}",
+                                prefix.display()
+                            )
+                        })?;
+                        if !reached_root && canon_anc == *c_root {
+                            reached_root = true;
+                            continue;
+                        }
+                        if !reached_root && c_root.starts_with(&canon_anc) {
+                            // Ancestor strictly above `boundary_root` (may include OS aliases).
+                            continue;
+                        }
+                        if meta.file_type().is_symlink() {
+                            return Err(format!(
+                                "refusing to write inside symlinked directory `{}`",
+                                prefix.display()
+                            ));
+                        }
+                        if !canon_anc.starts_with(c_root) {
+                            return Err(format!(
+                                "refusing to write output `{}`: ancestor `{}` escapes root `{}`",
+                                path.display(),
+                                prefix.display(),
+                                root.display()
+                            ));
+                        }
+                        reached_root = true;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        if !reached_root {
+                            return Err(format!(
+                                "refusing to write output `{}`: directory escapes root `{}`",
+                                path.display(),
+                                root.display()
+                            ));
+                        }
+                        break;
+                    }
+                    Err(e) => {
+                        return Err(format!(
+                            "failed to inspect output directory `{}`: {e}",
+                            prefix.display()
+                        ));
+                    }
+                }
+            } else {
+                // For absolute paths without a boundary_root on Unix, skip depth-1 OS aliases
+                // (`/tmp`, `/var`, `/etc` on macOS) while checking every deeper component.
+                if cfg!(unix) && is_abs && normal_depth == 1 {
+                    continue;
+                }
+                match std::fs::symlink_metadata(&prefix) {
+                    Ok(meta) => {
+                        if meta.file_type().is_symlink() {
+                            return Err(format!(
+                                "refusing to write inside symlinked directory `{}`",
+                                prefix.display()
+                            ));
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                    Err(e) => {
+                        return Err(format!(
+                            "failed to inspect output directory `{}`: {e}",
+                            prefix.display()
+                        ));
+                    }
+                }
+            }
+        }
+        if let (Some(root), Some(c_root)) = (boundary_root, canon_root.as_ref())
+            && !reached_root
+        {
+            let canon_parent = std::fs::canonicalize(target_parent).ok();
+            if canon_parent.as_deref() != Some(c_root.as_path()) {
+                return Err(format!(
+                    "refusing to write output `{}`: directory escapes root `{}`",
+                    path.display(),
+                    root.display()
+                ));
+            }
+        }
+        Ok(())
+    };
+
+    check_parent_ancestors(parent)?;
+
+    std::fs::create_dir_all(parent).map_err(|e| {
+        format!(
+            "failed to create output directory `{}`: {e}",
+            parent.display()
+        )
+    })?;
+    check_parent_ancestors(parent)?;
+    if let Some(root) = boundary_root {
+        let canon_root = std::fs::canonicalize(root)
+            .map_err(|e| format!("failed to resolve boundary root `{}`: {e}", root.display()))?;
+        let canon_parent = std::fs::canonicalize(parent).map_err(|e| {
+            format!(
+                "failed to resolve output directory `{}`: {e}",
+                parent.display()
+            )
+        })?;
+        if !canon_parent.starts_with(&canon_root) {
+            return Err(format!(
+                "refusing to write output `{}`: directory escapes root `{}`",
+                path.display(),
+                root.display()
+            ));
+        }
+    }
+
+    let file_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("sniff-output");
+    let pid = std::process::id();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let mut created: Option<(PathBuf, std::fs::File)> = None;
+    for _ in 0..16 {
+        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".{file_name}.tmp.{pid}.{nanos}.{seq}"));
+        let mut open_opts = std::fs::OpenOptions::new();
+        open_opts.write(true).create_new(true);
+        #[cfg(unix)]
+        if private {
+            use std::os::unix::fs::OpenOptionsExt;
+            open_opts.mode(0o600);
+        }
+        #[cfg(not(unix))]
+        let _ = private;
+        match open_opts.open(&candidate) {
+            Ok(file) => {
+                created = Some((candidate, file));
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(format!(
+                    "failed to create temp file `{}`: {e}",
+                    candidate.display()
+                ));
+            }
+        }
+    }
+    let Some((tmp_path, mut f)) = created else {
+        return Err(format!(
+            "failed to create unique temp file for `{}`",
+            path.display()
+        ));
+    };
+    {
+        use std::io::Write as _;
+        if let Err(e) = f.write_all(content).and_then(|_| f.flush()) {
+            drop(f);
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(format!("failed to write `{}`: {e}", path.display()));
+        }
+    }
+    // Release the file handle before renaming/deleting so Windows never hits sharing violations.
+    drop(f);
+    if let Ok(meta) = std::fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!(
+            "refusing to overwrite symlink `{}`",
+            path.display()
+        ));
+    }
+    if let Err(e) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!("failed to write `{}`: {e}", path.display()));
+    }
+    Ok(())
+}
+
 /// CLI entrypoint: runs the scan, writes the report file, prints summary (and JSON if requested),
-/// and returns exit code `0` (clean) or `1` (findings detected).
+/// and returns exit code `0` (clean), `1` (findings detected), or `2` (incomplete/fatal error).
 pub fn run_cli_scan(opts: &ScanOptions) -> Result<i32, Box<dyn std::error::Error>> {
     let report = run_scan(opts).map_err(std::io::Error::other)?;
     let report_path = resolve_report_path(&opts.target_path, opts.output.as_deref(), opts.format);
+    let default_boundary = if opts.output.is_none() {
+        report_path.parent().map(Path::to_path_buf)
+    } else {
+        None
+    };
 
+    let mut report_written = true;
     match opts.format {
         ReportFormat::Md => {
             let md = render_markdown(&report);
-            std::fs::write(&report_path, md)?;
+            write_file_safely(&report_path, default_boundary.as_deref(), md.as_bytes())
+                .map_err(std::io::Error::other)?;
         }
         ReportFormat::Json => {
             let json = render_json(&report).map_err(std::io::Error::other)?;
-            std::fs::write(&report_path, &json)?;
+            if let Err(e) =
+                write_file_safely(&report_path, default_boundary.as_deref(), json.as_bytes())
+            {
+                if opts.output.is_some() || e.contains("symlink") || e.contains("escapes") {
+                    return Err(std::io::Error::other(e).into());
+                }
+                // When streaming JSON to stdout without explicit `--output`, do not abort on
+                // read-only filesystems; still emit JSON to stdout and warn on stderr.
+                report_written = false;
+                eprintln!(
+                    "Warning: could not write default report `{}` ({e}); continuing with JSON stdout.",
+                    report_path.display()
+                );
+            }
             println!("{json}");
         }
     }
@@ -1333,6 +2063,14 @@ pub fn run_cli_scan(opts: &ScanOptions) -> Result<i32, Box<dyn std::error::Error
             report.stats.unsat_killed
         );
     }
+    if report.stats.files_failed_parse > 0 || report.stats.files_skipped_unreadable_or_large > 0 {
+        eprintln!(
+            "Skipped {} file(s) ({} parse error(s), {} unreadable/generated/oversized)",
+            report.stats.files_failed_parse + report.stats.files_skipped_unreadable_or_large,
+            report.stats.files_failed_parse,
+            report.stats.files_skipped_unreadable_or_large
+        );
+    }
     if !report.stats.offline {
         eprintln!(
             "Oracle: {} queries ({} rejected, {} errors) | ~${:.4}",
@@ -1341,7 +2079,50 @@ pub fn run_cli_scan(opts: &ScanOptions) -> Result<i32, Box<dyn std::error::Error
             report.stats.oracle_errors,
             report.stats.estimated_cost_usd
         );
+        if report.stats.oracle_errors > 0
+            && let Some(err) = report.stats.first_oracle_error.as_deref()
+        {
+            let safe_err = super::report::strip_terminal_controls(err);
+            eprintln!(
+                "Warning: {} oracle request(s) failed (first error: {safe_err})",
+                report.stats.oracle_errors
+            );
+        }
+        if report.stats.budget_paused {
+            eprintln!("Notice: oracle verification paused because --budget-usd limit was reached.");
+        }
     }
+    let verification_incomplete =
+        !report.stats.offline && (report.stats.oracle_errors > 0 || report.stats.budget_paused);
+    if verification_incomplete && opts.write_baseline.is_some() {
+        eprintln!(
+            "Error: refusing to overwrite baseline because online verification was incomplete (errors={}, budget_paused={}).",
+            report.stats.oracle_errors, report.stats.budget_paused
+        );
+        return Ok(2);
+    }
+    if verification_incomplete && report.findings.is_empty() {
+        let reason = if report.stats.oracle_errors > 0 {
+            report
+                .stats
+                .first_oracle_error
+                .as_deref()
+                .map(super::report::strip_terminal_controls)
+                .unwrap_or_else(|| "oracle request(s) failed".to_string())
+        } else {
+            "oracle verification paused at --budget-usd limit".to_string()
+        };
+        let suffix = if report_written {
+            format!(" Report written to {}", report_path.display())
+        } else {
+            String::new()
+        };
+        eprintln!(
+            "Error: incomplete online verification ({reason}); refusing to report Clean (exit 2).{suffix}"
+        );
+        return Ok(2);
+    }
+
     if let Some(baseline_out) = opts.write_baseline.as_deref() {
         let count = write_baseline_entries(baseline_out, &report.findings)
             .map_err(std::io::Error::other)?;
@@ -1356,6 +2137,12 @@ pub fn run_cli_scan(opts: &ScanOptions) -> Result<i32, Box<dyn std::error::Error
         eprintln!(
             "Suppressed {} finding(s) via inline `sniff-ignore` or baseline",
             report.stats.suppressed
+        );
+    }
+    if report.stats.open_boundaries_skipped > 0 {
+        eprintln!(
+            "Skipped {} open-boundary check(s) (require caller/API context; re-run with --include-open to inspect)",
+            report.stats.open_boundaries_skipped
         );
     }
 
@@ -1406,13 +2193,68 @@ pub fn run_cli_scan(opts: &ScanOptions) -> Result<i32, Box<dyn std::error::Error
     }
 }
 
-fn estimate_usd(prompt_tokens: usize, completion_tokens: usize) -> f64 {
-    (prompt_tokens as f64 * 0.28 + completion_tokens as f64 * 0.42) / 1_000_000.0
+fn is_local_endpoint(endpoint: &str) -> bool {
+    super::oracle::is_local_endpoint(endpoint)
+}
+
+pub(crate) fn estimate_usd_for_provider(
+    endpoint: &str,
+    model: &str,
+    prompt_tokens: usize,
+    completion_tokens: usize,
+) -> f64 {
+    if is_local_endpoint(endpoint) {
+        return 0.0;
+    }
+    let m = model.trim().to_ascii_lowercase();
+    let base = m.rsplit('/').next().unwrap_or(&m);
+    let (in_per_m, out_per_m) = if base.contains("gpt-4o-mini") {
+        (0.15, 0.60)
+    } else if base.contains("gpt-4o") {
+        (2.50, 10.00)
+    } else if base.contains("gpt-4.1-nano") {
+        (0.10, 0.40)
+    } else if base.contains("gpt-4.1-mini") {
+        (0.40, 1.60)
+    } else if base.contains("gpt-4.1") {
+        (2.00, 8.00)
+    } else if base.starts_with("gpt-5") {
+        (1.25, 10.00)
+    } else if base.starts_with("o1-pro") {
+        (150.00, 600.00)
+    } else if base.starts_with("o1") || base.starts_with("o3") {
+        (15.00, 60.00)
+    } else if base.starts_with("o4-mini") {
+        (1.10, 4.40)
+    } else if base.contains("claude") && base.contains("opus") {
+        (15.00, 75.00)
+    } else if base.contains("claude") && base.contains("haiku") {
+        (0.80, 4.00)
+    } else if base.contains("claude") && base.contains("sonnet") {
+        (3.00, 15.00)
+    } else if base.contains("gemini") && base.contains("flash") {
+        (0.15, 0.60)
+    } else if base.contains("deepseek-reasoner") || base.contains("deepseek-r1") {
+        (0.55, 2.19)
+    } else if base.contains("deepseek") {
+        (0.28, 0.42)
+    } else {
+        // Conservative fallback for unrecognized commercial models so --budget-usd does not
+        // dramatically underestimate spend.
+        (2.00, 8.00)
+    };
+    (prompt_tokens as f64 * in_per_m + completion_tokens as f64 * out_per_m) / 1_000_000.0
 }
 
 fn contract_kind(q: &OracleQuery) -> String {
     if q.boundary_symbol.starts_with("sentinel_slice:") {
         "sat-sentinel-violation".to_string()
+    } else if q.boundary_symbol.starts_with("sat_contract:") {
+        match q.assumption.source {
+            AssumptionSource::MustBeliefContradiction => "a2-must-belief-contradiction".to_string(),
+            AssumptionSource::AdversarialOutcomeProbe => "sat-sentinel-violation".to_string(),
+            _ => "sat-contract-violation".to_string(),
+        }
     } else if q.boundary_symbol.starts_with("drifted_") {
         "d1-drifted-clone-missing-guard".to_string()
     } else if q.boundary_symbol.starts_with("unawaited_async:") {
@@ -1446,6 +2288,7 @@ fn slop_kind_label(kind: SlopKind) -> &'static str {
         SlopKind::WheelReinvention => "b3-wheel-reinvention",
         SlopKind::DuplicatedKnowledge => "s8-duplicated-knowledge",
         SlopKind::ScatteredHelper => "s9-scattered-helper",
+        SlopKind::RepeatedInlineBlock => "s11-repeated-inline-block",
     }
 }
 
@@ -1461,7 +2304,8 @@ fn allocate_query_budgets(
         CheckMode::All => {
             // Prioritize high-value broken contracts (up to 2/3 of query budget) while reserving
             // at least 1/3 for structural slop, spilling unused slots to the other half.
-            let bug_share = (max_queries * 2).div_ceil(3);
+            // Uses `n - n / 3` (identical to `ceil(2n / 3)`) to avoid `usize` multiplication overflow.
+            let bug_share = max_queries - (max_queries / 3);
             let slop_share = max_queries.saturating_sub(bug_share);
             let b = bug_avail.min(bug_share);
             let s = slop_avail.min(slop_share);
@@ -1473,7 +2317,10 @@ fn allocate_query_budgets(
     }
 }
 
-fn select_balanced_bugs(buckets: [Vec<OracleQuery>; 7], limit: usize) -> Vec<OracleQuery> {
+fn select_balanced_bugs(
+    buckets: [Vec<OracleQuery>; 7],
+    limit: usize,
+) -> (Vec<OracleQuery>, Vec<OracleQuery>) {
     // Buckets:
     //   0: SentinelSlice (-1 -> slice, online two-tier)
     //   1: D2 async
@@ -1502,7 +2349,8 @@ fn select_balanced_bugs(buckets: [Vec<OracleQuery>; 7], limit: usize) -> Vec<Ora
             break;
         }
     }
-    out
+    let [rem_sat, ..] = iters;
+    (out, rem_sat.collect())
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -1546,40 +2394,395 @@ fn write_baseline_entries(path: &Path, findings: &[Finding]) -> Result<usize, St
         schema_version: 1,
         entries,
     };
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("failed to create baseline dir `{}`: {e}", parent.display()))?;
-    }
     let json = serde_json::to_string_pretty(&payload)
         .map_err(|e| format!("failed to serialize baseline: {e}"))?;
-    std::fs::write(path, json)
-        .map_err(|e| format!("failed to write baseline `{}`: {e}", path.display()))?;
+    write_file_safely(path, None, json.as_bytes())?;
     Ok(count)
 }
 
-fn line_has_sniff_ignore(line_text: &str, kind: &str) -> bool {
-    let lower = line_text.to_ascii_lowercase();
-    let Some(idx) = lower.find("sniff-ignore") else {
-        return false;
-    };
-    // Require comment context (`//`, `#`, `/*`) before `sniff-ignore` so string literals aren't accidentally matched.
-    let prefix = &lower[..idx];
-    if !prefix.contains("//") && !prefix.contains('#') && !prefix.contains("/*") {
-        return false;
+fn is_short_sniff_rule_id(tok: &str) -> bool {
+    let bytes = tok.as_bytes();
+    bytes.len() >= 2
+        && matches!(bytes[0], b's' | b'b' | b'd' | b'a')
+        && bytes[1..].iter().all(u8::is_ascii_digit)
+}
+
+fn sniff_rule_matches(tok: &str, target_kind: &str) -> bool {
+    if tok == "*" || tok == target_kind {
+        return true;
     }
-    let after = lower[idx + "sniff-ignore".len()..].trim_start();
-    if let Some(bracketed) = after.strip_prefix('[')
-        && let Some(end) = bracketed.find(']')
+    is_short_sniff_rule_id(tok)
+        && target_kind.starts_with(tok)
+        && target_kind.as_bytes().get(tok.len()) == Some(&b'-')
+}
+
+fn is_sniff_rule_id_token(tok: &str) -> bool {
+    if tok.is_empty()
+        || !tok
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_alphanumeric())
+        || !tok
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
     {
-        let target_kind = kind.to_ascii_lowercase();
-        return bracketed[..end]
-            .split(',')
-            .map(str::trim)
-            .any(|tok| !tok.is_empty() && (tok == "*" || tok == target_kind));
+        return false;
     }
-    true
+    if tok.contains('-') || tok.contains('_') {
+        return true;
+    }
+    is_short_sniff_rule_id(tok)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CommentSyntax {
+    Rust,
+    Python,
+    JsTs,
+    Generic,
+}
+
+impl CommentSyntax {
+    fn from_file(file: &str) -> Self {
+        let lower = file.to_ascii_lowercase();
+        if lower.ends_with(".rs") {
+            Self::Rust
+        } else if lower.ends_with(".py") || lower.ends_with(".pyi") {
+            Self::Python
+        } else if lower.ends_with(".js")
+            || lower.ends_with(".jsx")
+            || lower.ends_with(".ts")
+            || lower.ends_with(".tsx")
+            || lower.ends_with(".mjs")
+            || lower.ends_with(".cjs")
+            || lower.ends_with(".mts")
+            || lower.ends_with(".cts")
+        {
+            Self::JsTs
+        } else {
+            Self::Generic
+        }
+    }
+}
+
+/// Return the byte offsets of comment segments (`// ...`, `# ...`, `/* ... */`) on a single line,
+/// ignoring comment tokens inside string literals (`"..."`, `'...'`, `` `...` ``) so URLs like
+/// `"https://example.com sniff-ignore"` never trigger inline suppression.
+fn comment_segments_on_line(line: &str, syntax: CommentSyntax) -> Vec<(usize, usize)> {
+    let b = line.as_bytes();
+    let mut segs = Vec::new();
+    let mut i = 0usize;
+    let mut in_quote: Option<u8> = None;
+    while i < b.len() {
+        if let Some(q) = in_quote {
+            if b[i] == b'\\' {
+                i += 1;
+                if i < b.len()
+                    && let Some(ch) = line[i..].chars().next()
+                {
+                    i += ch.len_utf8();
+                }
+            } else if b[i] == q {
+                in_quote = None;
+                i += 1;
+            } else if let Some(ch) = line[i..].chars().next() {
+                i += ch.len_utf8();
+            } else {
+                break;
+            }
+            continue;
+        }
+        // Rust raw string literal: `r"..."`, `r#"..."#`, `br"..."`, `br#"..."#`, `cr"..."`, `cr#"..."#`.
+        if matches!(syntax, CommentSyntax::Rust | CommentSyntax::Generic)
+            && b[i] == b'r'
+            && (i == 0
+                || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_')
+                || (matches!(b[i - 1], b'b' | b'c')
+                    && (i == 1 || !(b[i - 2].is_ascii_alphanumeric() || b[i - 2] == b'_'))))
+        {
+            let mut j = i + 1;
+            let mut hashes = 0usize;
+            while j < b.len() && b[j] == b'#' {
+                hashes += 1;
+                j += 1;
+            }
+            if j < b.len() && b[j] == b'"' {
+                j += 1;
+                let mut closed = false;
+                while j < b.len() {
+                    if b[j] == b'"' {
+                        let mut k = j + 1;
+                        let mut matched = 0usize;
+                        while matched < hashes && k < b.len() && b[k] == b'#' {
+                            matched += 1;
+                            k += 1;
+                        }
+                        if matched == hashes {
+                            i = k;
+                            closed = true;
+                            break;
+                        }
+                    }
+                    if let Some(ch) = line[j..].chars().next() {
+                        j += ch.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+                if closed {
+                    continue;
+                }
+                // Unclosed multi-line raw string consumes the rest of this line.
+                break;
+            }
+        }
+        // Python triple-quoted string literals (`"""..."""` or `'''...'''`).
+        if matches!(syntax, CommentSyntax::Python | CommentSyntax::Generic)
+            && i + 2 < b.len()
+            && ((b[i] == b'"' && b[i + 1] == b'"' && b[i + 2] == b'"')
+                || (b[i] == b'\'' && b[i + 1] == b'\'' && b[i + 2] == b'\''))
+        {
+            let q = b[i];
+            let mut j = i + 3;
+            let mut closed = false;
+            while j < b.len() {
+                if b[j] == b'\\' {
+                    j += 1;
+                    if j < b.len()
+                        && let Some(ch) = line[j..].chars().next()
+                    {
+                        j += ch.len_utf8();
+                    }
+                    continue;
+                }
+                if j + 2 < b.len() && b[j] == q && b[j + 1] == q && b[j + 2] == q {
+                    i = j + 3;
+                    closed = true;
+                    break;
+                }
+                if let Some(ch) = line[j..].chars().next() {
+                    j += ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            if closed {
+                continue;
+            }
+            // Unclosed multi-line triple-quoted string consumes the rest of this line.
+            break;
+        }
+        if b[i] == b'\'' {
+            if syntax == CommentSyntax::Rust {
+                // Rust has only char literals (`'a'`, `'\n'`, `'\x7f'`, `'\u{...}'`) and
+                // lifetimes/labels (`'a`, `'static`, `'_`), never multi-char single-quoted strings.
+                if b.get(i + 1) == Some(&b'\\') {
+                    let mut j = i + 2;
+                    if j < b.len() {
+                        j += 1;
+                    }
+                    let limit = (i + 16).min(b.len());
+                    while j < limit && b[j] != b'\'' {
+                        j += 1;
+                    }
+                    if j < limit && b[j] == b'\'' {
+                        i = j + 1;
+                        continue;
+                    }
+                } else if let Some(ch) = line[i + 1..].chars().next()
+                    && b.get(i + 1 + ch.len_utf8()) == Some(&b'\'')
+                {
+                    i = i + 1 + ch.len_utf8() + 1;
+                    continue;
+                }
+                i += 1;
+                while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+                    i += 1;
+                }
+                continue;
+            }
+            if syntax == CommentSyntax::Generic {
+                // Without a filename, treat `'ident` as a Rust lifetime ONLY when preceded by
+                // `&` or `<` or `+` and not closed by a matching `'` later on the line.
+                let next_ident = b
+                    .get(i + 1)
+                    .is_some_and(|c| c.is_ascii_alphabetic() || *c == b'_');
+                let prev_lifetime_sigil = i > 0 && matches!(b[i - 1], b'&' | b'<' | b'+');
+                let has_closing_quote = line[i + 1..].contains('\'');
+                if next_ident && prev_lifetime_sigil && !has_closing_quote {
+                    i += 1;
+                    while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+                        i += 1;
+                    }
+                    continue;
+                }
+            }
+            in_quote = Some(b'\'');
+            i += 1;
+            continue;
+        }
+        if b[i] == b'"' || (b[i] == b'`' && syntax != CommentSyntax::Rust) {
+            in_quote = Some(b[i]);
+            i += 1;
+            continue;
+        }
+        if matches!(
+            syntax,
+            CommentSyntax::Rust | CommentSyntax::JsTs | CommentSyntax::Generic
+        ) && i + 1 < b.len()
+            && b[i] == b'/'
+            && b[i + 1] == b'/'
+        {
+            segs.push((i + 2, b.len()));
+            break;
+        }
+        if matches!(syntax, CommentSyntax::Python | CommentSyntax::Generic) && b[i] == b'#' {
+            segs.push((i + 1, b.len()));
+            break;
+        }
+        if matches!(
+            syntax,
+            CommentSyntax::Rust | CommentSyntax::JsTs | CommentSyntax::Generic
+        ) && i + 1 < b.len()
+            && b[i] == b'/'
+            && b[i + 1] == b'*'
+        {
+            let start = i + 2;
+            if let Some(rel_end) = line[start..].find("*/") {
+                segs.push((start, start + rel_end));
+                i = start + rel_end + 2;
+            } else {
+                segs.push((start, b.len()));
+                break;
+            }
+            continue;
+        }
+        if let Some(ch) = line[i..].chars().next() {
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    segs
+}
+
+fn comment_has_sniff_ignore(comment_lower: &str, target_kind: &str) -> bool {
+    let mut search_from = 0usize;
+    while let Some(rel_idx) = comment_lower[search_from..].find("sniff-ignore") {
+        let idx = search_from + rel_idx;
+        search_from = idx + "sniff-ignore".len();
+        // Reject identifier continuations before or after `sniff-ignore` (e.g. `no-sniff-ignore`,
+        // `my_sniff-ignore`, `sniff-ignored`).
+        if idx > 0 {
+            let prev = comment_lower.as_bytes()[idx - 1];
+            if prev.is_ascii_alphanumeric() || prev == b'_' || prev == b'-' {
+                continue;
+            }
+        }
+        let raw_after = &comment_lower[search_from..];
+        if raw_after
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        {
+            continue;
+        }
+        // Strip optional leading `:` BEFORE checking `[...]` so `sniff-ignore: [rule]` works too.
+        let after = raw_after.trim();
+        let after = after.strip_prefix(':').unwrap_or(after).trim_start();
+
+        // 1. Bracketed list: `sniff-ignore[rule1, rule2]`, `sniff-ignore [rule1, rule2]`, or `sniff-ignore: [rule1]`
+        if let Some(bracketed) = after.strip_prefix('[') {
+            let Some(end) = bracketed.find(']') else {
+                continue;
+            };
+            if bracketed[..end]
+                .split(',')
+                .map(|t| t.trim().trim_end_matches(['.', ';', ':']))
+                .any(|tok| !tok.is_empty() && sniff_rule_matches(tok, target_kind))
+            {
+                return true;
+            }
+            continue;
+        }
+
+        // 2. Empty after directive (`sniff-ignore` / `sniff-ignore:`) -> wildcard.
+        if after.is_empty() {
+            return true;
+        }
+
+        // 3. Explicit wildcard (`*`) or explicit prose separator (`--`, `—`, `(`).
+        if after == "*"
+            || after.starts_with("* ")
+            || after.starts_with("*\t")
+            || after.starts_with("--")
+            || after.starts_with('—')
+            || after.starts_with('(')
+        {
+            return true;
+        }
+
+        // 4. Space/comma-separated rule list (fail CLOSED on unknown/malformed rule tokens so
+        //    typos like `// sniff-ignore sat` or `// sniff-ignore s8!` never become wildcards).
+        let mut tokens = after
+            .split(|c: char| c.is_ascii_whitespace() || c == ',')
+            .map(|t| t.trim_end_matches(['.', ';', ':']))
+            .filter(|t| !t.is_empty());
+        if let Some(first) = tokens.next() {
+            if first == "*" {
+                return true;
+            }
+            if is_sniff_rule_id_token(first) {
+                if sniff_rule_matches(first, target_kind) {
+                    return true;
+                }
+                for tok in tokens {
+                    if sniff_rule_matches(tok, target_kind) {
+                        return true;
+                    }
+                    if !is_sniff_rule_id_token(tok) {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn line_has_sniff_ignore_with_syntax(line_text: &str, kind: &str, syntax: CommentSyntax) -> bool {
+    let target_kind = kind.to_ascii_lowercase();
+    for (start, end) in comment_segments_on_line(line_text, syntax) {
+        let seg_lower = line_text[start..end].to_ascii_lowercase();
+        if comment_has_sniff_ignore(&seg_lower, &target_kind) {
+            return true;
+        }
+    }
+    false
+}
+
+pub(crate) fn line_has_sniff_ignore_for_file(line_text: &str, kind: &str, file: &str) -> bool {
+    line_has_sniff_ignore_with_syntax(line_text, kind, CommentSyntax::from_file(file))
+}
+
+pub(crate) fn line_has_sniff_ignore(line_text: &str, kind: &str) -> bool {
+    line_has_sniff_ignore_with_syntax(line_text, kind, CommentSyntax::Generic)
+}
+
+pub(crate) fn is_file_line_suppressed(
+    source: &str,
+    line: usize,
+    func_start_line: Option<usize>,
+    kind: &str,
+    file: &str,
+) -> bool {
+    is_suppressed_inline(
+        source,
+        line,
+        func_start_line,
+        kind,
+        CommentSyntax::from_file(file),
+    )
 }
 
 fn is_suppressed_inline(
@@ -1587,6 +2790,7 @@ fn is_suppressed_inline(
     line: usize,
     func_start_line: Option<usize>,
     kind: &str,
+    syntax: CommentSyntax,
 ) -> bool {
     let lines: Vec<&str> = source.lines().collect();
     let mut check_lines = Vec::with_capacity(4);
@@ -1607,7 +2811,7 @@ fn is_suppressed_inline(
     check_lines.into_iter().any(|lno| {
         lines
             .get(lno.saturating_sub(1))
-            .is_some_and(|txt| line_has_sniff_ignore(txt, kind))
+            .is_some_and(|txt| line_has_sniff_ignore_with_syntax(txt, kind, syntax))
     })
 }
 
@@ -1615,31 +2819,35 @@ fn select_balanced_slop(
     candidates: Vec<StructuralSlopCandidate>,
     limit: usize,
 ) -> Vec<StructuralSlopCandidate> {
-    let mut by_kind: [Vec<StructuralSlopCandidate>; 12] = std::array::from_fn(|_| Vec::new());
+    let mut by_kind: [Vec<StructuralSlopCandidate>; 13] = std::array::from_fn(|_| Vec::new());
     for c in candidates {
         let idx = match c.kind {
             SlopKind::ScatteredHelper => 0,
-            SlopKind::DuplicatedKnowledge => 1,
-            SlopKind::PassThroughWrapper => 2,
-            SlopKind::ConstantPlumbedParam => 3,
-            SlopKind::SemanticClonePair => 4,
-            SlopKind::DeadInternalHelper => 5,
-            SlopKind::CeremonyCompression => 6,
-            SlopKind::DeadDefensiveBranch => 7,
-            SlopKind::SingleImplAbstraction => 8,
-            SlopKind::ControlFlagSpaghetti => 9,
-            SlopKind::MixedConcerns => 10,
-            SlopKind::WheelReinvention => 11,
+            SlopKind::SemanticClonePair => 1,
+            SlopKind::RepeatedInlineBlock => 2,
+            SlopKind::DuplicatedKnowledge => 3,
+            SlopKind::PassThroughWrapper => 4,
+            SlopKind::ConstantPlumbedParam => 5,
+            SlopKind::DeadInternalHelper => 6,
+            SlopKind::CeremonyCompression => 7,
+            SlopKind::DeadDefensiveBranch => 8,
+            SlopKind::SingleImplAbstraction => 9,
+            SlopKind::ControlFlagSpaghetti => 10,
+            SlopKind::MixedConcerns => 11,
+            SlopKind::WheelReinvention => 12,
         };
         by_kind[idx].push(c);
     }
-    // Same-package higher-score candidates first within each bucket.
+    // Drift-first, same-package, higher-score candidates first within each bucket.
     for bucket in &mut by_kind {
         bucket.sort_by(|a, b| {
+            let a_drift = a.proof_fact.contains("drift") || a.proof_fact.contains("Diverged");
+            let b_drift = b.proof_fact.contains("drift") || b.proof_fact.contains("Diverged");
             let a_cross = a.proof_fact.contains("cross-package");
             let b_cross = b.proof_fact.contains("cross-package");
-            a_cross
-                .cmp(&b_cross)
+            b_drift
+                .cmp(&a_drift)
+                .then_with(|| a_cross.cmp(&b_cross))
                 .then_with(|| {
                     b.score
                         .partial_cmp(&a.score)
@@ -1674,17 +2882,44 @@ fn resolve_repo_root(target: &Path) -> (PathBuf, Option<String>) {
     let canonical = strip_windows_verbatim(
         std::fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf()),
     );
+    let start_dir = if canonical.is_dir() {
+        canonical.clone()
+    } else {
+        canonical
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."))
+    };
+
+    // Always prefer the enclosing git repository root so `cone.files` keys stay git-root-relative
+    // and match `git diff` / `git cat-file` paths even when scanning a subdirectory or file.
+    let mut cursor = start_dir.clone();
+    loop {
+        if cursor.join(".git").exists() {
+            let rel = canonical
+                .strip_prefix(&cursor)
+                .ok()
+                .map(|p| p.to_string_lossy().replace('\\', "/"))
+                .filter(|s| !s.is_empty());
+            return (cursor, rel);
+        }
+        let Some(next) = cursor.parent() else {
+            break;
+        };
+        if next == cursor {
+            break;
+        }
+        cursor = next.to_path_buf();
+    }
+
     if canonical.is_dir() {
         return (canonical, None);
     }
-    let parent = canonical
-        .parent()
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| PathBuf::from("."));
-    let mut root = parent.clone();
-    let mut cursor = parent.clone();
+
+    let mut root = start_dir.clone();
+    let mut cursor = start_dir;
     loop {
-        if [".git", "Cargo.toml", "pyproject.toml", "package.json"]
+        if ["Cargo.toml", "pyproject.toml", "package.json"]
             .iter()
             .any(|m| cursor.join(m).exists())
         {
@@ -1707,6 +2942,63 @@ fn resolve_repo_root(target: &Path) -> (PathBuf, Option<String>) {
     (root, Some(rel))
 }
 
+fn path_matches_prefix(rel: &str, prefix: &str) -> bool {
+    if prefix.is_empty() || rel == prefix || rel.starts_with(&format!("{prefix}/")) {
+        return true;
+    }
+    cfg!(windows)
+        && (rel.eq_ignore_ascii_case(prefix)
+            || rel
+                .to_ascii_lowercase()
+                .starts_with(&format!("{}/", prefix.to_ascii_lowercase())))
+}
+
+fn should_skip_for_targets(
+    rel: &str,
+    extra_ignores: &HashSet<String>,
+    explicit_targets: &HashSet<String>,
+) -> bool {
+    if !should_skip_path(rel, extra_ignores) {
+        return false;
+    }
+    let lower_rel = rel.to_ascii_lowercase();
+    for prefix in explicit_targets {
+        if prefix.is_empty() {
+            continue;
+        }
+        // Exact file target explicitly requested by the user always overrides skip rules.
+        if rel == prefix || (cfg!(windows) && rel.eq_ignore_ascii_case(prefix)) {
+            return false;
+        }
+        // Directory prefix target (e.g. `--only src/types`) exempts ONLY the prefix segments
+        // themselves; descendants still obey built-in skips (`tests/`, `*.test.ts`, etc.) and
+        // `sniff.config.toml` ignores that didn't already match the prefix itself.
+        let rest_opt = rel
+            .strip_prefix(prefix.as_str())
+            .and_then(|r| r.strip_prefix('/'))
+            .or_else(|| {
+                if cfg!(windows) {
+                    let lp = prefix.to_ascii_lowercase();
+                    let prefix_slash = format!("{lp}/");
+                    lower_rel
+                        .starts_with(&prefix_slash)
+                        .then(|| &rel[prefix.len() + 1..])
+                } else {
+                    None
+                }
+            });
+        if let Some(rest) = rest_opt {
+            let lower_prefix = prefix.to_ascii_lowercase();
+            let extra_blocked_below_prefix = matches_extra_ignore(&lower_rel, extra_ignores)
+                && !matches_extra_ignore(&lower_prefix, extra_ignores);
+            if !extra_blocked_below_prefix && !should_skip_path(rest, extra_ignores) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 fn collect_explicit_targets(repo_root: &Path, only: &[String]) -> HashSet<String> {
     only.iter()
         .map(|raw| normalize_rel(repo_root, Path::new(raw)))
@@ -1723,14 +3015,22 @@ fn index_repository(
     let mut files_map = BTreeMap::new();
     let mut summaries = HashMap::new();
     let mut sources = HashMap::new();
-    let mut func_spans = HashMap::new();
+    let mut func_spans: FuncSpanMap = HashMap::new();
     let mut class_ctors = HashMap::new();
     let mut callee_defs: HashMap<String, Vec<(String, usize, usize)>> = HashMap::new();
+    let mut method_defs: HashMap<String, Vec<(String, usize, usize)>> = HashMap::new();
     let mut functions_indexed = 0usize;
+    let mut files_skipped_unreadable_or_large = 0usize;
+    let mut files_failed_parse = 0usize;
 
     let extra_ignore_set: HashSet<String> = extra_ignores
         .iter()
-        .map(|s| s.trim_matches('/').to_ascii_lowercase())
+        .map(|s| {
+            let norm = s.replace('\\', "/");
+            norm.trim_start_matches("./")
+                .trim_matches('/')
+                .to_ascii_lowercase()
+        })
         .collect();
 
     let walker = ignore::WalkBuilder::new(repo_root)
@@ -1748,51 +3048,106 @@ fn index_repository(
         };
         if !matches!(
             ext.to_ascii_lowercase().as_str(),
-            "py" | "pyi" | "ts" | "tsx" | "mts" | "js" | "jsx" | "mjs" | "cjs" | "rs"
+            "py" | "pyi" | "ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs" | "rs"
         ) {
             continue;
         }
         let Ok(rel_os) = p.strip_prefix(repo_root) else {
             continue;
         };
-        let rel = rel_os.to_string_lossy().replace('\\', "/");
-        let is_explicit = explicit_targets.contains(&rel);
-        if !is_explicit && should_skip_path(&rel, &extra_ignore_set) {
+        let rel = if cfg!(windows) {
+            rel_os.to_string_lossy().replace('\\', "/")
+        } else {
+            rel_os.to_string_lossy().into_owned()
+        };
+        if should_skip_for_targets(&rel, &extra_ignore_set, explicit_targets) {
+            continue;
+        }
+        if entry
+            .metadata()
+            .is_ok_and(|m| m.len() > MAX_SOURCE_FILE_BYTES as u64)
+        {
+            files_skipped_unreadable_or_large += 1;
             continue;
         }
         let Ok(src) = std::fs::read_to_string(p) else {
+            files_skipped_unreadable_or_large += 1;
             continue;
         };
-        if src.lines().any(|l| l.len() > 2000) || is_generated_source(&src) {
+        if src.len() > MAX_SOURCE_FILE_BYTES
+            || src.lines().any(|l| l.len() > 2000)
+            || is_generated_source(&src)
+        {
+            files_skipped_unreadable_or_large += 1;
             continue;
         }
-        if let Some(ir) = lower_source_file(&rel, &src) {
-            for f in &ir.functions {
-                functions_indexed += 1;
-                func_spans.insert(
-                    (rel.clone(), f.qual_name.clone()),
-                    (f.start_line, f.end_line),
-                );
-                if (f.name == "constructor" || f.name == "__init__")
-                    && let Some((cls, _)) = f.qual_name.split_once('.')
-                {
-                    class_ctors.insert((rel.clone(), cls.to_string()), (f.start_line, f.end_line));
-                }
-                if f.qual_name == f.name {
-                    callee_defs.entry(f.name.clone()).or_default().push((
-                        rel.clone(),
-                        f.start_line,
-                        f.end_line,
-                    ));
-                }
-                summaries.insert(
-                    (ir.file_path.clone(), f.qual_name.clone(), f.start_line),
-                    FunctionSummary::from_rvsdg(f),
-                );
+        let Some(ir) = lower_source_file(&rel, &src) else {
+            files_failed_parse += 1;
+            continue;
+        };
+        for f in &ir.functions {
+            functions_indexed += 1;
+            func_spans
+                .entry((rel.clone(), f.qual_name.clone()))
+                .or_default()
+                .push((f.start_line, f.end_line));
+            if (f.name == "constructor" || f.name == "__init__")
+                && let Some((cls, _)) = f.qual_name.split_once('.')
+            {
+                class_ctors.insert((rel.clone(), cls.to_string()), (f.start_line, f.end_line));
             }
-            sources.insert(rel.clone(), src);
-            files_map.insert(rel, ir);
+            if f.qual_name == f.name {
+                callee_defs.entry(f.name.clone()).or_default().push((
+                    rel.clone(),
+                    f.start_line,
+                    f.end_line,
+                ));
+            } else if f.name.len() >= 5
+                && !matches!(
+                    f.name.as_str(),
+                    "constructor"
+                        | "__init__"
+                        | "toString"
+                        | "valueOf"
+                        | "close"
+                        | "reset"
+                        | "clear"
+                        | "start"
+                        | "create"
+                        | "build"
+                        | "parse"
+                        | "write"
+                        | "fetch"
+                        | "render"
+                        | "update"
+                        | "delete"
+                        | "remove"
+                        | "insert"
+                        | "append"
+                        | "format"
+                        | "clone"
+                )
+            {
+                method_defs.entry(f.name.clone()).or_default().push((
+                    rel.clone(),
+                    f.start_line,
+                    f.end_line,
+                ));
+            }
+            summaries.insert(
+                (ir.file_path.clone(), f.qual_name.clone(), f.start_line),
+                FunctionSummary::from_rvsdg(f),
+            );
         }
+        sources.insert(rel.clone(), src);
+        files_map.insert(rel, ir);
+    }
+
+    for defs in callee_defs.values_mut() {
+        defs.sort();
+    }
+    for defs in method_defs.values_mut() {
+        defs.sort();
     }
 
     let cone = LocalConeIndex {
@@ -1810,62 +3165,96 @@ fn index_repository(
         func_spans,
         class_ctors,
         callee_defs,
+        method_defs,
         functions_indexed,
+        files_skipped_unreadable_or_large,
+        files_failed_parse,
     })
+}
+
+fn matches_extra_ignore(lower_rel: &str, extra_ignores: &HashSet<String>) -> bool {
+    for pat in extra_ignores {
+        if pat.is_empty() {
+            continue;
+        }
+        if let Some(suffix) = pat.strip_prefix("*.") {
+            if lower_rel.ends_with(&format!(".{suffix}")) {
+                return true;
+            }
+        } else if pat.contains('/') {
+            if lower_rel == pat
+                || lower_rel.starts_with(&format!("{pat}/"))
+                || lower_rel.contains(&format!("/{pat}/"))
+                || lower_rel.ends_with(&format!("/{pat}"))
+            {
+                return true;
+            }
+        } else if lower_rel.split('/').any(|s| s == pat) {
+            return true;
+        }
+    }
+    false
 }
 
 fn should_skip_path(rel: &str, extra_ignores: &HashSet<String>) -> bool {
     let lower = rel.to_ascii_lowercase();
-    let dir_skip = lower.split('/').any(|s| {
-        matches!(
-            s,
-            "node_modules"
-                | "dist"
-                | "build"
-                | "target"
-                | "vendor"
-                | ".venv"
-                | "venv"
-                | "__pycache__"
-                | "docs"
-                | "docs_src"
-                | "docs_site"
-                | "tutorials"
-                | "guides"
-                | "storybook"
-                | "stories"
-                | "fixtures"
-                | "__fixtures__"
-                | "tests"
-                | "test"
-                | "testing"
-                | "__tests__"
-                | "__testfixtures__"
-                | "bench"
-                | "benches"
-                | "benchmarks"
-                | "examples"
-                | "sample"
-                | "samples"
-                | "scripts"
-                | "website"
-                | "types"
-                | "assets"
-                | "static"
-                | "coverage"
-                | "e2e"
-        ) || s.ends_with("_benchmark")
-            || s.ends_with("_benchmarks")
-            || s.ends_with("-benchmark")
-            || s.ends_with("-benchmarks")
-            || s.ends_with("-bench")
-            || s.ends_with("_bench")
-            || s.ends_with("-testkit")
-            || s.ends_with("_testkit")
-            || s.ends_with("-e2e")
-            || s.ends_with("_e2e")
-            || extra_ignores.contains(s)
-    });
+    let dir_skip = matches_extra_ignore(&lower, extra_ignores)
+        || lower.split('/').any(|s| {
+            matches!(
+                s,
+                "node_modules"
+                    | "dist"
+                    | "build"
+                    | "target"
+                    | "vendor"
+                    | "_vendor"
+                    | "cookbook"
+                    | "cookbooks"
+                    | "demo"
+                    | "demos"
+                    | ".venv"
+                    | "venv"
+                    | "__pycache__"
+                    | "docs"
+                    | "docs_src"
+                    | "docs_site"
+                    | "tutorials"
+                    | "guides"
+                    | "storybook"
+                    | "stories"
+                    | "fixtures"
+                    | "__fixtures__"
+                    | "mocks"
+                    | "__mocks__"
+                    | "tests"
+                    | "test"
+                    | "testing"
+                    | "__tests__"
+                    | "__testfixtures__"
+                    | "bench"
+                    | "benches"
+                    | "benchmarks"
+                    | "examples"
+                    | "sample"
+                    | "samples"
+                    | "scripts"
+                    | "website"
+                    | "types"
+                    | "assets"
+                    | "static"
+                    | "coverage"
+                    | "e2e"
+            ) || s.ends_with("_benchmark")
+                || s.ends_with("_benchmarks")
+                || s.ends_with("-benchmark")
+                || s.ends_with("-benchmarks")
+                || s.ends_with("-bench")
+                || s.ends_with("_bench")
+                || s.ends_with("-testkit")
+                || s.ends_with("_testkit")
+                || s.ends_with("-e2e")
+                || s.ends_with("_e2e")
+        });
     dir_skip
         || lower.contains(".test.")
         || lower.contains(".spec.")
@@ -1883,6 +3272,12 @@ fn should_skip_path(rel: &str, extra_ignores: &HashSet<String>) -> bool {
         || lower.ends_with("_test.py")
         || lower.ends_with("/conftest.py")
         || lower == "conftest.py"
+        || lower.ends_with("/fixtures.rs")
+        || lower == "fixtures.rs"
+        || lower.ends_with("/fixtures.ts")
+        || lower == "fixtures.ts"
+        || lower.ends_with("/fixtures.py")
+        || lower == "fixtures.py"
         || lower.starts_with("test_")
         || lower.contains("/test_")
         || lower.starts_with("test-")
@@ -1893,9 +3288,10 @@ fn resolve_scope(
     repo_root: &Path,
     cone: &LocalConeIndex,
     diff_rev: Option<&str>,
+    target_scope: Option<&str>,
     only: &[String],
 ) -> Result<Option<HashSet<String>>, String> {
-    if diff_rev.is_none() && only.is_empty() {
+    if diff_rev.is_none() && target_scope.is_none() && only.is_empty() {
         return Ok(None);
     }
     let diff_set = diff_rev
@@ -1910,21 +3306,19 @@ fn resolve_scope(
     for rel in cone.files.keys() {
         if let Some(changed) = diff_set.as_ref()
             && !changed.contains(rel)
-            && !changed.iter().any(|c| c.eq_ignore_ascii_case(rel))
+            && !(cfg!(windows) && changed.iter().any(|c| c.eq_ignore_ascii_case(rel)))
+        {
+            continue;
+        }
+        if let Some(scope_prefix) = target_scope
+            && !path_matches_prefix(rel, scope_prefix)
         {
             continue;
         }
         if !only_prefixes.is_empty()
-            && !only_prefixes.iter().any(|prefix| {
-                prefix.is_empty()
-                    || rel == prefix
-                    || rel.starts_with(&format!("{prefix}/"))
-                    || (cfg!(windows)
-                        && (rel.eq_ignore_ascii_case(prefix)
-                            || rel
-                                .to_ascii_lowercase()
-                                .starts_with(&format!("{}/", prefix.to_ascii_lowercase()))))
-            })
+            && !only_prefixes
+                .iter()
+                .any(|prefix| path_matches_prefix(rel, prefix))
         {
             continue;
         }
@@ -1933,24 +3327,94 @@ fn resolve_scope(
     Ok(Some(selected))
 }
 
-fn git_changed_files(repo_root: &Path, base_rev: &str) -> Result<HashSet<String>, String> {
-    let verify = std::process::Command::new("git")
-        .arg("-C")
-        .arg(repo_root)
-        .args(["rev-parse", "--verify", "--quiet", base_rev])
+/// Build a hardened `git` command targeting `repo_root` that disables repo-local command
+/// execution hooks (`core.fsmonitor`, `diff.external`, `protocol.ext.allow`, pager).
+fn git_command(repo_root: &Path) -> std::process::Command {
+    let mut cmd = std::process::Command::new("git");
+    cmd.args([
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.pager=cat",
+        "-c",
+        "diff.external=",
+        "-c",
+        "protocol.ext.allow=never",
+    ])
+    .arg("-C")
+    .arg(repo_root);
+    cmd
+}
+
+/// Validate a user-supplied git revision string and resolve it to its canonical commit SHA.
+/// Rejects leading `-` and control characters (preventing git option injection and `cat-file`
+/// stdin injection), and passes `--end-of-options` to `git rev-parse`.
+fn resolve_git_commit_sha(repo_root: &Path, raw_rev: &str) -> Result<String, String> {
+    let trimmed = raw_rev.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('-')
+        || trimmed.bytes().any(|b| b.is_ascii_control())
+    {
+        return Err(format!(
+            "invalid git revision `{raw_rev}`: revisions must be non-empty and must not start with `-`"
+        ));
+    }
+    let spec = format!("{trimmed}^{{commit}}");
+    let verify = git_command(repo_root)
+        .args([
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            "--end-of-options",
+            &spec,
+        ])
         .output()
-        .map_err(|err| format!("failed to run git for --diff {base_rev}: {err}"))?;
+        .map_err(|err| format!("failed to run git for revision `{raw_rev}`: {err}"))?;
     if !verify.status.success() {
         return Err(format!(
-            "invalid git revision `{base_rev}` for --diff in {}",
+            "invalid git revision `{raw_rev}` in {}",
             repo_root.display()
         ));
     }
+    let sha = String::from_utf8_lossy(&verify.stdout).trim().to_string();
+    if sha.len() < 40 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!(
+            "unexpected git revision output for `{raw_rev}` in {}",
+            repo_root.display()
+        ));
+    }
+    Ok(sha)
+}
 
-    let diff = std::process::Command::new("git")
-        .arg("-C")
-        .arg(repo_root)
-        .args(["diff", "--name-only", "--diff-filter=ACMRT", base_rev])
+fn parse_nul_delimited_paths(stdout: &[u8]) -> impl Iterator<Item = String> + '_ {
+    stdout
+        .split(|&b| b == 0)
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            let raw = String::from_utf8_lossy(s);
+            let norm = if cfg!(windows) {
+                raw.replace('\\', "/")
+            } else {
+                raw.into_owned()
+            };
+            norm.trim_start_matches("./").to_string()
+        })
+}
+
+fn git_changed_files(repo_root: &Path, base_rev: &str) -> Result<HashSet<String>, String> {
+    let resolved_sha = resolve_git_commit_sha(repo_root, base_rev)?;
+
+    let diff = git_command(repo_root)
+        .args([
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--name-only",
+            "-z",
+            "--diff-filter=ACMRT",
+            &resolved_sha,
+            "--",
+        ])
         .output()
         .map_err(|err| format!("failed to run git diff against `{base_rev}`: {err}"))?;
     if !diff.status.success() {
@@ -1959,42 +3423,37 @@ fn git_changed_files(repo_root: &Path, base_rev: &str) -> Result<HashSet<String>
             String::from_utf8_lossy(&diff.stderr).trim()
         ));
     }
-    let mut changed: HashSet<String> = String::from_utf8_lossy(&diff.stdout)
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .map(|l| l.replace('\\', "/").trim_start_matches("./").to_string())
-        .collect();
+    let mut changed: HashSet<String> = parse_nul_delimited_paths(&diff.stdout).collect();
 
-    if let Ok(untracked) = std::process::Command::new("git")
-        .arg("-C")
-        .arg(repo_root)
-        .args(["ls-files", "--others", "--exclude-standard"])
+    if let Ok(untracked) = git_command(repo_root)
+        .args(["ls-files", "-z", "--others", "--exclude-standard"])
         .output()
         && untracked.status.success()
     {
-        for line in String::from_utf8_lossy(&untracked.stdout)
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty())
-        {
-            changed.insert(line.replace('\\', "/").trim_start_matches("./").to_string());
+        for p in parse_nul_delimited_paths(&untracked.stdout) {
+            changed.insert(p);
         }
     }
     Ok(changed)
 }
 
 #[derive(Debug, Clone)]
-struct CallerSnippetEntry {
+pub(crate) struct CallerSnippetEntry {
     file: String,
+    caller_qual: String,
+    caller_start_line: usize,
+    caller_end_line: usize,
     line: usize,
     has_receiver: bool,
+    receiver_is_self: bool,
     arg_count: usize,
     null_arg_positions: Vec<usize>,
     kwarg_nulls: Vec<(String, bool)>,
 }
 
-fn build_caller_snippet_index(cone: &LocalConeIndex) -> HashMap<String, Vec<CallerSnippetEntry>> {
+pub(crate) fn build_caller_snippet_index(
+    cone: &LocalConeIndex,
+) -> HashMap<String, Vec<CallerSnippetEntry>> {
     let mut map: HashMap<String, Vec<CallerSnippetEntry>> = HashMap::new();
     for (rel, ir) in &cone.files {
         for func in &ir.functions {
@@ -2018,7 +3477,9 @@ fn build_caller_snippet_index(cone: &LocalConeIndex) -> HashMap<String, Vec<Call
                     .filter_map(|(i, &aid)| {
                         matches!(
                             func.node(aid).op,
-                            super::RvsdgOp::Const(super::ConstVal::Null)
+                            super::RvsdgOp::Const(
+                                super::ConstVal::Null | super::ConstVal::Undefined
+                            )
                         )
                         .then_some(i)
                     })
@@ -2030,17 +3491,25 @@ fn build_caller_snippet_index(cone: &LocalConeIndex) -> HashMap<String, Vec<Call
                             k.clone(),
                             matches!(
                                 func.node(*vid).op,
-                                super::RvsdgOp::Const(super::ConstVal::Null)
+                                super::RvsdgOp::Const(
+                                    super::ConstVal::Null | super::ConstVal::Undefined
+                                )
                             ),
                         )
                     })
                     .collect();
+                let receiver_is_self =
+                    receiver.is_some_and(|r| super::aar::is_self_or_this_op(&func.node(r).op));
                 map.entry(callee.clone())
                     .or_default()
                     .push(CallerSnippetEntry {
                         file: rel.clone(),
+                        caller_qual: func.qual_name.clone(),
+                        caller_start_line: func.start_line,
+                        caller_end_line: func.end_line,
                         line: node.line,
                         has_receiver: receiver.is_some(),
+                        receiver_is_self,
                         arg_count: args.len(),
                         null_arg_positions,
                         kwarg_nulls,
@@ -2051,34 +3520,87 @@ fn build_caller_snippet_index(cone: &LocalConeIndex) -> HashMap<String, Vec<Call
     map
 }
 
-fn format_caller_context(
+fn clip_line_utf8(line: &str, max_bytes: usize) -> String {
+    if line.len() <= max_bytes {
+        return line.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !line.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...", &line[..end])
+}
+
+pub(crate) fn format_caller_context(
     caller_index: &HashMap<String, Vec<CallerSnippetEntry>>,
     sources: &HashMap<String, String>,
     func: &super::RvsdgFunction,
     boundary_param: Option<&str>,
 ) -> String {
+    // Distinguish whether `self`/`cls` sits in `func.params` (Rust `&self`) vs being lowered as a
+    // leading `Unknown("self"|"cls")` node (Python methods) so positional argument indices stay
+    // aligned while method receiver filtering works across all languages.
+    let raw_has_self_param = func.params.first().is_some_and(|&pid| {
+        matches!(
+            &func.node(pid).op,
+            super::RvsdgOp::Param { name, .. } if name == "self" || name == "cls"
+        )
+    });
+    let target_cls: Option<&str> = func.qual_name.split_once('.').and_then(|(cls, rest)| {
+        // Nested functions (`Worker.run.inner`, `outer.inner`) are never direct class methods.
+        if rest.contains('.') {
+            return None;
+        }
+        let has_self_node = func
+            .nodes
+            .iter()
+            .take(4)
+            .any(|n| super::aar::is_self_or_this_op(&n.op));
+        if raw_has_self_param
+            || has_self_node
+            || cls.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+        {
+            Some(cls)
+        } else {
+            None
+        }
+    });
+    // Standalone functions taking a regular `cls`/`self` parameter (`def build_handler(cls, cfg)`)
+    // receive `cls` at positional arg 0, so only offset `pos_idx` for actual class/impl methods.
+    let has_self_in_params = raw_has_self_param && target_cls.is_some();
+
     // Resolve the call target name: constructors (`__init__` / `constructor`) are called by class name.
+    // For Rust associated functions (`MyStruct::new`), `lower_rust` emits `receiver: None`, so only
+    // require a receiver in Rust when the method actually takes `self`.
     let (lookup_name, expect_receiver) = if matches!(func.name.as_str(), "__init__" | "constructor")
     {
         let Some((cls, _)) = func.qual_name.rsplit_once('.') else {
             return String::new();
         };
         (cls, false)
+    } else if func.language == "rust" {
+        (func.name.as_str(), has_self_in_params)
     } else {
-        let has_self = func.params.first().is_some_and(|&pid| {
-            matches!(
-                &func.node(pid).op,
-                super::RvsdgOp::Param { name, .. } if name == "self" || name == "cls"
-            )
-        });
-        (func.name.as_str(), has_self)
+        (func.name.as_str(), target_cls.is_some())
     };
     let Some(all_callers) = caller_index.get(lookup_name) else {
         return String::new();
     };
+    let is_file_private_fn =
+        !func.is_exported && (func.qual_name == func.name || target_cls.is_none());
     let matching: Vec<&CallerSnippetEntry> = all_callers
         .iter()
         .filter(|c| !expect_receiver || c.has_receiver)
+        .filter(|c| {
+            // Never attribute `self.foo()` / `this.foo()` inside a different class or file to `func`.
+            if c.receiver_is_self {
+                let caller_cls = c.caller_qual.split_once('.').map(|(cls, _)| cls);
+                c.file == func.file_path && target_cls.is_some() && caller_cls == target_cls
+            } else {
+                true
+            }
+        })
+        .filter(|c| !is_file_private_fn || c.file == func.file_path)
         .filter(|c| {
             !(c.file == func.file_path && c.line >= func.start_line && c.line <= func.end_line)
         })
@@ -2089,12 +3611,6 @@ fn format_caller_context(
 
     // If `boundary_param` matches one of `func`'s formal parameters, identify callers that
     // explicitly pass `None`/`null` or omit a defaulted parameter so they surface first!
-    let has_self = func.params.first().is_some_and(|&pid| {
-        matches!(
-            &func.node(pid).op,
-            super::RvsdgOp::Param { name, .. } if name == "self" || name == "cls"
-        )
-    });
     let param_info: Option<(usize, &str, bool)> = boundary_param.and_then(|bp| {
         func.params.iter().enumerate().find_map(|(idx, &pid)| {
             if let super::RvsdgOp::Param {
@@ -2102,7 +3618,11 @@ fn format_caller_context(
             } = &func.node(pid).op
                 && name == bp
             {
-                let pos_idx = if has_self { idx.saturating_sub(1) } else { idx };
+                let pos_idx = if has_self_in_params {
+                    idx.saturating_sub(1)
+                } else {
+                    idx
+                };
                 Some((pos_idx, name.as_str(), *has_default))
             } else {
                 None
@@ -2110,7 +3630,7 @@ fn format_caller_context(
         })
     });
 
-    let mut ranked: Vec<(bool, &CallerSnippetEntry)> = matching
+    let mut ranked: Vec<(bool, bool, bool, &CallerSnippetEntry)> = matching
         .iter()
         .map(|&c| {
             let passes_null_or_omits = match param_info {
@@ -2125,14 +3645,20 @@ fn format_caller_context(
                 }
                 None => false,
             };
-            (passes_null_or_omits, c)
+            let same_file = c.file == func.file_path;
+            let same_class = same_file
+                && target_cls.is_some()
+                && c.caller_qual.split_once('.').map(|(cls, _)| cls) == target_cls;
+            (passes_null_or_omits, same_class, same_file, c)
         })
         .collect();
 
-    let null_or_omitted_count = ranked.iter().filter(|(flag, _)| *flag).count();
-    ranked.sort_by(|(a_null, a), (b_null, b)| {
+    let null_or_omitted_count = ranked.iter().filter(|(flag, _, _, _)| *flag).count();
+    ranked.sort_by(|(a_null, a_cls, a_file, a), (b_null, b_cls, b_file, b)| {
         b_null
             .cmp(a_null)
+            .then_with(|| b_cls.cmp(a_cls))
+            .then_with(|| b_file.cmp(a_file))
             .then_with(|| a.file.cmp(&b.file))
             .then_with(|| a.line.cmp(&b.line))
     });
@@ -2152,32 +3678,153 @@ fn format_caller_context(
     };
     let mut emitted = 0usize;
     let mut seen_loc = HashSet::new();
-    for (_, c) in ranked {
+    for (_, _, _, c) in ranked {
         if emitted >= 3 {
             break;
         }
         if !seen_loc.insert((c.file.as_str(), c.line)) {
             continue;
         }
-        if let Some(src) = sources.get(&c.file)
-            && let Some(line_txt) = src.lines().nth(c.line.saturating_sub(1))
-        {
-            let trimmed = line_txt.trim();
-            let clipped = if trimmed.len() > 140 {
-                let mut end = 140;
-                while end > 0 && !trimmed.is_char_boundary(end) {
-                    end -= 1;
-                }
-                format!("{}...", &trimmed[..end])
-            } else {
-                trimmed.to_string()
-            };
-            out.push_str(&format!("  {}:{} | {clipped}\n", c.file, c.line));
+        if let Some(src) = sources.get(&c.file) {
+            let lines: Vec<&str> = src.lines().collect();
+            if c.line == 0 || c.line > lines.len() {
+                continue;
+            }
+            let fn_start = c.caller_start_line.min(c.line).max(1);
+            let fn_end = c.caller_end_line.max(c.line).min(lines.len());
+            let win_start = c.line.saturating_sub(10).max(fn_start);
+            let win_end = (c.line + 4).min(fn_end);
+            out.push_str(&format!(
+                "  Caller `{}` at {}:{}:\n",
+                c.caller_qual, c.file, c.line
+            ));
+            for ln in win_start..=win_end {
+                let marker = if ln == c.line { ">" } else { " " };
+                let clipped = clip_line_utf8(lines[ln - 1], 140);
+                out.push_str(&format!("  {marker} {ln:>4} | {clipped}\n"));
+            }
             emitted += 1;
         }
     }
     if emitted == 0 {
         return String::new();
+    }
+    out
+}
+
+pub(crate) fn format_map_context(
+    src: &str,
+    map_name: &str,
+    exclude_start: usize,
+    exclude_end: usize,
+) -> String {
+    if map_name.is_empty()
+        || !map_name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        return String::new();
+    }
+    let lines: Vec<&str> = src.lines().collect();
+    let mut included = std::collections::BTreeSet::new();
+    for (idx, line) in lines.iter().enumerate() {
+        let ln = idx + 1;
+        if ln >= exclude_start && ln <= exclude_end {
+            continue;
+        }
+        if !super::slop::contains_exact_ident_token(line, map_name) {
+            continue;
+        }
+        included.insert(ln);
+        let trimmed = line.trim_end();
+        if trimmed.ends_with('{') || trimmed.ends_with('(') || trimmed.ends_with('[') {
+            for extra_ln in (ln + 1)..=(ln + 4).min(lines.len()) {
+                if extra_ln < exclude_start || extra_ln > exclude_end {
+                    included.insert(extra_ln);
+                }
+            }
+        }
+        if included.len() >= 20 {
+            break;
+        }
+    }
+    if included.is_empty() {
+        return String::new();
+    }
+    let mut out = format!("Same-file references to map `{map_name}`:\n");
+    for ln in included.into_iter().take(20) {
+        let clipped = clip_line_utf8(lines[ln - 1], 140);
+        out.push_str(&format!("  {ln:>4} | {clipped}\n"));
+    }
+    out
+}
+
+pub(crate) fn format_class_cleanup_context(
+    ir: &super::FileIr,
+    src: &str,
+    func: &super::RvsdgFunction,
+) -> String {
+    let Some((cls, rest)) = func.qual_name.split_once('.') else {
+        return String::new();
+    };
+    if rest.contains('.') {
+        return String::new();
+    }
+    let is_class_method = cls.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+        || func
+            .nodes
+            .iter()
+            .take(4)
+            .any(|n| super::aar::is_self_or_this_op(&n.op))
+        || func
+            .params
+            .first()
+            .is_some_and(|&pid| super::aar::is_self_or_this_op(&func.node(pid).op));
+    if !is_class_method {
+        return String::new();
+    }
+    let prefix = format!("{cls}.");
+    let mut out = String::new();
+    let mut emitted = 0usize;
+    for m in &ir.functions {
+        if emitted >= 2 {
+            break;
+        }
+        if m.qual_name == func.qual_name {
+            continue;
+        }
+        let Some(m_rest) = m.qual_name.strip_prefix(&prefix) else {
+            continue;
+        };
+        if m_rest.contains('.') {
+            continue;
+        }
+        if matches!(
+            m.name.as_str(),
+            "close"
+                | "aclose"
+                | "__exit__"
+                | "__aexit__"
+                | "dispose"
+                | "shutdown"
+                | "cleanup"
+                | "release"
+                | "destroy"
+                | "end"
+                | "stop"
+        ) {
+            out.push_str(&format!(
+                "Enclosing class `{cls}` cleanup method `{}` ({}-{}):\n",
+                m.qual_name, m.start_line, m.end_line
+            ));
+            out.push_str(&extract_function_excerpt(
+                src,
+                m.start_line,
+                m.end_line,
+                None,
+            ));
+            emitted += 1;
+        }
     }
     out
 }
@@ -2195,15 +3842,23 @@ fn resolve_best_callee_def<'a>(
     if let Some(same) = defs.iter().find(|(f, _, _)| f == rel_file) {
         return Some(same);
     }
-    // 2. Match explicit import module specifier from `rel_file` (e.g. `import { openFile } from "@integrations/misc/open-file"`).
+    // 2. Match explicit import module specifier from `rel_file` (e.g. `import { openFile } from "@integrations/misc/open-file"` or `use crate::engine::oracle::foo`).
     if let Some(ir) = ctx.cone.files.get(rel_file) {
         for imp in &ir.imports {
             if imp.local_name == callee || imp.imported_name == callee {
-                let norm_spec = imp
-                    .module_spec
-                    .trim_start_matches("./")
-                    .trim_start_matches("../")
+                let mut raw_spec = imp.module_spec.as_str();
+                while let Some(rest) = raw_spec
+                    .strip_prefix("./")
+                    .or_else(|| raw_spec.strip_prefix("../"))
+                    .or_else(|| raw_spec.strip_prefix("crate::"))
+                    .or_else(|| raw_spec.strip_prefix("self::"))
+                    .or_else(|| raw_spec.strip_prefix("super::"))
+                {
+                    raw_spec = rest;
+                }
+                let norm_spec = raw_spec
                     .trim_start_matches('@')
+                    .replace("::", "/")
                     .replace('.', "/");
                 if !norm_spec.is_empty()
                     && let Some(matched) = defs.iter().find(|(f, _, _)| {
@@ -2214,6 +3869,7 @@ fn resolve_best_callee_def<'a>(
                         no_ext.ends_with(&norm_spec)
                             || no_ext.ends_with(&format!("{norm_spec}/index"))
                             || no_ext.ends_with(&format!("{norm_spec}/__init__"))
+                            || no_ext.ends_with(&format!("{norm_spec}/mod"))
                     })
                 {
                     return Some(matched);
@@ -2225,14 +3881,75 @@ fn resolve_best_callee_def<'a>(
     if defs.len() == 1 {
         return defs.first();
     }
-    // 4. Nearest definition sharing the longest directory prefix with `rel_file`.
+    // 4. Nearest definition sharing the longest directory prefix with `rel_file`
+    //    (deterministic tie-break on file path + start line).
     let rel_parts: Vec<&str> = rel_file.split('/').collect();
-    defs.iter().max_by_key(|(f, _, _)| {
-        f.split('/')
+    defs.iter().max_by(|(fa, sa, _), (fb, sb, _)| {
+        let pa = fa
+            .split('/')
             .zip(rel_parts.iter())
             .take_while(|(a, b)| a == *b)
-            .count()
+            .count();
+        let pb = fb
+            .split('/')
+            .zip(rel_parts.iter())
+            .take_while(|(a, b)| a == *b)
+            .count();
+        pa.cmp(&pb)
+            .then_with(|| fb.cmp(fa))
+            .then_with(|| sb.cmp(sa))
     })
+}
+
+fn is_packaging_or_build_script(rel: &str) -> bool {
+    let base = rel.rsplit('/').next().unwrap_or(rel).to_ascii_lowercase();
+    if matches!(
+        base.as_str(),
+        "setup.py"
+            | "noxfile.py"
+            | "fabfile.py"
+            | "conftest.py"
+            | "build.rs"
+            | "gulpfile.js"
+            | "gruntfile.js"
+            | "gruntfile.ts"
+    ) {
+        return true;
+    }
+    matches!(
+        base.rsplit_once(".config."),
+        Some((_, "js" | "ts" | "mjs" | "cjs" | "mts" | "cts"))
+    )
+}
+
+fn lookup_d1_callee_snippet(
+    ctx: &RepoContext,
+    rel_file: &str,
+    func_qual: &str,
+    callee: &str,
+) -> String {
+    if let Some(ir) = ctx.cone.files.get(rel_file)
+        && let Some(src) = ctx.sources.get(rel_file)
+    {
+        let same_class = func_qual
+            .split_once('.')
+            .map(|(cls, _)| format!("{cls}.{callee}"));
+        let found = same_class
+            .as_deref()
+            .and_then(|q| ir.functions.iter().find(|f| f.qual_name == q))
+            .or_else(|| ir.functions.iter().find(|f| f.qual_name == callee));
+        if let Some(f) = found {
+            return format!(
+                "Callee `{}` in {}:{}-{}:\n{}",
+                f.qual_name,
+                rel_file,
+                f.start_line,
+                f.end_line,
+                extract_function_excerpt(src, f.start_line, f.end_line, None)
+            );
+        }
+    }
+    lookup_extra_context(ctx, rel_file, func_qual, callee)
 }
 
 fn lookup_extra_context(ctx: &RepoContext, rel_file: &str, func_qual: &str, sym: &str) -> String {
@@ -2242,8 +3959,17 @@ fn lookup_extra_context(ctx: &RepoContext, rel_file: &str, func_qual: &str, sym:
         .trim_start_matches("resource:")
         .trim_start_matches("unawaited_async:")
         .trim_end_matches("()");
-    if let Some(defs) = ctx.callee_defs.get(clean)
-        && let Some((cfile, cstart, cend)) = resolve_best_callee_def(ctx, rel_file, clean, defs)
+    let resolved_def = ctx
+        .callee_defs
+        .get(clean)
+        .and_then(|defs| resolve_best_callee_def(ctx, rel_file, clean, defs))
+        .or_else(|| {
+            ctx.method_defs
+                .get(clean)
+                .filter(|defs| defs.len() <= 4)
+                .and_then(|defs| resolve_best_callee_def(ctx, rel_file, clean, defs))
+        });
+    if let Some((cfile, cstart, cend)) = resolved_def
         && let Some(csrc) = ctx.sources.get(cfile.as_str())
     {
         out.push_str(&format!("Callee `{clean}` in {cfile}:{cstart}-{cend}:\n"));
@@ -2301,7 +4027,14 @@ fn finding_kind_priority(kind: &str, proof_fact: &str) -> u8 {
                 1
             }
         }
-        "s3-semantic-clone" => 2,
+        "s3-semantic-clone" => {
+            if proof_fact.contains("[drift:") {
+                1
+            } else {
+                2
+            }
+        }
+        "s11-repeated-inline-block" => 3,
         "s8-duplicated-knowledge" => {
             if proof_fact.starts_with("[Grew ") {
                 2
@@ -2327,6 +4060,7 @@ fn collect_slop_candidates_scoped(
     aar_cache: &RepoAarCache,
     is_in_scope: &dyn Fn(&str) -> bool,
     include_extended_slop: bool,
+    s11_max_results: Option<usize>,
 ) -> Vec<StructuralSlopCandidate> {
     let mut slop_candidates = Vec::new();
     let mut already_flagged = HashSet::<(String, String)>::new();
@@ -2379,7 +4113,15 @@ fn collect_slop_candidates_scoped(
             slop_candidates.push(cand);
         }
     }
-    for cand in detect_s9_scattered_helpers(&ctx.cone) {
+    for cand in detect_s9_scattered_helpers_with_sources(&ctx.cone, Some(&ctx.sources)) {
+        let primary_match = is_in_scope(&cand.primary_file);
+        let secondary_match = cand.secondary_file.as_deref().is_some_and(is_in_scope);
+        let related_match = cand.related_files.iter().any(|f| is_in_scope(f));
+        if primary_match || secondary_match || related_match {
+            slop_candidates.push(cand);
+        }
+    }
+    for cand in detect_s11_repeated_inline_blocks_capped(&ctx.cone, &ctx.sources, s11_max_results) {
         let primary_match = is_in_scope(&cand.primary_file);
         let secondary_match = cand.secondary_file.as_deref().is_some_and(is_in_scope);
         let related_match = cand.related_files.iter().any(|f| is_in_scope(f));
@@ -2400,52 +4142,65 @@ fn collect_slop_candidates_scoped(
 fn collect_base_contract_keys(
     base_ctx: &RepoContext,
     base_aar_cache: &RepoAarCache,
+    rename_map: &HashMap<String, String>,
     is_in_scope: &dyn Fn(&str) -> bool,
 ) -> HashSet<(String, String, String)> {
+    let map_path =
+        |p: &str| -> String { rename_map.get(p).cloned().unwrap_or_else(|| p.to_string()) };
     let mut keys = HashSet::new();
     for dc in detect_drifted_clone_guards(&base_ctx.cone) {
-        if is_in_scope(&dc.unguarded_file) || is_in_scope(&dc.guarded_file) {
-            keys.insert((dc.unguarded_file, dc.unguarded_function, dc.boundary_symbol));
+        let u_mapped = map_path(&dc.unguarded_file);
+        let g_mapped = map_path(&dc.guarded_file);
+        if is_in_scope(&u_mapped)
+            || is_in_scope(&g_mapped)
+            || is_in_scope(&dc.unguarded_file)
+            || is_in_scope(&dc.guarded_file)
+        {
+            keys.insert((u_mapped, dc.unguarded_function, dc.boundary_symbol));
         }
     }
     for a in mine_unawaited_async_calls(&base_ctx.cone) {
-        if is_in_scope(&a.file_path) {
-            keys.insert((a.file_path.clone(), a.function.clone(), a.predicate.clone()));
+        let mapped = map_path(&a.file_path);
+        if is_in_scope(&mapped) || is_in_scope(&a.file_path) {
+            keys.insert((mapped.clone(), a.function.clone(), a.predicate.clone()));
             if let ResolutionVerdict::AbductivelyOpen {
                 boundary_symbol, ..
             } = a.verdict
             {
-                keys.insert((a.file_path, a.function, boundary_symbol));
+                keys.insert((mapped, a.function, boundary_symbol));
             }
         }
     }
     for a in mine_may_belief_outliers(&base_ctx.cone) {
-        if is_in_scope(&a.file_path) {
-            keys.insert((a.file_path.clone(), a.function.clone(), a.predicate.clone()));
+        let mapped = map_path(&a.file_path);
+        if is_in_scope(&mapped) || is_in_scope(&a.file_path) {
+            keys.insert((mapped.clone(), a.function.clone(), a.predicate.clone()));
             if let ResolutionVerdict::AbductivelyOpen {
                 boundary_symbol, ..
             } = a.verdict
             {
-                keys.insert((a.file_path, a.function, boundary_symbol));
+                keys.insert((mapped, a.function, boundary_symbol));
             }
         }
     }
     for ir in base_ctx.cone.files.values() {
-        if !is_in_scope(&ir.file_path) {
+        let mapped = map_path(&ir.file_path);
+        if !is_in_scope(&mapped) && !is_in_scope(&ir.file_path) {
             continue;
         }
         let file_outcomes = base_aar_cache.file_callee_outcomes(ir, &base_ctx.cone);
         for func in &ir.functions {
             for a in resolve_function_assumptions_cached(func, ir, &file_outcomes, base_aar_cache) {
+                let a_mapped = map_path(&a.file_path);
                 match a.verdict {
                     ResolutionVerdict::ProvenViolated { .. } => {
-                        keys.insert((a.file_path, a.function, a.predicate));
+                        keys.insert((a_mapped, a.function, a.predicate));
                     }
                     ResolutionVerdict::AbductivelyOpen {
                         boundary_symbol, ..
                     } => {
-                        keys.insert((a.file_path.clone(), a.function.clone(), a.predicate));
-                        keys.insert((a.file_path, a.function, boundary_symbol));
+                        keys.insert((a_mapped.clone(), a.function.clone(), a.predicate));
+                        keys.insert((a_mapped, a.function, boundary_symbol));
                     }
                     _ => {}
                 }
@@ -2463,10 +4218,17 @@ enum GitStatusEntry {
 }
 
 fn git_diff_name_status(repo_root: &Path, base_rev: &str) -> Result<Vec<GitStatusEntry>, String> {
-    let diff = std::process::Command::new("git")
-        .arg("-C")
-        .arg(repo_root)
-        .args(["diff", "--name-status", "-z", base_rev])
+    let resolved_sha = resolve_git_commit_sha(repo_root, base_rev)?;
+    let diff = git_command(repo_root)
+        .args([
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--name-status",
+            "-z",
+            &resolved_sha,
+            "--",
+        ])
         .output()
         .map_err(|err| format!("failed to run git diff --name-status `{base_rev}`: {err}"))?;
     if !diff.status.success() {
@@ -2480,10 +4242,13 @@ fn git_diff_name_status(repo_root: &Path, base_rev: &str) -> Result<Vec<GitStatu
         .split(|&b| b == 0)
         .filter(|s| !s.is_empty())
         .map(|s| {
-            String::from_utf8_lossy(s)
-                .replace('\\', "/")
-                .trim_start_matches("./")
-                .to_string()
+            let raw = String::from_utf8_lossy(s);
+            let norm = if cfg!(windows) {
+                raw.replace('\\', "/")
+            } else {
+                raw.into_owned()
+            };
+            norm.trim_start_matches("./").to_string()
         })
         .collect();
 
@@ -2520,14 +4285,18 @@ fn git_batch_read_at_rev(
     base_rev: &str,
     paths: &[String],
 ) -> HashMap<String, String> {
-    use std::io::Write as _;
+    use std::io::{BufRead as _, Read as _, Write as _};
     let mut out = HashMap::new();
-    if paths.is_empty() {
+    // Filter out paths containing newlines/NUL so newline-delimited `cat-file --batch`
+    // requests can never desynchronize the response stream.
+    let safe_paths: Vec<&String> = paths
+        .iter()
+        .filter(|p| !p.contains(['\n', '\r', '\0']))
+        .collect();
+    if safe_paths.is_empty() {
         return out;
     }
-    let Ok(mut child) = std::process::Command::new("git")
-        .arg("-C")
-        .arg(repo_root)
+    let Ok(mut child) = git_command(repo_root)
         .args(["cat-file", "--batch"])
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
@@ -2536,36 +4305,66 @@ fn git_batch_read_at_rev(
     else {
         return out;
     };
-    if let Some(mut stdin) = child.stdin.take() {
-        for p in paths {
-            let _ = writeln!(stdin, "{base_rev}:{p}");
+    // Feed stdin on a scoped background thread while streaming stdout concurrently with bounded
+    // memory (skipping oversized blobs without buffering them into RAM).
+    let stdin_pipe = child.stdin.take();
+    let stdout_pipe = child.stdout.take();
+    std::thread::scope(|s| {
+        if let Some(mut stdin) = stdin_pipe {
+            let req_paths = &safe_paths;
+            s.spawn(move || {
+                for p in req_paths {
+                    if writeln!(stdin, "{base_rev}:{p}").is_err() {
+                        break;
+                    }
+                }
+            });
         }
-    }
-    let Ok(output) = child.wait_with_output() else {
-        return out;
-    };
-    let bytes = &output.stdout;
-    let mut pos = 0usize;
-    for path in paths {
-        let Some(nl_rel) = bytes[pos..].iter().position(|&b| b == b'\n') else {
-            break;
-        };
-        let header = String::from_utf8_lossy(&bytes[pos..pos + nl_rel]);
-        pos += nl_rel + 1;
-        let mut hparts = header.split_whitespace();
-        let _sha = hparts.next();
-        let kind = hparts.next().unwrap_or("");
-        if kind == "blob"
-            && let Some(size) = hparts.next().and_then(|s| s.parse::<usize>().ok())
-            && pos + size <= bytes.len()
-        {
-            let slice = &bytes[pos..pos + size];
-            pos = (pos + size + 1).min(bytes.len());
-            if size <= 512_000 && !slice[..slice.len().min(2048)].contains(&0) {
-                out.insert(path.clone(), String::from_utf8_lossy(slice).into_owned());
+        if let Some(stdout) = stdout_pipe {
+            let mut reader = std::io::BufReader::new(stdout);
+            let mut header_buf = Vec::new();
+            for path in &safe_paths {
+                header_buf.clear();
+                let Ok(n) = reader.read_until(b'\n', &mut header_buf) else {
+                    break;
+                };
+                if n == 0 {
+                    break;
+                }
+                let header = String::from_utf8_lossy(&header_buf);
+                let hparts: Vec<&str> = header.split_whitespace().collect();
+                if let [sha, kind, size_str] = hparts.as_slice()
+                    && sha.len() >= 40
+                    && sha.bytes().all(|b| b.is_ascii_hexdigit())
+                    && matches!(*kind, "blob" | "tree" | "commit" | "tag")
+                    && let Ok(size) = size_str.parse::<u64>()
+                {
+                    if *kind == "blob" && size <= MAX_SOURCE_FILE_BYTES as u64 {
+                        let mut body = vec![0u8; size as usize];
+                        if reader.read_exact(&mut body).is_err() {
+                            break;
+                        }
+                        if !body[..body.len().min(2048)].contains(&0) {
+                            out.insert(
+                                (*path).clone(),
+                                String::from_utf8_lossy(&body).into_owned(),
+                            );
+                        }
+                    } else if std::io::copy(&mut reader.by_ref().take(size), &mut std::io::sink())
+                        .is_err()
+                    {
+                        break;
+                    }
+                    // Consume the trailing LF separating batch entries.
+                    let mut lf = [0u8; 1];
+                    if reader.read_exact(&mut lf).is_err() {
+                        break;
+                    }
+                }
             }
         }
-    }
+    });
+    let _ = child.wait();
     out
 }
 
@@ -2582,10 +4381,16 @@ fn build_base_repo_context(
     let t0 = std::time::Instant::now();
     let extra_ignore_set: HashSet<String> = extra_ignores
         .iter()
-        .map(|s| s.trim_matches('/').to_ascii_lowercase())
+        .map(|s| {
+            let norm = s.replace('\\', "/");
+            norm.trim_start_matches("./")
+                .trim_matches('/')
+                .to_ascii_lowercase()
+        })
         .collect();
 
-    let entries = git_diff_name_status(repo_root, base_rev)?;
+    let resolved_sha = resolve_git_commit_sha(repo_root, base_rev)?;
+    let entries = git_diff_name_status(repo_root, &resolved_sha)?;
     let mut remove_from_base: HashSet<String> = HashSet::new();
     let mut fetch_at_base: Vec<String> = Vec::new();
     let mut rename_map: HashMap<String, String> = HashMap::new();
@@ -2611,19 +4416,13 @@ fn build_base_repo_context(
     }
 
     // Also remove untracked working-tree files that did not exist at `base_rev`.
-    if let Ok(untracked) = std::process::Command::new("git")
-        .arg("-C")
-        .arg(repo_root)
-        .args(["ls-files", "--others", "--exclude-standard"])
+    if let Ok(untracked) = git_command(repo_root)
+        .args(["ls-files", "-z", "--others", "--exclude-standard"])
         .output()
         && untracked.status.success()
     {
-        for line in String::from_utf8_lossy(&untracked.stdout)
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty())
-        {
-            remove_from_base.insert(line.replace('\\', "/").trim_start_matches("./").to_string());
+        for p in parse_nul_delimited_paths(&untracked.stdout) {
+            remove_from_base.insert(p);
         }
     }
 
@@ -2639,14 +4438,24 @@ fn build_base_repo_context(
                 .map(|s| s.to_ascii_lowercase());
             let supported = matches!(
                 ext.as_deref(),
-                Some("py" | "pyi" | "ts" | "tsx" | "mts" | "js" | "jsx" | "mjs" | "cjs" | "rs")
+                Some(
+                    "py" | "pyi"
+                        | "ts"
+                        | "tsx"
+                        | "mts"
+                        | "cts"
+                        | "js"
+                        | "jsx"
+                        | "mjs"
+                        | "cjs"
+                        | "rs"
+                )
             );
-            supported
-                && (explicit_targets.contains(rel) || !should_skip_path(rel, &extra_ignore_set))
+            supported && !should_skip_for_targets(rel, &extra_ignore_set, explicit_targets)
         })
         .collect();
 
-    let fetched_blobs = git_batch_read_at_rev(repo_root, base_rev, &eligible_fetch);
+    let fetched_blobs = git_batch_read_at_rev(repo_root, &resolved_sha, &eligible_fetch);
 
     // Clone unchanged files/sources/summaries from `head_ctx`, excluding removed/modified paths.
     let mut files_map = BTreeMap::new();
@@ -2704,7 +4513,10 @@ fn build_base_repo_context(
             func_spans: HashMap::new(),
             class_ctors: HashMap::new(),
             callee_defs: HashMap::new(),
+            method_defs: HashMap::new(),
             functions_indexed,
+            files_skipped_unreadable_or_large: 0,
+            files_failed_parse: 0,
         },
         rename_map,
     ))
@@ -2889,7 +4701,7 @@ pub(crate) fn rollup_s8_by_file_set(
 pub(crate) fn suppress_s8_subsumed_by_s3(
     findings: &mut Vec<Finding>,
     s8_two_file_sites: &S8TwoFileSiteMap,
-    func_spans: &HashMap<(String, String), (usize, usize)>,
+    func_spans: &FuncSpanMap,
 ) {
     let s3_pairs: Vec<(String, usize, usize, String, usize, usize)> = findings
         .iter()
@@ -2897,9 +4709,8 @@ pub(crate) fn suppress_s8_subsumed_by_s3(
         .filter_map(|f| {
             let sf = f.secondary_file.as_ref()?;
             let sfn = f.secondary_function.as_ref()?;
-            let (s_start, s_end) = func_spans
-                .get(&(sf.clone(), sfn.clone()))
-                .copied()
+            let near = f.secondary_line.unwrap_or(1);
+            let (s_start, s_end) = lookup_func_span(func_spans, sf, sfn, near)
                 .or_else(|| f.secondary_line.map(|l| (l, l.saturating_add(120))))?;
             Some((
                 f.file.clone(),
@@ -2938,5 +4749,91 @@ pub(crate) fn suppress_s8_subsumed_by_s3(
             })
         });
         !all_subsumed
+    });
+}
+
+/// Remove emitted `s3-semantic-clone` findings when an emitted `s9-scattered-helper` already
+/// reports the exact same unordered `(file, function)` pair so drifted same-name twins are not
+/// surfaced twice under two rule IDs.
+pub(crate) fn suppress_s3_duplicate_of_s9(findings: &mut Vec<Finding>) {
+    let mut s9_pairs: HashSet<((String, String), (String, String))> = HashSet::new();
+    for f in findings.iter() {
+        if f.kind != "s9-scattered-helper" {
+            continue;
+        }
+        if let (Some(sf), Some(sfn)) = (&f.secondary_file, &f.secondary_function) {
+            let a = (f.file.clone(), f.function.clone());
+            let b = (sf.clone(), sfn.clone());
+            let key = if a <= b { (a, b) } else { (b, a) };
+            s9_pairs.insert(key);
+        }
+    }
+    if s9_pairs.is_empty() {
+        return;
+    }
+    findings.retain(|f| {
+        if f.kind != "s3-semantic-clone" {
+            return true;
+        }
+        if let (Some(sf), Some(sfn)) = (&f.secondary_file, &f.secondary_function) {
+            let a = (f.file.clone(), f.function.clone());
+            let b = (sf.clone(), sfn.clone());
+            let key = if a <= b { (a, b) } else { (b, a) };
+            if s9_pairs.contains(&key) {
+                return false;
+            }
+        }
+        true
+    });
+}
+
+/// Remove emitted `s11-repeated-inline-block` findings when BOTH their primary and secondary
+/// lines already fall inside an emitted `s9-scattered-helper` or `s3-semantic-clone` function
+/// span so the same duplicated block is not reported twice under two rule IDs.
+fn suppress_s11_subsumed_by_func_slop(findings: &mut Vec<Finding>, func_spans: &FuncSpanMap) {
+    let mut covered_spans: Vec<(String, usize, usize)> = Vec::new();
+    for f in findings.iter() {
+        if f.kind != "s9-scattered-helper" && f.kind != "s3-semantic-clone" {
+            continue;
+        }
+        covered_spans.push((f.file.clone(), f.line, f.end_line.max(f.line)));
+        if let (Some(sf), Some(sfn)) = (&f.secondary_file, &f.secondary_function)
+            && let Some((s_start, s_end)) =
+                lookup_func_span(func_spans, sf, sfn, f.secondary_line.unwrap_or(1))
+        {
+            covered_spans.push((sf.clone(), s_start, s_end.max(s_start)));
+        }
+    }
+    if covered_spans.is_empty() {
+        return;
+    }
+    let is_covered = |file: &str, line: usize| -> bool {
+        covered_spans
+            .iter()
+            .any(|(f, s, e)| f == file && line >= *s && line <= *e)
+    };
+    findings.retain(|f| {
+        if f.kind != "s11-repeated-inline-block" {
+            return true;
+        }
+        let prim_cov = is_covered(&f.file, f.line);
+        let sec_cov = f
+            .secondary_file
+            .as_deref()
+            .zip(f.secondary_line)
+            .is_some_and(|(sf, sl)| is_covered(sf, sl));
+        if prim_cov && sec_cov {
+            return false;
+        }
+        // Also drop S11 windows that start on a function definition already covered by S9/S3
+        // at either site (multi-file S9 clusters only record 2 representative files in Finding).
+        let starts_fn_decl = f.proof_fact.contains("(`export function ")
+            || f.proof_fact.contains("(`function ")
+            || f.proof_fact.contains("(`async function ")
+            || f.proof_fact.contains("(`def ")
+            || f.proof_fact.contains("(`async def ")
+            || f.proof_fact.contains("(`fn ")
+            || f.proof_fact.contains("(`pub fn ");
+        !(starts_fn_decl && (prim_cov || sec_cov))
     });
 }

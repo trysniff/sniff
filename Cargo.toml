@@ -9,6 +9,7 @@ description = "Whole-repo structural slop and drift analyzer for TypeScript/Java
 readme = "README.md"
 license = "Apache-2.0"
 repository = "https://github.com/trysniff/sniff"
+homepage = "https://github.com/trysniff/sniff"
 keywords = ["code-analysis", "ai", "slop", "developer-tools"]
 categories = ["command-line-utilities", "development-tools"]
 
@@ -37,7 +38,6 @@ path = "src/main.rs"
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }
-dotenvy = "0.15"
 ignore = "0.4"
 oxc_allocator = "0.13"
 oxc_ast = "0.13"
@@ -45,7 +45,7 @@ oxc_parser = "0.13"
 oxc_span = "0.13"
 oxc_syntax = "0.13"
 proc-macro2 = { version = "1.0.106", features = ["span-locations"] }
-reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls-native-roots"] }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls-native-roots", "rustls-tls-webpki-roots"] }
 rustpython-ast = { version = "0.4", features = ["visitor"] }
 rustpython-parser = "0.4"
 serde = { version = "1", features = ["derive"] }
@@ -55,3 +55,7 @@ toml = "0.8"
 
 [dev-dependencies]
 tempfile = "3"
+
+[profile.release]
+strip = "symbols"
+lto = "thin"
