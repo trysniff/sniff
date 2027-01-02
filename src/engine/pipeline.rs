@@ -118,6 +118,9 @@ pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
     if opts.budget_usd.is_some_and(|b| !b.is_finite() || b < 0.0) {
         return Err("invalid --budget-usd: must be a finite non-negative number".to_string());
     }
+    if !opts.offline && opts.max_queries == 0 {
+        return Err("invalid --max-queries: must be at least 1 in online mode".to_string());
+    }
     if !opts.target_path.exists() {
         return Err(format!(
             "target path does not exist: {}",
@@ -1201,7 +1204,7 @@ pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
             Vec::new()
         };
         let drifted_only: Vec<OracleQuery> = drifted_queries.into_iter().map(|(q, _)| q).collect();
-        let all_bug_q = select_balanced_bugs(
+        let (all_bug_q, unscheduled_sat_bugs) = select_balanced_bugs(
             [
                 sentinel_queries,
                 async_queries,
@@ -1254,7 +1257,9 @@ pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
             all_bug_q.len(),
             all_slop_q.len(),
         );
-        let selected_bugs: Vec<OracleQuery> = all_bug_q.into_iter().take(bug_limit).collect();
+        let mut bug_q_iter = all_bug_q.into_iter();
+        let selected_bugs: Vec<OracleQuery> = bug_q_iter.by_ref().take(bug_limit).collect();
+        let overflow_bugs: Vec<OracleQuery> = bug_q_iter.collect();
         let selected_slop: Vec<SlopOracleQuery> = all_slop_q.into_iter().take(slop_limit).collect();
 
         // Check zero/tiny budget upfront before hitting network.
@@ -1293,6 +1298,18 @@ pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
             });
             *next_id += 1;
         };
+
+        // Preserve any deterministic SAT witnesses that exceeded `--max-queries` rather than
+        // silently dropping them.
+        for overflow_q in overflow_bugs.into_iter().chain(unscheduled_sat_bugs) {
+            emit_sat_fallback(
+                overflow_q,
+                "max-queries limit reached",
+                &mut findings,
+                &mut next_id,
+                &mut stats.sat_proven,
+            );
+        }
 
         let semantic_requested = opts.semantic
             && matches!(opts.check, CheckMode::All | CheckMode::Slop)
@@ -1694,10 +1711,8 @@ pub fn run_doctor(
     match oracle_res {
         Ok(cfg) => {
             let safe_ep = super::oracle::redact_url_for_display(&cfg.endpoint);
-            println!(
-                "[ok] oracle: configured (model=`{}`, endpoint=`{}`)",
-                cfg.model, safe_ep
-            );
+            let safe_model = super::report::strip_terminal_controls(&cfg.model);
+            println!("[ok] oracle: configured (model=`{safe_model}`, endpoint=`{safe_ep}`)");
             Ok(0)
         }
         Err(_) => {
@@ -1967,10 +1982,13 @@ pub(crate) fn write_file_safely_with_mode(
     {
         use std::io::Write as _;
         if let Err(e) = f.write_all(content).and_then(|_| f.flush()) {
+            drop(f);
             let _ = std::fs::remove_file(&tmp_path);
             return Err(format!("failed to write `{}`: {e}", path.display()));
         }
     }
+    // Release the file handle before renaming/deleting so Windows never hits sharing violations.
+    drop(f);
     if let Ok(meta) = std::fs::symlink_metadata(path)
         && meta.file_type().is_symlink()
     {
@@ -2299,7 +2317,10 @@ fn allocate_query_budgets(
     }
 }
 
-fn select_balanced_bugs(buckets: [Vec<OracleQuery>; 7], limit: usize) -> Vec<OracleQuery> {
+fn select_balanced_bugs(
+    buckets: [Vec<OracleQuery>; 7],
+    limit: usize,
+) -> (Vec<OracleQuery>, Vec<OracleQuery>) {
     // Buckets:
     //   0: SentinelSlice (-1 -> slice, online two-tier)
     //   1: D2 async
@@ -2328,7 +2349,8 @@ fn select_balanced_bugs(buckets: [Vec<OracleQuery>; 7], limit: usize) -> Vec<Ora
             break;
         }
     }
-    out
+    let [rem_sat, ..] = iters;
+    (out, rem_sat.collect())
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -3289,6 +3311,25 @@ fn resolve_scope(
     Ok(Some(selected))
 }
 
+/// Build a hardened `git` command targeting `repo_root` that disables repo-local command
+/// execution hooks (`core.fsmonitor`, `diff.external`, `protocol.ext.allow`, pager).
+fn git_command(repo_root: &Path) -> std::process::Command {
+    let mut cmd = std::process::Command::new("git");
+    cmd.args([
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.pager=cat",
+        "-c",
+        "diff.external=",
+        "-c",
+        "protocol.ext.allow=never",
+    ])
+    .arg("-C")
+    .arg(repo_root);
+    cmd
+}
+
 /// Validate a user-supplied git revision string and resolve it to its canonical commit SHA.
 /// Rejects leading `-` and control characters (preventing git option injection and `cat-file`
 /// stdin injection), and passes `--end-of-options` to `git rev-parse`.
@@ -3303,9 +3344,7 @@ fn resolve_git_commit_sha(repo_root: &Path, raw_rev: &str) -> Result<String, Str
         ));
     }
     let spec = format!("{trimmed}^{{commit}}");
-    let verify = std::process::Command::new("git")
-        .arg("-C")
-        .arg(repo_root)
+    let verify = git_command(repo_root)
         .args([
             "rev-parse",
             "--verify",
@@ -3349,11 +3388,11 @@ fn parse_nul_delimited_paths(stdout: &[u8]) -> impl Iterator<Item = String> + '_
 fn git_changed_files(repo_root: &Path, base_rev: &str) -> Result<HashSet<String>, String> {
     let resolved_sha = resolve_git_commit_sha(repo_root, base_rev)?;
 
-    let diff = std::process::Command::new("git")
-        .arg("-C")
-        .arg(repo_root)
+    let diff = git_command(repo_root)
         .args([
             "diff",
+            "--no-ext-diff",
+            "--no-textconv",
             "--name-only",
             "-z",
             "--diff-filter=ACMRT",
@@ -3370,9 +3409,7 @@ fn git_changed_files(repo_root: &Path, base_rev: &str) -> Result<HashSet<String>
     }
     let mut changed: HashSet<String> = parse_nul_delimited_paths(&diff.stdout).collect();
 
-    if let Ok(untracked) = std::process::Command::new("git")
-        .arg("-C")
-        .arg(repo_root)
+    if let Ok(untracked) = git_command(repo_root)
         .args(["ls-files", "-z", "--others", "--exclude-standard"])
         .output()
         && untracked.status.success()
@@ -4166,10 +4203,16 @@ enum GitStatusEntry {
 
 fn git_diff_name_status(repo_root: &Path, base_rev: &str) -> Result<Vec<GitStatusEntry>, String> {
     let resolved_sha = resolve_git_commit_sha(repo_root, base_rev)?;
-    let diff = std::process::Command::new("git")
-        .arg("-C")
-        .arg(repo_root)
-        .args(["diff", "--name-status", "-z", &resolved_sha, "--"])
+    let diff = git_command(repo_root)
+        .args([
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--name-status",
+            "-z",
+            &resolved_sha,
+            "--",
+        ])
         .output()
         .map_err(|err| format!("failed to run git diff --name-status `{base_rev}`: {err}"))?;
     if !diff.status.success() {
@@ -4237,9 +4280,7 @@ fn git_batch_read_at_rev(
     if safe_paths.is_empty() {
         return out;
     }
-    let Ok(mut child) = std::process::Command::new("git")
-        .arg("-C")
-        .arg(repo_root)
+    let Ok(mut child) = git_command(repo_root)
         .args(["cat-file", "--batch"])
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
@@ -4359,9 +4400,7 @@ fn build_base_repo_context(
     }
 
     // Also remove untracked working-tree files that did not exist at `base_rev`.
-    if let Ok(untracked) = std::process::Command::new("git")
-        .arg("-C")
-        .arg(repo_root)
+    if let Ok(untracked) = git_command(repo_root)
         .args(["ls-files", "-z", "--others", "--exclude-standard"])
         .output()
         && untracked.status.success()

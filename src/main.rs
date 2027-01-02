@@ -25,7 +25,7 @@ fn main() {
     match handle.join() {
         Ok(Ok(code)) => std::process::exit(code),
         Ok(Err(e)) => {
-            eprintln!("Fatal error: {}", e);
+            eprintln!("Fatal error: {}", cli::sanitize_terminal_error(&e));
             std::process::exit(2);
         }
         Err(_) => {

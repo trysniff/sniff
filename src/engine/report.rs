@@ -555,10 +555,36 @@ fn md_table_code(text: &str) -> String {
     md_inline_code_inner(text, true)
 }
 
+fn push_html_code_content(out: &mut String, inner: &str) {
+    out.push_str("<code>");
+    for ch in inner.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '\\' => out.push_str("&#92;"),
+            '|' => out.push_str("&#124;"),
+            '`' => out.push_str("&#96;"),
+            '[' => out.push_str("&#91;"),
+            ']' => out.push_str("&#93;"),
+            '*' => out.push_str("&#42;"),
+            '_' => out.push_str("&#95;"),
+            '~' => out.push_str("&#126;"),
+            _ => out.push(ch),
+        }
+    }
+    out.push_str("</code>");
+}
+
 fn md_inline_code_inner(text: &str, escape_pipe: bool) -> String {
-    let mut clean = strip_terminal_controls(text);
-    if escape_pipe {
-        clean = clean.replace('|', "\\|");
+    let clean = strip_terminal_controls(text);
+    if clean.is_empty() {
+        return "<code></code>".to_string();
+    }
+    if clean.contains('<') || clean.contains('>') || (escape_pipe && clean.contains('|')) {
+        let mut out = String::with_capacity(clean.len() + 16);
+        push_html_code_content(&mut out, &clean);
+        return out;
     }
     let mut max_run = 0usize;
     let mut cur = 0usize;
@@ -601,8 +627,13 @@ fn sanitize_md_prose_inner(text: &str, in_table_cell: bool) -> String {
     let push_escaped_prose = |out: &mut String, seg: &str| {
         for ch in seg.chars() {
             match ch {
+                '\\' => out.push_str("\\\\"),
+                '`' => out.push_str("\\`"),
                 '<' => out.push_str("&lt;"),
                 '>' => out.push_str("&gt;"),
+                '[' => out.push_str("\\["),
+                ']' => out.push_str("\\]"),
+                '!' => out.push_str("\\!"),
                 '|' if in_table_cell => out.push_str("\\|"),
                 _ => out.push(ch),
             }
@@ -618,24 +649,7 @@ fn sanitize_md_prose_inner(text: &str, in_table_cell: bool) -> String {
         {
             inner = &inner[1..inner.len() - 1];
         }
-        out.push_str("<code>");
-        for ch in inner.chars() {
-            match ch {
-                '&' => out.push_str("&amp;"),
-                '<' => out.push_str("&lt;"),
-                '>' => out.push_str("&gt;"),
-                '\\' => out.push_str("&#92;"),
-                '|' => out.push_str("&#124;"),
-                '`' => out.push_str("&#96;"),
-                '[' => out.push_str("&#91;"),
-                ']' => out.push_str("&#93;"),
-                '*' => out.push_str("&#42;"),
-                '_' => out.push_str("&#95;"),
-                '~' => out.push_str("&#126;"),
-                _ => out.push(ch),
-            }
-        }
-        out.push_str("</code>");
+        push_html_code_content(out, inner);
     };
 
     while i < n {
@@ -890,6 +904,39 @@ mod tests {
         assert!(
             md.contains("Skipped files:** 2 parse error(s), 3 unreadable/generated/oversized"),
             "skipped file telemetry must be rendered in Markdown: {md}"
+        );
+
+        // `md_inline_code` handles empty input and HTML tags without raw breakout.
+        assert_eq!(md_inline_code(""), "<code></code>");
+        let code_breakout = md_inline_code("a</details><script>x</script>");
+        assert!(!code_breakout.contains("</details>"));
+        assert!(!code_breakout.contains("<script>"));
+        assert!(code_breakout.starts_with("<code>") && code_breakout.ends_with("</code>"));
+
+        // `sanitize_md_prose` escapes Markdown links, image beacons, and backslash-escape bypasses.
+        let link_escaped =
+            sanitize_md_prose("See [click](https://evil.example) and ![x](https://evil/p.png)");
+        assert!(link_escaped.contains("\\[click\\](https://evil.example)"));
+        assert!(link_escaped.contains("\\!\\[x\\](https://evil/p.png)"));
+        let bs_bypass = sanitize_md_prose(r"See \[click\](https://evil.example)");
+        assert!(
+            bs_bypass.contains(r"\\\[click\\\](https://evil.example)"),
+            "preceding backslash must not unescape brackets: {bs_bypass}"
+        );
+        let cell_pipe_bypass = sanitize_table_cell(r"foo\|bar", 64);
+        assert_eq!(
+            cell_pipe_bypass, r"foo\\\|bar",
+            "preceding backslash must not unescape table pipe: {cell_pipe_bypass}"
+        );
+        let backtick_parity = sanitize_md_prose(r"\`a` ![x](https://evil.example/p.png) `");
+        assert!(
+            backtick_parity.starts_with(r"\\\`a"),
+            "escaped backtick in prose must stay escaped after backslash escaping: {backtick_parity}"
+        );
+        let backtick_link = sanitize_md_prose(r"\`a` [click](https://evil.example) `");
+        assert!(
+            backtick_link.starts_with(r"\\\`a"),
+            "escaped backtick must not flip link code-span parity: {backtick_link}"
         );
     }
 }

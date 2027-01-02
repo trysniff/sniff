@@ -826,7 +826,11 @@ def build_sniff_subprocess_env(base_env: dict[str, str], *, use_offline: bool) -
         ep = run_env["SNIFF_ENDPOINT"].strip().rstrip("/")
         if ep in (DEFAULT_OPENAI_ENDPOINT, "https://api.openai.com/v1"):
             run_env["SNIFF_MODEL"] = DEFAULT_OPENAI_MODEL
-        elif ep in (DEFAULT_ORACLE_ENDPOINT, "https://api.deepseek.com/v1"):
+        elif ep in (
+            DEFAULT_ORACLE_ENDPOINT,
+            "https://api.deepseek.com/chat/completions",
+            "https://api.deepseek.com/v1",
+        ):
             run_env["SNIFF_MODEL"] = DEFAULT_ORACLE_MODEL
         else:
             raise ValueError(
@@ -834,6 +838,18 @@ def build_sniff_subprocess_env(base_env: dict[str, str], *, use_offline: bool) -
                 "repository's sniff.config.toml cannot select an arbitrary model."
             )
     return run_env
+
+
+def parse_bool_input(name: str, raw: str, *, default: bool = False) -> bool:
+    """Strictly parse a GitHub Action boolean input (`true` or `false`, case-insensitive)."""
+    cleaned = raw.strip().lower()
+    if not cleaned:
+        return default
+    if cleaned == "true":
+        return True
+    if cleaned == "false":
+        return False
+    raise ValueError(f"Invalid boolean value {raw!r} for '{name}' (expected 'true' or 'false').")
 
 
 def main() -> int:
@@ -849,7 +865,18 @@ def main() -> int:
     binary = os.environ.get("SNIFF_ACTION_BINARY", "sniff").strip()
     explicit_since = os.environ.get("SNIFF_ACTION_SINCE", "")
     check_mode = os.environ.get("SNIFF_ACTION_CHECK", "slop").strip() or "slop"
-    offline_in = os.environ.get("SNIFF_ACTION_OFFLINE", "false").strip().lower() == "true"
+    try:
+        offline_in = parse_bool_input(
+            "offline", os.environ.get("SNIFF_ACTION_OFFLINE", ""), default=False
+        )
+        fail_on_findings = parse_bool_input(
+            "fail_on_findings",
+            os.environ.get("SNIFF_ACTION_FAIL_ON_FINDINGS", ""),
+            default=False,
+        )
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
     api_key = os.environ.get("SNIFF_API_KEY", "").strip()
     max_queries = os.environ.get("SNIFF_ACTION_MAX_QUERIES", "24").strip() or "24"
     budget_usd = os.environ.get("SNIFF_ACTION_BUDGET_USD", "0.10").strip()
@@ -859,7 +886,6 @@ def main() -> int:
     except ValueError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 2
-    fail_on_findings = os.environ.get("SNIFF_ACTION_FAIL_ON_FINDINGS", "false").strip().lower() == "true"
     event_name = os.environ.get("GITHUB_EVENT_NAME", "")
     github_ref = os.environ.get("GITHUB_REF", "")
     repo_slug = os.environ.get("GITHUB_REPOSITORY", "")

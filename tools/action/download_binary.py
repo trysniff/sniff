@@ -175,26 +175,35 @@ def build_candidate_base_urls(server_url: str, repo: str, tag: str) -> list[str]
     return urls
 
 
-def verify_build_attestation(archive_path: Path, repo: str, *, require: bool = False) -> None:
+def verify_build_attestation(
+    archive_path: Path,
+    repo: str,
+    *,
+    tag: str | None = None,
+    require: bool = False,
+) -> None:
     """Optionally verify GitHub SLSA build provenance attestation via `gh attestation verify`."""
     gh = shutil.which("gh")
     if not gh:
         if require:
             raise ValueError("gh CLI is required for build attestation verification but was not found")
         return
+    cmd = [
+        gh,
+        "attestation",
+        "verify",
+        str(archive_path),
+        "--repo",
+        repo,
+        "--signer-workflow",
+        f"{repo}/.github/workflows/release.yml",
+        "--deny-self-hosted-runners",
+    ]
+    if tag:
+        cmd.extend(["--source-ref", f"refs/tags/{tag}"])
     try:
         proc = subprocess.run(
-            [
-                gh,
-                "attestation",
-                "verify",
-                str(archive_path),
-                "--repo",
-                repo,
-                "--signer-workflow",
-                f"{repo}/.github/workflows/release.yml",
-                "--deny-self-hosted-runners",
-            ],
+            cmd,
             capture_output=True,
             text=True,
             timeout=60,
@@ -307,7 +316,7 @@ def main() -> int:
         archive_path.write_bytes(archive_bytes)
         try:
             if verify_att:
-                verify_build_attestation(archive_path, repo, require=require_att)
+                verify_build_attestation(archive_path, repo, tag=tag, require=require_att)
             dest_bin = args.dest_dir / exe_name
             verify_and_extract(archive_path, archive_name, sums_text, exe_name, dest_bin)
         except ValueError as exc:
