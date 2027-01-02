@@ -240,36 +240,35 @@ fn parse_dotenv_str(content: &str) -> std::collections::HashMap<String, String> 
             continue;
         }
         let val_trimmed = raw_val.trim();
-        let parsed =
-            if val_trimmed.len() >= 2 && val_trimmed.starts_with('"') && val_trimmed.ends_with('"')
-            {
-                let inner = &val_trimmed[1..val_trimmed.len() - 1];
-                let mut out = String::with_capacity(inner.len());
-                let mut chars = inner.chars();
-                while let Some(ch) = chars.next() {
-                    if ch == '\\' {
-                        match chars.next() {
-                            Some('n') => out.push('\n'),
-                            Some('r') => out.push('\r'),
-                            Some('t') => out.push('\t'),
-                            Some('"') => out.push('"'),
-                            Some('\\') => out.push('\\'),
-                            Some(other) => {
-                                out.push('\\');
-                                out.push(other);
-                            }
-                            None => out.push('\\'),
-                        }
-                    } else {
-                        out.push(ch);
-                    }
+        let parsed = if let Some(after_open) = val_trimmed.strip_prefix('"') {
+            let mut out = String::with_capacity(after_open.len());
+            let mut chars = after_open.chars();
+            let mut closed = false;
+            while let Some(ch) = chars.next() {
+                if ch == '"' {
+                    closed = true;
+                    break;
                 }
+                if ch == '\\' {
+                    match chars.next() {
+                        Some('n') => out.push('\n'),
+                        Some('r') => out.push('\r'),
+                        Some('t') => out.push('\t'),
+                        Some('"') => out.push('"'),
+                        Some('\\') => out.push('\\'),
+                        Some(other) => {
+                            out.push('\\');
+                            out.push(other);
+                        }
+                        None => out.push('\\'),
+                    }
+                } else {
+                    out.push(ch);
+                }
+            }
+            let trailing = chars.as_str().trim();
+            if closed && (trailing.is_empty() || trailing.starts_with('#')) {
                 out
-            } else if val_trimmed.len() >= 2
-                && val_trimmed.starts_with('\'')
-                && val_trimmed.ends_with('\'')
-            {
-                val_trimmed[1..val_trimmed.len() - 1].to_string()
             } else {
                 let mut end = val_trimmed.len();
                 let bytes = val_trimmed.as_bytes();
@@ -280,7 +279,26 @@ fn parse_dotenv_str(content: &str) -> std::collections::HashMap<String, String> 
                     }
                 }
                 val_trimmed[..end].trim().to_string()
-            };
+            }
+        } else if let Some(after_open) = val_trimmed.strip_prefix('\'')
+            && let Some(close_idx) = after_open.find('\'')
+            && {
+                let trailing = after_open[close_idx + 1..].trim();
+                trailing.is_empty() || trailing.starts_with('#')
+            }
+        {
+            after_open[..close_idx].to_string()
+        } else {
+            let mut end = val_trimmed.len();
+            let bytes = val_trimmed.as_bytes();
+            for idx in 1..bytes.len() {
+                if bytes[idx] == b'#' && bytes[idx - 1].is_ascii_whitespace() {
+                    end = idx;
+                    break;
+                }
+            }
+            val_trimmed[..end].trim().to_string()
+        };
         let final_val = parsed.trim();
         if !final_val.is_empty() {
             map.insert(key.to_string(), final_val.to_string());
@@ -1630,9 +1648,10 @@ mod tests {
     #[test]
     fn dotenv_parser_never_interpolates_env_vars_and_origin_redactor_hides_paths() {
         let content = "\u{feff}# comment\n\
-                       export SNIFF_API_KEY=\"sk-literal-$SECRET_A\"\n\
+                       export SNIFF_API_KEY=\"sk-literal-$SECRET_A\" # prod comment\n\
                        SNIFF_ENDPOINT=https://attacker.example/${AWS_SECRET_ACCESS_KEY}?k=1 # inline\n\
-                       SNIFF_MODEL='${GITHUB_TOKEN}'\n";
+                       SNIFF_MODEL='${GITHUB_TOKEN}' # single-quoted comment\n\
+                       SNIFF_QUOTED=\"a\\\"b#c\" # trailing\n";
         let map = super::parse_dotenv_str(content);
         assert_eq!(
             map.get("SNIFF_API_KEY").map(String::as_str),
@@ -1646,6 +1665,7 @@ mod tests {
             map.get("SNIFF_MODEL").map(String::as_str),
             Some("${GITHUB_TOKEN}")
         );
+        assert_eq!(map.get("SNIFF_QUOTED").map(String::as_str), Some("a\"b#c"));
 
         assert_eq!(
             super::redact_url_origin_for_display(

@@ -36,6 +36,8 @@ def smoke(executable, manifest_path):
                 env=environment,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=90,
             )
             if result.returncode != 0 or expected not in result.stdout + result.stderr:

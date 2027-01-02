@@ -2285,6 +2285,18 @@ fn ts_bind_pattern_unknown(
     pat: &oxc_ast::ast::BindingPattern<'_>,
     scope: &mut HashMap<String, Option<ConstVal>>,
 ) {
+    ts_bind_pattern_unknown_depth(pat, scope, 0);
+}
+
+fn ts_bind_pattern_unknown_depth(
+    pat: &oxc_ast::ast::BindingPattern<'_>,
+    scope: &mut HashMap<String, Option<ConstVal>>,
+    depth: u16,
+) {
+    if depth >= MAX_S2_AST_DEPTH {
+        return;
+    }
+    let next = depth + 1;
     use oxc_ast::ast::BindingPatternKind;
     match &pat.kind {
         BindingPatternKind::BindingIdentifier(id) => {
@@ -2292,22 +2304,22 @@ fn ts_bind_pattern_unknown(
         }
         BindingPatternKind::ObjectPattern(obj) => {
             for prop in &obj.properties {
-                ts_bind_pattern_unknown(&prop.value, scope);
+                ts_bind_pattern_unknown_depth(&prop.value, scope, next);
             }
             if let Some(rest) = &obj.rest {
-                ts_bind_pattern_unknown(&rest.argument, scope);
+                ts_bind_pattern_unknown_depth(&rest.argument, scope, next);
             }
         }
         BindingPatternKind::ArrayPattern(arr) => {
             for el in arr.elements.iter().flatten() {
-                ts_bind_pattern_unknown(el, scope);
+                ts_bind_pattern_unknown_depth(el, scope, next);
             }
             if let Some(rest) = &arr.rest {
-                ts_bind_pattern_unknown(&rest.argument, scope);
+                ts_bind_pattern_unknown_depth(&rest.argument, scope, next);
             }
         }
         BindingPatternKind::AssignmentPattern(ap) => {
-            ts_bind_pattern_unknown(&ap.left, scope);
+            ts_bind_pattern_unknown_depth(&ap.left, scope, next);
         }
     }
 }
@@ -2428,6 +2440,18 @@ fn ts_collect_hoisted_vars_in_stmts(
     stmts: &[oxc_ast::ast::Statement<'_>],
     scope: &mut HashMap<String, Option<ConstVal>>,
 ) {
+    ts_collect_hoisted_vars_in_stmts_depth(stmts, scope, 0);
+}
+
+fn ts_collect_hoisted_vars_in_stmts_depth(
+    stmts: &[oxc_ast::ast::Statement<'_>],
+    scope: &mut HashMap<String, Option<ConstVal>>,
+    depth: u16,
+) {
+    if depth >= MAX_S2_AST_DEPTH {
+        return;
+    }
+    let next = depth + 1;
     use oxc_ast::ast::{
         Declaration, ExportDefaultDeclarationKind, Statement, VariableDeclarationKind,
     };
@@ -2465,11 +2489,17 @@ fn ts_collect_hoisted_vars_in_stmts(
                     scope.insert(id.name.to_string(), None);
                 }
             }
-            Statement::BlockStatement(b) => ts_collect_hoisted_vars_in_stmts(&b.body, scope),
+            Statement::BlockStatement(b) => {
+                ts_collect_hoisted_vars_in_stmts_depth(&b.body, scope, next)
+            }
             Statement::IfStatement(i) => {
-                ts_collect_hoisted_vars_in_stmts(std::slice::from_ref(&i.consequent), scope);
+                ts_collect_hoisted_vars_in_stmts_depth(
+                    std::slice::from_ref(&i.consequent),
+                    scope,
+                    next,
+                );
                 if let Some(alt) = &i.alternate {
-                    ts_collect_hoisted_vars_in_stmts(std::slice::from_ref(alt), scope);
+                    ts_collect_hoisted_vars_in_stmts_depth(std::slice::from_ref(alt), scope, next);
                 }
             }
             Statement::ForStatement(f) => {
@@ -2480,7 +2510,7 @@ fn ts_collect_hoisted_vars_in_stmts(
                         ts_bind_pattern_unknown(&d.id, scope);
                     }
                 }
-                ts_collect_hoisted_vars_in_stmts(std::slice::from_ref(&f.body), scope);
+                ts_collect_hoisted_vars_in_stmts_depth(std::slice::from_ref(&f.body), scope, next);
             }
             Statement::ForInStatement(f) => {
                 if let oxc_ast::ast::ForStatementLeft::VariableDeclaration(vd) = &f.left
@@ -2490,7 +2520,7 @@ fn ts_collect_hoisted_vars_in_stmts(
                         ts_bind_pattern_unknown(&d.id, scope);
                     }
                 }
-                ts_collect_hoisted_vars_in_stmts(std::slice::from_ref(&f.body), scope);
+                ts_collect_hoisted_vars_in_stmts_depth(std::slice::from_ref(&f.body), scope, next);
             }
             Statement::ForOfStatement(f) => {
                 if let oxc_ast::ast::ForStatementLeft::VariableDeclaration(vd) = &f.left
@@ -2500,33 +2530,33 @@ fn ts_collect_hoisted_vars_in_stmts(
                         ts_bind_pattern_unknown(&d.id, scope);
                     }
                 }
-                ts_collect_hoisted_vars_in_stmts(std::slice::from_ref(&f.body), scope);
+                ts_collect_hoisted_vars_in_stmts_depth(std::slice::from_ref(&f.body), scope, next);
             }
             Statement::WhileStatement(w) => {
-                ts_collect_hoisted_vars_in_stmts(std::slice::from_ref(&w.body), scope)
+                ts_collect_hoisted_vars_in_stmts_depth(std::slice::from_ref(&w.body), scope, next)
             }
             Statement::DoWhileStatement(w) => {
-                ts_collect_hoisted_vars_in_stmts(std::slice::from_ref(&w.body), scope)
+                ts_collect_hoisted_vars_in_stmts_depth(std::slice::from_ref(&w.body), scope, next)
             }
             Statement::WithStatement(w) => {
-                ts_collect_hoisted_vars_in_stmts(std::slice::from_ref(&w.body), scope)
+                ts_collect_hoisted_vars_in_stmts_depth(std::slice::from_ref(&w.body), scope, next)
             }
             Statement::TryStatement(t) => {
-                ts_collect_hoisted_vars_in_stmts(&t.block.body, scope);
+                ts_collect_hoisted_vars_in_stmts_depth(&t.block.body, scope, next);
                 if let Some(h) = &t.handler {
-                    ts_collect_hoisted_vars_in_stmts(&h.body.body, scope);
+                    ts_collect_hoisted_vars_in_stmts_depth(&h.body.body, scope, next);
                 }
                 if let Some(f) = &t.finalizer {
-                    ts_collect_hoisted_vars_in_stmts(&f.body, scope);
+                    ts_collect_hoisted_vars_in_stmts_depth(&f.body, scope, next);
                 }
             }
             Statement::SwitchStatement(sw) => {
                 for c in &sw.cases {
-                    ts_collect_hoisted_vars_in_stmts(&c.consequent, scope);
+                    ts_collect_hoisted_vars_in_stmts_depth(&c.consequent, scope, next);
                 }
             }
             Statement::LabeledStatement(l) => {
-                ts_collect_hoisted_vars_in_stmts(std::slice::from_ref(&l.body), scope)
+                ts_collect_hoisted_vars_in_stmts_depth(std::slice::from_ref(&l.body), scope, next)
             }
             _ => {}
         }
@@ -2647,6 +2677,33 @@ impl<'ast> oxc_ast::Visit<'ast> for JsS2CallInspector<'_> {
         }
         self.depth += 1;
         oxc_ast::visit::walk::walk_expression(self, it);
+        self.depth -= 1;
+    }
+
+    fn visit_assignment_target(&mut self, it: &oxc_ast::ast::AssignmentTarget<'ast>) {
+        if self.depth >= MAX_S2_AST_DEPTH {
+            return;
+        }
+        self.depth += 1;
+        oxc_ast::visit::walk::walk_assignment_target(self, it);
+        self.depth -= 1;
+    }
+
+    fn visit_binding_pattern(&mut self, it: &oxc_ast::ast::BindingPattern<'ast>) {
+        if self.depth >= MAX_S2_AST_DEPTH {
+            return;
+        }
+        self.depth += 1;
+        oxc_ast::visit::walk::walk_binding_pattern(self, it);
+        self.depth -= 1;
+    }
+
+    fn visit_ts_type(&mut self, it: &oxc_ast::ast::TSType<'ast>) {
+        if self.depth >= MAX_S2_AST_DEPTH {
+            return;
+        }
+        self.depth += 1;
+        oxc_ast::visit::walk::walk_ts_type(self, it);
         self.depth -= 1;
     }
 
@@ -2957,24 +3014,48 @@ fn unwrap_rs_s2_expr(mut expr: &syn::Expr) -> &syn::Expr {
 }
 
 fn rs_bind_pat_unknown(pat: &syn::Pat, scope: &mut HashMap<String, Option<ConstVal>>) {
+    rs_bind_pat_unknown_depth(pat, scope, 0);
+}
+
+fn rs_bind_pat_unknown_depth(
+    pat: &syn::Pat,
+    scope: &mut HashMap<String, Option<ConstVal>>,
+    depth: u16,
+) {
+    if depth >= MAX_S2_AST_DEPTH {
+        return;
+    }
+    let next = depth + 1;
     match pat {
         syn::Pat::Ident(pi) => {
             scope.insert(pi.ident.to_string(), None);
             if let Some((_, sub)) = &pi.subpat {
-                rs_bind_pat_unknown(sub, scope);
+                rs_bind_pat_unknown_depth(sub, scope, next);
             }
         }
-        syn::Pat::Type(pt) => rs_bind_pat_unknown(&pt.pat, scope),
-        syn::Pat::Reference(pr) => rs_bind_pat_unknown(&pr.pat, scope),
-        syn::Pat::Paren(pp) => rs_bind_pat_unknown(&pp.pat, scope),
-        syn::Pat::Tuple(pt) => pt.elems.iter().for_each(|p| rs_bind_pat_unknown(p, scope)),
-        syn::Pat::Slice(ps) => ps.elems.iter().for_each(|p| rs_bind_pat_unknown(p, scope)),
-        syn::Pat::TupleStruct(pt) => pt.elems.iter().for_each(|p| rs_bind_pat_unknown(p, scope)),
+        syn::Pat::Type(pt) => rs_bind_pat_unknown_depth(&pt.pat, scope, next),
+        syn::Pat::Reference(pr) => rs_bind_pat_unknown_depth(&pr.pat, scope, next),
+        syn::Pat::Paren(pp) => rs_bind_pat_unknown_depth(&pp.pat, scope, next),
+        syn::Pat::Tuple(pt) => pt
+            .elems
+            .iter()
+            .for_each(|p| rs_bind_pat_unknown_depth(p, scope, next)),
+        syn::Pat::Slice(ps) => ps
+            .elems
+            .iter()
+            .for_each(|p| rs_bind_pat_unknown_depth(p, scope, next)),
+        syn::Pat::TupleStruct(pt) => pt
+            .elems
+            .iter()
+            .for_each(|p| rs_bind_pat_unknown_depth(p, scope, next)),
         syn::Pat::Struct(ps) => ps
             .fields
             .iter()
-            .for_each(|f| rs_bind_pat_unknown(&f.pat, scope)),
-        syn::Pat::Or(po) => po.cases.iter().for_each(|p| rs_bind_pat_unknown(p, scope)),
+            .for_each(|f| rs_bind_pat_unknown_depth(&f.pat, scope, next)),
+        syn::Pat::Or(po) => po
+            .cases
+            .iter()
+            .for_each(|p| rs_bind_pat_unknown_depth(p, scope, next)),
         _ => {}
     }
 }
@@ -2998,8 +3079,21 @@ fn rs_bind_generics_unknown(
 }
 
 fn rs_collect_use_tree(tree: &syn::UseTree, scope: &mut RsScope, shadowed: &mut HashSet<String>) {
+    rs_collect_use_tree_depth(tree, scope, shadowed, 0);
+}
+
+fn rs_collect_use_tree_depth(
+    tree: &syn::UseTree,
+    scope: &mut RsScope,
+    shadowed: &mut HashSet<String>,
+    depth: u16,
+) {
+    if depth >= MAX_S2_AST_DEPTH {
+        return;
+    }
+    let next = depth + 1;
     match tree {
-        syn::UseTree::Path(p) => rs_collect_use_tree(&p.tree, scope, shadowed),
+        syn::UseTree::Path(p) => rs_collect_use_tree_depth(&p.tree, scope, shadowed, next),
         syn::UseTree::Name(n) => {
             let name = n.ident.to_string();
             scope.items.insert(name.clone(), None);
@@ -3015,7 +3109,7 @@ fn rs_collect_use_tree(tree: &syn::UseTree, scope: &mut RsScope, shadowed: &mut 
         }
         syn::UseTree::Group(g) => {
             for item in &g.items {
-                rs_collect_use_tree(item, scope, shadowed);
+                rs_collect_use_tree_depth(item, scope, shadowed, next);
             }
         }
     }
@@ -3174,6 +3268,10 @@ impl RsS2CallInspector<'_> {
     }
 
     fn visit_rs_cond_expr(&mut self, expr: &syn::Expr) {
+        if self.depth >= MAX_S2_AST_DEPTH {
+            return;
+        }
+        self.depth += 1;
         use syn::visit::Visit;
         match unwrap_rs_s2_expr(expr) {
             syn::Expr::Binary(b) if matches!(b.op, syn::BinOp::And(_)) => {
@@ -3188,6 +3286,7 @@ impl RsS2CallInspector<'_> {
             }
             other => self.visit_expr(other),
         }
+        self.depth -= 1;
     }
 
     fn scan_macro_tokens(&mut self, stream: proc_macro2::TokenStream, depth: usize) {
@@ -3328,6 +3427,10 @@ impl<'ast> syn::visit::Visit<'ast> for RsS2CallInspector<'_> {
     }
 
     fn visit_item_mod(&mut self, node: &'ast syn::ItemMod) {
+        if self.depth >= MAX_S2_AST_DEPTH {
+            return;
+        }
+        self.depth += 1;
         // Inline `mod sub { ... }` starts a fresh Rust namespace and does not inherit parent items.
         let saved_scopes = std::mem::take(&mut self.scopes);
         let saved_barrier = self.fn_barrier;
@@ -3339,6 +3442,7 @@ impl<'ast> syn::visit::Visit<'ast> for RsS2CallInspector<'_> {
         syn::visit::visit_item_mod(self, node);
         self.scopes = saved_scopes;
         self.fn_barrier = saved_barrier;
+        self.depth -= 1;
     }
 
     fn visit_expr(&mut self, node: &'ast syn::Expr) {
@@ -3347,6 +3451,24 @@ impl<'ast> syn::visit::Visit<'ast> for RsS2CallInspector<'_> {
         }
         self.depth += 1;
         syn::visit::visit_expr(self, node);
+        self.depth -= 1;
+    }
+
+    fn visit_pat(&mut self, node: &'ast syn::Pat) {
+        if self.depth >= MAX_S2_AST_DEPTH {
+            return;
+        }
+        self.depth += 1;
+        syn::visit::visit_pat(self, node);
+        self.depth -= 1;
+    }
+
+    fn visit_type(&mut self, node: &'ast syn::Type) {
+        if self.depth >= MAX_S2_AST_DEPTH {
+            return;
+        }
+        self.depth += 1;
+        syn::visit::visit_type(self, node);
         self.depth -= 1;
     }
 

@@ -390,6 +390,15 @@ impl Visitor for PyKnowledgeCollector<'_> {
         self.depth -= 1;
     }
 
+    fn visit_pattern(&mut self, node: rustpython_ast::Pattern) {
+        if self.depth >= MAX_LOWER_DEPTH {
+            return;
+        }
+        self.depth += 1;
+        self.generic_visit_pattern(node);
+        self.depth -= 1;
+    }
+
     fn visit_expr_list(&mut self, node: rustpython_ast::ExprList) {
         self.record_str_elts(&node.elts, node.range);
         self.generic_visit_expr_list(node);
@@ -581,8 +590,17 @@ fn refine_py_const_map_keys(stmts: &[Stmt], const_map_keys: &mut HashMap<String,
             shadowed: &'a HashSet<String>,
             globals: &'a HashSet<String>,
             map: &'a mut HashMap<String, Vec<String>>,
+            depth: u16,
         }
         impl rustpython_ast::Visitor for ExprMutScanner<'_> {
+            fn visit_expr(&mut self, node: Expr) {
+                if self.depth >= MAX_LOWER_DEPTH {
+                    return;
+                }
+                self.depth += 1;
+                self.generic_visit_expr(node);
+                self.depth -= 1;
+            }
             fn visit_expr_lambda(&mut self, node: rustpython_ast::ExprLambda) {
                 // Default argument expressions evaluate in the enclosing scope; only the body
                 // runs inside the deferred lambda scope.
@@ -670,6 +688,7 @@ fn refine_py_const_map_keys(stmts: &[Stmt], const_map_keys: &mut HashMap<String,
             shadowed,
             globals,
             map,
+            depth: 0,
         };
         rustpython_ast::Visitor::visit_expr(&mut scanner, expr.clone());
     }
@@ -683,6 +702,33 @@ fn refine_py_const_map_keys(stmts: &[Stmt], const_map_keys: &mut HashMap<String,
         globals: &HashSet<String>,
         map: &mut HashMap<String, Vec<String>>,
     ) {
+        handle_assign_target_depth(
+            target,
+            rhs,
+            in_lexical_scope,
+            allow_literal_merge,
+            shadowed,
+            globals,
+            map,
+            0,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_assign_target_depth(
+        target: &Expr,
+        rhs: Option<&Expr>,
+        in_lexical_scope: bool,
+        allow_literal_merge: bool,
+        shadowed: &HashSet<String>,
+        globals: &HashSet<String>,
+        map: &mut HashMap<String, Vec<String>>,
+        depth: u16,
+    ) {
+        if depth >= MAX_LOWER_DEPTH {
+            return;
+        }
+        let next = depth + 1;
         match target {
             Expr::Subscript(sub) => {
                 if let Expr::Name(n) = sub.value.as_ref() {
@@ -717,7 +763,7 @@ fn refine_py_const_map_keys(stmts: &[Stmt], const_map_keys: &mut HashMap<String,
             }
             Expr::Tuple(t) => {
                 for elt in &t.elts {
-                    handle_assign_target(
+                    handle_assign_target_depth(
                         elt,
                         None,
                         in_lexical_scope,
@@ -725,12 +771,13 @@ fn refine_py_const_map_keys(stmts: &[Stmt], const_map_keys: &mut HashMap<String,
                         shadowed,
                         globals,
                         map,
+                        next,
                     );
                 }
             }
             Expr::List(l) => {
                 for elt in &l.elts {
-                    handle_assign_target(
+                    handle_assign_target_depth(
                         elt,
                         None,
                         in_lexical_scope,
@@ -738,11 +785,12 @@ fn refine_py_const_map_keys(stmts: &[Stmt], const_map_keys: &mut HashMap<String,
                         shadowed,
                         globals,
                         map,
+                        next,
                     );
                 }
             }
             Expr::Starred(s) => {
-                handle_assign_target(
+                handle_assign_target_depth(
                     &s.value,
                     None,
                     in_lexical_scope,
@@ -750,6 +798,7 @@ fn refine_py_const_map_keys(stmts: &[Stmt], const_map_keys: &mut HashMap<String,
                     shadowed,
                     globals,
                     map,
+                    next,
                 );
             }
             _ => {}
@@ -763,6 +812,20 @@ fn refine_py_const_map_keys(stmts: &[Stmt], const_map_keys: &mut HashMap<String,
         globals: &HashSet<String>,
         map: &mut HashMap<String, Vec<String>>,
     ) {
+        handle_delete_target_depth(target, in_lexical_scope, shadowed, globals, map, 0);
+    }
+
+    fn handle_delete_target_depth(
+        target: &Expr,
+        in_lexical_scope: bool,
+        shadowed: &HashSet<String>,
+        globals: &HashSet<String>,
+        map: &mut HashMap<String, Vec<String>>,
+        depth: u16,
+    ) {
+        if depth >= MAX_LOWER_DEPTH {
+            return;
+        }
         match target {
             Expr::Subscript(sub) => {
                 if let Expr::Name(n) = sub.value.as_ref()
@@ -779,12 +842,26 @@ fn refine_py_const_map_keys(stmts: &[Stmt], const_map_keys: &mut HashMap<String,
             }
             Expr::Tuple(t) => {
                 for elt in &t.elts {
-                    handle_delete_target(elt, in_lexical_scope, shadowed, globals, map);
+                    handle_delete_target_depth(
+                        elt,
+                        in_lexical_scope,
+                        shadowed,
+                        globals,
+                        map,
+                        depth + 1,
+                    );
                 }
             }
             Expr::List(l) => {
                 for elt in &l.elts {
-                    handle_delete_target(elt, in_lexical_scope, shadowed, globals, map);
+                    handle_delete_target_depth(
+                        elt,
+                        in_lexical_scope,
+                        shadowed,
+                        globals,
+                        map,
+                        depth + 1,
+                    );
                 }
             }
             _ => {}
@@ -798,10 +875,12 @@ fn refine_py_const_map_keys(stmts: &[Stmt], const_map_keys: &mut HashMap<String,
         shadowed: &HashSet<String>,
         globals: &HashSet<String>,
         map: &mut HashMap<String, Vec<String>>,
+        depth: u16,
     ) {
-        if map.is_empty() {
+        if map.is_empty() || depth >= MAX_LOWER_DEPTH {
             return;
         }
+        let next = depth + 1;
         for stmt in stmts {
             match stmt {
                 Stmt::Assign(a) => {
@@ -925,6 +1004,7 @@ fn refine_py_const_map_keys(stmts: &[Stmt], const_map_keys: &mut HashMap<String,
                         shadowed,
                         globals,
                         map,
+                        next,
                     );
                     scan_stmts(
                         &i.orelse,
@@ -933,6 +1013,7 @@ fn refine_py_const_map_keys(stmts: &[Stmt], const_map_keys: &mut HashMap<String,
                         shadowed,
                         globals,
                         map,
+                        next,
                     );
                 }
                 Stmt::Try(t) => {
@@ -943,6 +1024,7 @@ fn refine_py_const_map_keys(stmts: &[Stmt], const_map_keys: &mut HashMap<String,
                         shadowed,
                         globals,
                         map,
+                        next,
                     );
                     for h in &t.handlers {
                         let rustpython_ast::ExceptHandler::ExceptHandler(eh) = h;
@@ -953,6 +1035,7 @@ fn refine_py_const_map_keys(stmts: &[Stmt], const_map_keys: &mut HashMap<String,
                             shadowed,
                             globals,
                             map,
+                            next,
                         );
                     }
                     scan_stmts(
@@ -962,6 +1045,7 @@ fn refine_py_const_map_keys(stmts: &[Stmt], const_map_keys: &mut HashMap<String,
                         shadowed,
                         globals,
                         map,
+                        next,
                     );
                     scan_stmts(
                         &t.finalbody,
@@ -970,6 +1054,7 @@ fn refine_py_const_map_keys(stmts: &[Stmt], const_map_keys: &mut HashMap<String,
                         shadowed,
                         globals,
                         map,
+                        next,
                     );
                 }
                 Stmt::TryStar(t) => {
@@ -980,6 +1065,7 @@ fn refine_py_const_map_keys(stmts: &[Stmt], const_map_keys: &mut HashMap<String,
                         shadowed,
                         globals,
                         map,
+                        next,
                     );
                     for h in &t.handlers {
                         let rustpython_ast::ExceptHandler::ExceptHandler(eh) = h;
@@ -990,6 +1076,7 @@ fn refine_py_const_map_keys(stmts: &[Stmt], const_map_keys: &mut HashMap<String,
                             shadowed,
                             globals,
                             map,
+                            next,
                         );
                     }
                     scan_stmts(
@@ -999,6 +1086,7 @@ fn refine_py_const_map_keys(stmts: &[Stmt], const_map_keys: &mut HashMap<String,
                         shadowed,
                         globals,
                         map,
+                        next,
                     );
                     scan_stmts(
                         &t.finalbody,
@@ -1007,6 +1095,7 @@ fn refine_py_const_map_keys(stmts: &[Stmt], const_map_keys: &mut HashMap<String,
                         shadowed,
                         globals,
                         map,
+                        next,
                     );
                 }
                 Stmt::With(w) => {
@@ -1038,6 +1127,7 @@ fn refine_py_const_map_keys(stmts: &[Stmt], const_map_keys: &mut HashMap<String,
                         shadowed,
                         globals,
                         map,
+                        next,
                     );
                 }
                 Stmt::AsyncWith(w) => {
@@ -1069,6 +1159,7 @@ fn refine_py_const_map_keys(stmts: &[Stmt], const_map_keys: &mut HashMap<String,
                         shadowed,
                         globals,
                         map,
+                        next,
                     );
                 }
                 Stmt::Match(m) => {
@@ -1098,6 +1189,7 @@ fn refine_py_const_map_keys(stmts: &[Stmt], const_map_keys: &mut HashMap<String,
                             shadowed,
                             globals,
                             map,
+                            next,
                         );
                     }
                 }
@@ -1121,8 +1213,24 @@ fn refine_py_const_map_keys(stmts: &[Stmt], const_map_keys: &mut HashMap<String,
                         globals,
                         map,
                     );
-                    scan_stmts(&f.body, in_lexical_scope, false, shadowed, globals, map);
-                    scan_stmts(&f.orelse, in_lexical_scope, false, shadowed, globals, map);
+                    scan_stmts(
+                        &f.body,
+                        in_lexical_scope,
+                        false,
+                        shadowed,
+                        globals,
+                        map,
+                        next,
+                    );
+                    scan_stmts(
+                        &f.orelse,
+                        in_lexical_scope,
+                        false,
+                        shadowed,
+                        globals,
+                        map,
+                        next,
+                    );
                 }
                 Stmt::AsyncFor(f) => {
                     scan_expr_for_mutations(
@@ -1142,8 +1250,24 @@ fn refine_py_const_map_keys(stmts: &[Stmt], const_map_keys: &mut HashMap<String,
                         globals,
                         map,
                     );
-                    scan_stmts(&f.body, in_lexical_scope, false, shadowed, globals, map);
-                    scan_stmts(&f.orelse, in_lexical_scope, false, shadowed, globals, map);
+                    scan_stmts(
+                        &f.body,
+                        in_lexical_scope,
+                        false,
+                        shadowed,
+                        globals,
+                        map,
+                        next,
+                    );
+                    scan_stmts(
+                        &f.orelse,
+                        in_lexical_scope,
+                        false,
+                        shadowed,
+                        globals,
+                        map,
+                        next,
+                    );
                 }
                 Stmt::While(w) => {
                     scan_expr_for_mutations(
@@ -1154,8 +1278,24 @@ fn refine_py_const_map_keys(stmts: &[Stmt], const_map_keys: &mut HashMap<String,
                         globals,
                         map,
                     );
-                    scan_stmts(&w.body, in_lexical_scope, false, shadowed, globals, map);
-                    scan_stmts(&w.orelse, in_lexical_scope, false, shadowed, globals, map);
+                    scan_stmts(
+                        &w.body,
+                        in_lexical_scope,
+                        false,
+                        shadowed,
+                        globals,
+                        map,
+                        next,
+                    );
+                    scan_stmts(
+                        &w.orelse,
+                        in_lexical_scope,
+                        false,
+                        shadowed,
+                        globals,
+                        map,
+                        next,
+                    );
                 }
                 Stmt::Import(imp) => {
                     for alias in &imp.names {
@@ -1277,7 +1417,15 @@ fn refine_py_const_map_keys(stmts: &[Stmt], const_map_keys: &mut HashMap<String,
                     for g in &child_globals {
                         child_shadowed.remove(g);
                     }
-                    scan_stmts(&f.body, true, false, &child_shadowed, &child_globals, map);
+                    scan_stmts(
+                        &f.body,
+                        true,
+                        false,
+                        &child_shadowed,
+                        &child_globals,
+                        map,
+                        next,
+                    );
                 }
                 Stmt::AsyncFunctionDef(f) => {
                     for dec in &f.decorator_list {
@@ -1321,7 +1469,15 @@ fn refine_py_const_map_keys(stmts: &[Stmt], const_map_keys: &mut HashMap<String,
                     for g in &child_globals {
                         child_shadowed.remove(g);
                     }
-                    scan_stmts(&f.body, true, false, &child_shadowed, &child_globals, map);
+                    scan_stmts(
+                        &f.body,
+                        true,
+                        false,
+                        &child_shadowed,
+                        &child_globals,
+                        map,
+                        next,
+                    );
                 }
                 Stmt::ClassDef(cls) => {
                     for dec in &cls.decorator_list {
@@ -1356,7 +1512,7 @@ fn refine_py_const_map_keys(stmts: &[Stmt], const_map_keys: &mut HashMap<String,
                     }
                     let mut child_globals = HashSet::new();
                     collect_global_names(&cls.body, &mut child_globals);
-                    scan_stmts(&cls.body, true, false, shadowed, &child_globals, map);
+                    scan_stmts(&cls.body, true, false, shadowed, &child_globals, map, next);
                 }
                 _ => {}
             }
@@ -1364,7 +1520,7 @@ fn refine_py_const_map_keys(stmts: &[Stmt], const_map_keys: &mut HashMap<String,
     }
 
     let empty = HashSet::new();
-    scan_stmts(stmts, false, true, &empty, &empty, const_map_keys);
+    scan_stmts(stmts, false, true, &empty, &empty, const_map_keys, 0);
 }
 
 fn extract_py_literal_strings(
@@ -1525,6 +1681,46 @@ fn lower_py_function(
     is_async: bool,
     out: &mut Vec<RvsdgFunction>,
 ) {
+    lower_py_function_with_depth(
+        file_path,
+        starts,
+        module_consts,
+        const_map_keys,
+        literal_aliases,
+        class_literal_attrs,
+        owner_class,
+        name,
+        args,
+        body,
+        range,
+        is_exported,
+        is_async,
+        0,
+        out,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn lower_py_function_with_depth(
+    file_path: &str,
+    starts: &[usize],
+    module_consts: &HashMap<String, ConstVal>,
+    const_map_keys: &HashMap<String, Vec<String>>,
+    literal_aliases: &HashMap<String, Vec<String>>,
+    class_literal_attrs: &HashMap<String, Vec<String>>,
+    owner_class: Option<&str>,
+    name: &str,
+    args: &rustpython_ast::Arguments,
+    body: &[Stmt],
+    range: rustpython_ast::text_size::TextRange,
+    is_exported: bool,
+    is_async: bool,
+    initial_depth: u16,
+    out: &mut Vec<RvsdgFunction>,
+) {
+    if initial_depth >= MAX_LOWER_DEPTH {
+        return;
+    }
     let start_line = offset_to_line(starts, u32::from(range.start()) as usize);
     let end_line = offset_to_line(starts, u32::from(range.end()) as usize);
     let qual_name = match owner_class {
@@ -1611,7 +1807,7 @@ fn lower_py_function(
         in_keyerror_try: false,
         in_raw_keyerror_try: false,
         global_or_nonlocal_vars: HashSet::new(),
-        depth: 0,
+        depth: initial_depth,
     };
     ctx.lower_stmts(body, &mut env);
     let final_eff = ctx.effect;
@@ -2311,7 +2507,7 @@ impl PyLowerCtx<'_> {
                 );
                 env.insert(f.name.to_string(), closure_node);
                 let mut sub = Vec::new();
-                lower_py_function(
+                lower_py_function_with_depth(
                     self.file_path,
                     self.starts,
                     self.module_consts,
@@ -2325,6 +2521,7 @@ impl PyLowerCtx<'_> {
                     f.range,
                     false,
                     false,
+                    self.depth,
                     &mut sub,
                 );
                 self.nested_out.extend(sub);
@@ -2340,7 +2537,7 @@ impl PyLowerCtx<'_> {
                 );
                 env.insert(f.name.to_string(), closure_node);
                 let mut sub = Vec::new();
-                lower_py_function(
+                lower_py_function_with_depth(
                     self.file_path,
                     self.starts,
                     self.module_consts,
@@ -2354,6 +2551,7 @@ impl PyLowerCtx<'_> {
                     f.range,
                     false,
                     true,
+                    self.depth,
                     &mut sub,
                 );
                 self.nested_out.extend(sub);
@@ -3994,8 +4192,33 @@ fn collect_py_mutated_collections(
     struct MutCollector<'a> {
         candidates: &'a HashSet<String>,
         mutated: std::collections::BTreeSet<String>,
+        depth: u16,
     }
     impl rustpython_ast::Visitor for MutCollector<'_> {
+        fn visit_stmt(&mut self, node: Stmt) {
+            if self.depth >= MAX_LOWER_DEPTH {
+                return;
+            }
+            self.depth += 1;
+            self.generic_visit_stmt(node);
+            self.depth -= 1;
+        }
+        fn visit_expr(&mut self, node: Expr) {
+            if self.depth >= MAX_LOWER_DEPTH {
+                return;
+            }
+            self.depth += 1;
+            self.generic_visit_expr(node);
+            self.depth -= 1;
+        }
+        fn visit_pattern(&mut self, node: rustpython_ast::Pattern) {
+            if self.depth >= MAX_LOWER_DEPTH {
+                return;
+            }
+            self.depth += 1;
+            self.generic_visit_pattern(node);
+            self.depth -= 1;
+        }
         fn visit_expr_call(&mut self, node: rustpython_ast::ExprCall) {
             let callee_name = match node.func.as_ref() {
                 Expr::Name(n) => n.id.as_str(),
@@ -4043,6 +4266,7 @@ fn collect_py_mutated_collections(
     let mut collector = MutCollector {
         candidates,
         mutated: std::collections::BTreeSet::new(),
+        depth: 0,
     };
     for s in stmts {
         rustpython_ast::Visitor::visit_stmt(&mut collector, s.clone());
@@ -4055,22 +4279,44 @@ fn collect_py_assigned_names(
     candidates: &HashSet<String>,
     out: &mut HashSet<String>,
 ) {
-    fn record_target(target: &Expr, candidates: &HashSet<String>, out: &mut HashSet<String>) {
+    collect_py_assigned_names_depth(stmts, candidates, out, 0);
+}
+
+fn collect_py_assigned_names_depth(
+    stmts: &[Stmt],
+    candidates: &HashSet<String>,
+    out: &mut HashSet<String>,
+    depth: u16,
+) {
+    if depth >= MAX_LOWER_DEPTH {
+        return;
+    }
+    let next = depth + 1;
+    fn record_target(
+        target: &Expr,
+        candidates: &HashSet<String>,
+        out: &mut HashSet<String>,
+        depth: u16,
+    ) {
+        if depth >= MAX_LOWER_DEPTH {
+            return;
+        }
+        let next = depth + 1;
         match target {
             Expr::Name(n) if candidates.contains(n.id.as_str()) => {
                 out.insert(n.id.to_string());
             }
             Expr::Tuple(t) => {
                 for elt in &t.elts {
-                    record_target(elt, candidates, out);
+                    record_target(elt, candidates, out, next);
                 }
             }
             Expr::List(l) => {
                 for elt in &l.elts {
-                    record_target(elt, candidates, out);
+                    record_target(elt, candidates, out, next);
                 }
             }
-            Expr::Starred(s) => record_target(&s.value, candidates, out),
+            Expr::Starred(s) => record_target(&s.value, candidates, out, next),
             _ => {}
         }
     }
@@ -4078,44 +4324,44 @@ fn collect_py_assigned_names(
         match s {
             Stmt::Assign(a) => {
                 for t in &a.targets {
-                    record_target(t, candidates, out);
+                    record_target(t, candidates, out, next);
                 }
             }
             Stmt::AnnAssign(a) if a.value.is_some() => {
-                record_target(&a.target, candidates, out);
+                record_target(&a.target, candidates, out, next);
             }
             Stmt::AugAssign(a) => {
-                record_target(&a.target, candidates, out);
+                record_target(&a.target, candidates, out, next);
             }
             Stmt::If(i) => {
-                collect_py_assigned_names(&i.body, candidates, out);
-                collect_py_assigned_names(&i.orelse, candidates, out);
+                collect_py_assigned_names_depth(&i.body, candidates, out, next);
+                collect_py_assigned_names_depth(&i.orelse, candidates, out, next);
             }
             Stmt::For(f) => {
-                record_target(&f.target, candidates, out);
-                collect_py_assigned_names(&f.body, candidates, out);
-                collect_py_assigned_names(&f.orelse, candidates, out);
+                record_target(&f.target, candidates, out, next);
+                collect_py_assigned_names_depth(&f.body, candidates, out, next);
+                collect_py_assigned_names_depth(&f.orelse, candidates, out, next);
             }
             Stmt::AsyncFor(f) => {
-                record_target(&f.target, candidates, out);
-                collect_py_assigned_names(&f.body, candidates, out);
-                collect_py_assigned_names(&f.orelse, candidates, out);
+                record_target(&f.target, candidates, out, next);
+                collect_py_assigned_names_depth(&f.body, candidates, out, next);
+                collect_py_assigned_names_depth(&f.orelse, candidates, out, next);
             }
             Stmt::While(w) => {
-                collect_py_assigned_names(&w.body, candidates, out);
-                collect_py_assigned_names(&w.orelse, candidates, out);
+                collect_py_assigned_names_depth(&w.body, candidates, out, next);
+                collect_py_assigned_names_depth(&w.orelse, candidates, out, next);
             }
             Stmt::Try(t) => {
-                collect_py_assigned_names(&t.body, candidates, out);
-                collect_py_assigned_names(&t.orelse, candidates, out);
-                collect_py_assigned_names(&t.finalbody, candidates, out);
+                collect_py_assigned_names_depth(&t.body, candidates, out, next);
+                collect_py_assigned_names_depth(&t.orelse, candidates, out, next);
+                collect_py_assigned_names_depth(&t.finalbody, candidates, out, next);
                 for h in &t.handlers {
                     let rustpython_ast::ExceptHandler::ExceptHandler(eh) = h;
-                    collect_py_assigned_names(&eh.body, candidates, out);
+                    collect_py_assigned_names_depth(&eh.body, candidates, out, next);
                 }
             }
-            Stmt::With(w) => collect_py_assigned_names(&w.body, candidates, out),
-            Stmt::AsyncWith(w) => collect_py_assigned_names(&w.body, candidates, out),
+            Stmt::With(w) => collect_py_assigned_names_depth(&w.body, candidates, out, next),
+            Stmt::AsyncWith(w) => collect_py_assigned_names_depth(&w.body, candidates, out, next),
             _ => {}
         }
     }
@@ -4128,8 +4374,33 @@ fn collect_py_captured_env_nodes(
     struct NameCollector<'a> {
         env: &'a HashMap<String, NodeId>,
         found: std::collections::BTreeMap<String, NodeId>,
+        depth: u16,
     }
     impl rustpython_ast::Visitor for NameCollector<'_> {
+        fn visit_stmt(&mut self, node: Stmt) {
+            if self.depth >= MAX_LOWER_DEPTH {
+                return;
+            }
+            self.depth += 1;
+            self.generic_visit_stmt(node);
+            self.depth -= 1;
+        }
+        fn visit_expr(&mut self, node: Expr) {
+            if self.depth >= MAX_LOWER_DEPTH {
+                return;
+            }
+            self.depth += 1;
+            self.generic_visit_expr(node);
+            self.depth -= 1;
+        }
+        fn visit_pattern(&mut self, node: rustpython_ast::Pattern) {
+            if self.depth >= MAX_LOWER_DEPTH {
+                return;
+            }
+            self.depth += 1;
+            self.generic_visit_pattern(node);
+            self.depth -= 1;
+        }
         fn visit_expr_name(&mut self, node: rustpython_ast::ExprName) {
             if let Some(&id) = self.env.get(node.id.as_str()) {
                 self.found.insert(node.id.to_string(), id);
@@ -4139,6 +4410,7 @@ fn collect_py_captured_env_nodes(
     let mut collector = NameCollector {
         env,
         found: std::collections::BTreeMap::new(),
+        depth: 0,
     };
     for s in stmts {
         rustpython_ast::Visitor::visit_stmt(&mut collector, s.clone());
@@ -4147,11 +4419,17 @@ fn collect_py_captured_env_nodes(
 }
 
 fn py_expr_ident(expr: &Expr) -> Option<String> {
-    match expr {
-        Expr::Name(n) => Some(n.id.to_string()),
-        Expr::Attribute(a) => py_expr_ident(&a.value).map(|b| format!("{b}.{}", a.attr)),
-        _ => None,
+    fn rec(expr: &Expr, depth: u16) -> Option<String> {
+        if depth >= MAX_LOWER_DEPTH {
+            return None;
+        }
+        match expr {
+            Expr::Name(n) => Some(n.id.to_string()),
+            Expr::Attribute(a) => rec(&a.value, depth + 1).map(|b| format!("{b}.{}", a.attr)),
+            _ => None,
+        }
     }
+    rec(expr, 0)
 }
 
 fn map_py_binop(op: Operator) -> BinOp {

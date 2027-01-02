@@ -273,6 +273,33 @@ impl<'a> Visit<'a> for TsKnowledgeCollector<'_> {
         self.depth -= 1;
     }
 
+    fn visit_assignment_target(&mut self, target: &AssignmentTarget<'a>) {
+        if self.depth >= MAX_LOWER_DEPTH {
+            return;
+        }
+        self.depth += 1;
+        walk::walk_assignment_target(self, target);
+        self.depth -= 1;
+    }
+
+    fn visit_binding_pattern(&mut self, pat: &oxc_ast::ast::BindingPattern<'a>) {
+        if self.depth >= MAX_LOWER_DEPTH {
+            return;
+        }
+        self.depth += 1;
+        walk::walk_binding_pattern(self, pat);
+        self.depth -= 1;
+    }
+
+    fn visit_ts_type(&mut self, ty: &TSType<'a>) {
+        if self.depth >= MAX_LOWER_DEPTH {
+            return;
+        }
+        self.depth += 1;
+        walk::walk_ts_type(self, ty);
+        self.depth -= 1;
+    }
+
     fn visit_array_expression(&mut self, expr: &ArrayExpression<'a>) {
         if (3..=25).contains(&expr.elements.len()) {
             let mut vals = std::collections::BTreeSet::<String>::new();
@@ -747,6 +774,44 @@ fn lower_ts_function(
     is_async: bool,
     out: &mut Vec<RvsdgFunction>,
 ) {
+    lower_ts_function_with_depth(
+        file_path,
+        language,
+        starts,
+        module_consts,
+        owner_class,
+        name,
+        params,
+        body,
+        is_expression_body,
+        span,
+        is_exported,
+        is_async,
+        0,
+        out,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn lower_ts_function_with_depth(
+    file_path: &str,
+    language: &str,
+    starts: &[usize],
+    module_consts: &HashMap<String, ConstVal>,
+    owner_class: Option<&str>,
+    name: &str,
+    params: &FormalParameters<'_>,
+    body: &FunctionBody<'_>,
+    is_expression_body: bool,
+    span: oxc_span::Span,
+    is_exported: bool,
+    is_async: bool,
+    initial_depth: u16,
+    out: &mut Vec<RvsdgFunction>,
+) {
+    if initial_depth >= MAX_LOWER_DEPTH {
+        return;
+    }
     let start_line = offset_to_line(starts, span.start as usize);
     let end_line = offset_to_line(starts, span.end as usize);
     let qual_name = match owner_class {
@@ -822,7 +887,7 @@ fn lower_ts_function(
         language,
         owner_prefix,
         break_targets: Vec::new(),
-        depth: 0,
+        depth: initial_depth,
     };
     // Bind destructured parameter patterns (`({ children, fallback })`) into `env` so
     // they resolve as real parameters instead of falling through as unbound/null.
@@ -1646,7 +1711,7 @@ impl TsLowerCtx<'_> {
                             env.insert(id.name.to_string(), closure);
                         }
                         let mut sub = Vec::new();
-                        lower_ts_function(
+                        lower_ts_function_with_depth(
                             self.file_path,
                             self.language,
                             self.starts,
@@ -1659,6 +1724,7 @@ impl TsLowerCtx<'_> {
                             f.span,
                             false,
                             f.r#async,
+                            self.depth,
                             &mut sub,
                         );
                         self.nested_out.extend(sub);
@@ -2024,13 +2090,7 @@ impl TsLowerCtx<'_> {
                             &self.path_conds,
                         );
                     }
-                    UnaryOperator::UnaryPlus => {
-                        return self.func.push_node(
-                            RvsdgOp::Unknown("unary_plus".into()),
-                            line,
-                            &self.path_conds,
-                        );
-                    }
+                    UnaryOperator::UnaryPlus => UnOp::UnaryPlus,
                 };
                 self.func
                     .push_node(RvsdgOp::Unary { op, arg }, line, &self.path_conds)
@@ -2796,6 +2856,21 @@ impl TsLowerCtx<'_> {
     }
 
     fn bind_assign_target(
+        &mut self,
+        target: &AssignmentTarget<'_>,
+        rhs: NodeId,
+        line: usize,
+        env: &mut HashMap<String, NodeId>,
+    ) {
+        if self.depth >= MAX_LOWER_DEPTH {
+            return;
+        }
+        self.depth += 1;
+        self.bind_assign_target_inner(target, rhs, line, env);
+        self.depth -= 1;
+    }
+
+    fn bind_assign_target_inner(
         &mut self,
         target: &AssignmentTarget<'_>,
         rhs: NodeId,
@@ -3729,13 +3804,54 @@ fn collect_ts_read_idents(stmts: &[Statement<'_>], out: &mut std::collections::B
     use oxc_ast::Visit;
     struct ReadFinder<'a> {
         out: &'a mut std::collections::BTreeSet<String>,
+        depth: u16,
     }
     impl<'a> Visit<'a> for ReadFinder<'_> {
+        fn visit_statement(&mut self, stmt: &Statement<'a>) {
+            if self.depth >= MAX_LOWER_DEPTH {
+                return;
+            }
+            self.depth += 1;
+            walk::walk_statement(self, stmt);
+            self.depth -= 1;
+        }
+        fn visit_expression(&mut self, expr: &Expression<'a>) {
+            if self.depth >= MAX_LOWER_DEPTH {
+                return;
+            }
+            self.depth += 1;
+            walk::walk_expression(self, expr);
+            self.depth -= 1;
+        }
+        fn visit_assignment_target(&mut self, target: &AssignmentTarget<'a>) {
+            if self.depth >= MAX_LOWER_DEPTH {
+                return;
+            }
+            self.depth += 1;
+            walk::walk_assignment_target(self, target);
+            self.depth -= 1;
+        }
+        fn visit_binding_pattern(&mut self, pat: &oxc_ast::ast::BindingPattern<'a>) {
+            if self.depth >= MAX_LOWER_DEPTH {
+                return;
+            }
+            self.depth += 1;
+            walk::walk_binding_pattern(self, pat);
+            self.depth -= 1;
+        }
+        fn visit_ts_type(&mut self, ty: &TSType<'a>) {
+            if self.depth >= MAX_LOWER_DEPTH {
+                return;
+            }
+            self.depth += 1;
+            walk::walk_ts_type(self, ty);
+            self.depth -= 1;
+        }
         fn visit_identifier_reference(&mut self, id: &oxc_ast::ast::IdentifierReference<'a>) {
             self.out.insert(id.name.to_string());
         }
     }
-    let mut finder = ReadFinder { out };
+    let mut finder = ReadFinder { out, depth: 0 };
     for s in stmts {
         finder.visit_statement(s);
     }
@@ -3748,14 +3864,45 @@ fn collect_ts_assigned_idents_in_expr(
     use oxc_ast::Visit;
     struct AssignExprFinder<'a> {
         out: &'a mut std::collections::BTreeSet<String>,
+        depth: u16,
     }
     impl<'a> Visit<'a> for AssignExprFinder<'_> {
+        fn visit_statement(&mut self, stmt: &Statement<'a>) {
+            if self.depth >= MAX_LOWER_DEPTH {
+                return;
+            }
+            self.depth += 1;
+            walk::walk_statement(self, stmt);
+            self.depth -= 1;
+        }
+        fn visit_expression(&mut self, expr: &Expression<'a>) {
+            if self.depth >= MAX_LOWER_DEPTH {
+                return;
+            }
+            self.depth += 1;
+            walk::walk_expression(self, expr);
+            self.depth -= 1;
+        }
         fn visit_assignment_target(&mut self, target: &AssignmentTarget<'a>) {
+            if self.depth >= MAX_LOWER_DEPTH {
+                return;
+            }
+            self.depth += 1;
             if let AssignmentTarget::AssignmentTargetIdentifier(id) = target {
                 self.out.insert(id.name.to_string());
             }
             oxc_ast::visit::walk::walk_assignment_target(self, target);
+            self.depth -= 1;
         }
+        fn visit_binding_pattern(&mut self, pat: &oxc_ast::ast::BindingPattern<'a>) {
+            if self.depth >= MAX_LOWER_DEPTH {
+                return;
+            }
+            self.depth += 1;
+            walk::walk_binding_pattern(self, pat);
+            self.depth -= 1;
+        }
+        fn visit_ts_type(&mut self, _ty: &TSType<'a>) {}
         fn visit_simple_assignment_target(
             &mut self,
             target: &oxc_ast::ast::SimpleAssignmentTarget<'a>,
@@ -3766,7 +3913,7 @@ fn collect_ts_assigned_idents_in_expr(
             oxc_ast::visit::walk::walk_simple_assignment_target(self, target);
         }
     }
-    let mut finder = AssignExprFinder { out };
+    let mut finder = AssignExprFinder { out, depth: 0 };
     finder.visit_expression(expr);
 }
 
@@ -3777,14 +3924,45 @@ fn collect_ts_assigned_idents(
     use oxc_ast::Visit;
     struct AssignFinder<'a> {
         out: &'a mut std::collections::BTreeSet<String>,
+        depth: u16,
     }
     impl<'a> Visit<'a> for AssignFinder<'_> {
+        fn visit_statement(&mut self, stmt: &Statement<'a>) {
+            if self.depth >= MAX_LOWER_DEPTH {
+                return;
+            }
+            self.depth += 1;
+            walk::walk_statement(self, stmt);
+            self.depth -= 1;
+        }
+        fn visit_expression(&mut self, expr: &Expression<'a>) {
+            if self.depth >= MAX_LOWER_DEPTH {
+                return;
+            }
+            self.depth += 1;
+            walk::walk_expression(self, expr);
+            self.depth -= 1;
+        }
         fn visit_assignment_target(&mut self, target: &AssignmentTarget<'a>) {
+            if self.depth >= MAX_LOWER_DEPTH {
+                return;
+            }
+            self.depth += 1;
             if let AssignmentTarget::AssignmentTargetIdentifier(id) = target {
                 self.out.insert(id.name.to_string());
             }
             oxc_ast::visit::walk::walk_assignment_target(self, target);
+            self.depth -= 1;
         }
+        fn visit_binding_pattern(&mut self, pat: &oxc_ast::ast::BindingPattern<'a>) {
+            if self.depth >= MAX_LOWER_DEPTH {
+                return;
+            }
+            self.depth += 1;
+            walk::walk_binding_pattern(self, pat);
+            self.depth -= 1;
+        }
+        fn visit_ts_type(&mut self, _ty: &TSType<'a>) {}
         fn visit_simple_assignment_target(
             &mut self,
             target: &oxc_ast::ast::SimpleAssignmentTarget<'a>,
@@ -3795,7 +3973,7 @@ fn collect_ts_assigned_idents(
             oxc_ast::visit::walk::walk_simple_assignment_target(self, target);
         }
     }
-    let mut finder = AssignFinder { out };
+    let mut finder = AssignFinder { out, depth: 0 };
     for s in stmts {
         finder.visit_statement(s);
     }
@@ -4069,17 +4247,52 @@ fn is_pure_ts_builtin(name: &str) -> bool {
 
 struct ThisFieldMutFinder<'a> {
     out: &'a mut std::collections::HashSet<String>,
+    depth: u16,
 }
 
 impl<'a> Visit<'a> for ThisFieldMutFinder<'_> {
+    fn visit_statement(&mut self, stmt: &Statement<'a>) {
+        if self.depth >= MAX_LOWER_DEPTH {
+            return;
+        }
+        self.depth += 1;
+        walk::walk_statement(self, stmt);
+        self.depth -= 1;
+    }
+
+    fn visit_expression(&mut self, expr: &Expression<'a>) {
+        if self.depth >= MAX_LOWER_DEPTH {
+            return;
+        }
+        self.depth += 1;
+        walk::walk_expression(self, expr);
+        self.depth -= 1;
+    }
+
     fn visit_assignment_target(&mut self, target: &AssignmentTarget<'a>) {
+        if self.depth >= MAX_LOWER_DEPTH {
+            return;
+        }
+        self.depth += 1;
         if let AssignmentTarget::StaticMemberExpression(sm) = target
             && matches!(sm.object, Expression::ThisExpression(_))
         {
             self.out.insert(sm.property.name.to_string());
         }
         walk::walk_assignment_target(self, target);
+        self.depth -= 1;
     }
+
+    fn visit_binding_pattern(&mut self, pat: &oxc_ast::ast::BindingPattern<'a>) {
+        if self.depth >= MAX_LOWER_DEPTH {
+            return;
+        }
+        self.depth += 1;
+        walk::walk_binding_pattern(self, pat);
+        self.depth -= 1;
+    }
+
+    fn visit_ts_type(&mut self, _ty: &TSType<'a>) {}
 
     fn visit_unary_expression(&mut self, expr: &oxc_ast::ast::UnaryExpression<'a>) {
         if expr.operator == UnaryOperator::Delete
@@ -4096,7 +4309,7 @@ fn collect_ts_this_assigned_fields_in_stmts(
     stmts: &[Statement<'_>],
     out: &mut std::collections::HashSet<String>,
 ) {
-    let mut finder = ThisFieldMutFinder { out };
+    let mut finder = ThisFieldMutFinder { out, depth: 0 };
     for s in stmts {
         finder.visit_statement(s);
     }
@@ -4106,6 +4319,6 @@ fn collect_ts_this_assigned_fields_in_expr(
     expr: &Expression<'_>,
     out: &mut std::collections::HashSet<String>,
 ) {
-    let mut finder = ThisFieldMutFinder { out };
+    let mut finder = ThisFieldMutFinder { out, depth: 0 };
     finder.visit_expression(expr);
 }

@@ -202,7 +202,23 @@ runs:
           echo "::error::cargo is not installed. Pin a release tag (e.g. uses: trysniff/sniff@v0.5.3) to use prebuilt binaries, or install Rust with dtolnay/rust-toolchain."
           exit 1
         fi
-        unset RUSTFLAGS CARGO_ENCODED_RUSTFLAGS CARGO_BUILD_RUSTC_WRAPPER CARGO_BUILD_RUSTC RUSTC_WRAPPER RUSTC RUSTC_WORKSPACE_WRAPPER CARGO_BUILD_RUSTFLAGS
+        unset RUSTFLAGS CARGO_ENCODED_RUSTFLAGS CARGO_BUILD_RUSTC_WRAPPER CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER CARGO_BUILD_RUSTC CARGO_BUILD_TARGET RUSTC_WRAPPER RUSTC RUSTC_WORKSPACE_WRAPPER CARGO_BUILD_RUSTFLAGS
+        if [ -n "${CARGO_HOME:-}" ] && [ -n "${GITHUB_WORKSPACE:-}" ]; then
+          ch_norm="$(printf '%s' "${CARGO_HOME}" | tr '\\' '/')"
+          ws_norm="$(printf '%s' "${GITHUB_WORKSPACE}" | tr '\\' '/')"
+          if [ "${RUNNER_OS:-}" = "Windows" ]; then
+            ch_norm="$(printf '%s' "${ch_norm}" | tr '[:upper:]' '[:lower:]')"
+            ws_norm="$(printf '%s' "${ws_norm}" | tr '[:upper:]' '[:lower:]')"
+          fi
+          while [ "${ws_norm}" != "/" ] && [ "${ws_norm%/}" != "${ws_norm}" ]; do
+            ws_norm="${ws_norm%/}"
+          done
+          case "${ch_norm}" in
+            "${ws_norm}"|"${ws_norm}/"*) unset CARGO_HOME ;;
+            /*|[A-Za-z]:/*) ;;
+            *) unset CARGO_HOME ;;
+          esac
+        fi
         for var in $(compgen -e); do
           case "$var" in
             CARGO_TARGET_*_LINKER|CARGO_TARGET_*_RUNNER|CARGO_TARGET_*_RUSTFLAGS)
