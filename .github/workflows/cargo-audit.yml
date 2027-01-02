@@ -1,0 +1,55 @@
+name: Cargo Audit
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/cargo-audit.yml"
+  pull_request:
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/cargo-audit.yml"
+  schedule:
+    - cron: "17 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cargo-audit-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  cargo-audit:
+    name: cargo-audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+
+      - name: Install verified cargo-audit CLI
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/cargo-audit.tgz"
+          extract_dir="$RUNNER_TEMP/cargo-audit-extract"
+          mkdir -p "$extract_dir"
+          curl -fsSL "https://github.com/rustsec/rustsec/releases/download/cargo-audit/v0.23.0/cargo-audit-x86_64-unknown-linux-gnu-v0.23.0.tgz" -o "$archive"
+          echo "b77993532b253fcbf550996d7716465ec3d734d4e74e7f87bfb65a19add0fb59  $archive" | sha256sum -c -
+          tar -xzf "$archive" -C "$extract_dir"
+          bin_path="$(find "$extract_dir" -type f -name 'cargo-audit' | head -n 1)"
+          if [ -z "$bin_path" ]; then
+            echo "::error::cargo-audit binary not found in archive"
+            exit 1
+          fi
+          install -m 0755 "$bin_path" "$RUNNER_TEMP/cargo-audit"
+
+      - name: Audit Cargo.lock against RustSec advisory database
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/cargo-audit" audit
