@@ -94,8 +94,13 @@ runs:
       shell: bash
       env:
         SNIFF_ACTION_SINCE: ${{ inputs.since }}
+        SNIFF_ACTION_BINARY_INPUT: ${{ inputs.binary_path }}
       run: |
         set -euo pipefail
+        if [ -n "${SNIFF_ACTION_BINARY_INPUT}" ] && [ -z "${SNIFF_ACTION_BINARY_INPUT//[[:space:]]/}" ]; then
+          echo "::error::binary_path must not be whitespace-only."
+          exit 1
+        fi
         if [ -z "${SNIFF_ACTION_SINCE// /}" ] \
           && [ "${GITHUB_EVENT_NAME:-}" != "pull_request" ] \
           && [ "${GITHUB_EVENT_NAME:-}" != "pull_request_target" ] \
@@ -108,9 +113,11 @@ runs:
       id: prebuilt
       if: inputs.binary_path == ''
       shell: bash
+      working-directory: ${{ github.action_path }}
       env:
         ACTION_REF: ${{ github.action_ref }}
         ACTION_REPO: ${{ github.action_repository }}
+        GH_TOKEN: ${{ inputs.github_token }}
       run: |
         set -euo pipefail
         if command -v python3 >/dev/null 2>&1 && python3 --version >/dev/null 2>&1; then
@@ -121,7 +128,7 @@ runs:
         dest_dir="${RUNNER_TEMP}/sniff-prebuilt"
         repo="${ACTION_REPO:-trysniff/sniff}"
         set +e
-        bin_path="$("$PYTHON" "${GITHUB_ACTION_PATH}/tools/action/download_binary.py" \
+        bin_path="$("$PYTHON" -I "${GITHUB_ACTION_PATH}/tools/action/download_binary.py" \
           --tag "${ACTION_REF:-}" \
           --runner-os "${RUNNER_OS}" \
           --runner-arch "${RUNNER_ARCH}" \
@@ -143,6 +150,7 @@ runs:
       id: bin-cache-key
       if: inputs.binary_path == '' && steps.prebuilt.outputs.downloaded != 'true'
       shell: bash
+      working-directory: ${{ github.action_path }}
       run: |
         set -euo pipefail
         if command -v python3 >/dev/null 2>&1 && python3 --version >/dev/null 2>&1; then
@@ -150,11 +158,12 @@ runs:
         else
           PYTHON=python
         fi
-        src_hash="$("$PYTHON" -c '
+        rustc_ver="$(rustc -vV 2>/dev/null || true)"
+        src_hash="$("$PYTHON" -I -c '
         import hashlib, pathlib, platform, sys
         root = pathlib.Path(sys.argv[1])
         h = hashlib.sha256()
-        h.update(f"libc={platform.libc_ver()}\0img={sys.argv[2]}\0".encode("utf-8"))
+        h.update(f"libc={platform.libc_ver()}\0img={sys.argv[2]}\0rustc={sys.argv[3]}\0".encode("utf-8"))
         files = [root / "Cargo.toml", root / "Cargo.lock"] + sorted((root / "src").rglob("*.rs"))
         for p in files:
             if p.is_file():
@@ -163,7 +172,7 @@ runs:
                 h.update(p.read_bytes())
                 h.update(b"\0")
         print(h.hexdigest()[:16])
-        ' "${GITHUB_ACTION_PATH}" "${ImageOS:-}")"
+        ' "${GITHUB_ACTION_PATH}" "${ImageOS:-}" "${rustc_ver}")"
         exe="sniff"
         if [ "${RUNNER_OS}" = "Windows" ]; then
           exe="sniff.exe"
@@ -183,6 +192,7 @@ runs:
     - name: Build Sniff binary on cache miss (source fallback)
       if: inputs.binary_path == '' && steps.prebuilt.outputs.downloaded != 'true' && steps.restore-bin.outputs.cache-hit != 'true'
       shell: bash
+      working-directory: ${{ github.action_path }}
       env:
         SNIFF_BIN_DIR: ${{ steps.bin-cache-key.outputs.bin_dir }}
         SNIFF_BIN_PATH: ${{ steps.bin-cache-key.outputs.bin_path }}
@@ -192,6 +202,14 @@ runs:
           echo "::error::cargo is not installed. Pin a release tag (e.g. uses: trysniff/sniff@v0.5.3) to use prebuilt binaries, or install Rust with dtolnay/rust-toolchain."
           exit 1
         fi
+        unset RUSTFLAGS CARGO_ENCODED_RUSTFLAGS CARGO_BUILD_RUSTC_WRAPPER CARGO_BUILD_RUSTC RUSTC_WRAPPER RUSTC RUSTC_WORKSPACE_WRAPPER CARGO_BUILD_RUSTFLAGS
+        for var in $(compgen -e); do
+          case "$var" in
+            CARGO_TARGET_*_LINKER|CARGO_TARGET_*_RUNNER|CARGO_TARGET_*_RUSTFLAGS)
+              unset "$var"
+              ;;
+          esac
+        done
         mkdir -p "${SNIFF_BIN_DIR}"
         target_dir="${RUNNER_TEMP}/sniff-target"
         cargo build --release --locked --manifest-path "${GITHUB_ACTION_PATH}/Cargo.toml" --target-dir "${target_dir}" --bin sniff
@@ -225,4 +243,4 @@ runs:
         else
           PYTHON=python
         fi
-        "$PYTHON" "${GITHUB_ACTION_PATH}/tools/action/run_digest.py"
+        "$PYTHON" -I "${GITHUB_ACTION_PATH}/tools/action/run_digest.py"

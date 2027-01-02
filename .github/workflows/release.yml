@@ -53,6 +53,10 @@ jobs:
             echo "::error::Resolved commit SHA '${commit_sha}' for ${INPUT_TAG} is invalid."
             exit 1
           fi
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ] && { [ "${GITHUB_SHA}" != "${commit_sha}" ] || [ "${GITHUB_REF}" != "refs/tags/${INPUT_TAG}" ]; }; then
+            echo "::error::workflow_dispatch ref (${GITHUB_REF} @ ${GITHUB_SHA}) does not match tag ${INPUT_TAG} (${commit_sha}); dispatch the workflow from refs/tags/${INPUT_TAG} so SLSA and npm provenance bind to the exact tag commit."
+            exit 1
+          fi
           cargo_ver="$(PYTHONPATH=tools/npm python3 -c 'import stage_packages as s; from pathlib import Path; print(s.read_cargo_version(Path(".")))')"
           expected_tag="v${cargo_ver}"
           if [ "$INPUT_TAG" != "$expected_tag" ]; then
@@ -294,12 +298,18 @@ jobs:
           IS_PRERELEASE: ${{ needs.validate.outputs.is_prerelease }}
         run: |
           set -euo pipefail
+          npmrc_path="$RUNNER_TEMP/sniff-publish.npmrc"
+          rm -f "$npmrc_path"
           if [ -z "${NODE_AUTH_TOKEN:-}" ]; then
             unset NODE_AUTH_TOKEN
             npm config delete //registry.npmjs.org/:_authToken >/dev/null 2>&1 || true
             echo "::notice::NPM_TOKEN secret is not set; using npm OIDC Trusted Publishing."
           else
-            npm config set //registry.npmjs.org/:_authToken "${NODE_AUTH_TOKEN}"
+            (
+              umask 077
+              printf '//registry.npmjs.org/:_authToken=${NODE_AUTH_TOKEN}\n' > "$npmrc_path"
+            )
+            export NPM_CONFIG_USERCONFIG="$npmrc_path"
           fi
           publish_flags=(--access public --provenance)
           if [ "$IS_PRERELEASE" = "true" ]; then
@@ -327,4 +337,4 @@ jobs:
         shell: bash
         run: |
           npm config delete //registry.npmjs.org/:_authToken >/dev/null 2>&1 || true
-          rm -f "$HOME/.npmrc"
+          rm -f "$RUNNER_TEMP/sniff-publish.npmrc" "$HOME/.npmrc"

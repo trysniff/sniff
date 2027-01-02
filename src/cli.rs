@@ -14,6 +14,21 @@ fn parse_budget_usd(value: &str) -> Result<f64, String> {
     Ok(budget)
 }
 
+fn parse_max_queries(value: &str) -> Result<usize, String> {
+    let parsed = value
+        .trim()
+        .parse::<usize>()
+        .map_err(|_| "max queries must be a positive integer".to_string())?;
+    if parsed == 0 {
+        return Err("max queries must be at least 1".to_string());
+    }
+    Ok(parsed)
+}
+
+pub fn sanitize_terminal_error(text: &str) -> String {
+    crate::engine::report::strip_terminal_controls(text)
+}
+
 #[derive(Parser, Debug)]
 #[command(name = "sniff")]
 #[command(version)]
@@ -81,6 +96,7 @@ pub struct CliArgs {
     #[arg(
         long,
         value_name = "N",
+        value_parser = parse_max_queries,
         help = "maximum number of binary oracle queries per scan [default: 60]"
     )]
     pub max_queries: Option<usize>,
@@ -232,6 +248,13 @@ mod tests {
                 .expect_err("invalid budget must not parse");
             assert_eq!(error.kind(), clap::error::ErrorKind::ValueValidation);
         }
+    }
+
+    #[test]
+    fn rejects_zero_max_queries() {
+        let error = CliArgs::try_parse_from(["sniff", "--max-queries", "0"])
+            .expect_err("zero max_queries must not parse");
+        assert_eq!(error.kind(), clap::error::ErrorKind::ValueValidation);
     }
 
     #[test]

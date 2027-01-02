@@ -856,6 +856,26 @@ class TestRunDigest(unittest.TestCase):
         self.assertIn("/comments/55", patched_comments[0][1])
         self.assertIn("### Sniff Digest — Incomplete", patched_comments[0][2]["body"])
 
+    def test_strict_boolean_inputs_and_alt_deepseek_endpoint(self):
+        self.assertTrue(run_digest.parse_bool_input("offline", "true"))
+        self.assertFalse(run_digest.parse_bool_input("offline", "FALSE"))
+        self.assertFalse(run_digest.parse_bool_input("offline", "", default=False))
+        for bad in ("yes", "1", "0", "on"):
+            with self.assertRaisesRegex(ValueError, "Invalid boolean value"):
+                run_digest.parse_bool_input("offline", bad)
+
+        alt_env = run_digest.build_sniff_subprocess_env(
+            {
+                "SNIFF_API_KEY": "sk-test",
+                "SNIFF_ENDPOINT": "https://api.deepseek.com/chat/completions",
+            },
+            use_offline=False,
+        )
+        self.assertEqual(alt_env["SNIFF_MODEL"], run_digest.DEFAULT_ORACLE_MODEL)
+
+        with mock.patch.dict(os.environ, {"SNIFF_ACTION_OFFLINE": "yes"}, clear=False):
+            self.assertEqual(run_digest.main(), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

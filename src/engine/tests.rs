@@ -1331,11 +1331,13 @@ fn security_and_oracle_hardening_regressions() {
         "https://proxy.example/v1/chat/completions"
     );
 
-    // 2. OpenAI reasoning models use max_completion_tokens without temperature, and non-DeepSeek
-    //    hosts never receive DeepSeek-specific `thinking` parameter even if path contains "deepseek".
+    // 2. OpenAI reasoning models use max_completion_tokens (floored at 2048 with low reasoning
+    //    effort so chain-of-thought doesn't starve JSON output) without temperature, and
+    //    non-DeepSeek hosts never receive DeepSeek-specific `thinking` parameter.
     let body = build_chat_body(&cfg, "sys", "usr", 256);
     assert!(body.get("temperature").is_none(), "{body}");
-    assert_eq!(body["max_completion_tokens"], 256);
+    assert_eq!(body["max_completion_tokens"], 2048);
+    assert_eq!(body["reasoning_effort"], "low");
     assert!(body.get("thinking").is_none(), "{body}");
 
     // Provider-prefixed reasoning models (`openai/o1-pro`) must also use max_completion_tokens
@@ -1351,7 +1353,8 @@ fn security_and_oracle_hardening_regressions() {
         prefixed_body.get("temperature").is_none(),
         "{prefixed_body}"
     );
-    assert_eq!(prefixed_body["max_completion_tokens"], 128);
+    assert_eq!(prefixed_body["max_completion_tokens"], 2048);
+    assert_eq!(prefixed_body["reasoning_effort"], "low");
     let cost = super::pipeline::estimate_usd_for_provider(
         &prefixed_cfg.endpoint,
         &prefixed_cfg.model,

@@ -38,7 +38,6 @@ path = "src/main.rs"
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }
-dotenvy = "0.15"
 ignore = "0.4"
 oxc_allocator = "0.13"
 oxc_ast = "0.13"

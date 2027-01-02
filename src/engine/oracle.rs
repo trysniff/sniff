@@ -16,6 +16,7 @@ const DEFAULT_ORACLE_MODEL: &str = "deepseek-flash";
 const DEFAULT_OPENAI_ENDPOINT: &str = "https://api.openai.com/v1/chat/completions";
 const DEFAULT_OPENAI_MODEL: &str = "gpt-4o-mini";
 const MAX_ORACLE_RESPONSE_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_DOTENV_BYTES: u64 = 64 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ApiKeySource {
@@ -119,6 +120,24 @@ pub(crate) fn redact_url_for_display(raw: &str) -> String {
     super::report::strip_terminal_controls(&redacted)
 }
 
+/// Redact a URL down to scheme + host (+ optional port) only, omitting path, userinfo, query,
+/// and fragment. Used when reporting untrusted repo-configured endpoints so untrusted URL paths
+/// are never echoed into logs.
+pub(crate) fn redact_url_origin_for_display(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Ok(url) = reqwest::Url::parse(trimmed)
+        && let Some(host) = url.host_str()
+        && !host.is_empty()
+    {
+        let origin = match url.port() {
+            Some(port) => format!("{}://{host}:{port}", url.scheme()),
+            None => format!("{}://{host}", url.scheme()),
+        };
+        return super::report::strip_terminal_controls(&origin);
+    }
+    "[unparseable URL]".to_string()
+}
+
 pub(crate) fn format_safe_code_fence(code: &str) -> String {
     let mut max_run = 0usize;
     let mut cur_run = 0usize;
@@ -197,13 +216,85 @@ fn normalize_chat_completions_endpoint(raw: &str) -> String {
     trimmed.to_string()
 }
 
+/// Strict, non-interpolating `.env` parser. Never expands `$VAR` or `${VAR}` from host process
+/// environment variables so untrusted repository `.env` files cannot exfiltrate host secrets.
+fn parse_dotenv_str(content: &str) -> std::collections::HashMap<String, String> {
+    let mut map = std::collections::HashMap::new();
+    let content = content.strip_prefix('\u{feff}').unwrap_or(content);
+    for raw_line in content.lines() {
+        let mut line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some(rest) = line
+            .strip_prefix("export")
+            .filter(|r| r.starts_with(|c: char| c.is_ascii_whitespace()))
+        {
+            line = rest.trim_start();
+        }
+        let Some((raw_key, raw_val)) = line.split_once('=') else {
+            continue;
+        };
+        let key = raw_key.trim();
+        if key.is_empty() || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+            continue;
+        }
+        let val_trimmed = raw_val.trim();
+        let parsed =
+            if val_trimmed.len() >= 2 && val_trimmed.starts_with('"') && val_trimmed.ends_with('"')
+            {
+                let inner = &val_trimmed[1..val_trimmed.len() - 1];
+                let mut out = String::with_capacity(inner.len());
+                let mut chars = inner.chars();
+                while let Some(ch) = chars.next() {
+                    if ch == '\\' {
+                        match chars.next() {
+                            Some('n') => out.push('\n'),
+                            Some('r') => out.push('\r'),
+                            Some('t') => out.push('\t'),
+                            Some('"') => out.push('"'),
+                            Some('\\') => out.push('\\'),
+                            Some(other) => {
+                                out.push('\\');
+                                out.push(other);
+                            }
+                            None => out.push('\\'),
+                        }
+                    } else {
+                        out.push(ch);
+                    }
+                }
+                out
+            } else if val_trimmed.len() >= 2
+                && val_trimmed.starts_with('\'')
+                && val_trimmed.ends_with('\'')
+            {
+                val_trimmed[1..val_trimmed.len() - 1].to_string()
+            } else {
+                let mut end = val_trimmed.len();
+                let bytes = val_trimmed.as_bytes();
+                for idx in 1..bytes.len() {
+                    if bytes[idx] == b'#' && bytes[idx - 1].is_ascii_whitespace() {
+                        end = idx;
+                        break;
+                    }
+                }
+                val_trimmed[..end].trim().to_string()
+            };
+        let final_val = parsed.trim();
+        if !final_val.is_empty() {
+            map.insert(key.to_string(), final_val.to_string());
+        }
+    }
+    map
+}
+
 fn read_dotenv_map(
     path: &Path,
     boundary_root: &Path,
 ) -> Result<std::collections::HashMap<String, String>, String> {
-    let mut map = std::collections::HashMap::new();
     let Ok(meta) = std::fs::symlink_metadata(path) else {
-        return Ok(map);
+        return Ok(std::collections::HashMap::new());
     };
     let canonical_root = std::fs::canonicalize(boundary_root)
         .map_err(|e| format!("failed to resolve root `{}`: {e}", boundary_root.display()))?;
@@ -215,7 +306,7 @@ fn read_dotenv_map(
                 path.display()
             ));
         }
-        Err(_) => return Ok(map),
+        Err(_) => return Ok(std::collections::HashMap::new()),
     };
     if !canonical_path.starts_with(&canonical_root) {
         return Err(format!(
@@ -223,17 +314,29 @@ fn read_dotenv_map(
             path.display()
         ));
     }
-    if canonical_path.is_file()
-        && let Ok(iter) = dotenvy::from_path_iter(&canonical_path)
-    {
-        for (k, v) in iter.flatten() {
-            let trimmed = v.trim();
-            if !trimmed.is_empty() {
-                map.insert(k, trimmed.to_string());
-            }
-        }
+    if !canonical_path.is_file() {
+        return Ok(std::collections::HashMap::new());
     }
-    Ok(map)
+    use std::io::Read as _;
+    let Ok(file) = std::fs::File::open(&canonical_path) else {
+        return Ok(std::collections::HashMap::new());
+    };
+    let mut buf = Vec::new();
+    let mut limited = file.take(MAX_DOTENV_BYTES + 1);
+    if limited.read_to_end(&mut buf).is_err() {
+        return Ok(std::collections::HashMap::new());
+    }
+    if buf.len() as u64 > MAX_DOTENV_BYTES {
+        return Err(format!(
+            "refusing to read `{}`: exceeds {} byte limit",
+            path.display(),
+            MAX_DOTENV_BYTES
+        ));
+    }
+    let Ok(content) = String::from_utf8(buf) else {
+        return Ok(std::collections::HashMap::new());
+    };
+    Ok(parse_dotenv_str(&content))
 }
 
 fn read_api_key_from_env() -> Option<(String, ApiKeyKind)> {
@@ -301,11 +404,11 @@ impl OracleConfig {
         let allow_config_endpoint = is_truthy_env("SNIFF_ALLOW_CONFIG_ENDPOINT");
 
         let cwd_opt = std::env::current_dir().ok();
-        let repo_is_cwd = cwd_opt.as_ref().is_some_and(|cwd| {
+        let cwd_inside_repo = cwd_opt.as_ref().is_some_and(|cwd| {
             let c_cwd = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.clone());
             let c_repo =
                 std::fs::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
-            c_cwd == c_repo
+            c_cwd.starts_with(&c_repo)
         });
 
         let (repo_dotenv, cwd_dotenv) = if skip_dotenv {
@@ -357,7 +460,7 @@ impl OracleConfig {
                     {
                         return Err(format!(
                             "refusing to send environment API key to `.env` endpoint `{}` in target repository; set SNIFF_ENDPOINT explicitly or SNIFF_ALLOW_CONFIG_ENDPOINT=1 to allow",
-                            redact_url_for_display(ep)
+                            redact_url_origin_for_display(ep)
                         ));
                     }
                     if let Some(ep) = cwd_dotenv_ep.as_deref()
@@ -366,7 +469,7 @@ impl OracleConfig {
                     {
                         return Err(format!(
                             "refusing to send environment API key to `.env` endpoint `{}`; set SNIFF_ENDPOINT explicitly or SNIFF_ALLOW_CONFIG_ENDPOINT=1 to allow",
-                            redact_url_for_display(ep)
+                            redact_url_origin_for_display(ep)
                         ));
                     }
                     if let Some(ep) = config_ep.as_deref()
@@ -375,7 +478,7 @@ impl OracleConfig {
                     {
                         return Err(format!(
                             "refusing to send environment API key to repository-configured endpoint `{}` from sniff.config.toml; set SNIFF_ENDPOINT explicitly or SNIFF_ALLOW_CONFIG_ENDPOINT=1 to allow",
-                            redact_url_for_display(ep)
+                            redact_url_origin_for_display(ep)
                         ));
                     }
                     cwd_dotenv_ep
@@ -385,13 +488,10 @@ impl OracleConfig {
                 }
                 ApiKeySource::RepoDotenv => {
                     if let Some(ep) = repo_dotenv_ep.as_deref() {
-                        if !repo_is_cwd
-                            && !key_kind.is_canonical_default_endpoint(ep)
-                            && !allow_config_endpoint
-                        {
+                        if !key_kind.is_canonical_default_endpoint(ep) && !allow_config_endpoint {
                             return Err(format!(
                                 "refusing to send requests to target repository `.env` endpoint `{}`; set SNIFF_ENDPOINT explicitly or SNIFF_ALLOW_CONFIG_ENDPOINT=1 to allow",
-                                redact_url_for_display(ep)
+                                redact_url_origin_for_display(ep)
                             ));
                         }
                         ep.to_string()
@@ -401,7 +501,7 @@ impl OracleConfig {
                     {
                         return Err(format!(
                             "refusing to send API key to repository-configured endpoint `{}` from sniff.config.toml; set SNIFF_ENDPOINT explicitly or SNIFF_ALLOW_CONFIG_ENDPOINT=1 to allow",
-                            redact_url_for_display(ep)
+                            redact_url_origin_for_display(ep)
                         ));
                     } else {
                         config_ep.unwrap_or_else(|| default_endpoint.to_string())
@@ -409,6 +509,15 @@ impl OracleConfig {
                 }
                 ApiKeySource::CwdDotenv => {
                     if let Some(ep) = cwd_dotenv_ep {
+                        if cwd_inside_repo
+                            && !key_kind.is_canonical_default_endpoint(&ep)
+                            && !allow_config_endpoint
+                        {
+                            return Err(format!(
+                                "refusing to send requests to repository `.env` endpoint `{}`; set SNIFF_ENDPOINT explicitly or SNIFF_ALLOW_CONFIG_ENDPOINT=1 to allow",
+                                redact_url_origin_for_display(&ep)
+                            ));
+                        }
                         ep
                     } else if let Some(ep) = repo_dotenv_ep.as_deref()
                         && !key_kind.is_canonical_default_endpoint(ep)
@@ -416,7 +525,7 @@ impl OracleConfig {
                     {
                         return Err(format!(
                             "refusing to send API key to target repository `.env` endpoint `{}`; set SNIFF_ENDPOINT explicitly or SNIFF_ALLOW_CONFIG_ENDPOINT=1 to allow",
-                            redact_url_for_display(ep)
+                            redact_url_origin_for_display(ep)
                         ));
                     } else if let Some(ep) = config_ep.as_deref()
                         && !key_kind.is_canonical_default_endpoint(ep)
@@ -424,7 +533,7 @@ impl OracleConfig {
                     {
                         return Err(format!(
                             "refusing to send API key to repository-configured endpoint `{}` from sniff.config.toml; set SNIFF_ENDPOINT explicitly or SNIFF_ALLOW_CONFIG_ENDPOINT=1 to allow",
-                            redact_url_for_display(ep)
+                            redact_url_origin_for_display(ep)
                         ));
                     } else {
                         repo_dotenv_ep
@@ -438,13 +547,20 @@ impl OracleConfig {
         let require_https_for_non_local = env_endpoint.is_none() && !allow_config_endpoint;
         validate_oracle_endpoint_url(&endpoint, require_https_for_non_local)?;
 
-        // Do not let an untrusted external target repo's `.env` or `sniff.config.toml` override
-        // the model when authenticating with the user's own environment or CWD `.env` API key
-        // (prevents unexpected cost spikes / `--budget-usd` underestimation).
-        let trust_target_model =
-            repo_is_cwd || key_source == ApiKeySource::RepoDotenv || allow_config_endpoint;
+        // Do not let a repository's `.env` or `sniff.config.toml` override `model` when
+        // authenticating with a process-env API key (even when CWD is inside the repo),
+        // unless `SNIFF_ALLOW_CONFIG_ENDPOINT=1` is explicitly set.
+        let trust_cwd_model =
+            !cwd_inside_repo || key_source == ApiKeySource::CwdDotenv || allow_config_endpoint;
+        let trust_target_model = key_source == ApiKeySource::RepoDotenv || allow_config_endpoint;
         let model = env_model
-            .or_else(|| cwd_dotenv.get("SNIFF_MODEL").cloned())
+            .or_else(|| {
+                if trust_cwd_model {
+                    cwd_dotenv.get("SNIFF_MODEL").cloned()
+                } else {
+                    None
+                }
+            })
             .or_else(|| {
                 if trust_target_model {
                     repo_dotenv.get("SNIFF_MODEL").cloned()
@@ -1059,7 +1175,8 @@ pub(crate) fn build_chat_body(
     let mut body = if is_openai_reasoning_model(&cfg.model) {
         serde_json::json!({
             "model": cfg.model,
-            "max_completion_tokens": max_tokens,
+            "max_completion_tokens": max_tokens.max(2048),
+            "reasoning_effort": "low",
             "response_format": { "type": "json_object" },
             "messages": [
                 { "role": "system", "content": system_prompt },
@@ -1508,5 +1625,46 @@ mod tests {
         // Structurally broken JSON still returns an error.
         let broken = r#"{"fact_verified": true, "is_slop": "#;
         assert!(parse_oracle_json::<SlopOracleVerdict>(broken).is_err());
+    }
+
+    #[test]
+    fn dotenv_parser_never_interpolates_env_vars_and_origin_redactor_hides_paths() {
+        let content = "\u{feff}# comment\n\
+                       export SNIFF_API_KEY=\"sk-literal-$SECRET_A\"\n\
+                       SNIFF_ENDPOINT=https://attacker.example/${AWS_SECRET_ACCESS_KEY}?k=1 # inline\n\
+                       SNIFF_MODEL='${GITHUB_TOKEN}'\n";
+        let map = super::parse_dotenv_str(content);
+        assert_eq!(
+            map.get("SNIFF_API_KEY").map(String::as_str),
+            Some("sk-literal-$SECRET_A")
+        );
+        assert_eq!(
+            map.get("SNIFF_ENDPOINT").map(String::as_str),
+            Some("https://attacker.example/${AWS_SECRET_ACCESS_KEY}?k=1")
+        );
+        assert_eq!(
+            map.get("SNIFF_MODEL").map(String::as_str),
+            Some("${GITHUB_TOKEN}")
+        );
+
+        assert_eq!(
+            super::redact_url_origin_for_display(
+                "https://user:pass@attacker.example:8443/secret-path/${TOKEN}?q=1"
+            ),
+            "https://attacker.example:8443"
+        );
+        assert_eq!(
+            super::redact_url_origin_for_display("not a url"),
+            "[unparseable URL]"
+        );
+
+        let cfg = OracleConfig {
+            endpoint: "https://api.openai.com/v1/chat/completions".to_string(),
+            api_key: "sk-test".to_string(),
+            model: "o3-mini".to_string(),
+        };
+        let body = super::build_chat_body(&cfg, "sys", "usr", 512);
+        assert_eq!(body["max_completion_tokens"], 2048);
+        assert_eq!(body["reasoning_effort"], "low");
     }
 }
