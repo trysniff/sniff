@@ -757,7 +757,10 @@ class TestRunDigest(unittest.TestCase):
         base_sha = run_digest._git(root, ["rev-parse", "HEAD"])
         (root / "a.ts").write_text("export const x = 2;\n", encoding="utf-8")
         run_digest._git(root, ["add", "a.ts"])
-        run_digest._git(root, ["commit", "-m", "second"])
+        run_digest._git(
+            root,
+            ["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", "second"],
+        )
         head_sha = run_digest._git(root, ["rev-parse", "HEAD"])
 
         event_file = root / "event.json"
