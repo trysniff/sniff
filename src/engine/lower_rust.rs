@@ -12,6 +12,8 @@ use syn::spanned::Spanned;
 use syn::visit::Visit as SynVisit;
 use syn::{BinOp as SynBinOp, Expr, ImplItem, Item, Lit, Pat, Stmt, UnOp as SynUnOp, UseTree};
 
+const MAX_LOWER_DEPTH: u16 = 48;
+
 pub(crate) fn lower_rust_file(file_path: &str, source: &str) -> Option<FileIr> {
     let parsed = syn::parse_file(source).ok()?;
     let mut ir = FileIr {
@@ -28,7 +30,7 @@ pub(crate) fn lower_rust_file(file_path: &str, source: &str) -> Option<FileIr> {
     };
 
     for item in &parsed.items {
-        lower_rust_item(file_path, item, None, &mut ir);
+        lower_rust_item(file_path, item, None, &mut ir, 0);
     }
     Some(ir)
 }
@@ -38,6 +40,7 @@ struct RustKnowledgeCollector<'a> {
     value_sets: &'a mut Vec<ValueSetFact>,
     regex_literals: &'a mut Vec<RegexLiteralFact>,
     type_schemas: &'a mut Vec<TypeSchemaFact>,
+    depth: u16,
 }
 
 impl RustKnowledgeCollector<'_> {
@@ -50,6 +53,24 @@ impl RustKnowledgeCollector<'_> {
 }
 
 impl<'ast> SynVisit<'ast> for RustKnowledgeCollector<'_> {
+    fn visit_expr(&mut self, node: &'ast syn::Expr) {
+        if self.depth >= MAX_LOWER_DEPTH {
+            return;
+        }
+        self.depth += 1;
+        syn::visit::visit_expr(self, node);
+        self.depth -= 1;
+    }
+
+    fn visit_block(&mut self, node: &'ast syn::Block) {
+        if self.depth >= MAX_LOWER_DEPTH {
+            return;
+        }
+        self.depth += 1;
+        syn::visit::visit_block(self, node);
+        self.depth -= 1;
+    }
+
     fn visit_item_const(&mut self, node: &'ast syn::ItemConst) {
         self.owner_stack.push(node.ident.to_string());
         syn::visit::visit_item_const(self, node);
@@ -281,7 +302,10 @@ fn collect_rust_use_tree(prefix: &mut Vec<String>, tree: &UseTree, out: &mut Vec
     }
 }
 
-fn lower_rust_item(file_path: &str, item: &Item, owner: Option<&str>, ir: &mut FileIr) {
+fn lower_rust_item(file_path: &str, item: &Item, owner: Option<&str>, ir: &mut FileIr, depth: u16) {
+    if depth >= MAX_LOWER_DEPTH {
+        return;
+    }
     match item {
         Item::Use(u) => {
             if has_cfg_test_attr(&u.attrs) {
@@ -299,6 +323,7 @@ fn lower_rust_item(file_path: &str, item: &Item, owner: Option<&str>, ir: &mut F
                 value_sets: &mut ir.value_sets,
                 regex_literals: &mut ir.regex_literals,
                 type_schemas: &mut ir.type_schemas,
+                depth: 0,
             };
             kc.visit_item_fn(f);
             let name = f.sig.ident.to_string();
@@ -332,6 +357,7 @@ fn lower_rust_item(file_path: &str, item: &Item, owner: Option<&str>, ir: &mut F
                             value_sets: &mut ir.value_sets,
                             regex_literals: &mut ir.regex_literals,
                             type_schemas: &mut ir.type_schemas,
+                            depth: 0,
                         };
                         kc.visit_impl_item_fn(m);
                         let mname = m.sig.ident.to_string();
@@ -353,6 +379,7 @@ fn lower_rust_item(file_path: &str, item: &Item, owner: Option<&str>, ir: &mut F
                             value_sets: &mut ir.value_sets,
                             regex_literals: &mut ir.regex_literals,
                             type_schemas: &mut ir.type_schemas,
+                            depth: 0,
                         };
                         kc.visit_impl_item_const(c);
                     }
@@ -367,6 +394,7 @@ fn lower_rust_item(file_path: &str, item: &Item, owner: Option<&str>, ir: &mut F
                     value_sets: &mut ir.value_sets,
                     regex_literals: &mut ir.regex_literals,
                     type_schemas: &mut ir.type_schemas,
+                    depth: 0,
                 };
                 kc.visit_item_struct(s);
             }
@@ -378,6 +406,7 @@ fn lower_rust_item(file_path: &str, item: &Item, owner: Option<&str>, ir: &mut F
                     value_sets: &mut ir.value_sets,
                     regex_literals: &mut ir.regex_literals,
                     type_schemas: &mut ir.type_schemas,
+                    depth: 0,
                 };
                 kc.visit_item_const(c);
             }
@@ -389,6 +418,7 @@ fn lower_rust_item(file_path: &str, item: &Item, owner: Option<&str>, ir: &mut F
                     value_sets: &mut ir.value_sets,
                     regex_literals: &mut ir.regex_literals,
                     type_schemas: &mut ir.type_schemas,
+                    depth: 0,
                 };
                 kc.visit_item_static(st);
             }
@@ -401,7 +431,7 @@ fn lower_rust_item(file_path: &str, item: &Item, owner: Option<&str>, ir: &mut F
             if let Some((_, items)) = &m.content {
                 let mod_name = m.ident.to_string();
                 for sub in items {
-                    lower_rust_item(file_path, sub, Some(&mod_name), ir);
+                    lower_rust_item(file_path, sub, Some(&mod_name), ir, depth + 1);
                 }
             }
         }
@@ -480,6 +510,7 @@ fn lower_rust_fn(
         effect: NodeId(0),
         path_conds: Vec::new(),
         break_targets: Vec::new(),
+        depth: 0,
     };
     let last_val = ctx.lower_block(block, &mut env);
     if let Some(v) = last_val {
@@ -533,10 +564,25 @@ struct RustLowerCtx<'a> {
     effect: NodeId,
     path_conds: Vec<PathCond>,
     break_targets: Vec<RustBreakTarget>,
+    depth: u16,
 }
 
 impl RustLowerCtx<'_> {
     fn lower_block(
+        &mut self,
+        block: &syn::Block,
+        env: &mut HashMap<String, NodeId>,
+    ) -> Option<NodeId> {
+        if self.depth >= MAX_LOWER_DEPTH {
+            return None;
+        }
+        self.depth += 1;
+        let res = self.lower_block_inner(block, env);
+        self.depth -= 1;
+        res
+    }
+
+    fn lower_block_inner(
         &mut self,
         block: &syn::Block,
         env: &mut HashMap<String, NodeId>,
@@ -552,7 +598,24 @@ impl RustLowerCtx<'_> {
                         Some(init) => {
                             let v = self.lower_expr(&init.expr, env);
                             if let Some((_, div)) = &init.diverge {
-                                let _ = self.lower_expr(div, env);
+                                // `let Some(x) = opt else { return; };`: condition the diverging
+                                // `else` arm on `!pat_matches(v)` with isolated env/effect, then
+                                // narrow the happy path with `pat_matches(v)`.
+                                let cond = self.rust_pat_cond(&loc.pat, v, line);
+                                let saved_pcs = self.path_conds.len();
+                                let saved_eff = self.effect;
+                                let mut div_env = env.clone();
+                                self.path_conds.push(PathCond {
+                                    cond,
+                                    negated: true,
+                                });
+                                let _ = self.lower_expr(div, &mut div_env);
+                                self.path_conds.truncate(saved_pcs);
+                                self.effect = saved_eff;
+                                self.path_conds.push(PathCond {
+                                    cond,
+                                    negated: false,
+                                });
                             }
                             v
                         }
@@ -580,10 +643,12 @@ impl RustLowerCtx<'_> {
                         .map(|s| s.ident.to_string())
                         .unwrap_or_else(|| "macro".to_string());
                     let tok_str = m.mac.tokens.to_string();
+                    let mut sorted_keys: Vec<&String> = env.keys().collect();
+                    sorted_keys.sort();
                     let mut args = Vec::new();
-                    for (k, &v) in env.iter() {
+                    for k in sorted_keys {
                         if tok_str.contains(k.as_str()) {
-                            args.push(v);
+                            args.push(env[k]);
                         }
                     }
                     let cid = self.func.push_node(
@@ -606,6 +671,21 @@ impl RustLowerCtx<'_> {
     }
 
     fn bind_pat(&mut self, pat: &Pat, val: NodeId, line: usize, env: &mut HashMap<String, NodeId>) {
+        if self.depth >= MAX_LOWER_DEPTH {
+            return;
+        }
+        self.depth += 1;
+        self.bind_pat_inner(pat, val, line, env);
+        self.depth -= 1;
+    }
+
+    fn bind_pat_inner(
+        &mut self,
+        pat: &Pat,
+        val: NodeId,
+        line: usize,
+        env: &mut HashMap<String, NodeId>,
+    ) {
         match pat {
             Pat::Ident(pi) => {
                 env.insert(pi.ident.to_string(), val);
@@ -676,6 +756,21 @@ impl RustLowerCtx<'_> {
     }
 
     fn lower_expr(&mut self, expr: &Expr, env: &mut HashMap<String, NodeId>) -> NodeId {
+        if self.depth >= MAX_LOWER_DEPTH {
+            let line = expr.span().start().line;
+            return self.func.push_node(
+                RvsdgOp::Unknown("depth_limit".into()),
+                line,
+                &self.path_conds,
+            );
+        }
+        self.depth += 1;
+        let res = self.lower_expr_inner(expr, env);
+        self.depth -= 1;
+        res
+    }
+
+    fn lower_expr_inner(&mut self, expr: &Expr, env: &mut HashMap<String, NodeId>) -> NodeId {
         let line = expr.span().start().line;
         match expr {
             Expr::Lit(el) => {
@@ -990,18 +1085,26 @@ impl RustLowerCtx<'_> {
                 val
             }
             Expr::If(ei) => {
-                let (cond, let_scrutinee) = if let Expr::Let(el) = ei.cond.as_ref() {
+                let mut let_bound = std::collections::HashSet::new();
+                collect_rust_cond_let_names(&ei.cond, &mut let_bound, 0);
+                let mut then_env = env.clone();
+                let cond = if let Expr::Let(el) = ei.cond.as_ref() {
                     let (c, scrut) = self.lower_rust_let_cond(el, line, env);
-                    (c, Some((&el.pat, scrut)))
+                    then_env = env.clone();
+                    self.bind_pat(&el.pat, scrut, line, &mut then_env);
+                    c
+                } else if !let_bound.is_empty() {
+                    // Evaluate compound `let`-chains (`if let Some(x) = opt && x > 0` or
+                    // `if ok && let Some(x) = opt`) inside `then_env` so pattern bindings never
+                    // leak into `else_env` or clobber shadowed outer variables.
+                    self.lower_expr(&ei.cond, &mut then_env)
                 } else {
-                    (self.lower_expr(&ei.cond, env), None)
+                    let c = self.lower_expr(&ei.cond, env);
+                    then_env = env.clone();
+                    c
                 };
                 let saved_pcs = self.path_conds.len();
                 let saved_eff = self.effect;
-                let mut then_env = env.clone();
-                if let Some((pat, scrut)) = let_scrutinee {
-                    self.bind_pat(pat, scrut, line, &mut then_env);
-                }
                 self.path_conds.push(PathCond {
                     cond,
                     negated: false,
@@ -1012,6 +1115,15 @@ impl RustLowerCtx<'_> {
                         self.func
                             .push_node(RvsdgOp::Const(ConstVal::Null), line, &self.path_conds)
                     });
+                // Pattern-bound variables introduced by `if let` / `let`-chains are scoped to the
+                // `then` branch; restore any shadowed outer bindings before merging with `env`.
+                for name in &let_bound {
+                    if let Some(&outer_val) = env.get(name) {
+                        then_env.insert(name.clone(), outer_val);
+                    } else {
+                        then_env.remove(name);
+                    }
+                }
                 let te = self.effect;
                 let then_term = rust_block_terminates(&ei.then_branch);
                 let then_extra_pcs = self.path_conds[saved_pcs..].to_vec();
@@ -1098,12 +1210,16 @@ impl RustLowerCtx<'_> {
             Expr::Match(em) => {
                 let disc = self.lower_expr(&em.expr, env);
                 let saved_pcs = self.path_conds.len();
+                let entry_eff = self.effect;
                 let orig_env = env.clone();
                 let mut merged_env: Option<HashMap<String, NodeId>> = None;
                 let mut acc: Option<NodeId> = None;
+                let mut surviving_eff: Option<NodeId> = None;
+                let mut eliminated_null_conds: Vec<NodeId> = Vec::new();
                 let mut sorted_orig_keys: Vec<String> = orig_env.keys().cloned().collect();
                 sorted_orig_keys.sort();
                 for arm in &em.arms {
+                    self.effect = entry_eff;
                     let mut arm_env = orig_env.clone();
                     let arm_line = arm.span().start().line;
                     self.bind_pat(&arm.pat, disc, arm_line, &mut arm_env);
@@ -1244,9 +1360,17 @@ impl RustLowerCtx<'_> {
                         });
                     }
                     let av = self.lower_expr(&arm.body, &mut arm_env);
+                    let arm_eff = self.effect;
                     let arm_terminates = rust_expr_terminates(&arm.body);
                     self.path_conds.truncate(saved_pcs);
-                    if !arm_terminates {
+                    if arm_terminates {
+                        if arm.guard.is_none()
+                            && (rust_pat_is_none_or_err(&arm.pat)
+                                || rust_pat_is_some_or_ok(&arm.pat))
+                        {
+                            eliminated_null_conds.push(cond);
+                        }
+                    } else {
                         // Always use a globally unique opaque merge predicate tied to `disc`
                         // (uniform with TS/Python branch merges) so a later arm (`Some(v)`) can
                         // never subsume and erase an earlier guarded or refutable arm (`Some(0)` /
@@ -1267,6 +1391,7 @@ impl RustLowerCtx<'_> {
                                 &self.path_conds,
                             )
                         };
+                        let prev_eff = surviving_eff.unwrap_or(entry_eff);
                         match merged_env.as_mut() {
                             None => {
                                 // First surviving arm seeds `merged_env` directly without blending
@@ -1290,8 +1415,8 @@ impl RustLowerCtx<'_> {
                                                 cond: merge_cond,
                                                 then_val: after,
                                                 else_val: cur,
-                                                then_effect: self.effect,
-                                                else_effect: self.effect,
+                                                then_effect: arm_eff,
+                                                else_effect: prev_eff,
                                             },
                                             arm_line,
                                             &self.path_conds,
@@ -1307,18 +1432,29 @@ impl RustLowerCtx<'_> {
                                     cond: merge_cond,
                                     then_val: av,
                                     else_val: prev_acc,
-                                    then_effect: self.effect,
-                                    else_effect: self.effect,
+                                    then_effect: arm_eff,
+                                    else_effect: prev_eff,
                                 },
                                 arm_line,
                                 &self.path_conds,
                             ),
                             None => av,
                         });
+                        surviving_eff = Some(match surviving_eff {
+                            Some(se) if se != arm_eff => acc.unwrap_or(arm_eff),
+                            _ => arm_eff,
+                        });
                     }
                 }
+                self.effect = surviving_eff.unwrap_or(entry_eff);
                 if let Some(m_env) = merged_env {
                     *env = m_env;
+                    for elim_cond in eliminated_null_conds {
+                        self.path_conds.push(PathCond {
+                            cond: elim_cond,
+                            negated: true,
+                        });
+                    }
                 }
                 acc.unwrap_or_else(|| {
                     self.func
@@ -1395,20 +1531,28 @@ impl RustLowerCtx<'_> {
                 th
             }
             Expr::While(wl) => {
-                let (cond, let_scrutinee) = if let Expr::Let(el) = wl.cond.as_ref() {
+                let mut let_bound = std::collections::HashSet::new();
+                collect_rust_cond_let_names(&wl.cond, &mut let_bound, 0);
+                let (cond, mut body_env) = if let Expr::Let(el) = wl.cond.as_ref() {
                     let (c, scrut) = self.lower_rust_let_cond(el, line, env);
-                    (c, Some((&el.pat, scrut)))
+                    let mut b_env = env.clone();
+                    self.widen_rust_loop_assigned_consts(&wl.body, line, &mut b_env);
+                    self.bind_pat(&el.pat, scrut, line, &mut b_env);
+                    (c, b_env)
+                } else if !let_bound.is_empty() {
+                    let mut b_env = env.clone();
+                    self.widen_rust_loop_assigned_consts(&wl.body, line, &mut b_env);
+                    let c = self.lower_expr(&wl.cond, &mut b_env);
+                    (c, b_env)
                 } else {
-                    (self.lower_expr(&wl.cond, env), None)
+                    let c = self.lower_expr(&wl.cond, env);
+                    let mut b_env = env.clone();
+                    self.widen_rust_loop_assigned_consts(&wl.body, line, &mut b_env);
+                    (c, b_env)
                 };
                 let eff_in = self.effect;
                 let before_env = env.clone();
-                let mut body_env = env.clone();
-                self.widen_rust_loop_assigned_consts(&wl.body, line, &mut body_env);
                 let saved_pcs = self.path_conds.len();
-                if let Some((pat, scrut)) = let_scrutinee {
-                    self.bind_pat(pat, scrut, line, &mut body_env);
-                }
                 self.path_conds.push(PathCond {
                     cond,
                     negated: false,
@@ -1427,6 +1571,13 @@ impl RustLowerCtx<'_> {
                     });
                 }
                 let _ = self.lower_block(&wl.body, &mut body_env);
+                for name in &let_bound {
+                    if let Some(&outer_val) = before_env.get(name) {
+                        body_env.insert(name.clone(), outer_val);
+                    } else {
+                        body_env.remove(name);
+                    }
+                }
                 self.break_targets.truncate(bt_len);
                 self.path_conds.truncate(saved_pcs);
                 let eff_out = self.effect;
@@ -1767,27 +1918,78 @@ impl RustLowerCtx<'_> {
                     .push_node(RvsdgOp::ObjPack { fields }, line, &self.path_conds)
             }
             Expr::Reference(er) => {
-                if er.mutability.is_some()
-                    && let Some(name) = expr_ident(&er.expr)
-                    && env.contains_key(&name)
-                {
-                    // A `&mut x` borrow may mutate `x` inside the callee (e.g. `*last_method = Some(t)`),
-                    // so widen `x` instead of passing a stale pre-borrow constant literal.
-                    let widened = self.func.push_node(
-                        RvsdgOp::Unknown(format!("mut_borrow:{name}")),
-                        line,
-                        &self.path_conds,
-                    );
-                    env.insert(name, widened);
-                    return widened;
+                if er.mutability.is_some() {
+                    if let Some(name) = expr_ident(&er.expr)
+                        && env.contains_key(&name)
+                    {
+                        // A `&mut x` borrow may mutate `x` inside the callee (e.g. `*last_method = Some(t)`),
+                        // so widen `x` instead of passing a stale pre-borrow constant literal.
+                        let widened = self.func.push_node(
+                            RvsdgOp::Unknown(format!("mut_borrow:{name}")),
+                            line,
+                            &self.path_conds,
+                        );
+                        env.insert(name, widened);
+                        return widened;
+                    }
+                    if let Expr::Field(ef) = er.expr.as_ref() {
+                        let base = self.lower_expr(&ef.base, env);
+                        let field = match &ef.member {
+                            syn::Member::Named(id) => id.to_string(),
+                            syn::Member::Unnamed(i) => i.index.to_string(),
+                        };
+                        let field_val = self.func.push_node(
+                            RvsdgOp::ObjGet {
+                                base,
+                                field,
+                                safe_default: false,
+                            },
+                            line,
+                            &self.path_conds,
+                        );
+                        self.effect = self.func.push_node(
+                            RvsdgOp::Effect {
+                                kind: EffectKind::MutateObj,
+                                args: vec![base, field_val],
+                                effect_in: self.effect,
+                            },
+                            line,
+                            &self.path_conds,
+                        );
+                        return field_val;
+                    }
                 }
                 self.lower_expr(&er.expr, env)
             }
             Expr::Paren(ep) => self.lower_expr(&ep.expr, env),
-            Expr::Try(et) => self.lower_expr(&et.expr, env),
-            Expr::Await(ea) => self.lower_expr(&ea.base, env),
+            Expr::Try(et) => {
+                // `expr?` unwraps `Some(v)` / `Ok(v)` (propagating `None` / `Err`), so the result
+                // is non-null while retaining dataflow dependence on `inner`.
+                let inner = self.lower_expr(&et.expr, env);
+                let ok_sentinel =
+                    self.func
+                        .push_node(RvsdgOp::Unknown("try_ok".into()), line, &self.path_conds);
+                self.func.push_node(
+                    RvsdgOp::Binary {
+                        op: BinOp::NullCoalesce,
+                        lhs: inner,
+                        rhs: ok_sentinel,
+                    },
+                    line,
+                    &self.path_conds,
+                )
+            }
+            Expr::Await(ea) => {
+                let inner = self.lower_expr(&ea.base, env);
+                self.func.awaited_nodes.push(inner);
+                inner
+            }
             Expr::Cast(ec) => self.lower_expr(&ec.expr, env),
-            Expr::Let(el) => self.lower_rust_let_cond(el, line, env).0,
+            Expr::Let(el) => {
+                let (cond, scrut) = self.lower_rust_let_cond(el, line, env);
+                self.bind_pat(&el.pat, scrut, line, env);
+                cond
+            }
             Expr::Closure(cl) => {
                 let mut local = env.clone();
                 for (i, inp) in cl.inputs.iter().enumerate() {
@@ -1848,14 +2050,8 @@ impl RustLowerCtx<'_> {
         }
     }
 
-    fn lower_rust_let_cond(
-        &mut self,
-        el: &syn::ExprLet,
-        line: usize,
-        env: &mut HashMap<String, NodeId>,
-    ) -> (NodeId, NodeId) {
-        let scrut = self.lower_expr(&el.expr, env);
-        let cond = if rust_pat_is_none_or_err(&el.pat) {
+    fn rust_pat_cond(&mut self, pat: &Pat, scrut: NodeId, line: usize) -> NodeId {
+        if rust_pat_is_none_or_err(pat) {
             self.func.push_node(
                 RvsdgOp::Unary {
                     op: UnOp::IsNull,
@@ -1864,7 +2060,7 @@ impl RustLowerCtx<'_> {
                 line,
                 &self.path_conds,
             )
-        } else if rust_pat_is_some_or_ok(&el.pat) {
+        } else if rust_pat_is_some_or_ok(pat) {
             self.func.push_node(
                 RvsdgOp::Unary {
                     op: UnOp::IsNotNull,
@@ -1888,7 +2084,17 @@ impl RustLowerCtx<'_> {
                 line,
                 &self.path_conds,
             )
-        };
+        }
+    }
+
+    fn lower_rust_let_cond(
+        &mut self,
+        el: &syn::ExprLet,
+        line: usize,
+        env: &mut HashMap<String, NodeId>,
+    ) -> (NodeId, NodeId) {
+        let scrut = self.lower_expr(&el.expr, env);
+        let cond = self.rust_pat_cond(&el.pat, scrut, line);
         (cond, scrut)
     }
 
@@ -1912,6 +2118,74 @@ impl RustLowerCtx<'_> {
                 env.insert(name, widened);
             }
         }
+    }
+}
+
+fn collect_rust_pat_bound_names(
+    pat: &Pat,
+    out: &mut std::collections::HashSet<String>,
+    depth: u16,
+) {
+    if depth >= MAX_LOWER_DEPTH {
+        return;
+    }
+    let next = depth + 1;
+    match pat {
+        Pat::Ident(pi) => {
+            out.insert(pi.ident.to_string());
+            if let Some((_, sub)) = &pi.subpat {
+                collect_rust_pat_bound_names(sub, out, next);
+            }
+        }
+        Pat::Tuple(pt) => {
+            for el in &pt.elems {
+                collect_rust_pat_bound_names(el, out, next);
+            }
+        }
+        Pat::TupleStruct(ts) => {
+            for el in &ts.elems {
+                collect_rust_pat_bound_names(el, out, next);
+            }
+        }
+        Pat::Struct(ps) => {
+            for fp in &ps.fields {
+                collect_rust_pat_bound_names(&fp.pat, out, next);
+            }
+        }
+        Pat::Slice(ps) => {
+            for el in &ps.elems {
+                collect_rust_pat_bound_names(el, out, next);
+            }
+        }
+        Pat::Reference(pr) => collect_rust_pat_bound_names(&pr.pat, out, next),
+        Pat::Type(pt) => collect_rust_pat_bound_names(&pt.pat, out, next),
+        Pat::Paren(pp) => collect_rust_pat_bound_names(&pp.pat, out, next),
+        Pat::Or(po) => {
+            if let Some(first) = po.cases.first() {
+                collect_rust_pat_bound_names(first, out, next);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_rust_cond_let_names(
+    expr: &Expr,
+    out: &mut std::collections::HashSet<String>,
+    depth: u16,
+) {
+    if depth >= MAX_LOWER_DEPTH {
+        return;
+    }
+    let next = depth + 1;
+    match expr {
+        Expr::Let(el) => collect_rust_pat_bound_names(&el.pat, out, next),
+        Expr::Paren(ep) => collect_rust_cond_let_names(&ep.expr, out, next),
+        Expr::Binary(b) if matches!(b.op, SynBinOp::And(_)) => {
+            collect_rust_cond_let_names(&b.left, out, next);
+            collect_rust_cond_let_names(&b.right, out, next);
+        }
+        _ => {}
     }
 }
 

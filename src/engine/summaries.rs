@@ -601,7 +601,7 @@ fn expr_null_guard_mask(
                 if !matches!(
                     &func.node(side).op,
                     super::RvsdgOp::Unary {
-                        op: super::UnOp::Truthy,
+                        op: super::UnOp::TypeOf,
                         arg,
                     } if *arg == target
                 ) {

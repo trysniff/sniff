@@ -900,26 +900,46 @@ fn s2_refute_value_ref(
 
 // ---------- Python AST non-indexed caller inspector ----------
 
+const MAX_S2_AST_DEPTH: u16 = 128;
+
 fn py_collect_target_names(target: &rustpython_ast::Expr, out: &mut Vec<String>) {
+    py_collect_target_names_depth(target, out, 0);
+}
+
+fn py_collect_target_names_depth(target: &rustpython_ast::Expr, out: &mut Vec<String>, depth: u16) {
+    if depth >= MAX_S2_AST_DEPTH {
+        return;
+    }
     use rustpython_ast::Expr;
     match target {
         Expr::Name(n) => out.push(n.id.to_string()),
         Expr::Tuple(t) => {
             for e in &t.elts {
-                py_collect_target_names(e, out);
+                py_collect_target_names_depth(e, out, depth + 1);
             }
         }
         Expr::List(l) => {
             for e in &l.elts {
-                py_collect_target_names(e, out);
+                py_collect_target_names_depth(e, out, depth + 1);
             }
         }
-        Expr::Starred(s) => py_collect_target_names(&s.value, out),
+        Expr::Starred(s) => py_collect_target_names_depth(&s.value, out, depth + 1),
         _ => {}
     }
 }
 
 fn py_collect_pattern_names(pat: &rustpython_ast::Pattern, out: &mut HashSet<String>) {
+    py_collect_pattern_names_depth(pat, out, 0);
+}
+
+fn py_collect_pattern_names_depth(
+    pat: &rustpython_ast::Pattern,
+    out: &mut HashSet<String>,
+    depth: u16,
+) {
+    if depth >= MAX_S2_AST_DEPTH {
+        return;
+    }
     use rustpython_ast::Pattern;
     match pat {
         Pattern::MatchAs(m) => {
@@ -927,7 +947,7 @@ fn py_collect_pattern_names(pat: &rustpython_ast::Pattern, out: &mut HashSet<Str
                 out.insert(n.to_string());
             }
             if let Some(p) = &m.pattern {
-                py_collect_pattern_names(p, out);
+                py_collect_pattern_names_depth(p, out, depth + 1);
             }
         }
         Pattern::MatchStar(m) => {
@@ -940,25 +960,25 @@ fn py_collect_pattern_names(pat: &rustpython_ast::Pattern, out: &mut HashSet<Str
                 out.insert(r.to_string());
             }
             for p in &m.patterns {
-                py_collect_pattern_names(p, out);
+                py_collect_pattern_names_depth(p, out, depth + 1);
             }
         }
         Pattern::MatchSequence(m) => {
             for p in &m.patterns {
-                py_collect_pattern_names(p, out);
+                py_collect_pattern_names_depth(p, out, depth + 1);
             }
         }
         Pattern::MatchClass(m) => {
             for p in &m.patterns {
-                py_collect_pattern_names(p, out);
+                py_collect_pattern_names_depth(p, out, depth + 1);
             }
             for p in &m.kwd_patterns {
-                py_collect_pattern_names(p, out);
+                py_collect_pattern_names_depth(p, out, depth + 1);
             }
         }
         Pattern::MatchOr(m) => {
             for p in &m.patterns {
-                py_collect_pattern_names(p, out);
+                py_collect_pattern_names_depth(p, out, depth + 1);
             }
         }
         _ => {}
@@ -966,132 +986,144 @@ fn py_collect_pattern_names(pat: &rustpython_ast::Pattern, out: &mut HashSet<Str
 }
 
 fn py_collect_named_exprs_in_expr(expr: &rustpython_ast::Expr, out: &mut HashSet<String>) {
+    py_collect_named_exprs_in_expr_depth(expr, out, 0);
+}
+
+fn py_collect_named_exprs_in_expr_depth(
+    expr: &rustpython_ast::Expr,
+    out: &mut HashSet<String>,
+    depth: u16,
+) {
+    if depth >= MAX_S2_AST_DEPTH {
+        return;
+    }
+    let next = depth + 1;
     use rustpython_ast::Expr;
     match expr {
         Expr::NamedExpr(ne) => {
             if let Expr::Name(n) = ne.target.as_ref() {
                 out.insert(n.id.to_string());
             }
-            py_collect_named_exprs_in_expr(&ne.value, out);
+            py_collect_named_exprs_in_expr_depth(&ne.value, out, next);
         }
         Expr::BoolOp(b) => b
             .values
             .iter()
-            .for_each(|e| py_collect_named_exprs_in_expr(e, out)),
+            .for_each(|e| py_collect_named_exprs_in_expr_depth(e, out, next)),
         Expr::BinOp(b) => {
-            py_collect_named_exprs_in_expr(&b.left, out);
-            py_collect_named_exprs_in_expr(&b.right, out);
+            py_collect_named_exprs_in_expr_depth(&b.left, out, next);
+            py_collect_named_exprs_in_expr_depth(&b.right, out, next);
         }
-        Expr::UnaryOp(u) => py_collect_named_exprs_in_expr(&u.operand, out),
+        Expr::UnaryOp(u) => py_collect_named_exprs_in_expr_depth(&u.operand, out, next),
         Expr::IfExp(i) => {
-            py_collect_named_exprs_in_expr(&i.test, out);
-            py_collect_named_exprs_in_expr(&i.body, out);
-            py_collect_named_exprs_in_expr(&i.orelse, out);
+            py_collect_named_exprs_in_expr_depth(&i.test, out, next);
+            py_collect_named_exprs_in_expr_depth(&i.body, out, next);
+            py_collect_named_exprs_in_expr_depth(&i.orelse, out, next);
         }
         Expr::Call(c) => {
-            py_collect_named_exprs_in_expr(&c.func, out);
+            py_collect_named_exprs_in_expr_depth(&c.func, out, next);
             c.args
                 .iter()
-                .for_each(|e| py_collect_named_exprs_in_expr(e, out));
+                .for_each(|e| py_collect_named_exprs_in_expr_depth(e, out, next));
             c.keywords
                 .iter()
-                .for_each(|k| py_collect_named_exprs_in_expr(&k.value, out));
+                .for_each(|k| py_collect_named_exprs_in_expr_depth(&k.value, out, next));
         }
         Expr::Compare(c) => {
-            py_collect_named_exprs_in_expr(&c.left, out);
+            py_collect_named_exprs_in_expr_depth(&c.left, out, next);
             c.comparators
                 .iter()
-                .for_each(|e| py_collect_named_exprs_in_expr(e, out));
+                .for_each(|e| py_collect_named_exprs_in_expr_depth(e, out, next));
         }
         Expr::List(l) => l
             .elts
             .iter()
-            .for_each(|e| py_collect_named_exprs_in_expr(e, out)),
+            .for_each(|e| py_collect_named_exprs_in_expr_depth(e, out, next)),
         Expr::Tuple(t) => t
             .elts
             .iter()
-            .for_each(|e| py_collect_named_exprs_in_expr(e, out)),
+            .for_each(|e| py_collect_named_exprs_in_expr_depth(e, out, next)),
         Expr::Set(s) => s
             .elts
             .iter()
-            .for_each(|e| py_collect_named_exprs_in_expr(e, out)),
+            .for_each(|e| py_collect_named_exprs_in_expr_depth(e, out, next)),
         Expr::Dict(d) => {
             for k in d.keys.iter().flatten() {
-                py_collect_named_exprs_in_expr(k, out);
+                py_collect_named_exprs_in_expr_depth(k, out, next);
             }
             d.values
                 .iter()
-                .for_each(|e| py_collect_named_exprs_in_expr(e, out));
+                .for_each(|e| py_collect_named_exprs_in_expr_depth(e, out, next));
         }
-        Expr::Attribute(a) => py_collect_named_exprs_in_expr(&a.value, out),
+        Expr::Attribute(a) => py_collect_named_exprs_in_expr_depth(&a.value, out, next),
         Expr::Subscript(s) => {
-            py_collect_named_exprs_in_expr(&s.value, out);
-            py_collect_named_exprs_in_expr(&s.slice, out);
+            py_collect_named_exprs_in_expr_depth(&s.value, out, next);
+            py_collect_named_exprs_in_expr_depth(&s.slice, out, next);
         }
-        Expr::Await(a) => py_collect_named_exprs_in_expr(&a.value, out),
-        Expr::Starred(s) => py_collect_named_exprs_in_expr(&s.value, out),
+        Expr::Await(a) => py_collect_named_exprs_in_expr_depth(&a.value, out, next),
+        Expr::Starred(s) => py_collect_named_exprs_in_expr_depth(&s.value, out, next),
         Expr::JoinedStr(j) => j
             .values
             .iter()
-            .for_each(|e| py_collect_named_exprs_in_expr(e, out)),
+            .for_each(|e| py_collect_named_exprs_in_expr_depth(e, out, next)),
         Expr::FormattedValue(f) => {
-            py_collect_named_exprs_in_expr(&f.value, out);
+            py_collect_named_exprs_in_expr_depth(&f.value, out, next);
             if let Some(spec) = &f.format_spec {
-                py_collect_named_exprs_in_expr(spec, out);
+                py_collect_named_exprs_in_expr_depth(spec, out, next);
             }
         }
         Expr::ListComp(c) => {
             for g in &c.generators {
-                py_collect_named_exprs_in_expr(&g.iter, out);
+                py_collect_named_exprs_in_expr_depth(&g.iter, out, next);
                 for cond in &g.ifs {
-                    py_collect_named_exprs_in_expr(cond, out);
+                    py_collect_named_exprs_in_expr_depth(cond, out, next);
                 }
             }
-            py_collect_named_exprs_in_expr(&c.elt, out);
+            py_collect_named_exprs_in_expr_depth(&c.elt, out, next);
         }
         Expr::SetComp(c) => {
             for g in &c.generators {
-                py_collect_named_exprs_in_expr(&g.iter, out);
+                py_collect_named_exprs_in_expr_depth(&g.iter, out, next);
                 for cond in &g.ifs {
-                    py_collect_named_exprs_in_expr(cond, out);
+                    py_collect_named_exprs_in_expr_depth(cond, out, next);
                 }
             }
-            py_collect_named_exprs_in_expr(&c.elt, out);
+            py_collect_named_exprs_in_expr_depth(&c.elt, out, next);
         }
         Expr::GeneratorExp(c) => {
             for g in &c.generators {
-                py_collect_named_exprs_in_expr(&g.iter, out);
+                py_collect_named_exprs_in_expr_depth(&g.iter, out, next);
                 for cond in &g.ifs {
-                    py_collect_named_exprs_in_expr(cond, out);
+                    py_collect_named_exprs_in_expr_depth(cond, out, next);
                 }
             }
-            py_collect_named_exprs_in_expr(&c.elt, out);
+            py_collect_named_exprs_in_expr_depth(&c.elt, out, next);
         }
         Expr::DictComp(c) => {
             for g in &c.generators {
-                py_collect_named_exprs_in_expr(&g.iter, out);
+                py_collect_named_exprs_in_expr_depth(&g.iter, out, next);
                 for cond in &g.ifs {
-                    py_collect_named_exprs_in_expr(cond, out);
+                    py_collect_named_exprs_in_expr_depth(cond, out, next);
                 }
             }
-            py_collect_named_exprs_in_expr(&c.key, out);
-            py_collect_named_exprs_in_expr(&c.value, out);
+            py_collect_named_exprs_in_expr_depth(&c.key, out, next);
+            py_collect_named_exprs_in_expr_depth(&c.value, out, next);
         }
         Expr::Yield(y) => {
             if let Some(v) = &y.value {
-                py_collect_named_exprs_in_expr(v, out);
+                py_collect_named_exprs_in_expr_depth(v, out, next);
             }
         }
-        Expr::YieldFrom(y) => py_collect_named_exprs_in_expr(&y.value, out),
+        Expr::YieldFrom(y) => py_collect_named_exprs_in_expr_depth(&y.value, out, next),
         Expr::Slice(s) => {
             if let Some(l) = &s.lower {
-                py_collect_named_exprs_in_expr(l, out);
+                py_collect_named_exprs_in_expr_depth(l, out, next);
             }
             if let Some(u) = &s.upper {
-                py_collect_named_exprs_in_expr(u, out);
+                py_collect_named_exprs_in_expr_depth(u, out, next);
             }
             if let Some(st) = &s.step {
-                py_collect_named_exprs_in_expr(st, out);
+                py_collect_named_exprs_in_expr_depth(st, out, next);
             }
         }
         Expr::Lambda(lam) => {
@@ -1104,7 +1136,7 @@ fn py_collect_named_exprs_in_expr(expr: &rustpython_ast::Expr, out: &mut HashSet
                 .chain(lam.args.kwonlyargs.iter())
             {
                 if let Some(def) = &a.default {
-                    py_collect_named_exprs_in_expr(def, out);
+                    py_collect_named_exprs_in_expr_depth(def, out, next);
                 }
             }
         }
@@ -1117,6 +1149,19 @@ fn py_collect_nested_globals_and_nonlocals(
     globals: &mut HashSet<String>,
     nonlocals: &mut HashSet<String>,
 ) {
+    py_collect_nested_globals_and_nonlocals_depth(stmts, globals, nonlocals, 0);
+}
+
+fn py_collect_nested_globals_and_nonlocals_depth(
+    stmts: &[rustpython_ast::Stmt],
+    globals: &mut HashSet<String>,
+    nonlocals: &mut HashSet<String>,
+    depth: u16,
+) {
+    if depth >= MAX_S2_AST_DEPTH {
+        return;
+    }
+    let next = depth + 1;
     use rustpython_ast::Stmt;
     for s in stmts {
         match s {
@@ -1131,55 +1176,73 @@ fn py_collect_nested_globals_and_nonlocals(
                 }
             }
             Stmt::FunctionDef(f) => {
-                py_collect_nested_globals_and_nonlocals(&f.body, globals, nonlocals)
+                py_collect_nested_globals_and_nonlocals_depth(&f.body, globals, nonlocals, next)
             }
             Stmt::AsyncFunctionDef(f) => {
-                py_collect_nested_globals_and_nonlocals(&f.body, globals, nonlocals)
+                py_collect_nested_globals_and_nonlocals_depth(&f.body, globals, nonlocals, next)
             }
             Stmt::ClassDef(c) => {
-                py_collect_nested_globals_and_nonlocals(&c.body, globals, nonlocals)
+                py_collect_nested_globals_and_nonlocals_depth(&c.body, globals, nonlocals, next)
             }
             Stmt::If(i) => {
-                py_collect_nested_globals_and_nonlocals(&i.body, globals, nonlocals);
-                py_collect_nested_globals_and_nonlocals(&i.orelse, globals, nonlocals);
+                py_collect_nested_globals_and_nonlocals_depth(&i.body, globals, nonlocals, next);
+                py_collect_nested_globals_and_nonlocals_depth(&i.orelse, globals, nonlocals, next);
             }
             Stmt::For(f) => {
-                py_collect_nested_globals_and_nonlocals(&f.body, globals, nonlocals);
-                py_collect_nested_globals_and_nonlocals(&f.orelse, globals, nonlocals);
+                py_collect_nested_globals_and_nonlocals_depth(&f.body, globals, nonlocals, next);
+                py_collect_nested_globals_and_nonlocals_depth(&f.orelse, globals, nonlocals, next);
             }
             Stmt::AsyncFor(f) => {
-                py_collect_nested_globals_and_nonlocals(&f.body, globals, nonlocals);
-                py_collect_nested_globals_and_nonlocals(&f.orelse, globals, nonlocals);
+                py_collect_nested_globals_and_nonlocals_depth(&f.body, globals, nonlocals, next);
+                py_collect_nested_globals_and_nonlocals_depth(&f.orelse, globals, nonlocals, next);
             }
             Stmt::While(w) => {
-                py_collect_nested_globals_and_nonlocals(&w.body, globals, nonlocals);
-                py_collect_nested_globals_and_nonlocals(&w.orelse, globals, nonlocals);
+                py_collect_nested_globals_and_nonlocals_depth(&w.body, globals, nonlocals, next);
+                py_collect_nested_globals_and_nonlocals_depth(&w.orelse, globals, nonlocals, next);
             }
-            Stmt::With(w) => py_collect_nested_globals_and_nonlocals(&w.body, globals, nonlocals),
+            Stmt::With(w) => {
+                py_collect_nested_globals_and_nonlocals_depth(&w.body, globals, nonlocals, next)
+            }
             Stmt::AsyncWith(w) => {
-                py_collect_nested_globals_and_nonlocals(&w.body, globals, nonlocals)
+                py_collect_nested_globals_and_nonlocals_depth(&w.body, globals, nonlocals, next)
             }
             Stmt::Try(t) => {
-                py_collect_nested_globals_and_nonlocals(&t.body, globals, nonlocals);
+                py_collect_nested_globals_and_nonlocals_depth(&t.body, globals, nonlocals, next);
                 for h in &t.handlers {
                     let rustpython_ast::ExceptHandler::ExceptHandler(eh) = h;
-                    py_collect_nested_globals_and_nonlocals(&eh.body, globals, nonlocals);
+                    py_collect_nested_globals_and_nonlocals_depth(
+                        &eh.body, globals, nonlocals, next,
+                    );
                 }
-                py_collect_nested_globals_and_nonlocals(&t.orelse, globals, nonlocals);
-                py_collect_nested_globals_and_nonlocals(&t.finalbody, globals, nonlocals);
+                py_collect_nested_globals_and_nonlocals_depth(&t.orelse, globals, nonlocals, next);
+                py_collect_nested_globals_and_nonlocals_depth(
+                    &t.finalbody,
+                    globals,
+                    nonlocals,
+                    next,
+                );
             }
             Stmt::TryStar(t) => {
-                py_collect_nested_globals_and_nonlocals(&t.body, globals, nonlocals);
+                py_collect_nested_globals_and_nonlocals_depth(&t.body, globals, nonlocals, next);
                 for h in &t.handlers {
                     let rustpython_ast::ExceptHandler::ExceptHandler(eh) = h;
-                    py_collect_nested_globals_and_nonlocals(&eh.body, globals, nonlocals);
+                    py_collect_nested_globals_and_nonlocals_depth(
+                        &eh.body, globals, nonlocals, next,
+                    );
                 }
-                py_collect_nested_globals_and_nonlocals(&t.orelse, globals, nonlocals);
-                py_collect_nested_globals_and_nonlocals(&t.finalbody, globals, nonlocals);
+                py_collect_nested_globals_and_nonlocals_depth(&t.orelse, globals, nonlocals, next);
+                py_collect_nested_globals_and_nonlocals_depth(
+                    &t.finalbody,
+                    globals,
+                    nonlocals,
+                    next,
+                );
             }
             Stmt::Match(m) => {
                 for c in &m.cases {
-                    py_collect_nested_globals_and_nonlocals(&c.body, globals, nonlocals);
+                    py_collect_nested_globals_and_nonlocals_depth(
+                        &c.body, globals, nonlocals, next,
+                    );
                 }
             }
             _ => {}
@@ -1193,6 +1256,20 @@ fn py_collect_scope_writes(
     unsafe_names: &mut HashSet<String>,
     in_branch: bool,
 ) {
+    py_collect_scope_writes_depth(stmts, counts, unsafe_names, in_branch, 0);
+}
+
+fn py_collect_scope_writes_depth(
+    stmts: &[rustpython_ast::Stmt],
+    counts: &mut HashMap<String, usize>,
+    unsafe_names: &mut HashSet<String>,
+    in_branch: bool,
+    depth: u16,
+) {
+    if depth >= MAX_S2_AST_DEPTH {
+        return;
+    }
+    let next = depth + 1;
     use rustpython_ast::{Expr, Stmt};
     for s in stmts {
         match s {
@@ -1351,8 +1428,8 @@ fn py_collect_scope_writes(
             }
             Stmt::If(i) => {
                 py_collect_named_exprs_in_expr(&i.test, unsafe_names);
-                py_collect_scope_writes(&i.body, counts, unsafe_names, true);
-                py_collect_scope_writes(&i.orelse, counts, unsafe_names, true);
+                py_collect_scope_writes_depth(&i.body, counts, unsafe_names, true, next);
+                py_collect_scope_writes_depth(&i.orelse, counts, unsafe_names, true, next);
             }
             Stmt::For(f) => {
                 py_collect_named_exprs_in_expr(&f.iter, unsafe_names);
@@ -1361,8 +1438,8 @@ fn py_collect_scope_writes(
                 for n in names {
                     unsafe_names.insert(n);
                 }
-                py_collect_scope_writes(&f.body, counts, unsafe_names, true);
-                py_collect_scope_writes(&f.orelse, counts, unsafe_names, true);
+                py_collect_scope_writes_depth(&f.body, counts, unsafe_names, true, next);
+                py_collect_scope_writes_depth(&f.orelse, counts, unsafe_names, true, next);
             }
             Stmt::AsyncFor(f) => {
                 py_collect_named_exprs_in_expr(&f.iter, unsafe_names);
@@ -1371,13 +1448,13 @@ fn py_collect_scope_writes(
                 for n in names {
                     unsafe_names.insert(n);
                 }
-                py_collect_scope_writes(&f.body, counts, unsafe_names, true);
-                py_collect_scope_writes(&f.orelse, counts, unsafe_names, true);
+                py_collect_scope_writes_depth(&f.body, counts, unsafe_names, true, next);
+                py_collect_scope_writes_depth(&f.orelse, counts, unsafe_names, true, next);
             }
             Stmt::While(w) => {
                 py_collect_named_exprs_in_expr(&w.test, unsafe_names);
-                py_collect_scope_writes(&w.body, counts, unsafe_names, true);
-                py_collect_scope_writes(&w.orelse, counts, unsafe_names, true);
+                py_collect_scope_writes_depth(&w.body, counts, unsafe_names, true, next);
+                py_collect_scope_writes_depth(&w.orelse, counts, unsafe_names, true, next);
             }
             Stmt::With(w) => {
                 for item in &w.items {
@@ -1390,7 +1467,7 @@ fn py_collect_scope_writes(
                         }
                     }
                 }
-                py_collect_scope_writes(&w.body, counts, unsafe_names, true);
+                py_collect_scope_writes_depth(&w.body, counts, unsafe_names, true, next);
             }
             Stmt::AsyncWith(w) => {
                 for item in &w.items {
@@ -1403,10 +1480,10 @@ fn py_collect_scope_writes(
                         }
                     }
                 }
-                py_collect_scope_writes(&w.body, counts, unsafe_names, true);
+                py_collect_scope_writes_depth(&w.body, counts, unsafe_names, true, next);
             }
             Stmt::Try(t) => {
-                py_collect_scope_writes(&t.body, counts, unsafe_names, true);
+                py_collect_scope_writes_depth(&t.body, counts, unsafe_names, true, next);
                 for h in &t.handlers {
                     let rustpython_ast::ExceptHandler::ExceptHandler(eh) = h;
                     if let Some(ty) = &eh.type_ {
@@ -1415,13 +1492,13 @@ fn py_collect_scope_writes(
                     if let Some(n) = &eh.name {
                         unsafe_names.insert(n.to_string());
                     }
-                    py_collect_scope_writes(&eh.body, counts, unsafe_names, true);
+                    py_collect_scope_writes_depth(&eh.body, counts, unsafe_names, true, next);
                 }
-                py_collect_scope_writes(&t.orelse, counts, unsafe_names, true);
-                py_collect_scope_writes(&t.finalbody, counts, unsafe_names, true);
+                py_collect_scope_writes_depth(&t.orelse, counts, unsafe_names, true, next);
+                py_collect_scope_writes_depth(&t.finalbody, counts, unsafe_names, true, next);
             }
             Stmt::TryStar(t) => {
-                py_collect_scope_writes(&t.body, counts, unsafe_names, true);
+                py_collect_scope_writes_depth(&t.body, counts, unsafe_names, true, next);
                 for h in &t.handlers {
                     let rustpython_ast::ExceptHandler::ExceptHandler(eh) = h;
                     if let Some(ty) = &eh.type_ {
@@ -1430,10 +1507,10 @@ fn py_collect_scope_writes(
                     if let Some(n) = &eh.name {
                         unsafe_names.insert(n.to_string());
                     }
-                    py_collect_scope_writes(&eh.body, counts, unsafe_names, true);
+                    py_collect_scope_writes_depth(&eh.body, counts, unsafe_names, true, next);
                 }
-                py_collect_scope_writes(&t.orelse, counts, unsafe_names, true);
-                py_collect_scope_writes(&t.finalbody, counts, unsafe_names, true);
+                py_collect_scope_writes_depth(&t.orelse, counts, unsafe_names, true, next);
+                py_collect_scope_writes_depth(&t.finalbody, counts, unsafe_names, true, next);
             }
             Stmt::Raise(r) => {
                 if let Some(e) = &r.exc {
@@ -1450,7 +1527,7 @@ fn py_collect_scope_writes(
                     if let Some(g) = &c.guard {
                         py_collect_named_exprs_in_expr(g, unsafe_names);
                     }
-                    py_collect_scope_writes(&c.body, counts, unsafe_names, true);
+                    py_collect_scope_writes_depth(&c.body, counts, unsafe_names, true, next);
                 }
             }
             Stmt::Expr(e) => py_collect_named_exprs_in_expr(&e.value, unsafe_names),
@@ -1539,6 +1616,7 @@ struct PyS2CallInspector<'a> {
     refuted: &'a mut HashSet<usize>,
     scopes: Vec<PyScope>,
     safe_single_assigns: Vec<HashSet<String>>,
+    depth: u16,
 }
 
 impl PyS2CallInspector<'_> {
@@ -1566,6 +1644,15 @@ impl PyS2CallInspector<'_> {
     }
 
     fn visit_block_stmts(&mut self, stmts: &[rustpython_ast::Stmt], is_scope_top: bool) {
+        if self.depth >= MAX_S2_AST_DEPTH {
+            return;
+        }
+        self.depth += 1;
+        self.visit_block_stmts_inner(stmts, is_scope_top);
+        self.depth -= 1;
+    }
+
+    fn visit_block_stmts_inner(&mut self, stmts: &[rustpython_ast::Stmt], is_scope_top: bool) {
         use rustpython_ast::{Expr, Stmt};
         for s in stmts {
             match s {
@@ -1860,6 +1947,15 @@ impl PyS2CallInspector<'_> {
     }
 
     fn visit_expr(&mut self, expr: &rustpython_ast::Expr) {
+        if self.depth >= MAX_S2_AST_DEPTH {
+            return;
+        }
+        self.depth += 1;
+        self.visit_expr_inner(expr);
+        self.depth -= 1;
+    }
+
+    fn visit_expr_inner(&mut self, expr: &rustpython_ast::Expr) {
         use rustpython_ast::Expr;
         match expr {
             Expr::Call(call) => {
@@ -2128,6 +2224,7 @@ fn inspect_py_non_indexed_calls(
         refuted,
         scopes: vec![mod_frame],
         safe_single_assigns: vec![safe_set],
+        depth: 0,
     };
     inspector.visit_block_stmts(&module.body, true);
 }
@@ -2506,6 +2603,7 @@ struct JsS2CallInspector<'a> {
     refuted: &'a mut HashSet<usize>,
     scopes: Vec<HashMap<String, Option<ConstVal>>>,
     in_const_decl: bool,
+    depth: u16,
 }
 
 impl JsS2CallInspector<'_> {
@@ -2534,6 +2632,24 @@ impl JsS2CallInspector<'_> {
 }
 
 impl<'ast> oxc_ast::Visit<'ast> for JsS2CallInspector<'_> {
+    fn visit_statement(&mut self, it: &oxc_ast::ast::Statement<'ast>) {
+        if self.depth >= MAX_S2_AST_DEPTH {
+            return;
+        }
+        self.depth += 1;
+        oxc_ast::visit::walk::walk_statement(self, it);
+        self.depth -= 1;
+    }
+
+    fn visit_expression(&mut self, it: &oxc_ast::ast::Expression<'ast>) {
+        if self.depth >= MAX_S2_AST_DEPTH {
+            return;
+        }
+        self.depth += 1;
+        oxc_ast::visit::walk::walk_expression(self, it);
+        self.depth -= 1;
+    }
+
     fn visit_program(&mut self, it: &oxc_ast::ast::Program<'ast>) {
         use oxc_ast::ast::{BindingPatternKind, Declaration, Statement, VariableDeclarationKind};
         let mut mod_scope = HashMap::new();
@@ -2821,6 +2937,7 @@ fn inspect_js_non_indexed_calls(
         refuted,
         scopes: Vec::new(),
         in_const_decl: false,
+        depth: 0,
     };
     oxc_ast::Visit::visit_program(&mut inspector, &parsed.program);
 }
@@ -3000,6 +3117,7 @@ struct RsS2CallInspector<'a> {
     refuted: &'a mut HashSet<usize>,
     scopes: Vec<RsScope>,
     fn_barrier: usize,
+    depth: u16,
 }
 
 impl RsS2CallInspector<'_> {
@@ -3223,7 +3341,20 @@ impl<'ast> syn::visit::Visit<'ast> for RsS2CallInspector<'_> {
         self.fn_barrier = saved_barrier;
     }
 
+    fn visit_expr(&mut self, node: &'ast syn::Expr) {
+        if self.depth >= MAX_S2_AST_DEPTH {
+            return;
+        }
+        self.depth += 1;
+        syn::visit::visit_expr(self, node);
+        self.depth -= 1;
+    }
+
     fn visit_block(&mut self, node: &'ast syn::Block) {
+        if self.depth >= MAX_S2_AST_DEPTH {
+            return;
+        }
+        self.depth += 1;
         self.scopes.push(RsScope::default());
         let block_items: Vec<syn::Item> = node
             .stmts
@@ -3238,6 +3369,7 @@ impl<'ast> syn::visit::Visit<'ast> for RsS2CallInspector<'_> {
         }
         syn::visit::visit_block(self, node);
         self.scopes.pop();
+        self.depth -= 1;
     }
 
     fn visit_item_const(&mut self, node: &'ast syn::ItemConst) {
@@ -3546,6 +3678,7 @@ fn inspect_rs_non_indexed_calls(
         refuted,
         scopes: Vec::new(),
         fn_barrier: 0,
+        depth: 0,
     };
     if let Ok(file) = syn::parse_file(src) {
         syn::visit::Visit::visit_file(&mut inspector, &file);
@@ -4367,7 +4500,8 @@ fn compare_twin_guards(
                         | super::UnOp::IsUndefined
                         | super::UnOp::IsNotUndefined
                         | super::UnOp::Not
-                        | super::UnOp::Truthy,
+                        | super::UnOp::Truthy
+                        | super::UnOp::TypeOf,
                     arg,
                 } => {
                     checked.insert(*arg);
@@ -5514,27 +5648,38 @@ fn is_data_interface_name(name: &str) -> bool {
     suffixes.iter().any(|s| name.ends_with(s))
 }
 
-fn is_test_source_path(lower: &str) -> bool {
+pub(crate) fn is_test_source_path(lower: &str) -> bool {
     let norm = lower.replace('\\', "/");
-    norm == "tests.rs"
-        || norm.ends_with("/tests.rs")
-        || norm.ends_with("_test.rs")
-        || norm.ends_with("_tests.rs")
-        || norm.ends_with(".test.ts")
-        || norm.ends_with(".spec.ts")
-        || norm.ends_with(".test.tsx")
-        || norm.ends_with(".spec.tsx")
-        || norm.ends_with("_test.py")
-        || norm.ends_with("/conftest.py")
-        || norm == "conftest.py"
-        || norm.starts_with("test_")
-        || norm.contains("/test_")
-        || norm.contains("/tests/")
-        || norm.contains("/test/")
-        || norm.contains("/testing/")
-        || norm.contains("/__tests__/")
-        || norm.contains("/fixtures/")
-        || norm.contains("/mocks/")
+    let segs: Vec<&str> = norm.split('/').filter(|s| !s.is_empty()).collect();
+    if segs.iter().take(segs.len().saturating_sub(1)).any(|seg| {
+        matches!(
+            *seg,
+            "tests" | "test" | "testing" | "__tests__" | "fixtures" | "mocks"
+        )
+    }) {
+        return true;
+    }
+    let Some(file) = segs.last().copied() else {
+        return false;
+    };
+    file == "tests.rs"
+        || file == "conftest.py"
+        || file.starts_with("test_")
+        || file.ends_with("_test.rs")
+        || file.ends_with("_tests.rs")
+        || file.ends_with("_test.py")
+        || file.ends_with(".test.ts")
+        || file.ends_with(".spec.ts")
+        || file.ends_with(".test.tsx")
+        || file.ends_with(".spec.tsx")
+        || file.ends_with(".test.js")
+        || file.ends_with(".spec.js")
+        || file.ends_with(".test.jsx")
+        || file.ends_with(".spec.jsx")
+        || file.ends_with(".test.mjs")
+        || file.ends_with(".spec.mjs")
+        || file.ends_with(".test.cjs")
+        || file.ends_with(".spec.cjs")
 }
 
 /// Returns `mask[i] == true` when line `i` starts inside an open multiline string literal

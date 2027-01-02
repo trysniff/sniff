@@ -474,10 +474,94 @@ fn path_matches_module_spec(
     cand_norm == spec_path || cand_norm.ends_with(&format!("/{spec_path}"))
 }
 
+/// Precomputed same-file `AlwaysThrows` (`NoReturn` / `: never`) free functions and methods,
+/// computed ONCE per `FileIr` instead of per function (`O(N)` instead of `O(F * N)`).
+struct FileAlwaysThrows {
+    free: HashSet<String>,
+    methods_by_class: HashMap<String, HashSet<String>>,
+}
+
+impl FileAlwaysThrows {
+    fn build(file_ir: &FileIr, callee_outcomes: &HashMap<String, Vec<OutcomeFact>>) -> Self {
+        let mut free: HashSet<String> = HashSet::new();
+        for (name, outs) in callee_outcomes {
+            if outs.iter().any(|o| matches!(o, OutcomeFact::AlwaysThrows)) {
+                free.insert(name.clone());
+            }
+        }
+        let mut methods_by_class: HashMap<String, HashSet<String>> = HashMap::new();
+        for f in &file_ir.functions {
+            let has_unconditional_throw = f.throw_nodes.iter().any(|(_, pcs, _)| pcs.is_empty());
+            if f.return_nodes.is_empty() && has_unconditional_throw {
+                if f.qual_name == f.name {
+                    free.insert(f.name.clone());
+                } else if let Some((cls, _)) = f.qual_name.rsplit_once('.') {
+                    methods_by_class
+                        .entry(cls.to_string())
+                        .or_default()
+                        .insert(f.name.clone());
+                }
+            }
+        }
+        for _ in 0..3 {
+            let mut added = false;
+            for f in &file_ir.functions {
+                if !f.return_nodes.is_empty() {
+                    continue;
+                }
+                let is_free = f.qual_name == f.name;
+                let cls = if is_free {
+                    None
+                } else {
+                    f.qual_name.rsplit_once('.').map(|(c, _)| c)
+                };
+                if is_free && free.contains(&f.name) {
+                    continue;
+                }
+                if let Some(c) = cls
+                    && methods_by_class.get(c).is_some_and(|m| m.contains(&f.name))
+                {
+                    continue;
+                }
+                let cls_methods = cls.and_then(|c| methods_by_class.get(c));
+                let calls_noreturn = f.nodes.iter().any(|n| {
+                    n.path_conds.is_empty()
+                        && matches!(
+                            &n.op,
+                            RvsdgOp::Call { callee, receiver, .. }
+                                if (receiver.is_none() && free.contains(callee.as_str()))
+                                    || (receiver.is_some_and(|r| is_self_or_this_op(&f.node(r).op))
+                                        && cls_methods.is_some_and(|m| m.contains(callee.as_str())))
+                        )
+                });
+                if calls_noreturn {
+                    if is_free {
+                        free.insert(f.name.clone());
+                    } else if let Some(c) = cls {
+                        methods_by_class
+                            .entry(c.to_string())
+                            .or_default()
+                            .insert(f.name.clone());
+                    }
+                    added = true;
+                }
+            }
+            if !added {
+                break;
+            }
+        }
+        Self {
+            free,
+            methods_by_class,
+        }
+    }
+}
+
 /// Repo-wide precomputed AAR lookup tables built ONCE per scan (`O(N)` instead of `O(N^2)`).
 pub(crate) struct RepoAarCache {
     unique_free_outcomes: HashMap<(String, String), (String, Vec<OutcomeFact>)>,
     by_file_free_outcomes: HashMap<(String, String), Vec<OutcomeFact>>,
+    file_always_throws: HashMap<String, FileAlwaysThrows>,
 }
 
 impl RepoAarCache {
@@ -512,10 +596,21 @@ impl RepoAarCache {
                 );
             }
         }
-        Self {
+        let mut cache = Self {
             unique_free_outcomes,
             by_file_free_outcomes,
-        }
+            file_always_throws: HashMap::with_capacity(cone.files.len()),
+        };
+        let file_always_throws: HashMap<String, FileAlwaysThrows> = cone
+            .files
+            .iter()
+            .map(|(path, ir)| {
+                let outcomes = cache.file_callee_outcomes(ir, cone);
+                (path.clone(), FileAlwaysThrows::build(ir, &outcomes))
+            })
+            .collect();
+        cache.file_always_throws = file_always_throws;
+        cache
     }
 
     pub(crate) fn file_callee_outcomes(
@@ -588,92 +683,47 @@ pub(crate) fn resolve_function_assumptions(
     cone: Option<&LocalConeIndex>,
 ) -> Vec<ResolvedAssumption> {
     let callee_outcomes = build_scoped_callee_outcomes(file_ir, cone);
-    resolve_function_assumptions_with_context(func, file_ir, &callee_outcomes)
+    let precomputed = FileAlwaysThrows::build(file_ir, &callee_outcomes);
+    resolve_function_assumptions_with_context(func, file_ir, &callee_outcomes, &precomputed)
 }
 
 pub(crate) fn resolve_function_assumptions_cached(
     func: &RvsdgFunction,
     file_ir: &FileIr,
     callee_outcomes: &HashMap<String, Vec<OutcomeFact>>,
-    _cache: &RepoAarCache,
+    cache: &RepoAarCache,
 ) -> Vec<ResolvedAssumption> {
-    resolve_function_assumptions_with_context(func, file_ir, callee_outcomes)
+    if let Some(precomputed) = cache.file_always_throws.get(&file_ir.file_path) {
+        resolve_function_assumptions_with_context(func, file_ir, callee_outcomes, precomputed)
+    } else {
+        let precomputed = FileAlwaysThrows::build(file_ir, callee_outcomes);
+        resolve_function_assumptions_with_context(func, file_ir, callee_outcomes, &precomputed)
+    }
 }
 
 fn resolve_function_assumptions_with_context(
     func: &RvsdgFunction,
     file_ir: &FileIr,
     callee_outcomes: &HashMap<String, Vec<OutcomeFact>>,
+    file_always_throws: &FileAlwaysThrows,
 ) -> Vec<ResolvedAssumption> {
     let mut results = Vec::new();
     let search_by_recv = build_search_calls_by_recv(func);
 
-    // Collect `AlwaysThrows` (`NoReturn`) helper call sites in this function so an earlier
-    // `if cond: self._fail(...)` narrows subsequent checks with `!cond` and unreachable
-    // `try/catch` / `if` branches ending in `AlwaysThrows` (`redirectOnError(): never`) drop out
-    // of `Gamma` joins. Separate free functions from same-class methods so `controller.abort()`
-    // never matches an unrelated free `abort()` function.
+    // Collect `AlwaysThrows` (`NoReturn`) helper call sites in this function from the
+    // per-file precomputed table + imported/interprocedural callee outcomes.
     let owner_class = func.qual_name.rsplit_once('.').map(|(cls, _)| cls);
-    let mut always_throws_free: HashSet<&str> = HashSet::new();
-    let mut always_throws_methods: HashSet<&str> = HashSet::new();
+    let mut always_throws_free: HashSet<&str> =
+        file_always_throws.free.iter().map(String::as_str).collect();
     for (name, outs) in callee_outcomes {
         if outs.iter().any(|o| matches!(o, OutcomeFact::AlwaysThrows)) {
             always_throws_free.insert(name.as_str());
         }
     }
-    for f in &file_ir.functions {
-        let has_unconditional_throw = f.throw_nodes.iter().any(|(_, pcs, _)| pcs.is_empty());
-        if f.return_nodes.is_empty() && has_unconditional_throw {
-            let same_class = owner_class.is_some()
-                && f.qual_name.rsplit_once('.').map(|(c, _)| c) == owner_class;
-            if f.qual_name == f.name {
-                always_throws_free.insert(f.name.as_str());
-            } else if same_class {
-                always_throws_methods.insert(f.name.as_str());
-            }
-        }
-    }
-    // Transitive same-file `AlwaysThrows` propagation (e.g. `self._invalid_credentials()` -> `self._fail()`).
-    for _ in 0..3 {
-        let mut added = false;
-        for f in &file_ir.functions {
-            if !f.return_nodes.is_empty() {
-                continue;
-            }
-            let same_class = owner_class.is_some()
-                && f.qual_name.rsplit_once('.').map(|(c, _)| c) == owner_class;
-            let is_free = f.qual_name == f.name;
-            if !is_free && !same_class {
-                continue;
-            }
-            if (is_free && always_throws_free.contains(f.name.as_str()))
-                || (same_class && always_throws_methods.contains(f.name.as_str()))
-            {
-                continue;
-            }
-            let calls_noreturn = f.nodes.iter().any(|n| {
-                n.path_conds.is_empty()
-                    && matches!(
-                        &n.op,
-                        RvsdgOp::Call { callee, receiver, .. }
-                            if (receiver.is_none() && always_throws_free.contains(callee.as_str()))
-                                || (receiver.is_some_and(|r| is_self_or_this_op(&f.node(r).op))
-                                    && always_throws_methods.contains(callee.as_str()))
-                    )
-            });
-            if calls_noreturn {
-                if is_free {
-                    always_throws_free.insert(f.name.as_str());
-                } else {
-                    always_throws_methods.insert(f.name.as_str());
-                }
-                added = true;
-            }
-        }
-        if !added {
-            break;
-        }
-    }
+    let always_throws_methods: HashSet<&str> = owner_class
+        .and_then(|cls| file_always_throws.methods_by_class.get(cls))
+        .map(|m| m.iter().map(String::as_str).collect())
+        .unwrap_or_default();
     let base_facts = compute_base_facts(
         func,
         callee_outcomes,
@@ -1316,6 +1366,7 @@ pub(crate) fn mine_may_belief_outliers(cone: &LocalConeIndex) -> Vec<ResolvedAss
                             | UnOp::IsNotUndefined
                             | UnOp::Not
                             | UnOp::Truthy
+                            | UnOp::TypeOf
                             | UnOp::Len,
                         arg,
                     } => {
@@ -2813,8 +2864,14 @@ fn compute_base_facts(
     always_throws_methods: &HashSet<&str>,
 ) -> Vec<ValueFact> {
     let mut facts: Vec<ValueFact> = Vec::with_capacity(func.nodes.len());
+    let mut last_non_gamma_len: usize = 0;
+    let mut gamma_refine_cache: HashMap<Vec<PathCond>, (HashMap<usize, ValueFact>, bool)> =
+        HashMap::new();
 
     for node in &func.nodes {
+        if !matches!(node.op, RvsdgOp::Gamma { .. }) {
+            gamma_refine_cache.clear();
+        }
         let fact = match &node.op {
             RvsdgOp::EffectToken => ValueFact::from_const(&ConstVal::Bool(true)),
             RvsdgOp::Param {
@@ -2930,6 +2987,23 @@ fn compute_base_facts(
                         concrete_witness_origin: None,
                     }
                 }
+                UnOp::TypeOf => ValueFact {
+                    nullability: NullState::MustBeNonNull,
+                    not_null: true,
+                    not_undefined: true,
+                    opt_not_null: true,
+                    opt_not_undefined: true,
+                    is_int: false,
+                    interval: IntInterval::top(),
+                    nonzero: false,
+                    non_empty: true,
+                    is_empty_collection: false,
+                    str_tags: None,
+                    proven_in_maps: BTreeSet::new(),
+                    from_unmodeled_boundary: false,
+                    boundary_origin: None,
+                    concrete_witness_origin: None,
+                },
                 UnOp::Not
                 | UnOp::IsNull
                 | UnOp::IsNotNull
@@ -3415,10 +3489,31 @@ fn compute_base_facts(
                         negated: true,
                     });
                 }
+                let lookup_or_refine =
+                    |pcs: &[PathCond],
+                     cache: &mut HashMap<Vec<PathCond>, (HashMap<usize, ValueFact>, bool)>|
+                     -> (RefinedFacts<'_>, bool) {
+                        let cacheable = pcs.iter().all(|p| p.cond.0 < last_non_gamma_len);
+                        if cacheable && let Some((overrides, unsat)) = cache.get(pcs) {
+                            return (
+                                RefinedFacts {
+                                    base: &facts,
+                                    overrides: overrides.clone(),
+                                },
+                                *unsat,
+                            );
+                        }
+                        let (env, unsat) =
+                            refine_env_for_path(func, &facts, pcs, callee_outcomes, search_by_recv);
+                        if cacheable {
+                            cache.insert(pcs.to_vec(), (env.overrides.clone(), unsat));
+                        }
+                        (env, unsat)
+                    };
                 let (then_env, mut then_unsat) =
-                    refine_env_for_path(func, &facts, &then_pcs, callee_outcomes, search_by_recv);
+                    lookup_or_refine(&then_pcs, &mut gamma_refine_cache);
                 let (else_env, mut else_unsat) =
-                    refine_env_for_path(func, &facts, &else_pcs, callee_outcomes, search_by_recv);
+                    lookup_or_refine(&else_pcs, &mut gamma_refine_cache);
                 // A branch whose final effect calls an `AlwaysThrows` (`: never` / `NoReturn`)
                 // helper never reaches the post-branch merge (e.g. `catch { redirectOnError(); }`).
                 if then_effect != else_effect {
@@ -3461,7 +3556,11 @@ fn compute_base_facts(
                 }
             }
         };
+        let is_gamma = matches!(node.op, RvsdgOp::Gamma { .. });
         facts.push(fact);
+        if !is_gamma {
+            last_non_gamma_len = facts.len();
+        }
     }
     facts
 }
@@ -4421,7 +4520,7 @@ fn cond_guards_target_nonnull_rec(
                 matches!(
                     &func.node(side).op,
                     RvsdgOp::Unary {
-                        op: UnOp::Truthy,
+                        op: UnOp::TypeOf,
                         arg,
                     } if *arg == target || optional_chain_has_base(func, *arg, target)
                 ) && matches!(
@@ -4751,7 +4850,7 @@ fn narrow_typeof_cmp(
         return;
     }
     let RvsdgOp::Unary {
-        op: UnOp::Truthy,
+        op: UnOp::TypeOf,
         arg,
     } = &func.node(expr_side).op
     else {

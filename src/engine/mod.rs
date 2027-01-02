@@ -61,6 +61,7 @@ pub(crate) enum UnOp {
     IsUndefined,
     IsNotUndefined,
     Truthy,
+    TypeOf,
     BitNot,
 }
 
