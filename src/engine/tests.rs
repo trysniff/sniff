@@ -12865,13 +12865,17 @@ export function unaryChecks(x: string | null, obj: Record<string, unknown>) {
         "typeof x === 'string' must narrow x non-null: {ts_un_res:?}"
     );
 
-    // `+x === "string"` must NOT falsely narrow `x` non-null via `narrow_typeof_cmp`.
+    // `+x === "string"` must NOT falsely narrow `x` non-null via `narrow_typeof_cmp`,
+    // AND `return +x` must preserve the dataflow edge to `x` so `x` is NOT marked dead.
     let ts_plus_src = r#"
 export function plusCheck(x: string | null) {
     if (+x === "string") {
         return x.trim();
     }
     return "";
+}
+export function toNum(x: string) {
+    return +x;
 }
 "#;
     let ts_plus_ir = lower_ts_file("src/plus.ts", ts_plus_src).expect("lower ts plus");
@@ -12884,6 +12888,12 @@ export function plusCheck(x: string | null) {
             }
         )),
         "unary plus must not lower to UnOp::TypeOf"
+    );
+    let to_num_sum = super::summaries::FunctionSummary::from_rvsdg(&ts_plus_ir.functions[1]);
+    assert_eq!(
+        to_num_sum.param_interferes,
+        vec![true],
+        "`return +x` must keep parameter `x` live/interfering: {to_num_sum:?}"
     );
 
     // 5. Rust `let ... else`, `match` arm effect isolation + narrowing, `?`, `.await`,
@@ -12967,6 +12977,87 @@ pub fn let_chain_shadow() -> i32 {
             .iter()
             .any(|a| matches!(a.verdict, ResolutionVerdict::ProvenViolated { .. })),
         "shadowing let-chain must not clobber outer `x`: {rs_shadow_res:?}"
+    );
+
+    // Rust `Expr::Match` with overlapping surviving `Some(0)` and terminating `Some(_)` must NOT
+    // push `!IsNotNull(opt)` after the match, and `Stmt::Macro` must use whole-ident matching.
+    let rs_match_src = r#"
+pub fn match_overlap(opt: Option<i32>, extra: i32, x: i32) -> i32 {
+    match opt {
+        Some(0) => { println!("{extra}"); }
+        Some(_) => return 1,
+        None => { println!("{extra}"); }
+    }
+    if opt.is_some() {
+        return 2;
+    }
+    x
+}
+"#;
+    let rs_match_ir = lower_rust_file("src/match_overlap.rs", rs_match_src).expect("lower match");
+    let rs_match_fn = &rs_match_ir.functions[0];
+    // `println!("{extra}")` must pass `extra` (param 1) and NOT unrelated `x` (param 2).
+    let x_param = rs_match_fn.params[2];
+    assert!(
+        !rs_match_fn.nodes.iter().any(|n| matches!(
+            &n.op,
+            RvsdgOp::Call { callee, args, .. } if callee == "println!" && args.contains(&x_param)
+        )),
+        "Stmt::Macro must match whole identifiers rather than substring `x` in `extra`"
+    );
+    // `if opt.is_some()` after the overlapping match must NOT be constrained by `!IsNotNull(opt)`.
+    assert!(
+        !rs_match_fn.return_nodes.last().is_some_and(|(_, pcs, _)| {
+            pcs.iter().any(|pc| {
+                pc.negated
+                    && matches!(
+                        rs_match_fn.node(pc.cond).op,
+                        RvsdgOp::Unary {
+                            op: UnOp::IsNotNull,
+                            ..
+                        }
+                    )
+            })
+        }),
+        "overlapping surviving Some(0) arm must prevent pushing !IsNotNull(opt): {:?}",
+        rs_match_fn.return_nodes
+    );
+
+    // Mixed `Pat::Or` surviving arm (`Some(0) | None`) before terminating `Some(_)` must also
+    // NOT push `!IsNotNull(opt)` after the match.
+    let rs_mixed_or_src = r#"
+pub fn match_mixed_or(opt: Option<i32>, extra: i32) -> i32 {
+    match opt {
+        Some(0) | None => { println!("{extra}"); }
+        Some(_) => return 1,
+    }
+    if opt.is_some() {
+        return 2;
+    }
+    extra
+}
+"#;
+    let rs_mixed_or_ir =
+        lower_rust_file("src/match_mixed_or.rs", rs_mixed_or_src).expect("lower mixed or match");
+    let rs_mixed_or_fn = &rs_mixed_or_ir.functions[0];
+    assert!(
+        !rs_mixed_or_fn
+            .return_nodes
+            .last()
+            .is_some_and(|(_, pcs, _)| {
+                pcs.iter().any(|pc| {
+                    pc.negated
+                        && matches!(
+                            rs_mixed_or_fn.node(pc.cond).op,
+                            RvsdgOp::Unary {
+                                op: UnOp::IsNotNull,
+                                ..
+                            }
+                        )
+                })
+            }),
+        "mixed `Some(0) | None` surviving arm must prevent pushing !IsNotNull(opt): {:?}",
+        rs_mixed_or_fn.return_nodes
     );
 
     // Transitive same-file AlwaysThrows propagation over an imported AlwaysThrows free function

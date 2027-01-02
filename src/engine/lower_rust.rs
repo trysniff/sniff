@@ -71,6 +71,33 @@ impl<'ast> SynVisit<'ast> for RustKnowledgeCollector<'_> {
         self.depth -= 1;
     }
 
+    fn visit_item_mod(&mut self, node: &'ast syn::ItemMod) {
+        if self.depth >= MAX_LOWER_DEPTH {
+            return;
+        }
+        self.depth += 1;
+        syn::visit::visit_item_mod(self, node);
+        self.depth -= 1;
+    }
+
+    fn visit_pat(&mut self, node: &'ast syn::Pat) {
+        if self.depth >= MAX_LOWER_DEPTH {
+            return;
+        }
+        self.depth += 1;
+        syn::visit::visit_pat(self, node);
+        self.depth -= 1;
+    }
+
+    fn visit_type(&mut self, node: &'ast syn::Type) {
+        if self.depth >= MAX_LOWER_DEPTH {
+            return;
+        }
+        self.depth += 1;
+        syn::visit::visit_type(self, node);
+        self.depth -= 1;
+    }
+
     fn visit_item_const(&mut self, node: &'ast syn::ItemConst) {
         self.owner_stack.push(node.ident.to_string());
         syn::visit::visit_item_const(self, node);
@@ -215,10 +242,22 @@ fn has_test_fn_attr(attrs: &[syn::Attribute]) -> bool {
 }
 
 fn collect_rust_use_tree(prefix: &mut Vec<String>, tree: &UseTree, out: &mut Vec<ImportBinding>) {
+    collect_rust_use_tree_depth(prefix, tree, out, 0);
+}
+
+fn collect_rust_use_tree_depth(
+    prefix: &mut Vec<String>,
+    tree: &UseTree,
+    out: &mut Vec<ImportBinding>,
+    depth: u16,
+) {
+    if depth >= MAX_LOWER_DEPTH {
+        return;
+    }
     match tree {
         UseTree::Path(p) => {
             prefix.push(p.ident.to_string());
-            collect_rust_use_tree(prefix, &p.tree, out);
+            collect_rust_use_tree_depth(prefix, &p.tree, out, depth + 1);
             prefix.pop();
         }
         UseTree::Name(n) => {
@@ -296,7 +335,7 @@ fn collect_rust_use_tree(prefix: &mut Vec<String>, tree: &UseTree, out: &mut Vec
         }
         UseTree::Group(g) => {
             for item in &g.items {
-                collect_rust_use_tree(prefix, item, out);
+                collect_rust_use_tree_depth(prefix, item, out, depth + 1);
             }
         }
     }
@@ -643,11 +682,12 @@ impl RustLowerCtx<'_> {
                         .map(|s| s.ident.to_string())
                         .unwrap_or_else(|| "macro".to_string());
                     let tok_str = m.mac.tokens.to_string();
+                    let tok_idents = rust_macro_ident_tokens(&tok_str);
                     let mut sorted_keys: Vec<&String> = env.keys().collect();
                     sorted_keys.sort();
                     let mut args = Vec::new();
                     for k in sorted_keys {
-                        if tok_str.contains(k.as_str()) {
+                        if tok_idents.contains(k.as_str()) {
                             args.push(env[k]);
                         }
                     }
@@ -1215,7 +1255,12 @@ impl RustLowerCtx<'_> {
                 let mut merged_env: Option<HashMap<String, NodeId>> = None;
                 let mut acc: Option<NodeId> = None;
                 let mut surviving_eff: Option<NodeId> = None;
-                let mut eliminated_null_conds: Vec<NodeId> = Vec::new();
+                let mut null_eliminated = false;
+                let mut nonnull_eliminated = false;
+                let mut surviving_can_be_null = false;
+                let mut surviving_can_be_nonnull = false;
+                let mut elim_null_cond: Option<NodeId> = None;
+                let mut elim_nonnull_cond: Option<NodeId> = None;
                 let mut sorted_orig_keys: Vec<String> = orig_env.keys().cloned().collect();
                 sorted_orig_keys.sort();
                 for arm in &em.arms {
@@ -1364,13 +1409,28 @@ impl RustLowerCtx<'_> {
                     let arm_terminates = rust_expr_terminates(&arm.body);
                     self.path_conds.truncate(saved_pcs);
                     if arm_terminates {
-                        if arm.guard.is_none()
-                            && (rust_pat_is_none_or_err(&arm.pat)
-                                || rust_pat_is_some_or_ok(&arm.pat))
-                        {
-                            eliminated_null_conds.push(cond);
+                        if arm.guard.is_none() {
+                            if rust_pat_is_none_or_err(&arm.pat) {
+                                null_eliminated = true;
+                                elim_null_cond = Some(cond);
+                            } else if rust_pat_is_some_or_ok(&arm.pat) {
+                                nonnull_eliminated = true;
+                                elim_nonnull_cond = Some(cond);
+                            }
                         }
                     } else {
+                        if rust_pat_has_none_or_err_ctor(&arm.pat) {
+                            surviving_can_be_null = true;
+                        } else if rust_pat_has_some_or_ok_ctor(&arm.pat) {
+                            surviving_can_be_nonnull = true;
+                        } else {
+                            if !null_eliminated {
+                                surviving_can_be_null = true;
+                            }
+                            if !nonnull_eliminated {
+                                surviving_can_be_nonnull = true;
+                            }
+                        }
                         // Always use a globally unique opaque merge predicate tied to `disc`
                         // (uniform with TS/Python branch merges) so a later arm (`Some(v)`) can
                         // never subsume and erase an earlier guarded or refutable arm (`Some(0)` /
@@ -1449,7 +1509,17 @@ impl RustLowerCtx<'_> {
                 self.effect = surviving_eff.unwrap_or(entry_eff);
                 if let Some(m_env) = merged_env {
                     *env = m_env;
-                    for elim_cond in eliminated_null_conds {
+                    if let Some(elim_cond) = elim_null_cond
+                        && !surviving_can_be_null
+                    {
+                        self.path_conds.push(PathCond {
+                            cond: elim_cond,
+                            negated: true,
+                        });
+                    }
+                    if let Some(elim_cond) = elim_nonnull_cond
+                        && !surviving_can_be_nonnull
+                    {
                         self.path_conds.push(PathCond {
                             cond: elim_cond,
                             negated: true,
@@ -2022,11 +2092,12 @@ impl RustLowerCtx<'_> {
                     .map(|s| s.ident.to_string())
                     .unwrap_or_else(|| "macro".to_string());
                 let tok_str = em.mac.tokens.to_string();
+                let tok_idents = rust_macro_ident_tokens(&tok_str);
                 let mut sorted_keys: Vec<&String> = env.keys().collect();
                 sorted_keys.sort();
                 let mut args = Vec::new();
                 for k in sorted_keys {
-                    if tok_str.contains(k.as_str()) {
+                    if tok_idents.contains(k.as_str()) {
                         args.push(env[k]);
                     }
                 }
@@ -2321,6 +2392,51 @@ fn rust_pat_is_none_or_err(pat: &Pat) -> bool {
         }
         Pat::Paren(pp) => rust_pat_is_none_or_err(&pp.pat),
         Pat::Reference(pr) => rust_pat_is_none_or_err(&pr.pat),
+        _ => false,
+    }
+}
+
+fn rust_macro_ident_tokens(tokens: &str) -> std::collections::HashSet<&str> {
+    let mut out = std::collections::HashSet::new();
+    let bytes = tokens.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            out.insert(&tokens[start..i]);
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+fn rust_pat_has_none_or_err_ctor(pat: &Pat) -> bool {
+    match pat {
+        Pat::Ident(pi) => pi.ident == "None",
+        Pat::Path(pp) => pp.path.segments.last().is_some_and(|s| s.ident == "None"),
+        Pat::TupleStruct(pt) => pt.path.segments.last().is_some_and(|s| s.ident == "Err"),
+        Pat::Paren(pp) => rust_pat_has_none_or_err_ctor(&pp.pat),
+        Pat::Reference(pr) => rust_pat_has_none_or_err_ctor(&pr.pat),
+        Pat::Or(po) => !po.cases.is_empty() && po.cases.iter().all(rust_pat_has_none_or_err_ctor),
+        _ => false,
+    }
+}
+
+fn rust_pat_has_some_or_ok_ctor(pat: &Pat) -> bool {
+    match pat {
+        Pat::TupleStruct(pt) => pt
+            .path
+            .segments
+            .last()
+            .is_some_and(|s| s.ident == "Some" || s.ident == "Ok"),
+        Pat::Paren(pp) => rust_pat_has_some_or_ok_ctor(&pp.pat),
+        Pat::Reference(pr) => rust_pat_has_some_or_ok_ctor(&pr.pat),
+        Pat::Or(po) => !po.cases.is_empty() && po.cases.iter().all(rust_pat_has_some_or_ok_ctor),
         _ => false,
     }
 }

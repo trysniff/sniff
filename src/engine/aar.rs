@@ -754,6 +754,11 @@ fn resolve_function_assumptions_with_context(
                 .collect()
         };
 
+    // Memoize `refine_env_for_path` across `safety_checks` and `MustBeliefContradiction`
+    // sharing identical path conditions within this function.
+    let mut path_refine_cache: HashMap<Vec<PathCond>, (HashMap<usize, ValueFact>, bool)> =
+        HashMap::new();
+
     // A1 & A4: Evaluate every SafetyCheck sink against refined path conditions!
     for check in &func.safety_checks {
         let mut effective_pcs = check.path_conds.clone();
@@ -768,13 +773,26 @@ fn resolve_function_assumptions_with_context(
                 });
             }
         }
-        let (refined, path_unsat) = refine_env_for_path(
-            func,
-            &base_facts,
-            &effective_pcs,
-            callee_outcomes,
-            &search_by_recv,
-        );
+        let (refined, path_unsat) =
+            if let Some((overrides, unsat)) = path_refine_cache.get(&effective_pcs) {
+                (
+                    RefinedFacts {
+                        base: &base_facts,
+                        overrides: overrides.clone(),
+                    },
+                    *unsat,
+                )
+            } else {
+                let (env, unsat) = refine_env_for_path(
+                    func,
+                    &base_facts,
+                    &effective_pcs,
+                    callee_outcomes,
+                    &search_by_recv,
+                );
+                path_refine_cache.insert(effective_pcs.clone(), (env.overrides.clone(), unsat));
+                (env, unsat)
+            };
         if path_unsat {
             // Dead/contradictory path — cannot reach sink!
             continue;
@@ -1169,13 +1187,27 @@ fn resolve_function_assumptions_with_context(
                             ..
                         }
                 ) && {
-                    let (sc_env, sc_unsat) = refine_env_for_path(
-                        func,
-                        &base_facts,
-                        &sc.path_conds,
-                        callee_outcomes,
-                        &search_by_recv,
-                    );
+                    let (sc_env, sc_unsat) =
+                        if let Some((overrides, unsat)) = path_refine_cache.get(&sc.path_conds) {
+                            (
+                                RefinedFacts {
+                                    base: &base_facts,
+                                    overrides: overrides.clone(),
+                                },
+                                *unsat,
+                            )
+                        } else {
+                            let (env, unsat) = refine_env_for_path(
+                                func,
+                                &base_facts,
+                                &sc.path_conds,
+                                callee_outcomes,
+                                &search_by_recv,
+                            );
+                            path_refine_cache
+                                .insert(sc.path_conds.clone(), (env.overrides.clone(), unsat));
+                            (env, unsat)
+                        };
                     sc_unsat
                         || resolve_fact_under_path(func, target, &sc.path_conds, &sc_env, 0)
                             .nullability
@@ -2978,6 +3010,26 @@ fn compute_base_facts(
                         is_int: true,
                         interval,
                         nonzero: !interval.contains(0),
+                        non_empty: true,
+                        is_empty_collection: false,
+                        str_tags: None,
+                        proven_in_maps: BTreeSet::new(),
+                        from_unmodeled_boundary: a.from_unmodeled_boundary,
+                        boundary_origin: a.boundary_origin.clone(),
+                        concrete_witness_origin: None,
+                    }
+                }
+                UnOp::UnaryPlus => {
+                    let a = &facts[arg.0];
+                    ValueFact {
+                        nullability: NullState::MustBeNonNull,
+                        not_null: true,
+                        not_undefined: true,
+                        opt_not_null: true,
+                        opt_not_undefined: true,
+                        is_int: a.is_int,
+                        interval: a.interval,
+                        nonzero: a.is_int && a.nonzero,
                         non_empty: true,
                         is_empty_collection: false,
                         str_tags: None,

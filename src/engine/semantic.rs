@@ -1038,8 +1038,13 @@ fn extract_semantic_functions(
 
 fn count_executable_loc(language: &str, lines: &[&str]) -> usize {
     let is_python = language.eq_ignore_ascii_case("python") || language.eq_ignore_ascii_case("py");
+    if !is_python {
+        // Reuse the language-aware comment stripper so string/template/raw literals containing
+        // `/*` or `//` (e.g. `const s = "/*";`) never falsely open a block comment.
+        let stripped = strip_comments_for_body_hash(language, &lines.join("\n"));
+        return stripped.lines().filter(|l| !l.trim().is_empty()).count();
+    }
     let mut in_py_triple: Option<&str> = None;
-    let mut in_block_comment = false;
     let mut count = 0usize;
 
     for &line in lines {
@@ -1047,57 +1052,25 @@ fn count_executable_loc(language: &str, lines: &[&str]) -> usize {
         if t.is_empty() {
             continue;
         }
-        if is_python {
-            if let Some(delim) = in_py_triple {
-                if t.contains(delim) {
-                    in_py_triple = None;
-                }
-                continue;
+        if let Some(delim) = in_py_triple {
+            if t.contains(delim) {
+                in_py_triple = None;
             }
-            if t.starts_with('#') {
-                continue;
-            }
-            let triple = py_docstring_triple_prefix(t);
-            if let Some((delim, prefix_len)) = triple {
-                // Single-line docstring like `r"""desc."""` opens and closes on the same line.
-                let rest = &t[prefix_len..];
-                if !rest.contains(delim) {
-                    in_py_triple = Some(delim);
-                }
-                continue;
-            }
-            count += 1;
-        } else {
-            let bytes = t.as_bytes();
-            let mut i = 0usize;
-            let mut has_code = false;
-            while i < bytes.len() {
-                if in_block_comment {
-                    if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
-                        in_block_comment = false;
-                        i += 2;
-                    } else {
-                        i += 1;
-                    }
-                    continue;
-                }
-                if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
-                    break;
-                }
-                if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
-                    in_block_comment = true;
-                    i += 2;
-                    continue;
-                }
-                if !bytes[i].is_ascii_whitespace() {
-                    has_code = true;
-                }
-                i += 1;
-            }
-            if has_code {
-                count += 1;
-            }
+            continue;
         }
+        if t.starts_with('#') {
+            continue;
+        }
+        let triple = py_docstring_triple_prefix(t);
+        if let Some((delim, prefix_len)) = triple {
+            // Single-line docstring like `r"""desc."""` opens and closes on the same line.
+            let rest = &t[prefix_len..];
+            if !rest.contains(delim) {
+                in_py_triple = Some(delim);
+            }
+            continue;
+        }
+        count += 1;
     }
     count
 }
@@ -3757,12 +3730,13 @@ export function run(a: OpenAIAdapter, tok: string) {
                 "ts",
                 &[
                     "/* lead comment */ const a = 1;",
+                    "const s = \"/*\";",
                     "/*/",
                     "still inside block comment",
                     "*/ const b = 2;",
                 ]
             ),
-            2
+            3
         );
         let py_dec_body = strip_function_signature_header(
             "@cache(\n    maxsize=128\n)\ndef compute(x: int) -> int:\n    return x + 1\n",
