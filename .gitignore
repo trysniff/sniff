@@ -2,13 +2,12 @@
 .env.*
 !.env.example
 
+node_modules/
 target/
 target_*/
 __pycache__/
 *.py[cod]
 .dogfood-logs/
-provider-probe-dir/
-temp_kotlin_*/
 *.log
 *.out
 *.out.txt
@@ -17,23 +16,9 @@ temp_kotlin_*/
 *-mock-port.txt
 sniff-report*.md
 sniff-report*.json
-.sniff-checkpoint.json
-.sniff-checkpoint.json.tmp
-.sniff-checkpoint-*.json
-.sniff-checkpoint-*.json.tmp
-.sniff-journal.jsonl
-.sniff-journal-*.jsonl
 .sniff/
-.sniff-role-checkpoint.json
-.sniff-role-checkpoint.json.tmp
-.sniff-role-checkpoint-*.json
-.sniff-role-checkpoint-*.json.tmp
 tmp_*/
 tmp-*.txt
-rustup-init.exe
-architecture.png
-OUTPUT.md
-problems.txt
 
 .agents/
 .codex/

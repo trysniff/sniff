@@ -35,11 +35,15 @@ inputs:
     required: false
     default: ""
   endpoint:
-    description: Optional OpenAI-compatible chat completions base URL
+    description: >-
+      Optional OpenAI-compatible chat completions base URL (requires setting
+      model explicitly for non-default endpoints)
     required: false
     default: ""
   model:
-    description: Optional model name override for online verification
+    description: >-
+      Optional model name override for online verification (required whenever a
+      custom endpoint is configured)
     required: false
     default: ""
   max_queries:
@@ -71,7 +75,7 @@ inputs:
 
 outputs:
   findings_count:
-    description: Number of verified new/grown findings reported
+    description: Number of new/grown findings reported (unverified in offline mode)
     value: ${{ steps.sweep.outputs.findings_count }}
   since_rev:
     description: Resolved baseline git SHA used for --since
