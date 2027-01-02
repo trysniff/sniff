@@ -24,6 +24,9 @@ pub(crate) fn lower_ts_file(file_path: &str, source: &str) -> Option<FileIr> {
         .unwrap_or_else(|_| SourceType::default().with_typescript(true));
     let allocator = oxc_allocator::Allocator::default();
     let parsed = oxc_parser::Parser::new(&allocator, source, source_type).parse();
+    if parsed.panicked || (!parsed.errors.is_empty() && parsed.program.body.is_empty()) {
+        return None;
+    }
     let starts = line_starts(source);
     let language = if source_type.is_typescript() {
         "typescript"

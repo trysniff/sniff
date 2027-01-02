@@ -660,6 +660,9 @@ class TestRunDigest(unittest.TestCase):
         class FakeResp:
             headers = {"Link": ""}
 
+            def geturl(self):
+                return "https://api.github.com/repos/o/r"
+
             def read(self):
                 return b'{"ok": true}'
 
@@ -671,13 +674,13 @@ class TestRunDigest(unittest.TestCase):
 
         attempts = {"n": 0}
 
-        def fake_urlopen(req, timeout=30):
+        def fake_open(req, timeout=30):
             attempts["n"] += 1
             if attempts["n"] == 1:
                 raise urllib.error.HTTPError(req.full_url, 429, "Too Many Requests", hdrs=None, fp=None)
             return FakeResp()
 
-        with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen), mock.patch("time.sleep"):
+        with mock.patch.object(client._opener, "open", side_effect=fake_open), mock.patch("time.sleep"):
             body, _ = client.request_with_headers("GET", "/repos/o/r")
             self.assertEqual(body, {"ok": True})
             self.assertEqual(attempts["n"], 2)
@@ -689,10 +692,35 @@ class TestRunDigest(unittest.TestCase):
             post_attempts["n"] += 1
             raise urllib.error.URLError("timed out")
 
-        with mock.patch("urllib.request.urlopen", side_effect=fake_post_timeout), mock.patch("time.sleep"):
+        with mock.patch.object(client._opener, "open", side_effect=fake_post_timeout), mock.patch("time.sleep"):
             with self.assertRaises(urllib.error.URLError):
                 client.request_with_headers("POST", "/repos/o/r/issues/1/comments", {"body": "hi"})
             self.assertEqual(post_attempts["n"], 1)
+
+        # Cross-origin redirects must be rejected before forwarding the GitHub token.
+        redirect_handler = run_digest._SameOriginRedirectHandler("https://api.github.com")
+        api_req = urllib.request.Request("https://api.github.com/repos/o/r")
+        with self.assertRaisesRegex(ValueError, "cross-origin"):
+            redirect_handler.redirect_request(
+                api_req, None, 302, "Found", {}, "https://evil.example.com/steal"
+            )
+
+        # Code-span `<` and `>` render cleanly via HTML `<code>` (preventing literal `&lt;` inside
+        # backticks AND preventing raw `</details>`/`<script>` injection), while plain prose HTML is escaped.
+        rust_prose = run_digest._escape_prose(
+            "Repeated block (`.collect::<std::collections::BTreeSet<_>>()`), <script>x</script>, `unclosed <tag>"
+        )
+        self.assertIn(
+            "<code>.collect::&lt;std::collections::BTreeSet&lt;&#95;&gt;&gt;()</code>",
+            rust_prose,
+        )
+        self.assertNotIn("`.collect::&lt;", rust_prose)
+        self.assertIn("&lt;script&gt;x&lt;/script&gt;", rust_prose)
+        self.assertIn("&lt;tag&gt;", rust_prose)
+        rust_cell = run_digest._escape_cell("Call `a | b` with `Vec<T>` and <img src=x>")
+        self.assertIn("<code>a &#124; b</code>", rust_cell)
+        self.assertIn("<code>Vec&lt;T&gt;</code>", rust_cell)
+        self.assertIn("&lt;img src=x&gt;", rust_cell)
 
         # Custom endpoint with empty model must fail closed so untrusted sniff.config.toml cannot hijack model.
         with self.assertRaisesRegex(ValueError, "explicit 'model' input"):
@@ -719,6 +747,114 @@ class TestRunDigest(unittest.TestCase):
         clipped = run_digest._truncate_utf8_bytes(huge, 512)
         self.assertLessEqual(len(clipped.encode("utf-8")), 512)
         self.assertIn("Job Summary truncated", clipped)
+
+    def test_main_handles_incomplete_online_exit_two_and_emits_incomplete_status(self):
+        import json
+
+        tmp = _init_temp_git_repo()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        base_sha = run_digest._git(root, ["rev-parse", "HEAD"])
+        (root / "a.ts").write_text("export const x = 2;\n", encoding="utf-8")
+        run_digest._git(root, ["add", "a.ts"])
+        run_digest._git(
+            root,
+            ["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", "second"],
+        )
+        head_sha = run_digest._git(root, ["rev-parse", "HEAD"])
+
+        event_file = root / "event.json"
+        event_file.write_text(
+            json.dumps(
+                {
+                    "pull_request": {
+                        "number": 12,
+                        "base": {"sha": base_sha, "ref": "main"},
+                        "head": {"sha": head_sha},
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        summary_file = root / "step_summary.md"
+        output_file = root / "github_output.txt"
+        runner_temp = root / "tmp"
+        runner_temp.mkdir()
+
+        real_subprocess_run = subprocess.run
+
+        def fake_subprocess_run(cmd, **kwargs):
+            if cmd and cmd[0] == "git":
+                return real_subprocess_run(cmd, **kwargs)
+            out_idx = cmd.index("--output") + 1
+            Path(cmd[out_idx]).write_text(
+                json.dumps(
+                    {
+                        "findings": [],
+                        "stats": {
+                            "offline": False,
+                            "oracle_errors": 2,
+                            "budget_paused": False,
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            return subprocess.CompletedProcess(cmd, 2, "", "incomplete verification\n")
+
+        patched_comments: list[tuple[str, str, dict | None]] = []
+
+        class FakeIncompleteApi:
+            def __init__(self, token, api_base):
+                pass
+
+            def request_with_headers(self, method, url, payload=None):
+                return (
+                    [
+                        {
+                            "id": 55,
+                            "user": {"login": "github-actions[bot]"},
+                            "body": f"{run_digest.DIGEST_MARKER}\nold findings",
+                        }
+                    ],
+                    {},
+                )
+
+            def request(self, method, path, payload=None):
+                patched_comments.append((method, path, payload))
+                return {"id": 55}
+
+        env = {
+            "GITHUB_WORKSPACE": str(root),
+            "RUNNER_TEMP": str(runner_temp),
+            "GITHUB_EVENT_NAME": "pull_request",
+            "GITHUB_EVENT_PATH": str(event_file),
+            "GITHUB_REPOSITORY": "org/repo",
+            "GITHUB_TOKEN": "ghs_tok",
+            "GITHUB_STEP_SUMMARY": str(summary_file),
+            "GITHUB_OUTPUT": str(output_file),
+            "SNIFF_API_KEY": "sk-test",
+            "SNIFF_ACTION_OFFLINE": "false",
+            "SNIFF_ACTION_REPORT_MODE": "auto",
+        }
+        with (
+            mock.patch.dict(os.environ, env, clear=False),
+            mock.patch("subprocess.run", side_effect=fake_subprocess_run),
+            mock.patch.object(run_digest, "GitHubApiClient", FakeIncompleteApi),
+        ):
+            rc = run_digest.main()
+
+        self.assertEqual(rc, 2)
+        summary = summary_file.read_text(encoding="utf-8")
+        self.assertIn("### Sniff Digest — Incomplete", summary)
+        self.assertIn("2 oracle request(s) failed", summary)
+        outputs = output_file.read_text(encoding="utf-8")
+        self.assertIn("status=incomplete\n", outputs)
+        self.assertIn("findings_count=0\n", outputs)
+        self.assertEqual(len(patched_comments), 1)
+        self.assertEqual(patched_comments[0][0], "PATCH")
+        self.assertIn("/comments/55", patched_comments[0][1])
+        self.assertIn("### Sniff Digest — Incomplete", patched_comments[0][2]["body"])
 
 
 if __name__ == "__main__":

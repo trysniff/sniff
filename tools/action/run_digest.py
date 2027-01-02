@@ -136,19 +136,22 @@ def _break_gfm_autolinks(text: str) -> str:
     return text
 
 
-def _escape_prose(text: str) -> str:
-    """Neutralize HTML tags, fenced code blocks, Markdown links/images, and GFM autolinks.
+def _escape_plain_segment(seg: str) -> str:
+    """Escape HTML tags, Markdown fences/links/images, and GFM autolinks in plain prose."""
+    seg = html.escape(seg, quote=False)
+    seg = seg.replace("```", "&#96;&#96;&#96;").replace("~~~", "&#126;&#126;&#126;")
+    seg = seg.replace("![", "&#33;&#91;").replace("](", "&#93;&#40;").replace("][", "&#93;&#91;")
+    return _break_gfm_autolinks(seg)
 
-    Leaves valid CommonMark inline backtick code spans untouched by `<wbr>` injection because
-    GFM does not autolink inside code spans (and raw `<wbr>` inside backticks renders literally).
-    Backslash-escaped backticks are treated as plain prose so they cannot bypass autolink breaking.
+
+def _split_code_spans(text: str) -> list[tuple[bool, str]]:
+    """Split single-line text into `(is_code_span, segment)` tuples following CommonMark rules.
+
+    Backslash-escaped backticks are emitted as literal `&#96;` plain-prose tokens so they cannot
+    bypass autolink/HTML escaping or open spurious code spans.
     """
     cleaned = _single_line(text)
-    cleaned = html.escape(cleaned, quote=False)
-    cleaned = cleaned.replace("```", "&#96;&#96;&#96;").replace("~~~", "&#126;&#126;&#126;")
-    cleaned = cleaned.replace("![", "&#33;&#91;").replace("](", "&#93;&#40;").replace("][", "&#93;&#91;")
-
-    out: list[str] = []
+    out: list[tuple[bool, str]] = []
     prose_start = 0
     i = 0
     n = len(cleaned)
@@ -167,8 +170,8 @@ def _escape_prose(text: str) -> str:
             j -= 1
         if bs % 2 == 1:
             if i - 1 > prose_start:
-                out.append(_break_gfm_autolinks(cleaned[prose_start : i - 1]))
-            out.append("&#96;")
+                out.append((False, cleaned[prose_start : i - 1]))
+            out.append((True, "&#96;"))
             i += 1
             prose_start = i
             continue
@@ -192,15 +195,61 @@ def _escape_prose(text: str) -> str:
             search = c_end
         if close_end != -1:
             if i > prose_start:
-                out.append(_break_gfm_autolinks(cleaned[prose_start:i]))
-            out.append(cleaned[i:close_end])
+                out.append((False, cleaned[prose_start:i]))
+            out.append((True, cleaned[i:close_end]))
             i = close_end
             prose_start = close_end
         else:
             i = run_end
     if prose_start < n:
-        out.append(_break_gfm_autolinks(cleaned[prose_start:]))
-    return "".join(out)
+        out.append((False, cleaned[prose_start:]))
+    return out
+
+
+def _unwrap_code_span(seg: str) -> str:
+    """Strip CommonMark opening/closing backtick delimiters and optional single padding spaces."""
+    tick_len = 0
+    while tick_len < len(seg) and seg[tick_len] == "`":
+        tick_len += 1
+    inner = seg[tick_len : len(seg) - tick_len] if tick_len > 0 else seg
+    if len(inner) >= 2 and inner.startswith(" ") and inner.endswith(" ") and inner.strip():
+        inner = inner[1:-1]
+    return inner
+
+
+def _format_safe_code_span(seg: str, *, in_table_cell: bool = False) -> str:
+    """Keep harmless inline backtick spans verbatim; render spans containing HTML/Markdown breakout
+    characters (`<`, `>`, ` ``` `, `~~~`, `](`, `][`, `![`, or `|` in cells) via `<code>...</code>`
+    so generics like `Vec<T>` display cleanly without literal `&lt;` while `</details>`/`<script>`
+    can never appear raw in the Markdown output.
+    """
+    if seg == "&#96;":
+        return seg
+    needs_html_code = (
+        "<" in seg
+        or ">" in seg
+        or "```" in seg
+        or "~~~" in seg
+        or "![" in seg
+        or "](" in seg
+        or "][" in seg
+        or (in_table_cell and "|" in seg)
+    )
+    if needs_html_code:
+        return _html_code(_unwrap_code_span(seg))
+    return seg
+
+
+def _escape_prose(text: str) -> str:
+    """Neutralize HTML tags, fenced code blocks, Markdown links/images, and GFM autolinks.
+
+    Preserves safe inline backtick code spans and renders code spans containing `<`/`>` via
+    HTML `<code>` so generics render visually as `<`/`>` while raw HTML tags remain impossible.
+    """
+    return "".join(
+        _format_safe_code_span(seg) if is_code else _escape_plain_segment(seg)
+        for is_code, seg in _split_code_spans(text)
+    )
 
 
 def _html_code(text: str) -> str:
@@ -225,7 +274,18 @@ def _escape_cell(text: str, limit: int = 120) -> str:
     cleaned = " ".join(text.split())
     if len(cleaned) > limit:
         cleaned = cleaned[: limit - 1] + "…"
-    return _escape_prose(cleaned).replace("\\", "&#92;").replace("*", "&#42;").replace("|", "&#124;")
+    parts: list[str] = []
+    for is_code, seg in _split_code_spans(cleaned):
+        if is_code:
+            parts.append(_format_safe_code_span(seg, in_table_cell=True))
+        else:
+            parts.append(
+                _escape_plain_segment(seg)
+                .replace("\\", "&#92;")
+                .replace("*", "&#42;")
+                .replace("|", "&#124;")
+            )
+    return "".join(parts)
 
 
 def _file_link(
@@ -496,12 +556,25 @@ def _is_same_origin(url: str, base: str) -> bool:
     return u is not None and u == b
 
 
+class _SameOriginRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def __init__(self, api_base: str):
+        super().__init__()
+        self._api_base = api_base
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        resolved = urllib.parse.urljoin(req.full_url, newurl)
+        if not _is_same_origin(resolved, self._api_base):
+            raise ValueError(f"Refusing cross-origin GitHub API redirect to: {resolved}")
+        return super().redirect_request(req, fp, code, msg, headers, resolved)
+
+
 class GitHubApiClient:
     def __init__(self, token: str, api_base: str = "https://api.github.com"):
         self.token = token
         self.api_base = (api_base or "https://api.github.com").rstrip("/")
         self._viewer_login: str | None = None
         self._viewer_checked = False
+        self._opener = urllib.request.build_opener(_SameOriginRedirectHandler(self.api_base))
 
     def request_with_headers(
         self, method: str, path_or_url: str, payload: dict[str, Any] | None = None
@@ -526,7 +599,12 @@ class GitHubApiClient:
             if data is not None:
                 req.add_header("Content-Type", "application/json")
             try:
-                with urllib.request.urlopen(req, timeout=30) as resp:
+                with self._opener.open(req, timeout=30) as resp:
+                    final_url = resp.geturl()
+                    if final_url and not _is_same_origin(final_url, self.api_base):
+                        raise ValueError(
+                            f"Refusing cross-origin GitHub API response URL: {final_url}"
+                        )
                     raw = resp.read().decode("utf-8")
                     hdrs = {k.lower(): v for k, v in resp.headers.items()}
                     return (json.loads(raw) if raw else None), hdrs
@@ -877,15 +955,27 @@ def main() -> int:
     )
     if proc.stderr:
         print(proc.stderr, file=sys.stderr)
-    if proc.returncode not in (0, 1) or not report_path.is_file():
+    if proc.returncode not in (0, 1, 2) or not report_path.is_file():
         print(f"Sniff failed with exit code {proc.returncode}", file=sys.stderr)
         return proc.returncode or 2
 
-    report = json.loads(report_path.read_text(encoding="utf-8"))
+    try:
+        report = json.loads(report_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        print(f"Sniff failed with exit code {proc.returncode} (unreadable report: {exc})", file=sys.stderr)
+        return proc.returncode or 2
+    if not isinstance(report, dict):
+        print(f"Sniff failed with exit code {proc.returncode} (invalid report payload)", file=sys.stderr)
+        return proc.returncode or 2
+
     findings = report.get("findings") or []
     stats = report.get("stats") or {}
     findings_count = len(findings)
     is_incomplete = bool(_incomplete_reasons(stats))
+
+    if proc.returncode == 2 and not (findings_count == 0 and is_incomplete):
+        print(f"Sniff failed with exit code {proc.returncode}", file=sys.stderr)
+        return 2
 
     markdown = render_digest_markdown(
         report,
@@ -920,6 +1010,8 @@ def main() -> int:
         file=sys.stderr,
     )
 
+    if proc.returncode == 2:
+        return 2
     if findings_count > 0 and fail_on_findings:
         return 1
     return 0
