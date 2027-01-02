@@ -12658,3 +12658,376 @@ pub fn prod_fn() -> i32 { 5 }
         report.stats
     );
 }
+
+#[test]
+fn engine_soundness_depth_guards_get_closures_unary_rust_and_test_paths() {
+    use super::aar::{ResolutionVerdict, resolve_function_assumptions};
+    use super::lower_python::lower_python_file;
+    use super::lower_rust::lower_rust_file;
+    use super::lower_ts::lower_ts_file;
+    use super::{ConstVal, EffectKind, RvsdgOp, UnOp};
+
+    // 1. Deeply nested ASTs (> MAX_LOWER_DEPTH = 64) must trigger the depth guard without stack
+    //    overflow across Python, TypeScript, and Rust lowerers (even on default debug stacks).
+    let mut py_deep = String::from("def deep_py(x):\n");
+    for i in 0..80 {
+        let indent = "    ".repeat(i + 1);
+        py_deep.push_str(&format!("{indent}if x == {i}:\n"));
+    }
+    py_deep.push_str(&format!(
+        "{}return {}\n",
+        "    ".repeat(81),
+        "1 + (".repeat(80) + "0" + &")".repeat(80)
+    ));
+    let py_deep_ir = lower_python_file("src/deep.py", &py_deep).expect("lower deep py");
+    assert_eq!(py_deep_ir.functions.len(), 1);
+
+    let py_deep_expr = format!(
+        "def deep_py_expr():\n    return {}\n",
+        "1 + (".repeat(80) + "0" + &")".repeat(80)
+    );
+    let py_deep_expr_ir =
+        lower_python_file("src/deep_expr.py", &py_deep_expr).expect("lower deep py expr");
+    assert!(
+        py_deep_expr_ir.functions[0]
+            .nodes
+            .iter()
+            .any(|n| matches!(&n.op, RvsdgOp::Unknown(s) if s == "depth_limit")),
+        "Python deep expression must hit depth_limit guard"
+    );
+
+    let mut ts_deep = String::from("export function deepTs(x: number) {\n");
+    for i in 0..80 {
+        ts_deep.push_str(&format!("if (x === {i}) {{ "));
+    }
+    ts_deep.push_str("return 1;");
+    for _ in 0..80 {
+        ts_deep.push_str(" }");
+    }
+    ts_deep.push_str("\n}\n");
+    let ts_deep_ir = lower_ts_file("src/deep.ts", &ts_deep).expect("lower deep ts");
+    assert_eq!(ts_deep_ir.functions.len(), 1);
+
+    let ts_deep_expr = format!(
+        "export function deepTsExpr() {{ return {}; }}\n",
+        "1 + (".repeat(80) + "0" + &")".repeat(80)
+    );
+    let ts_deep_expr_ir =
+        lower_ts_file("src/deep_expr.ts", &ts_deep_expr).expect("lower deep ts expr");
+    assert!(
+        ts_deep_expr_ir.functions[0]
+            .nodes
+            .iter()
+            .any(|n| matches!(&n.op, RvsdgOp::Unknown(s) if s == "depth_limit")),
+        "TS deep expression must hit depth_limit guard"
+    );
+
+    let mut rs_deep = String::from("pub fn deep_rs(x: i32) -> i32 {\n");
+    for i in 0..56 {
+        rs_deep.push_str(&format!("if x == {i} {{ "));
+    }
+    rs_deep.push_str("return 1;");
+    for _ in 0..56 {
+        rs_deep.push_str(" }");
+    }
+    rs_deep.push_str(" 0\n}\n");
+    let rs_deep_ir = lower_rust_file("src/deep.rs", &rs_deep).expect("lower deep rs");
+    assert_eq!(rs_deep_ir.functions.len(), 1);
+
+    let rs_deep_expr = format!(
+        "pub fn deep_rs_expr() -> i32 {{ {} }}\n",
+        "1 + (".repeat(60) + "0" + &")".repeat(60)
+    );
+    let rs_deep_expr_ir =
+        lower_rust_file("src/deep_expr.rs", &rs_deep_expr).expect("lower deep rs expr");
+    assert!(
+        rs_deep_expr_ir.functions[0]
+            .nodes
+            .iter()
+            .any(|n| matches!(&n.op, RvsdgOp::Unknown(s) if s == "depth_limit")),
+        "Rust deep expression must hit depth_limit guard"
+    );
+
+    // 2. Python `requests.get("https://...", timeout=5, headers=h)` and `redis.get("k")` must
+    //    lower as real effectful `Call` nodes (not pure `ObjGet`), while `d.get("key", fallback)`
+    //    continues to deforest to `ObjGet`.
+    let py_get_src = r#"
+def fetch_all(requests, redis, data, headers):
+    r1 = requests.get("https://api.example.com/v1", timeout=5, headers=headers)
+    r2 = redis.get("session_key")
+    v = data.get("host", "localhost")
+    return (r1, r2, v)
+"#;
+    let py_get_ir = lower_python_file("src/net.py", py_get_src).expect("lower py get");
+    let py_get_fn = &py_get_ir.functions[0];
+    let get_calls: Vec<&str> = py_get_fn
+        .nodes
+        .iter()
+        .filter_map(|n| match &n.op {
+            RvsdgOp::Call { callee, .. } if callee == "get" => Some(callee.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        get_calls.len(),
+        2,
+        "requests.get and redis.get must remain real Call nodes: {:?}",
+        py_get_fn.nodes
+    );
+    assert!(
+        py_get_fn
+            .nodes
+            .iter()
+            .any(|n| matches!(&n.op, RvsdgOp::ObjGet { field, safe_default: true, .. } if field == "host")),
+        "dict.get('host', 'localhost') must still deforest to safe ObjGet"
+    );
+
+    // 3. Expression-bodied TS arrows and Python `lambda`s must push `closure_body` guards so
+    //    capturing a nullable variable before an early null return never triggers a false SAT.
+    let ts_arrow_src = r#"
+export function registerHandler(x: { bar: number } | null) {
+    const g = () => x.bar;
+    if (x === null) return null;
+    return g;
+}
+"#;
+    let ts_arrow_ir = lower_ts_file("src/arrow.ts", ts_arrow_src).expect("lower ts arrow");
+    let ts_arrow_res = resolve_function_assumptions(&ts_arrow_ir.functions[0], &ts_arrow_ir, None);
+    assert!(
+        !ts_arrow_res
+            .iter()
+            .any(|a| matches!(a.verdict, ResolutionVerdict::ProvenViolated { .. })),
+        "expression-bodied TS arrow must not produce false SAT deref contradiction: {ts_arrow_res:?}"
+    );
+
+    let py_lam_src = r#"
+def register_cb(x: object | None):
+    g = lambda *args, **kwargs: x.bar
+    if x is None:
+        return None
+    return g
+"#;
+    let py_lam_ir = lower_python_file("src/lam.py", py_lam_src).expect("lower py lambda");
+    let py_lam_res = resolve_function_assumptions(&py_lam_ir.functions[0], &py_lam_ir, None);
+    assert!(
+        !py_lam_res
+            .iter()
+            .any(|a| matches!(a.verdict, ResolutionVerdict::ProvenViolated { .. })),
+        "Python lambda must not produce false SAT deref contradiction: {py_lam_res:?}"
+    );
+
+    // 4. TS `typeof`, `void`, `+`, and `delete` must lower distinctly (`UnOp::TypeOf`,
+    //    `ConstVal::Undefined`, `EffectKind::MutateObj`, and non-TypeOf unary plus).
+    let ts_un_src = r#"
+export function unaryChecks(x: string | null, obj: Record<string, unknown>) {
+    const u = void 0;
+    delete obj.stale;
+    if (typeof x === "string") {
+        return x.trim();
+    }
+    return u;
+}
+"#;
+    let ts_un_ir = lower_ts_file("src/unary.ts", ts_un_src).expect("lower ts unary");
+    let ts_un_fn = &ts_un_ir.functions[0];
+    assert!(
+        ts_un_fn.nodes.iter().any(|n| matches!(
+            n.op,
+            RvsdgOp::Unary {
+                op: UnOp::TypeOf,
+                ..
+            }
+        )),
+        "typeof must lower to UnOp::TypeOf"
+    );
+    assert!(
+        ts_un_fn
+            .nodes
+            .iter()
+            .any(|n| matches!(n.op, RvsdgOp::Const(ConstVal::Undefined))),
+        "void 0 must lower to ConstVal::Undefined"
+    );
+    assert!(
+        ts_un_fn.nodes.iter().any(|n| matches!(
+            n.op,
+            RvsdgOp::Effect {
+                kind: EffectKind::MutateObj,
+                ..
+            }
+        )),
+        "delete obj.stale must emit EffectKind::MutateObj"
+    );
+    let ts_un_res = resolve_function_assumptions(ts_un_fn, &ts_un_ir, None);
+    assert!(
+        !ts_un_res
+            .iter()
+            .any(|a| matches!(a.verdict, ResolutionVerdict::ProvenViolated { .. })),
+        "typeof x === 'string' must narrow x non-null: {ts_un_res:?}"
+    );
+
+    // `+x === "string"` must NOT falsely narrow `x` non-null via `narrow_typeof_cmp`.
+    let ts_plus_src = r#"
+export function plusCheck(x: string | null) {
+    if (+x === "string") {
+        return x.trim();
+    }
+    return "";
+}
+"#;
+    let ts_plus_ir = lower_ts_file("src/plus.ts", ts_plus_src).expect("lower ts plus");
+    assert!(
+        !ts_plus_ir.functions[0].nodes.iter().any(|n| matches!(
+            n.op,
+            RvsdgOp::Unary {
+                op: UnOp::TypeOf,
+                ..
+            }
+        )),
+        "unary plus must not lower to UnOp::TypeOf"
+    );
+
+    // 5. Rust `let ... else`, `match` arm effect isolation + narrowing, `?`, `.await`,
+    //    `if a && let Some(x) = opt`, and `&mut self.field`.
+    let rs_src = r#"
+struct Holder { buf: Vec<u8> }
+impl Holder {
+    async fn process(&mut self, opt: Option<String>, res: Result<String, ()>, ok: bool) -> Result<usize, ()> {
+        let Some(first) = opt else {
+            return Err(());
+        };
+        let unwrapped = res?;
+        let fut_val = fetch_async(&mut self.buf).await;
+        if ok && let Some(extra) = fut_val {
+            return Ok(first.len() + unwrapped.len() + extra.len());
+        }
+        Ok(first.len() + unwrapped.len())
+    }
+}
+"#;
+    let rs_ir = lower_rust_file("src/holder.rs", rs_src).expect("lower rust holder");
+    let rs_fn = &rs_ir.functions[0];
+    assert!(
+        !rs_fn.awaited_nodes.is_empty(),
+        "Rust `.await` must record into awaited_nodes"
+    );
+    assert!(
+        rs_fn.nodes.iter().any(|n| matches!(
+            n.op,
+            RvsdgOp::Effect {
+                kind: EffectKind::MutateObj,
+                ..
+            }
+        )),
+        "`&mut self.buf` must emit EffectKind::MutateObj"
+    );
+    assert!(
+        rs_fn.nodes.iter().any(|n| matches!(
+            &n.op,
+            RvsdgOp::Unknown(tag) if tag == "try_ok"
+        )),
+        "`res?` must unwrap via try_ok sentinel"
+    );
+    let rs_res = resolve_function_assumptions(rs_fn, &rs_ir, None);
+    assert!(
+        !rs_res
+            .iter()
+            .any(|a| matches!(a.verdict, ResolutionVerdict::ProvenViolated { .. })),
+        "Rust let..else / `?` / `&& let` must not produce false SAT violations: {rs_res:?}"
+    );
+    // Tail-expression return after `let Some(_) = opt else { return ... }` must retain its path_conds.
+    assert!(
+        rs_fn
+            .return_nodes
+            .last()
+            .is_some_and(|(_, pcs, _)| !pcs.is_empty()),
+        "tail return after let..else must retain narrowed path_conds: {:?}",
+        rs_fn.return_nodes
+    );
+
+    // Shadowing `let`-chains (`if let Some(x) = opt && x > 0` / `while let Some(x) = opt && x > 0`)
+    // must NOT clobber outer `x` in `else` or post-branch code.
+    let rs_shadow_src = r#"
+pub fn let_chain_shadow() -> i32 {
+    let x = Some(1);
+    let opt: Option<i32> = None;
+    if let Some(x) = opt && x > 0 {
+        return x;
+    }
+    while let Some(x) = opt && x > 0 {
+        break;
+    }
+    x.unwrap()
+}
+"#;
+    let rs_shadow_ir = lower_rust_file("src/shadow.rs", rs_shadow_src).expect("lower shadow rs");
+    let rs_shadow_res =
+        resolve_function_assumptions(&rs_shadow_ir.functions[0], &rs_shadow_ir, None);
+    assert!(
+        !rs_shadow_res
+            .iter()
+            .any(|a| matches!(a.verdict, ResolutionVerdict::ProvenViolated { .. })),
+        "shadowing let-chain must not clobber outer `x`: {rs_shadow_res:?}"
+    );
+
+    // Transitive same-file AlwaysThrows propagation over an imported AlwaysThrows free function
+    // must be preserved in RepoAarCache.
+    let tmp_at = tempfile::TempDir::with_prefix("sniff-always-throws-").unwrap();
+    std::fs::write(
+        tmp_at.path().join("errors.py"),
+        "def abort_now():\n    raise RuntimeError('boom')\n",
+    )
+    .unwrap();
+    std::fs::write(
+        tmp_at.path().join("service.py"),
+        r#"from errors import abort_now
+
+class Svc:
+    def _fail(self):
+        abort_now()
+    def run(self, x: str | None):
+        if x is None:
+            self._fail()
+        return x.strip()
+"#,
+    )
+    .unwrap();
+    let cone_at = super::summaries::LocalConeIndex::build_for_targets(
+        tmp_at.path(),
+        &["service.py".to_string(), "errors.py".to_string()],
+        2,
+        16,
+    );
+    let cache_at = super::aar::RepoAarCache::build(&cone_at);
+    let svc_ir = cone_at.files.get("service.py").expect("service.py ir");
+    let svc_outcomes = cache_at.file_callee_outcomes(svc_ir, &cone_at);
+    let run_fn = svc_ir
+        .functions
+        .iter()
+        .find(|f| f.name == "run")
+        .expect("Svc.run");
+    let run_res =
+        super::aar::resolve_function_assumptions_cached(run_fn, svc_ir, &svc_outcomes, &cache_at);
+    assert!(
+        !run_res
+            .iter()
+            .any(|a| matches!(a.verdict, ResolutionVerdict::ProvenViolated { .. })),
+        "imported AlwaysThrows wrapped by local method must narrow x non-null: {run_res:?}"
+    );
+
+    // 6. Root-level `tests/` and JS test files must be classified as test paths (ENG-6).
+    for test_p in [
+        "tests/helper.py",
+        "test/util.ts",
+        "__tests__/app.js",
+        "src/foo.test.js",
+        "src/foo.spec.mjs",
+        "src/foo.test.cjs",
+        "src/foo.spec.jsx",
+    ] {
+        assert!(
+            super::slop::is_test_source_path(test_p),
+            "expected `{test_p}` to be recognized as a test path"
+        );
+    }
+    assert!(!super::slop::is_test_source_path("src/testing_utils.ts"));
+}

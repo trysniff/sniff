@@ -91,6 +91,7 @@ pub(crate) fn lower_ts_file(file_path: &str, source: &str) -> Option<FileIr> {
             value_sets: &mut value_sets,
             regex_literals: &mut regex_literals,
             type_schemas: &mut type_schemas,
+            depth: 0,
         };
         collector.visit_program(&parsed.program);
     }
@@ -116,6 +117,7 @@ struct TsKnowledgeCollector<'s> {
     value_sets: &'s mut Vec<ValueSetFact>,
     regex_literals: &'s mut Vec<RegexLiteralFact>,
     type_schemas: &'s mut Vec<TypeSchemaFact>,
+    depth: u16,
 }
 
 impl<'s> TsKnowledgeCollector<'s> {
@@ -251,6 +253,24 @@ impl<'a> Visit<'a> for TsKnowledgeCollector<'_> {
             }
         }
         walk::walk_ts_union_type(self, ty);
+    }
+
+    fn visit_statement(&mut self, stmt: &Statement<'a>) {
+        if self.depth >= MAX_LOWER_DEPTH {
+            return;
+        }
+        self.depth += 1;
+        walk::walk_statement(self, stmt);
+        self.depth -= 1;
+    }
+
+    fn visit_expression(&mut self, expr: &Expression<'a>) {
+        if self.depth >= MAX_LOWER_DEPTH {
+            return;
+        }
+        self.depth += 1;
+        walk::walk_expression(self, expr);
+        self.depth -= 1;
     }
 
     fn visit_array_expression(&mut self, expr: &ArrayExpression<'a>) {
@@ -802,6 +822,7 @@ fn lower_ts_function(
         language,
         owner_prefix,
         break_targets: Vec::new(),
+        depth: 0,
     };
     // Bind destructured parameter patterns (`({ children, fallback })`) into `env` so
     // they resolve as real parameters instead of falling through as unbound/null.
@@ -921,7 +942,10 @@ struct TsLowerCtx<'a> {
     language: &'a str,
     owner_prefix: String,
     break_targets: Vec<TsBreakTarget>,
+    depth: u16,
 }
+
+const MAX_LOWER_DEPTH: u16 = 64;
 
 impl TsLowerCtx<'_> {
     fn line_of(&self, span: oxc_span::Span) -> usize {
@@ -941,6 +965,15 @@ impl TsLowerCtx<'_> {
     }
 
     fn lower_stmt(&mut self, stmt: &Statement<'_>, env: &mut HashMap<String, NodeId>) {
+        if self.depth >= MAX_LOWER_DEPTH {
+            return;
+        }
+        self.depth += 1;
+        self.lower_stmt_inner(stmt, env);
+        self.depth -= 1;
+    }
+
+    fn lower_stmt_inner(&mut self, stmt: &Statement<'_>, env: &mut HashMap<String, NodeId>) {
         match stmt {
             Statement::BlockStatement(b) => self.lower_stmts(&b.body, env),
             Statement::VariableDeclaration(vd) => {
@@ -1691,6 +1724,21 @@ impl TsLowerCtx<'_> {
         line: usize,
         env: &mut HashMap<String, NodeId>,
     ) {
+        if self.depth >= MAX_LOWER_DEPTH {
+            return;
+        }
+        self.depth += 1;
+        self.bind_pattern_inner(kind, val, line, env);
+        self.depth -= 1;
+    }
+
+    fn bind_pattern_inner(
+        &mut self,
+        kind: &BindingPatternKind<'_>,
+        val: NodeId,
+        line: usize,
+        env: &mut HashMap<String, NodeId>,
+    ) {
         match kind {
             BindingPatternKind::BindingIdentifier(id) => {
                 env.insert(id.name.to_string(), val);
@@ -1740,6 +1788,25 @@ impl TsLowerCtx<'_> {
     }
 
     fn lower_expr(&mut self, expr: &Expression<'_>, env: &mut HashMap<String, NodeId>) -> NodeId {
+        if self.depth >= MAX_LOWER_DEPTH {
+            let line = self.line_of(expr.span());
+            return self.func.push_node(
+                RvsdgOp::Unknown("depth_limit".into()),
+                line,
+                &self.path_conds,
+            );
+        }
+        self.depth += 1;
+        let res = self.lower_expr_inner(expr, env);
+        self.depth -= 1;
+        res
+    }
+
+    fn lower_expr_inner(
+        &mut self,
+        expr: &Expression<'_>,
+        env: &mut HashMap<String, NodeId>,
+    ) -> NodeId {
         if let Expression::ParenthesizedExpression(p) = expr {
             // Parentheses break ECMAScript optional-chain short-circuiting: `(a?.b).c` throws!
             let prev_chain = self.in_chain_expr;
@@ -1931,7 +1998,39 @@ impl TsLowerCtx<'_> {
                         }
                         UnOp::Neg
                     }
-                    _ => UnOp::Truthy,
+                    UnaryOperator::Typeof => UnOp::TypeOf,
+                    UnaryOperator::Void => {
+                        // `void asyncCall()` is the standard TS/ESLint fire-and-forget suppression.
+                        self.func.awaited_nodes.push(arg);
+                        return self.func.push_node(
+                            RvsdgOp::Const(ConstVal::Undefined),
+                            line,
+                            &self.path_conds,
+                        );
+                    }
+                    UnaryOperator::Delete => {
+                        self.effect = self.func.push_node(
+                            RvsdgOp::Effect {
+                                kind: EffectKind::MutateObj,
+                                args: vec![arg],
+                                effect_in: self.effect,
+                            },
+                            line,
+                            &self.path_conds,
+                        );
+                        return self.func.push_node(
+                            RvsdgOp::Unknown("delete_result".into()),
+                            line,
+                            &self.path_conds,
+                        );
+                    }
+                    UnaryOperator::UnaryPlus => {
+                        return self.func.push_node(
+                            RvsdgOp::Unknown("unary_plus".into()),
+                            line,
+                            &self.path_conds,
+                        );
+                    }
                 };
                 self.func
                     .push_node(RvsdgOp::Unary { op, arg }, line, &self.path_conds)
@@ -2518,8 +2617,23 @@ impl TsLowerCtx<'_> {
                 if arrow.expression
                     && let Some(Statement::ExpressionStatement(es)) = arrow.body.statements.first()
                 {
+                    let saved_rets = self.func.return_nodes.len();
+                    let saved_throws = self.func.throw_nodes.len();
+                    let saved_pcs = self.path_conds.len();
                     let saved_eff = self.effect;
+                    let cb_guard = self.func.push_node(
+                        RvsdgOp::Unknown("closure_body".into()),
+                        line,
+                        &self.path_conds,
+                    );
+                    self.path_conds.push(PathCond {
+                        cond: cb_guard,
+                        negated: false,
+                    });
                     let res = self.lower_expr(&es.expression, &mut local);
+                    self.path_conds.truncate(saved_pcs);
+                    self.func.return_nodes.truncate(saved_rets);
+                    self.func.throw_nodes.truncate(saved_throws);
                     self.effect = saved_eff;
                     res
                 } else {

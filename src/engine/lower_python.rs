@@ -237,6 +237,7 @@ pub(crate) fn lower_python_file(file_path: &str, source: &str) -> Option<FileIr>
             value_sets: &mut value_sets,
             regex_literals: &mut regex_literals,
             type_schemas: &mut type_schemas,
+            depth: 0,
         };
         for stmt in module.body {
             collector.visit_stmt(stmt);
@@ -263,6 +264,7 @@ struct PyKnowledgeCollector<'s> {
     value_sets: &'s mut Vec<ValueSetFact>,
     regex_literals: &'s mut Vec<RegexLiteralFact>,
     type_schemas: &'s mut Vec<TypeSchemaFact>,
+    depth: u16,
 }
 
 impl PyKnowledgeCollector<'_> {
@@ -368,6 +370,24 @@ impl Visitor for PyKnowledgeCollector<'_> {
         self.owner_stack.push(cname);
         self.generic_visit_stmt_class_def(node);
         self.owner_stack.pop();
+    }
+
+    fn visit_stmt(&mut self, node: Stmt) {
+        if self.depth >= MAX_LOWER_DEPTH {
+            return;
+        }
+        self.depth += 1;
+        self.generic_visit_stmt(node);
+        self.depth -= 1;
+    }
+
+    fn visit_expr(&mut self, node: Expr) {
+        if self.depth >= MAX_LOWER_DEPTH {
+            return;
+        }
+        self.depth += 1;
+        self.generic_visit_expr(node);
+        self.depth -= 1;
     }
 
     fn visit_expr_list(&mut self, node: rustpython_ast::ExprList) {
@@ -487,57 +507,64 @@ fn refine_py_const_map_keys(stmts: &[Stmt], const_map_keys: &mut HashMap<String,
     }
 
     fn collect_global_names(stmts: &[Stmt], out: &mut HashSet<String>) {
-        for stmt in stmts {
-            match stmt {
-                Stmt::Global(g) => {
-                    for name in &g.names {
-                        out.insert(name.to_string());
+        fn rec(stmts: &[Stmt], out: &mut HashSet<String>, depth: u16) {
+            if depth >= MAX_LOWER_DEPTH {
+                return;
+            }
+            let next = depth + 1;
+            for stmt in stmts {
+                match stmt {
+                    Stmt::Global(g) => {
+                        for name in &g.names {
+                            out.insert(name.to_string());
+                        }
                     }
-                }
-                Stmt::If(i) => {
-                    collect_global_names(&i.body, out);
-                    collect_global_names(&i.orelse, out);
-                }
-                Stmt::Try(t) => {
-                    collect_global_names(&t.body, out);
-                    for h in &t.handlers {
-                        let rustpython_ast::ExceptHandler::ExceptHandler(eh) = h;
-                        collect_global_names(&eh.body, out);
+                    Stmt::If(i) => {
+                        rec(&i.body, out, next);
+                        rec(&i.orelse, out, next);
                     }
-                    collect_global_names(&t.orelse, out);
-                    collect_global_names(&t.finalbody, out);
-                }
-                Stmt::TryStar(t) => {
-                    collect_global_names(&t.body, out);
-                    for h in &t.handlers {
-                        let rustpython_ast::ExceptHandler::ExceptHandler(eh) = h;
-                        collect_global_names(&eh.body, out);
+                    Stmt::Try(t) => {
+                        rec(&t.body, out, next);
+                        for h in &t.handlers {
+                            let rustpython_ast::ExceptHandler::ExceptHandler(eh) = h;
+                            rec(&eh.body, out, next);
+                        }
+                        rec(&t.orelse, out, next);
+                        rec(&t.finalbody, out, next);
                     }
-                    collect_global_names(&t.orelse, out);
-                    collect_global_names(&t.finalbody, out);
-                }
-                Stmt::With(w) => collect_global_names(&w.body, out),
-                Stmt::AsyncWith(w) => collect_global_names(&w.body, out),
-                Stmt::For(f) => {
-                    collect_global_names(&f.body, out);
-                    collect_global_names(&f.orelse, out);
-                }
-                Stmt::AsyncFor(f) => {
-                    collect_global_names(&f.body, out);
-                    collect_global_names(&f.orelse, out);
-                }
-                Stmt::While(w) => {
-                    collect_global_names(&w.body, out);
-                    collect_global_names(&w.orelse, out);
-                }
-                Stmt::Match(m) => {
-                    for c in &m.cases {
-                        collect_global_names(&c.body, out);
+                    Stmt::TryStar(t) => {
+                        rec(&t.body, out, next);
+                        for h in &t.handlers {
+                            let rustpython_ast::ExceptHandler::ExceptHandler(eh) = h;
+                            rec(&eh.body, out, next);
+                        }
+                        rec(&t.orelse, out, next);
+                        rec(&t.finalbody, out, next);
                     }
+                    Stmt::With(w) => rec(&w.body, out, next),
+                    Stmt::AsyncWith(w) => rec(&w.body, out, next),
+                    Stmt::For(f) => {
+                        rec(&f.body, out, next);
+                        rec(&f.orelse, out, next);
+                    }
+                    Stmt::AsyncFor(f) => {
+                        rec(&f.body, out, next);
+                        rec(&f.orelse, out, next);
+                    }
+                    Stmt::While(w) => {
+                        rec(&w.body, out, next);
+                        rec(&w.orelse, out, next);
+                    }
+                    Stmt::Match(m) => {
+                        for c in &m.cases {
+                            rec(&c.body, out, next);
+                        }
+                    }
+                    _ => {}
                 }
-                _ => {}
             }
         }
+        rec(stmts, out, 0);
     }
 
     fn scan_expr_for_mutations(
@@ -1584,6 +1611,7 @@ fn lower_py_function(
         in_keyerror_try: false,
         in_raw_keyerror_try: false,
         global_or_nonlocal_vars: HashSet::new(),
+        depth: 0,
     };
     ctx.lower_stmts(body, &mut env);
     let final_eff = ctx.effect;
@@ -1593,7 +1621,81 @@ fn lower_py_function(
     out.extend(nested);
 }
 
+const MAX_LOWER_DEPTH: u16 = 64;
+
+fn is_py_io_or_client_get_receiver(expr: &Expr) -> bool {
+    let raw_name = match expr {
+        Expr::Name(n) => Some(n.id.as_str()),
+        Expr::Attribute(a) => Some(a.attr.as_str()),
+        _ => None,
+    };
+    let Some(name) = raw_name else {
+        return false;
+    };
+    let lower = name.to_ascii_lowercase();
+    const IO_CLIENT_TOKENS: &[&str] = &[
+        "requests",
+        "httpx",
+        "urllib",
+        "aiohttp",
+        "session",
+        "client",
+        "http",
+        "redis",
+        "cache",
+        "memcache",
+        "db",
+        "database",
+        "conn",
+        "connection",
+        "cursor",
+        "pool",
+        "socket",
+        "app",
+        "router",
+        "api",
+        "fetch",
+        "axios",
+        "bot",
+        "store",
+        "storage",
+        "bucket",
+        "s3",
+        "gcs",
+        "kv",
+        "table",
+        "collection",
+        "repo",
+        "repository",
+        "service",
+        "transport",
+        "opener",
+        "browser",
+        "driver",
+        "page",
+        "backend",
+        "provider",
+        "broker",
+        "queue",
+        "channel",
+        "engine",
+        "manager",
+    ];
+    IO_CLIENT_TOKENS.iter().any(|tok| {
+        lower == *tok
+            || lower.ends_with(&format!("_{tok}"))
+            || lower.starts_with(&format!("{tok}_"))
+    })
+}
+
 fn eval_simple_py_const(expr: &Expr) -> ConstVal {
+    eval_simple_py_const_depth(expr, 0)
+}
+
+fn eval_simple_py_const_depth(expr: &Expr, depth: u16) -> ConstVal {
+    if depth >= MAX_LOWER_DEPTH {
+        return ConstVal::Unknown;
+    }
     match expr {
         Expr::Constant(c) => match &c.value {
             Constant::None => ConstVal::Null,
@@ -1610,8 +1712,10 @@ fn eval_simple_py_const(expr: &Expr) -> ConstVal {
         Expr::Tuple(t) if t.elts.is_empty() => ConstVal::EmptyList,
         Expr::Dict(d) if d.keys.is_empty() => ConstVal::EmptyObj,
         Expr::UnaryOp(u) if matches!(u.op, UnaryOp::USub) => {
-            if let ConstVal::Int(n) = eval_simple_py_const(&u.operand) {
-                ConstVal::Int(-n)
+            if let ConstVal::Int(n) = eval_simple_py_const_depth(&u.operand, depth + 1) {
+                n.checked_neg()
+                    .map(ConstVal::Int)
+                    .unwrap_or(ConstVal::Unknown)
             } else {
                 ConstVal::Unknown
             }
@@ -1673,6 +1777,7 @@ struct PyLowerCtx<'a> {
     in_keyerror_try: bool,
     in_raw_keyerror_try: bool,
     global_or_nonlocal_vars: HashSet<String>,
+    depth: u16,
 }
 
 impl PyLowerCtx<'_> {
@@ -1695,6 +1800,15 @@ impl PyLowerCtx<'_> {
     }
 
     fn lower_stmt(&mut self, stmt: &Stmt, env: &mut HashMap<String, NodeId>) {
+        if self.depth >= MAX_LOWER_DEPTH {
+            return;
+        }
+        self.depth += 1;
+        self.lower_stmt_inner(stmt, env);
+        self.depth -= 1;
+    }
+
+    fn lower_stmt_inner(&mut self, stmt: &Stmt, env: &mut HashMap<String, NodeId>) {
         match stmt {
             Stmt::Assign(a) => {
                 let val = self.lower_expr(&a.value, env);
@@ -2325,6 +2439,21 @@ impl PyLowerCtx<'_> {
         line: usize,
         env: &mut HashMap<String, NodeId>,
     ) {
+        if self.depth >= MAX_LOWER_DEPTH {
+            return;
+        }
+        self.depth += 1;
+        self.bind_target_inner(target, val, line, env);
+        self.depth -= 1;
+    }
+
+    fn bind_target_inner(
+        &mut self,
+        target: &Expr,
+        val: NodeId,
+        line: usize,
+        env: &mut HashMap<String, NodeId>,
+    ) {
         match target {
             Expr::Name(n) => {
                 let s = n.id.to_string();
@@ -2426,6 +2555,21 @@ impl PyLowerCtx<'_> {
     }
 
     fn lower_expr(&mut self, expr: &Expr, env: &mut HashMap<String, NodeId>) -> NodeId {
+        if self.depth >= MAX_LOWER_DEPTH {
+            let line = self.line_of(expr.range());
+            return self.func.push_node(
+                RvsdgOp::Unknown("depth_limit".into()),
+                line,
+                &self.path_conds,
+            );
+        }
+        self.depth += 1;
+        let res = self.lower_expr_inner(expr, env);
+        self.depth -= 1;
+        res
+    }
+
+    fn lower_expr_inner(&mut self, expr: &Expr, env: &mut HashMap<String, NodeId>) -> NodeId {
         let line = self.line_of(expr.range());
         match expr {
             Expr::Constant(_) => {
@@ -2938,14 +3082,29 @@ impl PyLowerCtx<'_> {
                         .unwrap_or_else(|| "**".to_string());
                     kwargs.push((kname, self.lower_expr(&kw.value, env)));
                 }
-                // Dict `.get("k")` lowers directly to safe `ObjGet` for deforestation!
-                // When a default argument is provided (`d.get("next", {})` or `d.get("k", fallback)`),
-                // lower non-None defaults via `NullCoalesce` so both non-None literals and non-null
-                // local/param fallbacks propagate their exact nullability!
+                // Dict `.get("k")` lowers directly to safe `ObjGet` for deforestation,
+                // ONLY when the call matches `dict.get(key[, default])` (<= 2 positional args,
+                // no extra kwargs, non-URL key, and non-HTTP/DB/client receiver) so calls like
+                // `requests.get("https://...", timeout=5, headers=h)` or `redis.get("k")` keep
+                // their real `RvsdgOp::Call`, effect token, and kwargs!
+                let is_dict_get_shape = args.len() <= 2
+                    && (kwargs.is_empty()
+                        || (args.len() == 1 && kwargs.len() == 1 && kwargs[0].0 == "default"));
+                let receiver_is_io_client = match c.func.as_ref() {
+                    Expr::Attribute(a) => is_py_io_or_client_get_receiver(&a.value),
+                    _ => false,
+                };
                 if callee == "get"
+                    && is_dict_get_shape
+                    && !receiver_is_io_client
                     && let Some(recv) = receiver
                     && let Some(Expr::Constant(k)) = c.args.first()
                     && let Constant::Str(field) = &k.value
+                    && !field.starts_with("http://")
+                    && !field.starts_with("https://")
+                    && !field.starts_with("ws://")
+                    && !field.starts_with("wss://")
+                    && !field.starts_with('/')
                 {
                     let default_node = if args.len() >= 2 {
                         Some(args[1])
@@ -3162,7 +3321,37 @@ impl PyLowerCtx<'_> {
                     );
                     local.insert(a.def.arg.to_string(), n);
                 }
-                self.lower_expr(&lam.body, &mut local)
+                if let Some(vararg) = &lam.args.vararg {
+                    let n = self.func.push_node(
+                        RvsdgOp::Unknown(vararg.arg.to_string()),
+                        line,
+                        &self.path_conds,
+                    );
+                    local.insert(vararg.arg.to_string(), n);
+                }
+                if let Some(kwarg) = &lam.args.kwarg {
+                    let n = self.func.push_node(
+                        RvsdgOp::Unknown(kwarg.arg.to_string()),
+                        line,
+                        &self.path_conds,
+                    );
+                    local.insert(kwarg.arg.to_string(), n);
+                }
+                let saved_pcs = self.path_conds.len();
+                let saved_eff = self.effect;
+                let cb_guard = self.func.push_node(
+                    RvsdgOp::Unknown("closure_body".into()),
+                    line,
+                    &self.path_conds,
+                );
+                self.path_conds.push(PathCond {
+                    cond: cb_guard,
+                    negated: false,
+                });
+                let res = self.lower_expr(&lam.body, &mut local);
+                self.path_conds.truncate(saved_pcs);
+                self.effect = saved_eff;
+                res
             }
             Expr::Yield(y) => {
                 let emitted = y.value.as_deref().map(|e| self.lower_expr(e, env));

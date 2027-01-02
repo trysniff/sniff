@@ -2769,6 +2769,22 @@ pub(crate) fn line_has_sniff_ignore(line_text: &str, kind: &str) -> bool {
     line_has_sniff_ignore_with_syntax(line_text, kind, CommentSyntax::Generic)
 }
 
+pub(crate) fn is_file_line_suppressed(
+    source: &str,
+    line: usize,
+    func_start_line: Option<usize>,
+    kind: &str,
+    file: &str,
+) -> bool {
+    is_suppressed_inline(
+        source,
+        line,
+        func_start_line,
+        kind,
+        CommentSyntax::from_file(file),
+    )
+}
+
 fn is_suppressed_inline(
     source: &str,
     line: usize,

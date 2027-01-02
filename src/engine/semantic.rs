@@ -969,6 +969,15 @@ fn extract_semantic_functions(
             }
             let lo = func.start_line.max(1).min(lines.len());
             let hi = func.end_line.max(lo).min(lines.len());
+            if super::pipeline::is_file_line_suppressed(
+                src,
+                lo,
+                Some(lo),
+                "s10-semantic-reinvention",
+                &ir.file_path,
+            ) {
+                continue;
+            }
             let slice = &lines[lo - 1..hi];
             let non_empty_loc = slice.iter().filter(|l| !l.trim().is_empty()).count();
             let exec_loc = count_executable_loc(&ir.language, slice);
@@ -1059,22 +1068,35 @@ fn count_executable_loc(language: &str, lines: &[&str]) -> usize {
             }
             count += 1;
         } else {
-            if in_block_comment {
-                if t.contains("*/") {
-                    in_block_comment = false;
+            let bytes = t.as_bytes();
+            let mut i = 0usize;
+            let mut has_code = false;
+            while i < bytes.len() {
+                if in_block_comment {
+                    if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                        in_block_comment = false;
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                    continue;
                 }
-                continue;
-            }
-            if t.starts_with("//") {
-                continue;
-            }
-            if t.starts_with("/*") {
-                if !t.contains("*/") {
+                if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+                    break;
+                }
+                if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
                     in_block_comment = true;
+                    i += 2;
+                    continue;
                 }
-                continue;
+                if !bytes[i].is_ascii_whitespace() {
+                    has_code = true;
+                }
+                i += 1;
             }
-            count += 1;
+            if has_code {
+                count += 1;
+            }
         }
     }
     count
@@ -1920,10 +1942,48 @@ fn token_jaccard(a: &HashSet<String>, b: &HashSet<String>) -> f64 {
 }
 
 fn strip_function_signature_header(code: &str) -> &str {
-    let trimmed = code.trim_start();
+    // Skip leading Python decorator lines (`@decorator(...)`) before inspecting `def ` / `async def `.
+    let mut scan_start = 0usize;
+    {
+        let mut cursor = code;
+        loop {
+            let trimmed = cursor.trim_start();
+            scan_start += cursor.len() - trimmed.len();
+            cursor = trimmed;
+            if !cursor.starts_with('@') {
+                break;
+            }
+            // Advance through balanced parentheses on multi-line decorators, then past the newline.
+            let cbytes = cursor.as_bytes();
+            let mut dec_parens = 0i32;
+            let mut pos = 0usize;
+            let mut found_nl = None;
+            while pos < cbytes.len() {
+                match cbytes[pos] {
+                    b'(' => dec_parens += 1,
+                    b')' if dec_parens > 0 => dec_parens -= 1,
+                    b'\n' if dec_parens == 0 => {
+                        found_nl = Some(pos);
+                        break;
+                    }
+                    _ => {}
+                }
+                pos += 1;
+            }
+            if let Some(nl) = found_nl {
+                scan_start += nl + 1;
+                cursor = &cursor[nl + 1..];
+            } else {
+                break;
+            }
+        }
+    }
+    let slice = &code[scan_start..];
+    let trimmed = slice.trim_start();
     let is_python_def = trimmed.starts_with("def ") || trimmed.starts_with("async def ");
-    let bytes = code.as_bytes();
+    let bytes = slice.as_bytes();
     let mut paren_depth: i32 = 0;
+    let mut angle_depth: i32 = 0;
     let mut seen_paren = false;
     let mut i = 0usize;
     while i < bytes.len() {
@@ -1937,18 +1997,25 @@ fn strip_function_signature_header(code: &str) -> &str {
                     paren_depth -= 1;
                 }
             }
-            b':' if is_python_def && seen_paren && paren_depth == 0 => {
-                return &code[i + 1..];
+            b'<' if !is_python_def && paren_depth == 0 && !seen_paren => {
+                angle_depth += 1;
             }
-            b'{' if !is_python_def && paren_depth == 0 => {
-                return &code[i + 1..];
+            b'>' if !is_python_def && paren_depth == 0 && angle_depth > 0 => {
+                angle_depth -= 1;
+            }
+            b':' if is_python_def && seen_paren && paren_depth == 0 => {
+                return &slice[i + 1..];
+            }
+            b'{' if !is_python_def && paren_depth == 0 && angle_depth == 0 => {
+                return &slice[i + 1..];
             }
             b'=' if !is_python_def
                 && paren_depth == 0
+                && angle_depth == 0
                 && i + 1 < bytes.len()
                 && bytes[i + 1] == b'>' =>
             {
-                return &code[i + 2..];
+                return &slice[i + 2..];
             }
             _ => {}
         }
@@ -3681,5 +3748,56 @@ export function run(a: OpenAIAdapter, tok: string) {
                 && loaded_bytes.contains_key("0001_active_b"),
             "both active entries must be retained while inactive entries are evicted for byte ceiling"
         );
+
+        // 9. `count_executable_loc` counts inline code after `/* ... */` and does not let `/*/`
+        //    self-close; `strip_function_signature_header` skips Python `@decorator` lines and
+        //    TS generic `{ ... }` constraints; `extract_semantic_functions` skips `sniff-ignore`.
+        assert_eq!(
+            count_executable_loc(
+                "ts",
+                &[
+                    "/* lead comment */ const a = 1;",
+                    "/*/",
+                    "still inside block comment",
+                    "*/ const b = 2;",
+                ]
+            ),
+            2
+        );
+        let py_dec_body = strip_function_signature_header(
+            "@cache(\n    maxsize=128\n)\ndef compute(x: int) -> int:\n    return x + 1\n",
+        );
+        assert!(
+            py_dec_body.trim_start().starts_with("return x + 1"),
+            "Python decorator header must be stripped cleanly: {py_dec_body:?}"
+        );
+        let ts_gen_body = strip_function_signature_header(
+            "export function mapItem<T extends { id: string }>(item: T) {\n    return item.id;\n}",
+        );
+        assert!(
+            ts_gen_body.trim_start().starts_with("return item.id;"),
+            "TS generic constraint braces must not end signature early: {ts_gen_body:?}"
+        );
+
+        let ignored_py = "# sniff-ignore s10-semantic-reinvention\ndef ignored_helper(items):\n    out = []\n    for x in items:\n        a = str(x).strip()\n        if not a:\n            continue\n        b = a.lower()\n        c = b.replace('-', '_')\n        d = c.replace(' ', '_')\n        e = d.strip('_')\n        if e:\n            out.append(e)\n    return out\n";
+        let kept_py = "def kept_helper(items):\n    out = []\n    for x in items:\n        a = str(x).strip()\n        if not a:\n            continue\n        b = a.lower()\n        c = b.replace('-', '_')\n        d = c.replace(' ', '_')\n        e = d.strip('_')\n        if e:\n            out.append(e)\n    return out\n";
+        let ir1 = super::super::lower_python::lower_python_file("src/a.py", ignored_py).unwrap();
+        let ir2 = super::super::lower_python::lower_python_file("src/b.py", kept_py).unwrap();
+        let mut cone = LocalConeIndex {
+            repo_root: std::path::PathBuf::from("."),
+            files: BTreeMap::new(),
+            summaries: HashMap::new(),
+            call_edges: Vec::new(),
+            files_indexed: 2,
+            elapsed_ms: 0,
+        };
+        cone.files.insert("src/a.py".to_string(), ir1);
+        cone.files.insert("src/b.py".to_string(), ir2);
+        let mut sources = HashMap::new();
+        sources.insert("src/a.py".to_string(), ignored_py.to_string());
+        sources.insert("src/b.py".to_string(), kept_py.to_string());
+        let extracted = extract_semantic_functions(&cone, &sources, &|_| true);
+        assert_eq!(extracted.len(), 1);
+        assert_eq!(extracted[0].name, "kept_helper");
     }
 }
