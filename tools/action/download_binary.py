@@ -184,7 +184,17 @@ def verify_build_attestation(archive_path: Path, repo: str, *, require: bool = F
         return
     try:
         proc = subprocess.run(
-            [gh, "attestation", "verify", str(archive_path), "--repo", repo],
+            [
+                gh,
+                "attestation",
+                "verify",
+                str(archive_path),
+                "--repo",
+                repo,
+                "--signer-workflow",
+                f"{repo}/.github/workflows/release.yml",
+                "--deny-self-hosted-runners",
+            ],
             capture_output=True,
             text=True,
             timeout=60,

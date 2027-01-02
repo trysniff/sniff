@@ -110,6 +110,10 @@ pub struct ScanStats {
     pub suppressed: usize,
     #[serde(default, skip_serializing_if = "is_zero_usize")]
     pub open_boundaries_skipped: usize,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub files_skipped_unreadable_or_large: usize,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub files_failed_parse: usize,
 }
 
 fn is_zero_usize(v: &usize) -> bool {
@@ -291,6 +295,13 @@ pub fn render_markdown(report: &ScanReport) -> String {
         report.stats.functions_indexed,
         report.stats.elapsed_ms as f64 / 1000.0
     );
+    if report.stats.files_failed_parse > 0 || report.stats.files_skipped_unreadable_or_large > 0 {
+        let _ = writeln!(
+            out,
+            "- **Skipped files:** {} parse error(s), {} unreadable/generated/oversized",
+            report.stats.files_failed_parse, report.stats.files_skipped_unreadable_or_large
+        );
+    }
     let _ = writeln!(
         out,
         "- **Static Pruning:** {} sites proved safe (`UNSAT`) at $0 | {} deterministic `SAT` witnesses",
@@ -326,10 +337,30 @@ pub fn render_markdown(report: &ScanReport) -> String {
     let _ = writeln!(out);
 
     if report.findings.is_empty() {
-        let _ = writeln!(
-            out,
-            "No verified contract violations or structural slop findings detected."
-        );
+        let incomplete =
+            !report.stats.offline && (report.stats.oracle_errors > 0 || report.stats.budget_paused);
+        if incomplete {
+            let mut reasons = Vec::new();
+            if report.stats.budget_paused {
+                reasons.push("oracle verification paused at the `--budget-usd` limit".to_string());
+            }
+            if report.stats.oracle_errors > 0 {
+                reasons.push(format!(
+                    "{} oracle request(s) failed",
+                    report.stats.oracle_errors
+                ));
+            }
+            let _ = writeln!(
+                out,
+                "**Incomplete verification:** No verified findings were reported, but verification did not complete ({}).",
+                reasons.join("; ")
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "No verified contract violations or structural slop findings detected."
+            );
+        }
         return out;
     }
 
@@ -552,20 +583,137 @@ fn md_inline_code_inner(text: &str, escape_pipe: bool) -> String {
 }
 
 fn sanitize_md_prose(text: &str) -> String {
-    strip_terminal_controls(text)
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
+    sanitize_md_prose_inner(text, false)
+}
+
+/// Escape `<` and `>` in plain Markdown prose. Inline backtick code spans containing `<` or `>`
+/// (or `|` in table cells) are rendered as HTML `<code>...</code>` with HTML + Markdown inline
+/// syntax entity-escaped so generics like `` `Result<Vec<_>, Option<_>>` `` render cleanly without
+/// literal `&lt;`, stray `<em>` emphasis, or raw HTML breakout tags like `</details>` / `<script>`.
+fn sanitize_md_prose_inner(text: &str, in_table_cell: bool) -> String {
+    let clean = strip_terminal_controls(text);
+    let bytes = clean.as_bytes();
+    let n = bytes.len();
+    let mut out = String::with_capacity(n + 16);
+    let mut prose_start = 0usize;
+    let mut i = 0usize;
+
+    let push_escaped_prose = |out: &mut String, seg: &str| {
+        for ch in seg.chars() {
+            match ch {
+                '<' => out.push_str("&lt;"),
+                '>' => out.push_str("&gt;"),
+                '|' if in_table_cell => out.push_str("\\|"),
+                _ => out.push(ch),
+            }
+        }
+    };
+
+    let push_html_code = |out: &mut String, raw_span: &str, tick_len: usize| {
+        let mut inner = &raw_span[tick_len..raw_span.len() - tick_len];
+        if inner.len() >= 2
+            && inner.starts_with(' ')
+            && inner.ends_with(' ')
+            && !inner.trim().is_empty()
+        {
+            inner = &inner[1..inner.len() - 1];
+        }
+        out.push_str("<code>");
+        for ch in inner.chars() {
+            match ch {
+                '&' => out.push_str("&amp;"),
+                '<' => out.push_str("&lt;"),
+                '>' => out.push_str("&gt;"),
+                '\\' => out.push_str("&#92;"),
+                '|' => out.push_str("&#124;"),
+                '`' => out.push_str("&#96;"),
+                '[' => out.push_str("&#91;"),
+                ']' => out.push_str("&#93;"),
+                '*' => out.push_str("&#42;"),
+                '_' => out.push_str("&#95;"),
+                '~' => out.push_str("&#126;"),
+                _ => out.push(ch),
+            }
+        }
+        out.push_str("</code>");
+    };
+
+    while i < n {
+        if bytes[i] != b'`' {
+            i += 1;
+            continue;
+        }
+        let mut bs = 0usize;
+        let mut j = i;
+        while j > 0 && bytes[j - 1] == b'\\' {
+            bs += 1;
+            j -= 1;
+        }
+        if bs % 2 == 1 {
+            i += 1;
+            continue;
+        }
+        let mut run_end = i;
+        while run_end < n && bytes[run_end] == b'`' {
+            run_end += 1;
+        }
+        let tick_len = run_end - i;
+        let mut search = run_end;
+        let mut close_end = None;
+        while search < n {
+            if bytes[search] != b'`' {
+                search += 1;
+                continue;
+            }
+            let mut c_end = search;
+            while c_end < n && bytes[c_end] == b'`' {
+                c_end += 1;
+            }
+            if c_end - search == tick_len {
+                close_end = Some(c_end);
+                break;
+            }
+            search = c_end;
+        }
+        if let Some(ce) = close_end {
+            if i > prose_start {
+                push_escaped_prose(&mut out, &clean[prose_start..i]);
+            }
+            let span = &clean[i..ce];
+            if span.contains('<') || span.contains('>') || (in_table_cell && span.contains('|')) {
+                push_html_code(&mut out, span, tick_len);
+            } else {
+                out.push_str(span);
+            }
+            i = ce;
+            prose_start = ce;
+        } else {
+            i = run_end;
+        }
+    }
+    if prose_start < n {
+        push_escaped_prose(&mut out, &clean[prose_start..]);
+    }
+    out
 }
 
 fn sanitize_table_cell(text: &str, max_chars: usize) -> String {
-    let cleaned = sanitize_md_prose(text).replace('|', "\\|");
-    let trimmed = cleaned.trim();
-    if trimmed.chars().count() <= max_chars {
-        trimmed.to_string()
+    // Normalize whitespace and truncate BEFORE Markdown/HTML conversion so we never slice
+    // mid-`<code>` tag or mid-HTML entity.
+    let collapsed = strip_terminal_controls(text)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let clipped = if collapsed.chars().count() <= max_chars {
+        collapsed
     } else {
-        let prefix: String = trimmed.chars().take(max_chars.saturating_sub(1)).collect();
+        let prefix: String = collapsed
+            .chars()
+            .take(max_chars.saturating_sub(1))
+            .collect();
         format!("{prefix}…")
-    }
+    };
+    sanitize_md_prose_inner(&clipped, true)
 }
 
 fn sanitize_single_line(text: &str) -> String {
@@ -677,5 +825,71 @@ mod tests {
         let fallback = render_terminal(&minor_only, 20);
         assert!(fallback.contains("'down', 'enter', 'up'"));
         assert!(!fallback.contains("minor candidate(s)"));
+    }
+
+    #[test]
+    fn render_markdown_preserves_code_span_generics_and_reports_incomplete_and_skipped_files() {
+        let escaped = sanitize_md_prose(
+            "Repeated block (`Result<Vec<_>, Option<_>>`), `</details>`, <script>x</script>, `unclosed <tag>",
+        );
+        assert!(
+            escaped.contains("<code>Result&lt;Vec&lt;&#95;&gt;, Option&lt;&#95;&gt;&gt;</code>"),
+            "generics inside inline backticks must render via HTML <code> with inline Markdown syntax escaped: {escaped}"
+        );
+        assert!(!escaped.contains("`Result&lt;"));
+        assert!(!escaped.contains("</details>"));
+        assert!(escaped.contains("<code>&lt;/details&gt;</code>"));
+        assert!(escaped.contains("&lt;script&gt;x&lt;/script&gt;"));
+        assert!(escaped.contains("&lt;tag&gt;"));
+
+        // Truncating a table cell across a generic code span must never leave unclosed `<code>` tags
+        // or split HTML entities.
+        let cell_long = sanitize_table_cell(
+            "Prefix text `.collect::<std::collections::BTreeSet<_>>()` and `a | b` suffix",
+            36,
+        );
+        assert_eq!(
+            cell_long.matches("<code>").count(),
+            cell_long.matches("</code>").count(),
+            "truncated table cell must never leave unclosed <code> tags: {cell_long}"
+        );
+        assert!(
+            !cell_long.ends_with("&l…") && !cell_long.ends_with("&lt…"),
+            "truncated table cell must not split HTML entities: {cell_long}"
+        );
+        let cell_full = sanitize_table_cell("Call `a | b` and `Vec<T>`", 120);
+        assert!(cell_full.contains("<code>a &#124; b</code>"));
+        assert!(cell_full.contains("<code>Vec&lt;T&gt;</code>"));
+
+        let incomplete_report = ScanReport {
+            schema_version: 1,
+            tool_version: "0.5.3".to_string(),
+            target: ".".to_string(),
+            scope: None,
+            stats: ScanStats {
+                files_indexed: 4,
+                files_in_scope: 4,
+                functions_indexed: 12,
+                offline: false,
+                oracle_errors: 1,
+                budget_paused: true,
+                files_failed_parse: 2,
+                files_skipped_unreadable_or_large: 3,
+                ..ScanStats::default()
+            },
+            findings: Vec::new(),
+        };
+        let md = render_markdown(&incomplete_report);
+        assert!(
+            md.contains("**Incomplete verification:**"),
+            "incomplete online report must not claim clean: {md}"
+        );
+        assert!(
+            !md.contains("No verified contract violations or structural slop findings detected.")
+        );
+        assert!(
+            md.contains("Skipped files:** 2 parse error(s), 3 unreadable/generated/oversized"),
+            "skipped file telemetry must be rendered in Markdown: {md}"
+        );
     }
 }

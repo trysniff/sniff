@@ -1478,6 +1478,64 @@ fn hash_normalized_body(language: &str, code: &str) -> String {
     format!("{h:016x}")
 }
 
+fn is_non_symlink_file(p: &Path) -> bool {
+    std::fs::symlink_metadata(p).is_ok_and(|m| m.is_file() && !m.file_type().is_symlink())
+}
+
+fn is_non_symlink_dir(p: &Path) -> bool {
+    std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
+}
+
+fn validated_gitdir_target(repo_root: &Path, dot_git: &Path, resolved: &Path) -> Option<PathBuf> {
+    if !is_non_symlink_dir(resolved) || !is_non_symlink_file(&resolved.join("HEAD")) {
+        return None;
+    }
+    let canon_resolved = std::fs::canonicalize(resolved).ok()?;
+    let canon_dot_git = std::fs::canonicalize(dot_git).ok()?;
+    // 1. Standard Git worktree: `<gitdir>` contains `commondir` and a `gitdir` backlink file
+    //    pointing back to `<repo_root>/.git`. This prevents a crafted `.git` file from pointing
+    //    to an unrelated git repository or arbitrary directory on disk.
+    let backlink_file = resolved.join("gitdir");
+    if is_non_symlink_file(&resolved.join("commondir"))
+        && is_non_symlink_file(&backlink_file)
+        && let Ok(back_raw) = std::fs::read_to_string(&backlink_file)
+    {
+        let back_str = back_raw.trim();
+        if !back_str.is_empty() {
+            let back_path = PathBuf::from(back_str);
+            let back_resolved = if back_path.is_absolute() {
+                back_path
+            } else {
+                resolved.join(back_path)
+            };
+            if std::fs::canonicalize(&back_resolved)
+                .is_ok_and(|canon_back| canon_back == canon_dot_git)
+            {
+                return Some(canon_resolved);
+            }
+        }
+    }
+    // 2. Standard Git submodule: `<gitdir>` has `objects/` and lives inside `<ancestor>/.git/modules/`
+    //    (where `<ancestor>` is a real enclosing superproject of `repo_root`), or inside `repo_root`.
+    if is_non_symlink_dir(&resolved.join("objects"))
+        && let Ok(canon_repo) = std::fs::canonicalize(repo_root)
+    {
+        if canon_resolved.starts_with(&canon_repo) {
+            return Some(canon_resolved);
+        }
+        for anc in canon_repo.ancestors().skip(1) {
+            let modules_dir = anc.join(".git").join("modules");
+            if is_non_symlink_dir(&modules_dir)
+                && let Ok(canon_modules) = std::fs::canonicalize(&modules_dir)
+                && canon_resolved.starts_with(&canon_modules)
+            {
+                return Some(canon_resolved);
+            }
+        }
+    }
+    None
+}
+
 fn resolve_git_dir(repo_root: &Path) -> Option<PathBuf> {
     let dot_git = repo_root.join(".git");
     let meta = std::fs::symlink_metadata(&dot_git).ok()?;
@@ -1485,7 +1543,13 @@ fn resolve_git_dir(repo_root: &Path) -> Option<PathBuf> {
         return None;
     }
     if meta.is_dir() {
-        return Some(dot_git);
+        if is_non_symlink_file(&dot_git.join("HEAD"))
+            && (is_non_symlink_dir(&dot_git.join("objects"))
+                || is_non_symlink_file(&dot_git.join("commondir")))
+        {
+            return std::fs::canonicalize(&dot_git).ok();
+        }
+        return None;
     }
     if meta.is_file() && meta.len() <= 4096 {
         let content = std::fs::read_to_string(&dot_git).ok()?;
@@ -1499,10 +1563,7 @@ fn resolve_git_dir(repo_root: &Path) -> Option<PathBuf> {
         } else {
             repo_root.join(target)
         };
-        let tmeta = std::fs::symlink_metadata(&resolved).ok()?;
-        if tmeta.is_dir() && !tmeta.file_type().is_symlink() {
-            return Some(resolved);
-        }
+        return validated_gitdir_target(repo_root, &dot_git, &resolved);
     }
     None
 }
@@ -1641,20 +1702,6 @@ fn save_cache_bounded(
     let Some(parent) = path.parent() else {
         return;
     };
-    if is_symlink_path(parent) || is_symlink_path(path) {
-        return;
-    }
-    if std::fs::create_dir_all(parent).is_err() {
-        return;
-    }
-    if is_symlink_path(parent) {
-        return;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
-    }
     // Bound cache size deterministically while retaining active keys from the current run first
     // so active functions with low hashes are not evicted on every scan, AND enforce the
     // `max_bytes` ceiling so `load_cache` never silently discards the saved cache.
@@ -1714,29 +1761,21 @@ fn save_cache_bounded(
     if (json.len() as u64) > max_bytes {
         return;
     }
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let tmp_path = parent.join(format!(".job-cards.{}.{}.tmp", std::process::id(), nanos));
-    let write_res = {
-        use std::io::Write;
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create_new(true);
+    // Confine `<git_dir>/sniff-cache/job-cards-*.json` to `<git_dir>` when writing inside a git
+    // cache directory, and always route through `write_file_safely` so full ancestor symlink
+    // chains and atomic temp-file renames are enforced.
+    let boundary = if parent.file_name().and_then(|n| n.to_str()) == Some("sniff-cache") {
+        parent.parent()
+    } else {
+        None
+    };
+    if super::pipeline::write_file_safely_with_mode(path, boundary, json.as_bytes(), true).is_ok() {
         #[cfg(unix)]
         {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
         }
-        opts.open(&tmp_path)
-            .and_then(|mut f| f.write_all(json.as_bytes()))
-    };
-    if write_res.is_ok() {
-        if is_symlink_path(path) || std::fs::rename(&tmp_path, path).is_err() {
-            let _ = std::fs::remove_file(&tmp_path);
-        }
-    } else {
-        let _ = std::fs::remove_file(&tmp_path);
     }
 }
 
@@ -3212,21 +3251,98 @@ export function run(a: OpenAIAdapter, tok: string) {
         let weird_path = PathBuf::from(r"C:\Users\O'Brien\café\repo");
         let _ = resolve_cache_path(&weird_path, "openai/gpt-4o-mini");
 
-        // 3. Worktree `.git` file resolution + model-scoped filename + JobCard sanitization.
+        // 3. Worktree `.git` file resolution (requiring valid HEAD + commondir + gitdir backlink)
+        //    + rejection of crafted `.git` pointing to an arbitrary or unrelated git directory
+        //    + model-scoped filename + JobCard sanitization.
         let tmp = tempfile::TempDir::with_prefix("sniff-worktree-cache-").unwrap();
         let real_git = tmp.path().join("real-git-dir");
         std::fs::create_dir_all(&real_git).unwrap();
         let wt = tmp.path().join("worktree");
         std::fs::create_dir_all(&wt).unwrap();
         std::fs::write(wt.join(".git"), format!("gitdir: {}\n", real_git.display())).unwrap();
+        std::fs::write(real_git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(real_git.join("commondir"), "../..\n").unwrap();
+        std::fs::write(
+            real_git.join("gitdir"),
+            format!("{}\n", wt.join(".git").display()),
+        )
+        .unwrap();
         let cp_a = resolve_cache_path(&wt, "model-a");
         let cp_b = resolve_cache_path(&wt, "model-b");
+        let canon_real_git = std::fs::canonicalize(&real_git).unwrap();
         assert!(
-            cp_a.starts_with(real_git.join("sniff-cache")),
-            "worktree `.git` file must resolve into gitdir/sniff-cache: {}",
+            cp_a.starts_with(canon_real_git.join("sniff-cache")),
+            "valid worktree `.git` file must resolve into canonical gitdir/sniff-cache: {}",
             cp_a.display()
         );
         assert_ne!(cp_a, cp_b, "different models must use distinct cache files");
+
+        // Relative submodule `.git` (`gitdir: ../.git/modules/sub`) must resolve cleanly to a
+        // canonical path (no `..` components) so `save_cache` + `load_cache` round-trip succeeds!
+        let super_repo = tmp.path().join("super");
+        let sub_mod_git = super_repo.join(".git").join("modules").join("sub");
+        let sub_dir = super_repo.join("sub");
+        std::fs::create_dir_all(sub_mod_git.join("objects")).unwrap();
+        std::fs::write(sub_mod_git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::create_dir_all(&sub_dir).unwrap();
+        std::fs::write(sub_dir.join(".git"), "gitdir: ../.git/modules/sub\n").unwrap();
+        let sub_cache = resolve_cache_path(&sub_dir, "model-sub");
+        let canon_sub_mod_git = std::fs::canonicalize(&sub_mod_git).unwrap();
+        assert!(
+            sub_cache.starts_with(canon_sub_mod_git.join("sniff-cache")),
+            "submodule cache path must resolve inside canonical submodule gitdir/sniff-cache: {}",
+            sub_cache.display()
+        );
+        assert!(
+            !sub_cache
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir)),
+            "resolved submodule cache path must not contain `..`: {}",
+            sub_cache.display()
+        );
+        let mut sub_entries = BTreeMap::new();
+        sub_entries.insert(
+            "subk".to_string(),
+            JobCard {
+                job: "parse submodule".to_string(),
+                category: "parse".to_string(),
+                reusable_job: true,
+            },
+        );
+        save_cache(&sub_cache, "model-sub", &sub_entries);
+        let loaded_sub = load_cache(&sub_cache, "model-sub");
+        assert!(
+            loaded_sub.contains_key("subk"),
+            "submodule relative gitdir cache save/load must succeed"
+        );
+
+        // Crafted `.git` pointing to an arbitrary dir or an unrelated git repo (no backlink)
+        // must NOT resolve into that target directory.
+        let arbitrary_dir = tmp.path().join("arbitrary-dir");
+        std::fs::create_dir_all(&arbitrary_dir).unwrap();
+        let unrelated_git = tmp.path().join("unrelated-repo-git");
+        std::fs::create_dir_all(unrelated_git.join("objects")).unwrap();
+        std::fs::write(unrelated_git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        let untrusted = tmp.path().join("untrusted-archive");
+        std::fs::create_dir_all(&untrusted).unwrap();
+        std::fs::write(
+            untrusted.join(".git"),
+            format!("gitdir: {}\n", arbitrary_dir.display()),
+        )
+        .unwrap();
+        assert!(
+            resolve_git_dir(&untrusted).is_none(),
+            "crafted `.git` pointing to arbitrary directory must be rejected"
+        );
+        std::fs::write(
+            untrusted.join(".git"),
+            format!("gitdir: {}\n", unrelated_git.display()),
+        )
+        .unwrap();
+        assert!(
+            resolve_git_dir(&untrusted).is_none(),
+            "crafted `.git` pointing to unrelated git repo without backlink must be rejected"
+        );
 
         let mut dirty = BTreeMap::new();
         dirty.insert(

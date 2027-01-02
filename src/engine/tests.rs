@@ -12447,3 +12447,211 @@ def find_three_items(a_items, b_items, c_items):
         "B2 must fuse Rust `&mut self` method phases mutating `self.state`"
     );
 }
+
+#[test]
+fn rust_imports_cfg_test_skip_and_parse_skip_telemetry_regressions() {
+    use super::pipeline::{CheckMode, ScanOptions, run_scan};
+    use super::report::ReportFormat;
+
+    // 1. Rust `Item::Use` lowers into `ir.imports` (including multi-level `super::super::`) and
+    //    `#[cfg(test)]` is skipped on fn/impl/use/methods while `#[cfg(not(test))]` / feature cfgs stay.
+    let rs_src = r#"
+use crate::engine::oracle::resolve_endpoint;
+use super::slop::{helper_a, helper_b as aliased_b};
+use super::super::shared_util;
+use super::super::*;
+use std::collections::*;
+
+#[cfg(test)]
+use crate::test_only::mock_helper;
+
+#[cfg(test)]
+fn test_only_helper() -> i32 { 1 }
+
+#[cfg(all(unix, test))]
+fn unix_test_only_helper() -> i32 { 1 }
+
+#[cfg(not(test))]
+pub fn non_test_prod_fn() -> i32 { 6 }
+
+#[cfg(all(unix, not(test)))]
+pub fn unix_non_test_prod_fn() -> i32 { 7 }
+
+#[cfg(feature = "attestation")]
+pub fn attestation_feature_fn() -> i32 { 8 }
+
+#[cfg(feature = "test_utils")]
+pub fn test_utils_feature_fn() -> i32 { 9 }
+
+#[cfg(test)]
+impl MyStruct {
+    fn test_only_impl_method(&self) -> i32 { 2 }
+}
+
+struct MyStruct;
+
+impl MyStruct {
+    pub fn prod_method(&self) -> i32 { 3 }
+
+    #[cfg(test)]
+    fn cfg_test_method(&self) -> i32 { 4 }
+}
+
+pub fn prod_fn() -> i32 { 5 }
+"#;
+    let rs_ir = lower_source_file("src/engine/sample.rs", rs_src).unwrap();
+    assert!(
+        rs_ir
+            .imports
+            .iter()
+            .any(|i| i.module_spec == "crate::engine::oracle"
+                && i.imported_name == "resolve_endpoint"
+                && i.local_name == "resolve_endpoint"),
+        "Rust `use crate::...` must populate ir.imports: {:?}",
+        rs_ir.imports
+    );
+    assert!(
+        rs_ir.imports.iter().any(|i| i.module_spec == "super::slop"
+            && i.imported_name == "helper_b"
+            && i.local_name == "aliased_b"),
+        "Rust grouped/renamed `use super::...` must populate ir.imports: {:?}",
+        rs_ir.imports
+    );
+    assert!(
+        rs_ir
+            .imports
+            .iter()
+            .any(|i| i.module_spec == "std::collections" && i.imported_name == "*"),
+        "Rust glob `use` must populate ir.imports: {:?}",
+        rs_ir.imports
+    );
+    assert!(
+        !rs_ir.imports.iter().any(|i| i.local_name == "mock_helper"),
+        "#[cfg(test)] use must be skipped: {:?}",
+        rs_ir.imports
+    );
+    let fn_names: Vec<&str> = rs_ir.functions.iter().map(|f| f.name.as_str()).collect();
+    assert!(fn_names.contains(&"prod_fn"));
+    assert!(fn_names.contains(&"prod_method"));
+    assert!(
+        fn_names.contains(&"non_test_prod_fn")
+            && fn_names.contains(&"unix_non_test_prod_fn")
+            && fn_names.contains(&"attestation_feature_fn")
+            && fn_names.contains(&"test_utils_feature_fn"),
+        "#[cfg(not(test))] and #[cfg(feature = ...)] containing 'test' must NOT be dropped: {fn_names:?}"
+    );
+    assert!(
+        !fn_names.contains(&"test_only_helper")
+            && !fn_names.contains(&"unix_test_only_helper")
+            && !fn_names.contains(&"test_only_impl_method")
+            && !fn_names.contains(&"cfg_test_method"),
+        "#[cfg(test)] and #[cfg(all(..., test))] fn/impl/methods must be skipped: {fn_names:?}"
+    );
+
+    assert!(
+        rs_ir
+            .imports
+            .iter()
+            .any(|i| i.module_spec == "super::super::shared_util"
+                && i.imported_name == "shared_util"
+                && i.local_name == "shared_util"),
+        "Rust multi-level `use super::super::shared_util` must preserve leaf symbol: {:?}",
+        rs_ir.imports
+    );
+    assert!(
+        rs_ir
+            .imports
+            .iter()
+            .any(|i| i.module_spec == "super::super" && i.imported_name == "*"),
+        "Rust multi-level `use super::super::*` must populate ir.imports: {:?}",
+        rs_ir.imports
+    );
+    let tmp_rs_imp = tempfile::TempDir::with_prefix("sniff-rs-super-imp-").unwrap();
+    let rs_root = tmp_rs_imp.path();
+    std::fs::create_dir_all(rs_root.join("src").join("a").join("b")).unwrap();
+    std::fs::write(
+        rs_root.join("src").join("a").join("mod.rs"),
+        "pub fn x() {}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        rs_root.join("src").join("a").join("shared_util.rs"),
+        "pub fn u() {}\n",
+    )
+    .unwrap();
+    assert_eq!(
+        super::summaries::resolve_import_to_repo_file(
+            rs_root,
+            "src/a/b/c.rs",
+            "rust",
+            "super::super::shared_util",
+        )
+        .as_deref(),
+        Some("src/a/shared_util.rs")
+    );
+    assert_eq!(
+        super::summaries::resolve_import_to_repo_file(
+            rs_root,
+            "src/a/b/c.rs",
+            "rust",
+            "super::super",
+        )
+        .as_deref(),
+        Some("src/a/mod.rs")
+    );
+
+    // 2. Broken TS syntax returns None from `lower_source_file`, and `run_scan` surfaces
+    //    `files_failed_parse` and `files_skipped_unreadable_or_large` in `ScanStats`.
+    assert!(
+        lower_source_file("broken.ts", "export function ( { [ ===\n").is_none(),
+        "syntax-broken TS file with empty AST must return None"
+    );
+
+    let tmp = tempfile::TempDir::with_prefix("sniff-skip-telemetry-").unwrap();
+    let root = tmp.path();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(
+        root.join("src").join("ok.ts"),
+        "export function ok(x: number) { return x + 1; }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("src").join("broken.ts"),
+        "export function ( { [ ===\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("src").join("minified.js"),
+        format!("const x = \"{}\";\n", "a".repeat(2500)),
+    )
+    .unwrap();
+    let report = run_scan(&ScanOptions {
+        target_path: root.to_path_buf(),
+        diff: None,
+        since: None,
+        only: Vec::new(),
+        check: CheckMode::Slop,
+        offline: true,
+        include_open: false,
+        semantic: false,
+        format: ReportFormat::Json,
+        output: None,
+        baseline: None,
+        write_baseline: None,
+        max_queries: 10,
+        budget_usd: None,
+        skip_dotenv: true,
+    })
+    .unwrap();
+    assert_eq!(report.stats.files_indexed, 1);
+    assert_eq!(
+        report.stats.files_failed_parse, 1,
+        "broken.ts must increment files_failed_parse: {:?}",
+        report.stats
+    );
+    assert_eq!(
+        report.stats.files_skipped_unreadable_or_large, 1,
+        "minified.js (>2000-byte line) must increment files_skipped_unreadable_or_large: {:?}",
+        report.stats
+    );
+}

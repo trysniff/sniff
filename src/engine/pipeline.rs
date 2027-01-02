@@ -108,6 +108,8 @@ struct RepoContext {
     callee_defs: HashMap<String, Vec<(String, usize, usize)>>,
     method_defs: HashMap<String, Vec<(String, usize, usize)>>,
     functions_indexed: usize,
+    files_skipped_unreadable_or_large: usize,
+    files_failed_parse: usize,
 }
 
 /// Execute a full or scoped scan and return the structured `ScanReport`.
@@ -198,6 +200,8 @@ pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
                 functions_indexed: ctx.functions_indexed,
                 offline: opts.offline,
                 elapsed_ms: started.elapsed().as_millis(),
+                files_skipped_unreadable_or_large: ctx.files_skipped_unreadable_or_large,
+                files_failed_parse: ctx.files_failed_parse,
                 ..ScanStats::default()
             },
             findings: Vec::new(),
@@ -1025,6 +1029,8 @@ pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
         sat_proven,
         offline: opts.offline,
         suppressed: suppressed_count,
+        files_skipped_unreadable_or_large: ctx.files_skipped_unreadable_or_large,
+        files_failed_parse: ctx.files_failed_parse,
         ..ScanStats::default()
     };
 
@@ -1660,6 +1666,8 @@ pub fn run_doctor(
                 "status": "ok",
                 "files_indexed": ctx.cone.files_indexed,
                 "functions_indexed": ctx.functions_indexed,
+                "files_failed_parse": ctx.files_failed_parse,
+                "files_skipped_unreadable_or_large": ctx.files_skipped_unreadable_or_large,
                 "elapsed_ms": ctx.cone.elapsed_ms,
             },
             "oracle": oracle_json,
@@ -1676,6 +1684,12 @@ pub fn run_doctor(
         "[ok] discovery: {} supported files, {} functions indexed in {}ms",
         ctx.cone.files_indexed, ctx.functions_indexed, ctx.cone.elapsed_ms
     );
+    if ctx.files_failed_parse > 0 || ctx.files_skipped_unreadable_or_large > 0 {
+        println!(
+            "[info] skipped: {} parse error(s), {} unreadable/generated/oversized",
+            ctx.files_failed_parse, ctx.files_skipped_unreadable_or_large
+        );
+    }
 
     match oracle_res {
         Ok(cfg) => {
@@ -1701,6 +1715,15 @@ pub(crate) fn write_file_safely(
     path: &Path,
     boundary_root: Option<&Path>,
     content: &[u8],
+) -> Result<(), String> {
+    write_file_safely_with_mode(path, boundary_root, content, false)
+}
+
+pub(crate) fn write_file_safely_with_mode(
+    path: &Path,
+    boundary_root: Option<&Path>,
+    content: &[u8],
+    private: bool,
 ) -> Result<(), String> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -1912,11 +1935,16 @@ pub(crate) fn write_file_safely(
     for _ in 0..16 {
         let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
         let candidate = parent.join(format!(".{file_name}.tmp.{pid}.{nanos}.{seq}"));
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&candidate)
-        {
+        let mut open_opts = std::fs::OpenOptions::new();
+        open_opts.write(true).create_new(true);
+        #[cfg(unix)]
+        if private {
+            use std::os::unix::fs::OpenOptionsExt;
+            open_opts.mode(0o600);
+        }
+        #[cfg(not(unix))]
+        let _ = private;
+        match open_opts.open(&candidate) {
             Ok(file) => {
                 created = Some((candidate, file));
                 break;
@@ -2015,6 +2043,14 @@ pub fn run_cli_scan(opts: &ScanOptions) -> Result<i32, Box<dyn std::error::Error
             report.stats.functions_indexed,
             report.stats.elapsed_ms as f64 / 1000.0,
             report.stats.unsat_killed
+        );
+    }
+    if report.stats.files_failed_parse > 0 || report.stats.files_skipped_unreadable_or_large > 0 {
+        eprintln!(
+            "Skipped {} file(s) ({} parse error(s), {} unreadable/generated/oversized)",
+            report.stats.files_failed_parse + report.stats.files_skipped_unreadable_or_large,
+            report.stats.files_failed_parse,
+            report.stats.files_skipped_unreadable_or_large
         );
     }
     if !report.stats.offline {
@@ -2946,6 +2982,8 @@ fn index_repository(
     let mut callee_defs: HashMap<String, Vec<(String, usize, usize)>> = HashMap::new();
     let mut method_defs: HashMap<String, Vec<(String, usize, usize)>> = HashMap::new();
     let mut functions_indexed = 0usize;
+    let mut files_skipped_unreadable_or_large = 0usize;
+    let mut files_failed_parse = 0usize;
 
     let extra_ignore_set: HashSet<String> = extra_ignores
         .iter()
@@ -2991,75 +3029,80 @@ fn index_repository(
             .metadata()
             .is_ok_and(|m| m.len() > MAX_SOURCE_FILE_BYTES as u64)
         {
+            files_skipped_unreadable_or_large += 1;
             continue;
         }
         let Ok(src) = std::fs::read_to_string(p) else {
+            files_skipped_unreadable_or_large += 1;
             continue;
         };
         if src.len() > MAX_SOURCE_FILE_BYTES
             || src.lines().any(|l| l.len() > 2000)
             || is_generated_source(&src)
         {
+            files_skipped_unreadable_or_large += 1;
             continue;
         }
-        if let Some(ir) = lower_source_file(&rel, &src) {
-            for f in &ir.functions {
-                functions_indexed += 1;
-                func_spans
-                    .entry((rel.clone(), f.qual_name.clone()))
-                    .or_default()
-                    .push((f.start_line, f.end_line));
-                if (f.name == "constructor" || f.name == "__init__")
-                    && let Some((cls, _)) = f.qual_name.split_once('.')
-                {
-                    class_ctors.insert((rel.clone(), cls.to_string()), (f.start_line, f.end_line));
-                }
-                if f.qual_name == f.name {
-                    callee_defs.entry(f.name.clone()).or_default().push((
-                        rel.clone(),
-                        f.start_line,
-                        f.end_line,
-                    ));
-                } else if f.name.len() >= 5
-                    && !matches!(
-                        f.name.as_str(),
-                        "constructor"
-                            | "__init__"
-                            | "toString"
-                            | "valueOf"
-                            | "close"
-                            | "reset"
-                            | "clear"
-                            | "start"
-                            | "create"
-                            | "build"
-                            | "parse"
-                            | "write"
-                            | "fetch"
-                            | "render"
-                            | "update"
-                            | "delete"
-                            | "remove"
-                            | "insert"
-                            | "append"
-                            | "format"
-                            | "clone"
-                    )
-                {
-                    method_defs.entry(f.name.clone()).or_default().push((
-                        rel.clone(),
-                        f.start_line,
-                        f.end_line,
-                    ));
-                }
-                summaries.insert(
-                    (ir.file_path.clone(), f.qual_name.clone(), f.start_line),
-                    FunctionSummary::from_rvsdg(f),
-                );
+        let Some(ir) = lower_source_file(&rel, &src) else {
+            files_failed_parse += 1;
+            continue;
+        };
+        for f in &ir.functions {
+            functions_indexed += 1;
+            func_spans
+                .entry((rel.clone(), f.qual_name.clone()))
+                .or_default()
+                .push((f.start_line, f.end_line));
+            if (f.name == "constructor" || f.name == "__init__")
+                && let Some((cls, _)) = f.qual_name.split_once('.')
+            {
+                class_ctors.insert((rel.clone(), cls.to_string()), (f.start_line, f.end_line));
             }
-            sources.insert(rel.clone(), src);
-            files_map.insert(rel, ir);
+            if f.qual_name == f.name {
+                callee_defs.entry(f.name.clone()).or_default().push((
+                    rel.clone(),
+                    f.start_line,
+                    f.end_line,
+                ));
+            } else if f.name.len() >= 5
+                && !matches!(
+                    f.name.as_str(),
+                    "constructor"
+                        | "__init__"
+                        | "toString"
+                        | "valueOf"
+                        | "close"
+                        | "reset"
+                        | "clear"
+                        | "start"
+                        | "create"
+                        | "build"
+                        | "parse"
+                        | "write"
+                        | "fetch"
+                        | "render"
+                        | "update"
+                        | "delete"
+                        | "remove"
+                        | "insert"
+                        | "append"
+                        | "format"
+                        | "clone"
+                )
+            {
+                method_defs.entry(f.name.clone()).or_default().push((
+                    rel.clone(),
+                    f.start_line,
+                    f.end_line,
+                ));
+            }
+            summaries.insert(
+                (ir.file_path.clone(), f.qual_name.clone(), f.start_line),
+                FunctionSummary::from_rvsdg(f),
+            );
         }
+        sources.insert(rel.clone(), src);
+        files_map.insert(rel, ir);
     }
 
     for defs in callee_defs.values_mut() {
@@ -3086,6 +3129,8 @@ fn index_repository(
         callee_defs,
         method_defs,
         functions_indexed,
+        files_skipped_unreadable_or_large,
+        files_failed_parse,
     })
 }
 
@@ -3744,15 +3789,23 @@ fn resolve_best_callee_def<'a>(
     if let Some(same) = defs.iter().find(|(f, _, _)| f == rel_file) {
         return Some(same);
     }
-    // 2. Match explicit import module specifier from `rel_file` (e.g. `import { openFile } from "@integrations/misc/open-file"`).
+    // 2. Match explicit import module specifier from `rel_file` (e.g. `import { openFile } from "@integrations/misc/open-file"` or `use crate::engine::oracle::foo`).
     if let Some(ir) = ctx.cone.files.get(rel_file) {
         for imp in &ir.imports {
             if imp.local_name == callee || imp.imported_name == callee {
-                let norm_spec = imp
-                    .module_spec
-                    .trim_start_matches("./")
-                    .trim_start_matches("../")
+                let mut raw_spec = imp.module_spec.as_str();
+                while let Some(rest) = raw_spec
+                    .strip_prefix("./")
+                    .or_else(|| raw_spec.strip_prefix("../"))
+                    .or_else(|| raw_spec.strip_prefix("crate::"))
+                    .or_else(|| raw_spec.strip_prefix("self::"))
+                    .or_else(|| raw_spec.strip_prefix("super::"))
+                {
+                    raw_spec = rest;
+                }
+                let norm_spec = raw_spec
                     .trim_start_matches('@')
+                    .replace("::", "/")
                     .replace('.', "/");
                 if !norm_spec.is_empty()
                     && let Some(matched) = defs.iter().find(|(f, _, _)| {
@@ -3763,6 +3816,7 @@ fn resolve_best_callee_def<'a>(
                         no_ext.ends_with(&norm_spec)
                             || no_ext.ends_with(&format!("{norm_spec}/index"))
                             || no_ext.ends_with(&format!("{norm_spec}/__init__"))
+                            || no_ext.ends_with(&format!("{norm_spec}/mod"))
                     })
                 {
                     return Some(matched);
@@ -4406,6 +4460,8 @@ fn build_base_repo_context(
             callee_defs: HashMap::new(),
             method_defs: HashMap::new(),
             functions_indexed,
+            files_skipped_unreadable_or_large: 0,
+            files_failed_parse: 0,
         },
         rename_map,
     ))

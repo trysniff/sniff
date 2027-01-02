@@ -4,13 +4,13 @@
 //! Structural Slop) to analyze Rust codebases — including dogfooding Sniff itself!
 
 use super::{
-    BinOp, ConstVal, EffectKind, FileIr, NodeId, PathCond, RegexLiteralFact, RvsdgFunction,
-    RvsdgOp, SafetyCheck, SinkKind, TypeSchemaFact, UnOp, ValueSetFact,
+    BinOp, ConstVal, EffectKind, FileIr, ImportBinding, NodeId, PathCond, RegexLiteralFact,
+    RvsdgFunction, RvsdgOp, SafetyCheck, SinkKind, TypeSchemaFact, UnOp, ValueSetFact,
 };
 use std::collections::HashMap;
 use syn::spanned::Spanned;
 use syn::visit::Visit as SynVisit;
-use syn::{BinOp as SynBinOp, Expr, ImplItem, Item, Lit, Pat, Stmt, UnOp as SynUnOp};
+use syn::{BinOp as SynBinOp, Expr, ImplItem, Item, Lit, Pat, Stmt, UnOp as SynUnOp, UseTree};
 
 pub(crate) fn lower_rust_file(file_path: &str, source: &str) -> Option<FileIr> {
     let parsed = syn::parse_file(source).ok()?;
@@ -150,14 +150,148 @@ impl<'ast> SynVisit<'ast> for RustKnowledgeCollector<'_> {
     }
 }
 
+fn cfg_expr_is_positive_test(meta: &syn::Meta) -> bool {
+    match meta {
+        syn::Meta::Path(p) => p.is_ident("test"),
+        syn::Meta::NameValue(_) => false,
+        syn::Meta::List(list) => {
+            if list.path.is_ident("not") {
+                return false;
+            }
+            let Ok(args) = list.parse_args_with(
+                syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+            ) else {
+                return false;
+            };
+            if list.path.is_ident("all") {
+                args.iter().any(cfg_expr_is_positive_test)
+            } else if list.path.is_ident("any") {
+                !args.is_empty() && args.iter().all(cfg_expr_is_positive_test)
+            } else {
+                false
+            }
+        }
+    }
+}
+
+fn has_cfg_test_attr(attrs: &[syn::Attribute]) -> bool {
+    attrs.iter().any(|a| {
+        a.path().is_ident("cfg")
+            && a.meta.require_list().is_ok_and(|l| {
+                l.parse_args_with(
+                    syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+                )
+                .is_ok_and(|args| args.iter().any(cfg_expr_is_positive_test))
+            })
+    })
+}
+
+fn has_test_fn_attr(attrs: &[syn::Attribute]) -> bool {
+    has_cfg_test_attr(attrs)
+        || attrs.iter().any(|a| {
+            a.path().is_ident("test") || a.path().segments.last().is_some_and(|s| s.ident == "test")
+        })
+}
+
+fn collect_rust_use_tree(prefix: &mut Vec<String>, tree: &UseTree, out: &mut Vec<ImportBinding>) {
+    match tree {
+        UseTree::Path(p) => {
+            prefix.push(p.ident.to_string());
+            collect_rust_use_tree(prefix, &p.tree, out);
+            prefix.pop();
+        }
+        UseTree::Name(n) => {
+            let sym = n.ident.to_string();
+            if sym == "self" {
+                if let Some(mod_name) = prefix.last().cloned() {
+                    let module_spec = prefix.join("::");
+                    out.push(ImportBinding {
+                        local_name: mod_name.clone(),
+                        module_spec,
+                        imported_name: mod_name,
+                    });
+                }
+                return;
+            }
+            let module_spec = if !prefix.is_empty()
+                && prefix
+                    .iter()
+                    .all(|s| matches!(s.as_str(), "crate" | "self" | "super"))
+            {
+                format!("{}::{sym}", prefix.join("::"))
+            } else {
+                prefix.join("::")
+            };
+            if !module_spec.is_empty() {
+                out.push(ImportBinding {
+                    local_name: sym.clone(),
+                    module_spec,
+                    imported_name: sym,
+                });
+            }
+        }
+        UseTree::Rename(r) => {
+            let imported = r.ident.to_string();
+            let local = r.rename.to_string();
+            if local == "_" {
+                return;
+            }
+            if imported == "self" {
+                if let Some(mod_name) = prefix.last().cloned() {
+                    let module_spec = prefix.join("::");
+                    out.push(ImportBinding {
+                        local_name: local,
+                        module_spec,
+                        imported_name: mod_name,
+                    });
+                }
+                return;
+            }
+            let module_spec = if !prefix.is_empty()
+                && prefix
+                    .iter()
+                    .all(|s| matches!(s.as_str(), "crate" | "self" | "super"))
+            {
+                format!("{}::{imported}", prefix.join("::"))
+            } else {
+                prefix.join("::")
+            };
+            if !module_spec.is_empty() {
+                out.push(ImportBinding {
+                    local_name: local,
+                    module_spec,
+                    imported_name: imported,
+                });
+            }
+        }
+        UseTree::Glob(_) => {
+            if !prefix.is_empty() {
+                out.push(ImportBinding {
+                    local_name: "*".to_string(),
+                    module_spec: prefix.join("::"),
+                    imported_name: "*".to_string(),
+                });
+            }
+        }
+        UseTree::Group(g) => {
+            for item in &g.items {
+                collect_rust_use_tree(prefix, item, out);
+            }
+        }
+    }
+}
+
 fn lower_rust_item(file_path: &str, item: &Item, owner: Option<&str>, ir: &mut FileIr) {
     match item {
+        Item::Use(u) => {
+            if has_cfg_test_attr(&u.attrs) {
+                return;
+            }
+            let mut prefix = Vec::new();
+            collect_rust_use_tree(&mut prefix, &u.tree, &mut ir.imports);
+        }
         Item::Fn(f) => {
-            let is_test_fn = f.attrs.iter().any(|a| {
-                a.path().is_ident("test")
-                    || a.path().segments.last().is_some_and(|s| s.ident == "test")
-            });
-            if is_test_fn {
+            if has_test_fn_attr(&f.attrs) {
                 return;
             }
             let mut kc = RustKnowledgeCollector {
@@ -183,39 +317,51 @@ fn lower_rust_item(file_path: &str, item: &Item, owner: Option<&str>, ir: &mut F
             );
         }
         Item::Impl(imp) => {
-            let mut kc = RustKnowledgeCollector {
-                owner_stack: vec![type_short_name(&imp.self_ty)],
-                value_sets: &mut ir.value_sets,
-                regex_literals: &mut ir.regex_literals,
-                type_schemas: &mut ir.type_schemas,
-            };
-            kc.visit_item_impl(imp);
+            if has_cfg_test_attr(&imp.attrs) {
+                return;
+            }
             let owner_name = type_short_name(&imp.self_ty);
             for ii in &imp.items {
-                if let ImplItem::Fn(m) = ii {
-                    let mname = m.sig.ident.to_string();
-                    let is_pub =
-                        imp.trait_.is_some() || !matches!(m.vis, syn::Visibility::Inherited);
-                    lower_rust_fn(
-                        file_path,
-                        Some(&owner_name),
-                        &mname,
-                        &m.sig,
-                        &m.block,
-                        is_pub,
-                        &mut ir.functions,
-                    );
+                match ii {
+                    ImplItem::Fn(m) => {
+                        if has_test_fn_attr(&m.attrs) {
+                            continue;
+                        }
+                        let mut kc = RustKnowledgeCollector {
+                            owner_stack: vec![owner_name.clone()],
+                            value_sets: &mut ir.value_sets,
+                            regex_literals: &mut ir.regex_literals,
+                            type_schemas: &mut ir.type_schemas,
+                        };
+                        kc.visit_impl_item_fn(m);
+                        let mname = m.sig.ident.to_string();
+                        let is_pub =
+                            imp.trait_.is_some() || !matches!(m.vis, syn::Visibility::Inherited);
+                        lower_rust_fn(
+                            file_path,
+                            Some(&owner_name),
+                            &mname,
+                            &m.sig,
+                            &m.block,
+                            is_pub,
+                            &mut ir.functions,
+                        );
+                    }
+                    ImplItem::Const(c) if !has_cfg_test_attr(&c.attrs) => {
+                        let mut kc = RustKnowledgeCollector {
+                            owner_stack: vec![owner_name.clone()],
+                            value_sets: &mut ir.value_sets,
+                            regex_literals: &mut ir.regex_literals,
+                            type_schemas: &mut ir.type_schemas,
+                        };
+                        kc.visit_impl_item_const(c);
+                    }
+                    _ => {}
                 }
             }
         }
         Item::Struct(s) => {
-            let is_cfg_test = s.attrs.iter().any(|a| {
-                a.path().is_ident("cfg")
-                    && a.meta
-                        .require_list()
-                        .is_ok_and(|l| l.tokens.to_string().contains("test"))
-            });
-            if !is_cfg_test {
+            if !has_cfg_test_attr(&s.attrs) {
                 let mut kc = RustKnowledgeCollector {
                     owner_stack: vec!["<module>".to_string()],
                     value_sets: &mut ir.value_sets,
@@ -226,32 +372,30 @@ fn lower_rust_item(file_path: &str, item: &Item, owner: Option<&str>, ir: &mut F
             }
         }
         Item::Const(c) => {
-            let mut kc = RustKnowledgeCollector {
-                owner_stack: vec!["<module>".to_string()],
-                value_sets: &mut ir.value_sets,
-                regex_literals: &mut ir.regex_literals,
-                type_schemas: &mut ir.type_schemas,
-            };
-            kc.visit_item_const(c);
+            if !has_cfg_test_attr(&c.attrs) {
+                let mut kc = RustKnowledgeCollector {
+                    owner_stack: vec!["<module>".to_string()],
+                    value_sets: &mut ir.value_sets,
+                    regex_literals: &mut ir.regex_literals,
+                    type_schemas: &mut ir.type_schemas,
+                };
+                kc.visit_item_const(c);
+            }
         }
         Item::Static(st) => {
-            let mut kc = RustKnowledgeCollector {
-                owner_stack: vec!["<module>".to_string()],
-                value_sets: &mut ir.value_sets,
-                regex_literals: &mut ir.regex_literals,
-                type_schemas: &mut ir.type_schemas,
-            };
-            kc.visit_item_static(st);
+            if !has_cfg_test_attr(&st.attrs) {
+                let mut kc = RustKnowledgeCollector {
+                    owner_stack: vec!["<module>".to_string()],
+                    value_sets: &mut ir.value_sets,
+                    regex_literals: &mut ir.regex_literals,
+                    type_schemas: &mut ir.type_schemas,
+                };
+                kc.visit_item_static(st);
+            }
         }
         Item::Mod(m) => {
             // Skip `#[cfg(test)] mod tests { ... }` so test code does not pollute production analysis.
-            let is_cfg_test = m.attrs.iter().any(|a| {
-                a.path().is_ident("cfg")
-                    && a.meta
-                        .require_list()
-                        .is_ok_and(|l| l.tokens.to_string().contains("test"))
-            });
-            if is_cfg_test {
+            if has_cfg_test_attr(&m.attrs) {
                 return;
             }
             if let Some((_, items)) = &m.content {

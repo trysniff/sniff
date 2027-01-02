@@ -850,44 +850,50 @@ pub(crate) fn resolve_import_to_repo_file(
         .parent()
         .unwrap_or_else(|| Path::new(""));
     if language == "rust" {
-        let mut base = if let Some(rest) = module_spec.strip_prefix("crate::") {
-            PathBuf::from("src").join(rest.replace("::", "/"))
-        } else if let Some(rest) = module_spec.strip_prefix("self::") {
-            from_dir.join(rest.replace("::", "/"))
-        } else if module_spec.starts_with("super::") {
-            // For a regular Rust file module like `src/engine/aar.rs`, its parent module is
-            // `src/engine` (`from_dir`), so the FIRST `super::` resolves siblings inside `from_dir`.
-            // Only `mod.rs`/`lib.rs`/`main.rs` already sit at their own module directory and pop
-            // `from_dir` on the first `super::`.
-            let file_name = Path::new(from_rel)
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("");
-            let is_dir_module = matches!(file_name, "mod.rs" | "lib.rs" | "main.rs");
-            let mut cur = from_dir.to_path_buf();
-            let mut rem = module_spec;
-            let mut first = true;
-            while let Some(next) = rem.strip_prefix("super::") {
-                if !first || is_dir_module {
-                    cur = cur.parent()?.to_path_buf();
+        let segs: Vec<&str> = module_spec.split("::").collect();
+        let (mut base, idx) = match segs.first().copied() {
+            Some("crate") => (PathBuf::from("src"), 1usize),
+            Some("self") => (from_dir.to_path_buf(), 1usize),
+            Some("super") => {
+                // For a regular Rust file module like `src/engine/aar.rs`, its parent module is
+                // `src/engine` (`from_dir`), so the FIRST `super` resolves siblings inside `from_dir`.
+                // Only `mod.rs`/`lib.rs`/`main.rs` already sit at their own module directory and pop
+                // `from_dir` on the first `super`.
+                let file_name = Path::new(from_rel)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("");
+                let is_dir_module = matches!(file_name, "mod.rs" | "lib.rs" | "main.rs");
+                let mut cur = from_dir.to_path_buf();
+                let mut i = 0usize;
+                while i < segs.len() && segs[i] == "super" {
+                    if i > 0 || is_dir_module {
+                        cur = cur.parent()?.to_path_buf();
+                    }
+                    i += 1;
                 }
-                first = false;
-                rem = next;
+                (cur, i)
             }
-            if rem.is_empty() {
-                cur
-            } else {
-                cur.join(rem.replace("::", "/"))
-            }
-        } else {
-            return None;
+            _ => return None,
         };
-        // Strip trailing symbol segment if `crate::foo::bar::sym` imports a function from `bar.rs`.
-        for trim_last in [false, true] {
+        let has_tail_segs = segs[idx..].iter().any(|s| !s.is_empty());
+        for seg in &segs[idx..] {
+            if !seg.is_empty() {
+                base.push(seg);
+            }
+        }
+        // Strip trailing symbol segment if `crate::foo::bar::sym` or `super::super::sym` imports
+        // an item rather than a submodule file.
+        let trim_steps: &[bool] = if has_tail_segs {
+            &[false, true]
+        } else {
+            &[false]
+        };
+        for &trim_last in trim_steps {
             if trim_last && !base.pop() {
                 break;
             }
-            for suffix in [".rs", "/mod.rs"] {
+            for suffix in [".rs", "/mod.rs", "/lib.rs", "/main.rs"] {
                 let rel = format!("{}{suffix}", base.to_string_lossy().replace('\\', "/"));
                 if repo_root.join(&rel).is_file() {
                     return Some(rel);

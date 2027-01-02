@@ -169,8 +169,12 @@ class TestDownloadBinary(unittest.TestCase):
 
             with mock.patch("shutil.which", return_value="/usr/bin/gh"):
                 fail_proc = subprocess.CompletedProcess(["gh"], 1, "", "no attestation")
-                with mock.patch("subprocess.run", return_value=fail_proc):
+                with mock.patch("subprocess.run", return_value=fail_proc) as run_mock:
                     download_binary.verify_build_attestation(fake_archive, "trysniff/sniff", require=False)
+                    cmd = run_mock.call_args[0][0]
+                    self.assertIn("--signer-workflow", cmd)
+                    self.assertIn("trysniff/sniff/.github/workflows/release.yml", cmd)
+                    self.assertIn("--deny-self-hosted-runners", cmd)
                     with self.assertRaisesRegex(ValueError, "SLSA attestation verification failed"):
                         download_binary.verify_build_attestation(fake_archive, "trysniff/sniff", require=True)
 
